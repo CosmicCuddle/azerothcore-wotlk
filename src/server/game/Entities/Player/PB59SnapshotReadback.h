@@ -1,22 +1,10 @@
 #pragma once
 
 #include "PB59ExecuteDecodedReadback.h"
+#include "PB59ReadbackTransactionControl.h"
 
 namespace PB59::Recovery::ReadbackWire
 {
-namespace QueryExecutionDetail
-{
-// Only fixed, non-result transaction-control commands on the dedicated
-// connection. Any unexpected result or warning forces the owner to close.
-inline bool SnapshotCommand(MYSQL* connection, unsigned long thread, std::string_view sql) noexcept
-{
-    return SameConnection(connection, thread) &&
-        !mysql_real_query(connection, sql.data(), static_cast<unsigned long>(sql.size())) &&
-        SameConnection(connection, thread) && mysql_field_count(connection) == 0 &&
-        mysql_affected_rows(connection) == 0;
-}
-}
-
 // Caller must provide a fresh, exclusively owned authenticated connection,
 // with no active transaction, verified InnoDB schema and reconnect disabled.
 // SET TRANSACTION applies to the next transaction only. A successful START
@@ -29,10 +17,7 @@ inline bool SnapshotCommand(MYSQL* connection, unsigned long thread, std::string
     {
         if (!BuildReadbackQueryPlan(items) || items.size() > MaximumOriginals)
             return std::nullopt;
-        if (!QueryExecutionDetail::SnapshotCommand(connection.get(), expectedThread,
-                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") ||
-            !QueryExecutionDetail::SnapshotCommand(connection.get(), expectedThread,
-                "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"))
+        if (!QueryExecutionDetail::BeginReadOnlySnapshot(connection.get(), expectedThread))
             return std::nullopt;
         return ExecuteDecodedReadback(std::move(connection), expectedThread, items);
     }
