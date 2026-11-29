@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59InventoryReadbackRequest.h", "PB59RetainedInventoryReadback.h", "PB59RecoveryEvidence.h",
                  "PB59InventoryBatchPlan.h", "PB59InventorySlotFacts.h",
                  "PB59CharacterSaveEvidence.h", "PB59BoundSnapshotReadback.h",
-                 "PB59SnapshotReadback.h", "PB59ExecuteDecodedReadback.h", "PB59ExecuteReadbackQueries.h",
+                 "PB59SnapshotReadback.h", "PB59ReadbackTransactionControl.h", "PB59ExecuteDecodedReadback.h", "PB59ExecuteReadbackQueries.h",
                  "PB59BufferedReadbackFetch.h", "PB59CompleteReadbackResult.h", "PB59ReadbackQueryPlan.h",
                  "PB59ReadbackRowDecoder.h", "PB59ReadbackWireValues.h", "PB59DecodeCompleteReadback.h"):
         shutil.copyfile(player / name, work / name)
