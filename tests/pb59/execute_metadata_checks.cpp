@@ -32,8 +32,8 @@ void Reset(int stage=-1,int what=None)
     add(N,"guid","int","int unsigned");add(N,"itemEntry","int","int unsigned","YES");add(N,"owner_guid","int","int unsigned");
     add(N,"creatorGuid","int","int unsigned");add(N,"giftCreatorGuid","int","int unsigned");add(N,"count","int","int unsigned");
     add(N,"duration","int","int");add(N,"charges","tinytext","tinytext","YES","utf8mb4");add(N,"flags","int","int unsigned","YES");
-    add(N,"enchantments","text","text","NO","utf8mb4");add(N,"randomPropertyId","smallint","smallint");add(N,"durability","smallint","smallint unsigned");
-    add(N,"playedTime","int","int unsigned");add(N,"text","text","text","YES","utf8mb4");
+    add(N,"enchantments","text","text","NO","utf8mb4");add(N,"randomPropertyId","smallint","smallint");
+    add(N,"durability","smallint","smallint unsigned");add(N,"playedTime","int","int unsigned");add(N,"text","text","text","YES","utf8mb4");
     for(auto name:{"guid","item_guid","entry","flags"})add(G,name,"int","int unsigned");
     data[2]={{"fixture",I,"PRIMARY","1","0","item",std::nullopt},{"fixture",N,"PRIMARY","1","0","guid",std::nullopt},{"fixture",G,"PRIMARY","1","0","item_guid",std::nullopt}};
     if(stage>=0&&what==OverflowBytes)data[stage][0][0]=std::string(257,'x');
