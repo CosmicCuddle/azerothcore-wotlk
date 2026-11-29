@@ -5,7 +5,9 @@
 
 namespace PB59::Recovery::ReadbackWire
 {
-// The only producer of this completion executes a read-only snapshot using
+struct LocalReadbackSettings;
+
+// Each producer of this completion executes a read-only snapshot using
 // the item set owned by the moved request. No public raw-row constructor or
 // result accessor exists. Connection authenticity and competing-writer
 // exclusion remain independent prerequisites; never release a hold here.
@@ -28,6 +30,12 @@ public:
             rows = ExecuteSnapshotReadback(std::move(connection), expectedThread, request.Items());
         return BoundSnapshotReadback(std::move(request), std::move(rows));
     }
+
+    // New dormant local diagnostic route. Query keys come only from the
+    // consumed request. External endpoint trust, privileges, DDL and writer
+    // exclusion remain prerequisites; no release authority is introduced.
+    [[nodiscard]] static BoundSnapshotReadback RunLocal(Request request,
+        LocalReadbackSettings const& settings) noexcept;
 
     // Serialized holder routes by the exact retained identity. Move the
     // capability out before dispatch, including on a refusal or exception.
