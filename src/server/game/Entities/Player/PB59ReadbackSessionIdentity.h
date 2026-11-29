@@ -86,6 +86,29 @@ inline constexpr std::string_view IdentitySQL =
         return false;
     }
 }
+struct LocalSession
+{
+    OwnedReadbackConnection connection;
+    unsigned long thread;
+};
+// Internal owner: exact identity established on the original connection ID.
+// Socket peer trust and least privilege remain independent prerequisites.
+[[nodiscard]] inline std::optional<LocalSession> Open(LocalReadbackSettings const& settings) noexcept
+{
+    if (!ValidSettings(settings))
+        return std::nullopt;
+    auto owned = PrepareLocalReadbackConnection(settings.timeoutSeconds);
+    if (!owned)
+        return std::nullopt;
+    auto* handle = owned.get();
+    if (mysql_real_connect(handle, "localhost", settings.user.c_str(), settings.password.c_str(),
+            settings.schema.c_str(), 0, settings.socket.c_str(), 0) != handle)
+        return std::nullopt;
+    auto thread = mysql_thread_id(handle);
+    if (!MatchesIdentity(handle, thread, settings))
+        return std::nullopt;
+    return LocalSession{std::move(owned), thread};
+}
 }
 // Dormant diagnostic; never called by live inventory recovery. Only the
 // approved local endpoint may be supplied. This does not authenticate the OS
@@ -93,19 +116,7 @@ inline constexpr std::string_view IdentitySQL =
 // escapes the call; no release or retry authority. No fallback to TCP.
 [[nodiscard]] inline bool InspectLocalReadbackSession(LocalReadbackSettings const& settings) noexcept
 {
-    using namespace SessionIdentityDetail;
-    if (!ValidSettings(settings))
-        return false;
-    auto owned = PrepareLocalReadbackConnection(settings.timeoutSeconds);
-    if (!owned)
-        return false;
-    auto* handle = owned.get();
-    if (mysql_real_connect(handle, "localhost", settings.user.c_str(), settings.password.c_str(),
-            settings.schema.c_str(), 0, settings.socket.c_str(), 0) != handle)
-        return false;
-    auto thread = mysql_thread_id(handle);
-    if (!MatchesIdentity(handle, thread, settings))
-        return false;
-    return InspectDedicatedReadbackMetadata(std::move(owned), thread, settings.schema);
+    auto session = SessionIdentityDetail::Open(settings);
+    return session && InspectDedicatedReadbackMetadata(std::move(session->connection), session->thread, settings.schema);
 }
 }
