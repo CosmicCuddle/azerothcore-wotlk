@@ -56,6 +56,22 @@ std::optional<typename CompleteReadbackResult<N>::Rows> Execute(MYSQL* connectio
         return std::nullopt;
     return rows;
 }
+// Borrow the connection only for the fixed, already validated item-key plan.
+// The enclosing dedicated owner must close on every outcome.
+[[nodiscard]] inline std::optional<BufferedReadbackRows> CaptureReadbackQueries(MYSQL* connection,
+    unsigned long thread, ReadbackQueryPlan const& plan) noexcept
+{
+    auto links = Execute(connection, thread, plan.links, LinkProjection, plan.rowLimit);
+    if (!links)
+        return std::nullopt;
+    auto instances = Execute(connection, thread, plan.instances, InstanceProjection, plan.rowLimit);
+    if (!instances)
+        return std::nullopt;
+    auto gifts = Execute(connection, thread, plan.gifts, GiftProjection, plan.rowLimit);
+    if (!gifts)
+        return std::nullopt;
+    return BufferedReadbackRows{std::move(*links), std::move(*instances), std::move(*gifts)};
+}
 }
 
 // Diagnostic execution only. Caller must exclusively transfer a dedicated,
@@ -66,23 +82,15 @@ std::optional<typename CompleteReadbackResult<N>::Rows> Execute(MYSQL* connectio
 [[nodiscard]] inline std::optional<BufferedReadbackRows> ExecuteReadbackQueries(
     OwnedReadbackConnection connection, unsigned long expectedThread, std::span<std::uint64_t const> items) noexcept
 {
+    auto owned = std::move(connection);
     try
     {
-        if (!QueryExecutionDetail::SameConnection(connection.get(), expectedThread))
+        if (!QueryExecutionDetail::SameConnection(owned.get(), expectedThread))
             return std::nullopt;
         auto plan = BuildReadbackQueryPlan(items);
         if (!plan)
             return std::nullopt;
-        auto links = QueryExecutionDetail::Execute(connection.get(), expectedThread, plan->links, LinkProjection, plan->rowLimit);
-        if (!links)
-            return std::nullopt;
-        auto instances = QueryExecutionDetail::Execute(connection.get(), expectedThread, plan->instances, InstanceProjection, plan->rowLimit);
-        if (!instances)
-            return std::nullopt;
-        auto gifts = QueryExecutionDetail::Execute(connection.get(), expectedThread, plan->gifts, GiftProjection, plan->rowLimit);
-        if (!gifts)
-            return std::nullopt;
-        return BufferedReadbackRows{std::move(*links), std::move(*instances), std::move(*gifts)};
+        return QueryExecutionDetail::CaptureReadbackQueries(owned.get(), expectedThread, *plan);
     }
     catch (...)
     {
