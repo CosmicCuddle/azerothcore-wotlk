@@ -3,6 +3,8 @@
 #include "PB59CompleteReadbackResult.h"
 #include <mysql.h>
 #include <limits>
+#include <memory>
+#include <new>
 #include <string_view>
 
 namespace PB59::Recovery::ReadbackWire
@@ -35,48 +37,63 @@ inline bool BinaryProjection(MYSQL_FIELD const& field) noexcept
 }
 
 template<std::size_t N>
-[[nodiscard]] std::optional<typename CompleteReadbackResult<N>::Rows> ReadBufferedResult(
+[[nodiscard]] std::unique_ptr<CompleteReadbackResult<N>> CaptureBufferedResult(
     MYSQL* connection, MYSQL_RES* result, std::array<std::string_view, N> const& columns,
     std::array<std::size_t, N> const& limits, std::size_t rowLimit) noexcept
 {
     if (!connection || !result || !rowLimit || mysql_errno(connection) ||
         mysql_warning_count(connection) || mysql_more_results(connection) ||
         mysql_field_count(connection) != N || mysql_num_fields(result) != N)
-        return std::nullopt;
+        return {};
     auto count = mysql_num_rows(result);
     if (count > rowLimit || count > std::numeric_limits<std::size_t>::max())
-        return std::nullopt;
+        return {};
     auto fields = mysql_fetch_fields(result);
     if (!fields)
-        return std::nullopt;
+        return {};
     for (std::size_t i = 0; i < N; ++i)
         if (!fields[i].name || columns[i].empty() || fields[i].name_length != columns[i].size() ||
             std::string_view(fields[i].name, fields[i].name_length) != columns[i] || !BinaryProjection(fields[i]))
-            return std::nullopt;
+            return {};
 
-    CompleteReadbackResult<N> capture(static_cast<std::size_t>(count), rowLimit, limits);
+    // Retain the actual completed capture instead of replaying copied rows.
+    auto capture = std::unique_ptr<CompleteReadbackResult<N>>(
+        new (std::nothrow) CompleteReadbackResult<N>(static_cast<std::size_t>(count), rowLimit, limits));
+    if (!capture)
+        return {};
     while (auto row = mysql_fetch_row(result))
     {
         if (mysql_errno(connection))
-            return std::nullopt;
+            return {};
         auto lengths = mysql_fetch_lengths(result);
         if (!lengths)
-            return std::nullopt;
+            return {};
         std::array<FetchedCell, N> cells{};
         for (std::size_t i = 0; i < N; ++i)
         {
             if (lengths[i] > limits[i] || (!row[i] && lengths[i] != 0))
-                return std::nullopt;
+                return {};
             auto length = static_cast<std::size_t>(lengths[i]);
             cells[i] = {row[i] ? std::span<char const>(row[i], length) : std::span<char const>{},
                 length, !row[i], false};
         }
-        if (!capture.Observe(FetchStatus::Row, cells))
-            return std::nullopt;
+        if (!capture->Observe(FetchStatus::Row, cells))
+            return {};
     }
     if (mysql_errno(connection) || mysql_warning_count(connection) || mysql_more_results(connection) ||
-        !capture.Observe(FetchStatus::End))
-        return std::nullopt;
-    return capture.Take();
+        !capture->Observe(FetchStatus::End))
+        return {};
+    return capture;
+}
+
+// Preserve the existing owned-row API. Both consumers use the same fetch,
+// validation and end-of-stream path; allocation failure refuses safely.
+template<std::size_t N>
+[[nodiscard]] std::optional<typename CompleteReadbackResult<N>::Rows> ReadBufferedResult(
+    MYSQL* connection, MYSQL_RES* result, std::array<std::string_view, N> const& columns,
+    std::array<std::size_t, N> const& limits, std::size_t rowLimit) noexcept
+{
+    auto capture = CaptureBufferedResult(connection, result, columns, limits, rowLimit);
+    return capture ? capture->Take() : std::nullopt;
 }
 }
