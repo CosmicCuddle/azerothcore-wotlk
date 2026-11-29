@@ -99,5 +99,26 @@ int main()
         }
         CHECK(!read()); CHECK(calls > 0);
     }
+    // Native adapter now preserves the real completed capture for metadata.
+    auto captureRead = [&] { return CaptureBufferedResult(&connection, &result, columns, limits, 2); };
+    Reset(); auto capture = captureRead(); CHECK(capture && calls == 2);
+    auto moved = std::move(capture); CHECK(!capture && moved);
+    bytes[0] = 'x'; auto saved = moved->Take(); bytes[0] = 'a';
+    CHECK(saved && (*saved)[0][1] == std::string("a\0b ",4));
+    CHECK(!moved->Take());
+    Reset(); cells[1] = nullptr; lengths[1] = 0; capture = captureRead();
+    CHECK(capture); saved = capture->Take(); CHECK(saved && !(*saved)[0][1]);
+    Reset(); cells[1] = empty; lengths[1] = 0; capture = captureRead();
+    CHECK(capture); saved = capture->Take(); CHECK(saved && (*saved)[0][1] && (*saved)[0][1]->empty());
+    Reset(); advertised = physicalRows = 0; capture = captureRead(); CHECK(capture && calls == 1);
+    saved = capture->Take(); CHECK(saved && saved->empty());
+    Reset(); physicalRows = 0; CHECK(!captureRead());
+    Reset(); physicalRows = 2; CHECK(!captureRead());
+    Reset(); failAt = 1; CHECK(!captureRead());
+    Reset(); eofWarning = true; CHECK(!captureRead());
+    Reset(); advertised = 3; CHECK(!captureRead() && calls == 0);
+    Reset(); lengths[1] = 5; CHECK(!captureRead());
+    Reset(); fields[1].charsetnr = 45; CHECK(!captureRead() && calls == 0);
+    Reset(); fields[1].name = badName; CHECK(!captureRead() && calls == 0);
     std::cout << checks << '/' << checks << " buffered fetch checks passed\n";
 }
