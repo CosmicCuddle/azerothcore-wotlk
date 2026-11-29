@@ -20,6 +20,24 @@ static_assert(ProjectionMatches(LinkProjection, LinkColumns));
 static_assert(ProjectionMatches(InstanceProjection, InstanceColumns));
 static_assert(ProjectionMatches(GiftProjection, GiftColumns));
 static_assert(InstanceProjection[13].bytes == MaximumTextBytes);
+
+// Decode only within the owning synchronous call. No partial result escapes.
+[[nodiscard]] inline std::optional<InventoryReadbackRows> DecodeBufferedReadback(
+    BufferedReadbackRows const& owned, std::size_t rowLimit) noexcept
+{
+    if (!rowLimit || rowLimit > MaximumOriginals)
+        return std::nullopt;
+    try
+    {
+        Detail::CapturedViews<4> links(owned.links), gifts(owned.gifts);
+        Detail::CapturedViews<14> instances(owned.instances);
+        return DecodeRows(links.View(LinkColumns), instances.View(InstanceColumns), gifts.View(GiftColumns), rowLimit);
+    }
+    catch (...)
+    {
+        return std::nullopt;
+    }
+}
 }
 
 // Diagnostic only: the caller must establish exclusive, authenticated
@@ -36,15 +54,6 @@ static_assert(InstanceProjection[13].bytes == MaximumTextBytes);
     auto owned = ExecuteReadbackQueries(std::move(connection), expectedThread, items);
     if (!owned)
         return std::nullopt;
-    try
-    {
-        Detail::CapturedViews<4> links(owned->links), gifts(owned->gifts);
-        Detail::CapturedViews<14> instances(owned->instances);
-        return DecodeRows(links.View(LinkColumns), instances.View(InstanceColumns), gifts.View(GiftColumns), rowLimit);
-    }
-    catch (...)
-    {
-        return std::nullopt;
-    }
+    return QueryExecutionDetail::DecodeBufferedReadback(*owned, rowLimit);
 }
 }
