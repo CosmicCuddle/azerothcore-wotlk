@@ -36,6 +36,32 @@ template<std::size_t N>
         return {};
     return capture;
 }
+// Borrow only inside a dedicated owner's synchronous diagnostic. No
+// connection or metadata proof is retained by this helper.
+[[nodiscard]] inline bool Inspect(MYSQL* connection, unsigned long thread, std::string_view expectedSchema) noexcept
+{
+    using namespace QueryExecutionDetail;
+    try
+    {
+        if (expectedSchema.empty() || !SameConnection(connection, thread))
+            return false;
+        auto plan = BuildMetadataQueryPlan();
+        auto tables = Capture(connection, thread, plan.tables, MetadataTablesProjection, MetadataTableRows);
+        if (!tables)
+            return false;
+        auto columns = Capture(connection, thread, plan.columns, MetadataColumnsProjection, MetadataColumnRows);
+        if (!columns)
+            return false;
+        auto primary = Capture(connection, thread, plan.primary, MetadataPrimaryProjection, MetadataPrimaryRows);
+        if (!primary)
+            return false;
+        return ValidateCapturedMetadata(expectedSchema, *tables, *columns, *primary) && SameConnection(connection, thread);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
 }
 
 // Standalone diagnostic only: consumes a fresh, exclusively owned connection
@@ -45,30 +71,7 @@ template<std::size_t N>
 [[nodiscard]] inline bool InspectDedicatedReadbackMetadata(OwnedReadbackConnection connection,
     unsigned long thread, std::string_view expectedSchema) noexcept
 {
-    // Move into a local so close occurs inside the call, before the result
-    // is observed, even if the caller passed a temporary owner.
     auto owned = std::move(connection);
-    using namespace QueryExecutionDetail;
-    using MetadataExecutionDetail::Capture;
-    try
-    {
-        if (expectedSchema.empty() || !SameConnection(owned.get(), thread))
-            return false;
-        auto plan = BuildMetadataQueryPlan();
-        auto tables = Capture(owned.get(), thread, plan.tables, MetadataTablesProjection, MetadataTableRows);
-        if (!tables)
-            return false;
-        auto columns = Capture(owned.get(), thread, plan.columns, MetadataColumnsProjection, MetadataColumnRows);
-        if (!columns)
-            return false;
-        auto primary = Capture(owned.get(), thread, plan.primary, MetadataPrimaryProjection, MetadataPrimaryRows);
-        if (!primary)
-            return false;
-        return ValidateCapturedMetadata(expectedSchema, *tables, *columns, *primary) && SameConnection(owned.get(), thread);
-    }
-    catch (...)
-    {
-        return false;
-    }
+    return MetadataExecutionDetail::Inspect(owned.get(), thread, expectedSchema);
 }
 }
