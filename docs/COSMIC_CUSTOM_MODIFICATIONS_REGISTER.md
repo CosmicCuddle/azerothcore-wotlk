@@ -638,3 +638,24 @@ startup scans as values. A replay, uncertain marker, or unresolved scan
 cannot provide affirmative admission. Native login, logout and offline
 writer boundaries and migration requirements are recorded in the
 [restart custody contract](../tests/pb59/CORE144_RESTART_CUSTODY.md).
+
+### PB59 durable custody boundary (30 November 2026)
+
+Child of Core148 `80a3b56041d1e0fc49c5580620166b71a6597ec3`.
+The dormant recovery holder retains its exact owner fence before producing
+a marker request. Cancellation of the separate, undispatched item task
+consumes its observer record and keeps inventory custody. Refused starts
+leave the original cancellation and release path available. GCC debug
+and optimized item fixtures passed 1,724 checks each, and all three
+boundary mutations were caught in each mode. The restart contract passed
+87 checks and rejected seven mutations. The prepared writer fixture passed
+211 checks. These are local extracted-source fixtures with a simulated
+queue and no database.
+
+The [implementation proposal](../tests/pb59/DURABLE_CUSTODY_IMPLEMENTATION.md)
+locates the forward marker before Playerbots grants or moves and the
+recovery marker before item-task submission. It specifies an additive
+CharacterDatabase store and a startup check before updater SQL. Storage,
+schema, startup enforcement and native proof need owner review. The
+draft leaves AutoGear dormant. Roll back this isolated change by discarding
+the draft child.
