@@ -233,8 +233,12 @@ pending characters directory. Both the updater and pending importer match
 The template creates only the five empty tables. It has no metadata seed,
 grants or destructive steps. Validate the exact server's DDL support and
 constraints before any approved provisioning. The dormant
-`PB59CustodyWriter.h` binds generation allocation and forward insert
-statements to a serialized session. Its session contract must be backed
+`PB59CustodyWriter.h` binds generation allocation and forward and linked
+recovery insert statements to a serialized session. A recovery task must
+prove the exact unresolved forward root and its active owner. Identical
+item keys share that root without a second insert. Newly held items are
+attached to the root atomically. The one-child constraint refuses another
+recovery marker. Its session contract must be backed
 by a verified native connector before any caller may use it. The fixture
 simulates loss immediately after marker commit and partial writes before
 that commit. No database is opened.

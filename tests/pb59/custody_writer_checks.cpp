@@ -39,6 +39,8 @@ namespace
         unsigned committedRows = 0;
         std::size_t failAt = 0;
         std::optional<std::uint64_t> affectedOnFailure;
+        std::optional<std::uint64_t> rootOrdinal = 1;
+        std::uint64_t originalOwnership = 1;
         bool commitBeforeFailure = false;
 
         bool Save(std::string_view name, std::span<Parameter const> params = {})
@@ -63,6 +65,10 @@ namespace
                 return generation;
             if (sql == Statement::CountActive)
                 return activeOwners;
+            if (sql == Statement::LockRoot)
+                return rootOrdinal;
+            if (sql == Statement::LockItemOwner)
+                return std::get<std::uint64_t>(params.back()) == 71 ? originalOwnership : 0;
             return std::nullopt;
         }
 
@@ -98,7 +104,7 @@ namespace
 
     StoreScope const Scope{9, 3, {7}};
     std::array<std::uint32_t, 2> const Originals{71, 95};
-    ForwardEvidence const Evidence{45, 17, 31, 14, 56, 26, Originals};
+    ItemWriteEvidence const Evidence{45, 17, 31, 14, 56, 26, Originals};
 
     template<class... Args>
     Call Expected(std::string_view name, Args const&... args)
@@ -134,7 +140,7 @@ namespace
         session.calls.clear();
         auto empty = Evidence;
         empty.ownerGuid = 46;
-        empty.originals = {};
+        empty.items = {};
         auto const second = writer.InsertForward(empty);
         STORE_CHECK(second.status == WriteStatus::InsertedDurably && second.attempt == Attempt{1, 2});
         STORE_CHECK(session.committedRows == 8 && session.calls.size() == 6);
@@ -163,10 +169,10 @@ namespace
         STORE_CHECK(writer.InsertForward(invalid).status == WriteStatus::Refused);
         invalid = Evidence;
         std::array<std::uint32_t, 2> const duplicate{71, 71};
-        invalid.originals = duplicate;
+        invalid.items = duplicate;
         STORE_CHECK(writer.InsertForward(invalid).status == WriteStatus::Refused);
         std::array<std::uint32_t, MaximumMembers + 1> const overflow{};
-        invalid.originals = overflow;
+        invalid.items = overflow;
         STORE_CHECK(writer.InsertForward(invalid).status == WriteStatus::Refused);
         STORE_CHECK(session.calls.empty());
 
@@ -224,6 +230,87 @@ namespace
             STORE_CHECK(!session.committedRows && session.calls.size() == 6 && session.calls.back().name == "abandon");
         }
     }
+
+    std::array<std::uint32_t, 2> const RecoveryItems{71, 109};
+
+    RecoveryEvidence RecoveryFor(Attempt root)
+    {
+        return {root, {45, 17, 31, 302, 56, 27, RecoveryItems}, 0, 55, 66};
+    }
+
+    void CheckRecovery()
+    {
+        Session session;
+        Writer writer(session, Scope);
+        STORE_CHECK(writer.AllocateGeneration() == 1);
+        auto const root = writer.InsertForward(Evidence);
+        STORE_CHECK(root.status == WriteStatus::InsertedDurably);
+        session.calls.clear();
+
+        RecoveryEvidence invalid = RecoveryFor({root.attempt.generation + 1, 1});
+        STORE_CHECK(writer.InsertRecovery(invalid).status == WriteStatus::Refused);
+        invalid = RecoveryFor({root.attempt.generation, 0});
+        STORE_CHECK(writer.InsertRecovery(invalid).status == WriteStatus::Refused);
+        invalid = RecoveryFor({root.attempt.generation, 2});
+        STORE_CHECK(writer.InsertRecovery(invalid).status == WriteStatus::Refused);
+        invalid = RecoveryFor(root.attempt);
+        invalid.receiptSlot = 256;
+        STORE_CHECK(writer.InsertRecovery(invalid).status == WriteStatus::Refused);
+        invalid = RecoveryFor(root.attempt);
+        invalid.writes.items = {};
+        STORE_CHECK(writer.InsertRecovery(invalid).status == WriteStatus::Refused && session.calls.empty());
+
+        auto const accepted = writer.InsertRecovery(RecoveryFor(root.attempt));
+        STORE_CHECK(accepted.status == WriteStatus::InsertedDurably && accepted.attempt == Attempt{1, 2});
+        STORE_CHECK(session.calls == std::vector<Call>{
+            {"begin"}, Expected(Statement::LockStore, Scope.installation, Scope.realm, Format, Scope.epoch),
+            Expected(Statement::LockRoot, 9u, 3u, 1u, 1u, 45u, 17u, 31u),
+            Expected(Statement::InsertRecovery, 9u, 3u, 1u, 2u, 1u, 1u, 45u, 17u, 31u, 302u, 56u, 27u,
+                std::uint16_t{0}, 55u, 66u, 2u),
+            Expected(Statement::InsertMember, 9u, 3u, 1u, 2u, 0u, 71u),
+            Expected(Statement::LockItemOwner, 1u, 1u, 9u, 3u, 71u),
+            Expected(Statement::InsertMember, 9u, 3u, 1u, 2u, 1u, 109u),
+            Expected(Statement::LockItemOwner, 1u, 1u, 9u, 3u, 109u),
+            Expected(Statement::InsertItem, 9u, 3u, 109u, 1u, 1u), {"commit"}});
+        STORE_CHECK(session.committedRows == 10);
+    }
+
+    void CheckRecoveryFaults()
+    {
+        for (std::size_t failure = 1; failure <= 10; ++failure)
+        {
+            Session session;
+            Writer writer(session, Scope);
+            STORE_CHECK(writer.AllocateGeneration() == 1);
+            auto const root = writer.InsertForward(Evidence);
+            STORE_CHECK(root.status == WriteStatus::InsertedDurably);
+            session.calls.clear();
+            session.failAt = failure;
+            session.commitBeforeFailure = true;
+            auto const uncertain = writer.InsertRecovery(RecoveryFor(root.attempt));
+            STORE_CHECK(uncertain.status == WriteStatus::Unconfirmed && uncertain.attempt == Attempt{1, 2});
+            STORE_CHECK(session.committedRows == (failure == 10 ? 10u : 6u));
+            STORE_CHECK(writer.InsertRecovery(RecoveryFor(root.attempt)).status == WriteStatus::Refused);
+            STORE_CHECK(session.calls.size() == failure + 1 && session.calls.back().name == "abandon");
+        }
+        for (bool foreignItem : {false, true})
+        {
+            Session session;
+            Writer writer(session, Scope);
+            STORE_CHECK(writer.AllocateGeneration() == 1);
+            auto const root = writer.InsertForward(Evidence);
+            STORE_CHECK(root.status == WriteStatus::InsertedDurably);
+            session.calls.clear();
+            if (foreignItem)
+                session.originalOwnership = 2;
+            else
+                session.rootOrdinal = 15;
+            auto const uncertain = writer.InsertRecovery(RecoveryFor(root.attempt));
+            STORE_CHECK(uncertain.status == WriteStatus::Unconfirmed && uncertain.attempt == Attempt{1, 2});
+            STORE_CHECK(session.committedRows == 6 && session.calls.back().name == "abandon");
+            STORE_CHECK(session.calls.size() == (foreignItem ? 7u : 4u));
+        }
+    }
 }
 
 int main()
@@ -231,6 +318,8 @@ int main()
     CheckWrite();
     CheckRefusals();
     CheckBrokenTransactions();
+    CheckRecovery();
+    CheckRecoveryFaults();
     if (Failures)
         return 1;
     std::cout << Checks << " custody writer checks PASS\n";

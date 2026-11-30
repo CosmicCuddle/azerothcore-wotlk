@@ -30,11 +30,20 @@ with tempfile.TemporaryDirectory(prefix="pb59-custody-writer-") as temporary:
     if args.mutants:
         variants = [
             (" || !transaction.Commit()", ""),
-            (" || LockGeneration() != attempt.generation", ""),
+            ("LockGeneration() != attempt.generation)\n            return unconfirmed;\n        std::array",
+             "(void(LockGeneration()), false))\n            return unconfirmed;\n        std::array"),
             ("*active >= MaximumActiveOwners", "*active > MaximumActiveOwners"),
             ("_session.Execute(sql, params) == 1", "_session.Execute(sql, params).has_value()"),
-            ("return transaction.Commit() ?", "return (void(transaction.Commit()), true) ?"),
+            ("return transaction.Commit() ? WriteResult{WriteStatus::InsertedDurably, attempt} : unconfirmed;\n"
+             "    }\n\n    [[nodiscard]] WriteResult InsertRecovery",
+             "return (void(transaction.Commit()), true) ? "
+             "WriteResult{WriteStatus::InsertedDurably, attempt} : unconfirmed;\n"
+             "    }\n\n    [[nodiscard]] WriteResult InsertRecovery"),
             ("                _writer._generation = 0;\n", ""),
+            ("!= root.ordinal)\n", "== std::nullopt)\n"),
+            ("if (!ownership || *ownership > 1)", "if (!ownership)"),
+            ("if (*ownership == 1)", "if (false)"),
+            ("writes.items.empty() ||", "false ||"),
         ]
         for before, after in variants:
             if source.count(before) != 1:

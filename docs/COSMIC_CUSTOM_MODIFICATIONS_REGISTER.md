@@ -689,3 +689,14 @@ Clang and debug Clang, with six injected faults each in optimized GCC
 and debug Clang. This is statement order and fault evidence offline.
 Native session attestation, startup reader and recovery insertion remain
 integration dependencies. Roll back the draft by discarding the child.
+
+### PB59 recovery marker linkage (30 November 2026)
+
+Child of Core156 `4d80d94bcf9a33e6ed96a0acfe955951b9d1b656`. The dormant
+writer locks the exact unresolved forward attempt and its active owner
+before staging a recovery receipt. An active key for the same root is
+reused, an absent key is inserted for that root, and competing custody
+refuses. Recovery and key changes share the receipt transaction. A lost
+acknowledgement never admits the proposed write or releases the root.
+Offline fixtures passed 626 checks in GCC and Clang optimized with ten
+injected GCC faults caught. Roll back by discarding the isolated child.
