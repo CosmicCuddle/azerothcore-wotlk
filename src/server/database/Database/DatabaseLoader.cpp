@@ -23,8 +23,9 @@
 #include "Log.h"
 #include <errmsg.h>
 #include <mysqld_error.h>
-#include <thread>
 #include <string_view>
+#include <thread>
+#include <utility>
 namespace
 {
     std::string const EMPTY_DATABASE_INFO;
@@ -48,6 +49,13 @@ DatabaseLoader::DatabaseLoader(std::string const& logger, uint32 const defaultUp
     _modulesList(modulesList),
     _autoSetup(sConfigMgr->GetOption<bool>("Updates.AutoSetup", true)),
     _updateFlags(sConfigMgr->GetOption<uint32>("Updates.EnableDatabases", defaultUpdateMask)) { }
+
+DatabaseLoader::DatabaseLoader(std::string const& logger, uint32 defaultUpdateMask, std::string_view modulesList,
+    std::function<bool()> preUpdateCheck)
+    : DatabaseLoader(logger, defaultUpdateMask, modulesList)
+{
+    _preUpdateCheck.emplace(std::move(preUpdateCheck));
+}
 
 template <class T>
 DatabaseLoader& DatabaseLoader::AddDatabase(DatabaseWorkerPool<T>& pool, std::string const& name)
@@ -103,7 +111,7 @@ DatabaseLoader& DatabaseLoader::AddDatabase(DatabaseWorkerPool<T>& pool, std::st
             }
 
             // Database does not exist
-            if ((error == ER_BAD_DB_ERROR) && updatesEnabledForThis && _autoSetup)
+            if ((error == ER_BAD_DB_ERROR) && updatesEnabledForThis && _autoSetup && !_preUpdateCheck)
             {
                 // Try to create the database and connect again if auto setup is enabled
                 if (DBUpdater<T>::Create(pool) && (!pool.Open()))
@@ -115,6 +123,9 @@ DatabaseLoader& DatabaseLoader::AddDatabase(DatabaseWorkerPool<T>& pool, std::st
             // If the error wasn't handled quit
             if (error)
             {
+                // An unsuccessful Open may still have opened some connections.
+                if (_preUpdateCheck)
+                    pool.Close();
                 LOG_ERROR(_logger, "DatabasePool {} NOT opened. There were errors opening the MySQL connections. "
                           "Check your log file for specific errors", name);
 
@@ -172,11 +183,43 @@ DatabaseLoader& DatabaseLoader::AddDatabase(DatabaseWorkerPool<T>& pool, std::st
 
 bool DatabaseLoader::Load()
 {
+    Predicate preUpdateCheck;
+    if (_preUpdateCheck)
+    {
+        // Keep the opt-in policy set and consume the check before opening pools.
+        // Reusing this loader cannot skip the check after either outcome.
+        preUpdateCheck.swap(*_preUpdateCheck);
+        if (!preUpdateCheck)
+        {
+            LOG_ERROR(_logger, "Database loading requires a new pre-update check.");
+            return false;
+        }
+    }
+
     if (!_updateFlags)
         LOG_WARN("sql.updates", "> AUTOUPDATER: Automatic database updates are disabled for all databases in the config! This is not recommended!");
 
     if (!OpenDatabases())
         return false;
+
+    if (preUpdateCheck)
+    {
+        bool admitted = false;
+        try
+        {
+            admitted = preUpdateCheck();
+        }
+        catch (...)
+        {
+            // The caller's exception may contain connection details.
+        }
+        if (!admitted)
+        {
+            LOG_ERROR(_logger, "Database pre-update check failed.");
+            CloseDatabases();
+            return false;
+        }
+    }
 
     if (!PopulateDatabases())
         return false;
@@ -210,6 +253,15 @@ bool DatabaseLoader::PrepareStatements()
     return Process(_prepare);
 }
 
+void DatabaseLoader::CloseDatabases()
+{
+    while (!_close.empty())
+    {
+        _close.top()();
+        _close.pop();
+    }
+}
+
 bool DatabaseLoader::Process(std::queue<Predicate>& queue)
 {
     while (!queue.empty())
@@ -217,12 +269,7 @@ bool DatabaseLoader::Process(std::queue<Predicate>& queue)
         if (!queue.front()())
         {
             // Close all open databases which have a registered close operation
-            while (!_close.empty())
-            {
-                _close.top()();
-                _close.pop();
-            }
-
+            CloseDatabases();
             return false;
         }
 
