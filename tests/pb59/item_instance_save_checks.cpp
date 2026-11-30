@@ -26,6 +26,7 @@ enum Statement { CHAR_REP_INVENTORY_ITEM, CHAR_REP_ITEM_INSTANCE, CHAR_UPD_ITEM_
     CHAR_DEL_ITEM_INSTANCE, CHAR_DEL_GIFT };
 
 #include "PB59RetainedInventoryReadback.h"
+#include "PB59RestartCustody.h"
 
 class CharacterDatabaseConnection
 {
@@ -718,6 +719,9 @@ int Player::CheckRecoveryPayload()
     }
     {
         std::unique_ptr<PB59PreparedRecoverySave> pending;
+        std::optional<PB59::Recovery::RestartCustodyMarker> marker;
+        PB59::Recovery::RestartStoreScope const storeScope{490, 1};
+        PB59::Recovery::RestartAttempt const attempt{11, 1};
         PB59::Recovery::Operation expected;
         {
             InventoryBatchFixture fixture;
@@ -730,15 +734,26 @@ int Player::CheckRecoveryPayload()
             writer.reset();
             pending = PreparePB59RecoverySavePayload(fence, &player, expected, scope, fixture.stamp);
             ITEM_CHECK(pending && !pending->MarkPossiblySubmitted(&player, scope));
+            ITEM_CHECK(!pending->DescribePrewriteHold(&player, scope, storeScope, attempt));
             ITEM_CHECK(pending->BindCompletion(&player, scope) && !pending->BindCompletion(&player, scope));
+            SaveObserver other;
+            ITEM_CHECK(!other.InspectBoundProtected(*pending->receipt));
+            marker = pending->DescribePrewriteHold(&player, scope, storeScope, attempt);
+            ITEM_CHECK(marker && marker->operation == expected && marker->stamp == fixture.stamp &&
+                marker->itemCount == 2 && marker->items == pending->membership.items);
+            ++player.session.incarnation;
+            ITEM_CHECK(!pending->DescribePrewriteHold(&player, scope, storeScope, attempt));
+            --player.session.incarnation;
             ITEM_CHECK(pending->MarkPossiblySubmitted(&player, scope) &&
                 !pending->MarkPossiblySubmitted(&player, scope));
+            ITEM_CHECK(!pending->DescribePrewriteHold(&player, scope, storeScope, attempt));
             ITEM_CHECK(!pending->PollCompletion() && !fence.TryTrackWrite(expected.owner));
         }
         ITEM_CHECK(!pending->PollCompletion() && !fence.TryTrackWrite(expected.owner));
         pending->task.reset();
         auto const result = pending->PollCompletion();
         ITEM_CHECK(result && result->record.result.status == DatabaseTransactionStatus::CancelledBeforeExecution);
+        ITEM_CHECK(marker->receipt == result->record.ticket && marker->stamp == result->stamp);
         ITEM_CHECK(result->record.ticket.identity.session == expected.sessionIncarnation);
         ITEM_CHECK(result->record.evidence.itemCount == 2 && result->settlement == Settlement::NoWrite);
         ITEM_CHECK(!pending->PollCompletion() && !CharacterDatabase.committed && fence.TryTrackWrite(expected.owner));
