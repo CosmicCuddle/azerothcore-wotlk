@@ -62,6 +62,9 @@ int main()
         Check(V(f) == Verdict::Refused, "global privilege beyond USAGE refused");
     }
     f = Good();
+    f.global->at(0).column = "durability";
+    Check(V(f) == Verdict::Refused, "global row scoped to a column refused");
+    f = Good();
     f.schemaLevel->push_back(Row("", "SELECT"));
     Check(V(f) == Verdict::Refused, "schema-level SELECT refused");
     f = Good();

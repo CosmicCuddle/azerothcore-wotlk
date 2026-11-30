@@ -141,7 +141,7 @@ namespace PrivilegeDetail
             }
     if (f.global)
         for (auto const& r : *f.global)
-            if (r.privilege != "USAGE" || !r.schema.empty() || !r.table.empty())
+            if (r.privilege != "USAGE" || !r.schema.empty() || !r.table.empty() || !r.column.empty())
                 return {Verdict::Refused, "global privilege beyond USAGE"};
     if (f.schemaLevel && !f.schemaLevel->empty())
         return {Verdict::Refused, "schema-level privilege present"};
