@@ -119,6 +119,18 @@ public:
         return Owns(receipt) && _store.Abandon(receipt._ticket);
     }
 
+    // Describe the exact bound record without polling or consuming its future.
+    [[nodiscard]] std::optional<Record> InspectBoundProtected(ProtectedReceipt const& receipt)
+    {
+        std::lock_guard lock(_mutex);
+        if (!Owns(receipt) || !_futures[receipt._ticket.slot].valid())
+            return std::nullopt;
+        auto record = _store.Inspect(receipt._ticket);
+        if (!record || record->state != Store::State::Pending)
+            return std::nullopt;
+        return record;
+    }
+
     // Poll the future without waiting for completion. Copy before freeing the slot.
     // Processing that value is the caller's responsibility, outside this lock.
     [[nodiscard]] std::optional<Record> ConsumeProtected(ProtectedReceipt const& receipt)

@@ -629,3 +629,12 @@ and settles them through one outcome. The dormant process owner carries
 retained receipts beyond drain and reports held custody separately.
 Native writers and restart remain integration dependencies. See the
 [writer and lifetime trace](../tests/pb59/CORE139_WRITER_CUSTODY.md).
+
+### PB59 pre-write restart custody contract (30 November 2026)
+
+The isolated Core144 child describes the exact bound protected receipt
+before task submission and checks future marker acknowledgements and
+startup scans as values. A replay, uncertain marker, or unresolved scan
+cannot provide affirmative admission. Native login, logout and offline
+writer boundaries and migration requirements are recorded in the
+[restart custody contract](../tests/pb59/CORE144_RESTART_CUSTODY.md).
