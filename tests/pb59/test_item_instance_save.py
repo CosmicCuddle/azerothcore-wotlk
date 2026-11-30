@@ -16,6 +16,7 @@ parser.add_argument("--shared-service-mutants", action="store_true")
 parser.add_argument("--retained-completion-mutants", action="store_true")
 parser.add_argument("--expected-write-mutants", action="store_true")
 parser.add_argument("--retained-readback-mutants", action="store_true")
+parser.add_argument("--custody-mutants", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 database = root / "src/server/database/Database"
@@ -55,6 +56,9 @@ definitions = "\n".join([
     section(player / "PlayerStorage.cpp", "namespace\n{\n    using SaveObserver",
             "void Player::DrainPB59CharacterSaveEvidence("),
     section(player / "PlayerStorage.cpp", "PB59::InventoryWriteSubmission Player::TryPB59TrackedStandaloneSave(",
+            "    using Readback = PB59PendingRecoverySaves::Readback;"),
+    # This fixture exercises custody and shutdown. The independent snapshot fixture owns wire coverage.
+    section(player / "PlayerStorage.cpp", "    PB59RecoveryWriteFence _fence;",
             "void Player::SaveToDB(bool create, bool logout)"),
 ])
 flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
@@ -83,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
     subprocess.run([str(binary)], check=True, timeout=30)
     if any((args.mutants, args.batch_mutants, args.receipt_mutants, args.hold_mutants,
             args.pending_recovery_mutants, args.shared_service_mutants, args.retained_completion_mutants,
-            args.expected_write_mutants, args.retained_readback_mutants)):
+            args.expected_write_mutants, args.retained_readback_mutants, args.custody_mutants)):
         variants = []
         if args.mutants:
             variants += [
@@ -182,6 +186,15 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
                 ("        if (auto const* key = request.Key())\n",
                  "        if (_closed)\n            return {Readback::Outcome::Refused, std::nullopt};\n"
                  "        if (auto const* key = request.Key())\n"),
+            ]
+        if args.custody_mutants:
+            variants += [
+                ("_fence.HasUnresolvedCustody()};", "false};"),
+                (" || !eligible(second)", ""),
+                ("        return service;\n",
+                 "        static PB59InventorySaveService replacement;\n"
+                 "        static bool acquired = false;\n"
+                 "        return std::exchange(acquired, true) ? replacement : service;\n"),
             ]
         for before, after in variants:
             if definitions.count(before) != 1:
