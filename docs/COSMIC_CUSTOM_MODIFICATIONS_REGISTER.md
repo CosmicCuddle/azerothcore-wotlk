@@ -650,3 +650,43 @@ Core150 `4518b140627542db3346ce832151d2cb158524b2` plus all 11 non-register chan
 ### PB59 MDL evidence correction (30 November 2026)
 
 Part 44 isolated compile-preparation child of Core152 `31173f70d2dc4bee8cc75bff463210654522835d`. Imports classifier and test from Claude Core149 `26693164acf73a0b1aab3308c1510f0ae8eb4b6f`; corrects H4 overview to match the detailed verdict rule: late completion alone is INCONCLUSIVE, not REFUTED. Claude reports 9 offline test methods; independent successor-tree verification pending. No runtime source or SQL edits, no repin, no DB/startup or full native build. This checkpoint excludes Core153/154 pending independent review and PB86 successor pending correction. No activation, merge or deployment. Rollback: discard isolated draft.
+
+### PB59 durable custody boundary (30 November 2026)
+
+Child of Core148 `80a3b56041d1e0fc49c5580620166b71a6597ec3`.
+The dormant recovery holder retains its exact owner fence before producing
+a marker request. Cancellation of the separate, undispatched item task
+consumes its observer record and keeps inventory custody. Refused starts
+leave the original cancellation and release path available. GCC debug
+and optimized item fixtures passed 1,724 checks each, and all three
+boundary mutations were caught in each mode. The restart contract passed
+87 checks and rejected seven mutations. The prepared writer fixture passed
+211 checks. These are local extracted-source fixtures with a simulated
+queue and no database.
+
+The [implementation proposal](../tests/pb59/DURABLE_CUSTODY_IMPLEMENTATION.md)
+locates the forward marker before Playerbots grants or moves and the
+recovery marker before item-task submission. It specifies an additive
+CharacterDatabase store and a startup check before updater SQL. Storage,
+schema, startup enforcement and native proof need owner review. The
+draft leaves AutoGear dormant. Roll back this isolated change by discarding
+the draft child.
+
+### PB59 startup pre-update check (30 November 2026)
+
+Child of Core153 `b686ffd0d11bdb8f2d49b3be2523653391adaa95`.
+The dormant `DatabaseLoader` overload requires an existing schema and a
+one-shot read-only callback before populate, update or statement
+preparation. Refusal or exception closes the opened pools in reverse order.
+The authserver and worldserver still call the original constructor.
+The complete loader with fake pools passed 37 assertions each in GCC and
+Clang debug and optimized modes. The six injected faults failed their
+assertions in both GCC modes. The updated
+[custody proposal](../tests/pb59/DURABLE_CUSTODY_IMPLEMENTATION.md)
+defines the reviewed column and key choices, statement behavior and writer
+dependencies. The draft contains no store implementation or runtime
+startup caller. Roll back by discarding the draft child.
+
+### PB59 integrated compile checkpoint (30 November 2026)
+
+Core155 `8039078fd1974a13c4f5ff8ca930d7f5d28411de` + nine non-register Core153/154 changed blobs from `e5954e5449026313db7058bb98a8616f2878109c`. Five replaced blobs matched Core148 before import; both Codex register entries appended. Independent Grok #79 comment 7279200868 reports holder 1724, loader 37/37, MDL 9/9 and 35 pins. Component fixture results, not execution of the composed tree. New full native build required. PB86 corrected head `bc80d1fd0ca2d4707bcf4002168519b163a1ad41`; exact IP/Services/Naxx pins per #4 7279215236. No new SQL, provisioning, runtime caller, release authority, activation or deployment. Excludes Core156+ pending independent review and native experiment harness. Rollback discard isolated draft. Compilation subject to separate exact tuple approval.
