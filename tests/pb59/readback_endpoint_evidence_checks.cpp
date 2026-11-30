@@ -53,6 +53,7 @@ int main()
              "/run/mysqld/", "/run/m\n.sock"})
         Check(Path(bad, Good()) == Verdict::Refused, "non-canonical path refused");
     Check(Path("/" + std::string(107, 'a'), Good()) == Verdict::Refused, "over-long path refused");
+    Check(Path(std::string("/run/mysqld/my\0sqld.sock", 24), Good()) == Verdict::Refused, "E19 NUL in a path refused");
 
     // U1 symlink socket entry, U2 not a socket, U3 wrong owner.
     auto r = Good();
@@ -158,6 +159,12 @@ int main()
                     Path(viaAlias, a, PathPolicy{MYSQL_UID, unusedTarget}) == Verdict::Refused,
                 "an unused malformed alias still refuses the policy");
         }
+        // CS02 #52 7275794697 gaps: target above its own link (E5), NUL in a path (E19).
+        std::array above{Alias{"/var/run", "/var"}};
+        Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, above}) == Verdict::Refused, "E5 target above its own link refused");
+        std::array aboveOther{Alias{"/var/run", "/run"}, Alias{"/srv/x/y", "/srv"}};
+        Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, aboveOther}) == Verdict::Refused,
+            "E5 target above its own link refused in a larger set");
         std::array disjoint2{Alias{"/var/run", "/run"}, Alias{"/var/tmpdir", "/srv/tmpdir"}};
         Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, disjoint2}) == Verdict::Trusted, "control: disjoint aliases trusted");
     }
@@ -188,6 +195,14 @@ int main()
              PeerExpectation{MYSQL_UID, 4242, 0, "/usr/sbin/mysqld"}, PeerExpectation{MYSQL_UID, 4242, 900001, ""},
              PeerExpectation{MYSQL_UID, 4242, 900001, "mysqld"}})
         Check(EvaluatePeer(good, bad).verdict == Verdict::Refused, "U5 incomplete expectation refused");
+
+    // E22: an expectation with start time 0 is incomplete even when the observed start time is also 0.
+    {
+        PeerRecord zero = good;
+        zero.startTime = 0;
+        Check(EvaluatePeer(zero, PeerExpectation{MYSQL_UID, 4242, 0, "/usr/sbin/mysqld"}).verdict == Verdict::Refused,
+            "E22 zero start-time expectation refused even when observed is zero");
+    }
 
     // Combination.
     Finding const T{Verdict::Trusted, ""}, U{Verdict::Unknown, "u"}, R{Verdict::Refused, "r"};
