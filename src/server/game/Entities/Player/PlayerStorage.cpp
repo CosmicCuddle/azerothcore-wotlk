@@ -8299,7 +8299,7 @@ public:
         if (completionBound)
         {
             // Our undispatched task publishes its cancellation on destruction.
-            // If delivery is still unavailable, the marked hold stays exclusive.
+            // Its cancellation cannot settle custody reserved for marker I/O.
             task.reset();
             if (possiblySubmitted)
                 (void)PollCompletion();
@@ -8357,6 +8357,8 @@ private:
         PB59::Recovery::RestartStoreScope storeScope, PB59::Recovery::RestartAttempt attempt) const
     {
         using Marker = PB59::Recovery::RestartCustodyMarker;
+        if (prewriteStarted)
+            return std::nullopt;
         if (!completionBound || possiblySubmitted || !receipt || !task || !task->GetTransaction() ||
             !Current(owner, operation, scope, stamp))
             return std::nullopt;
@@ -8369,9 +8371,24 @@ private:
         return marker.Valid() ? std::optional(marker) : std::nullopt;
     }
 
+    // Keep the capture before a marker request can leave this holder. The item
+    // task remains undispatched and cannot settle this hold on cancellation.
+    [[nodiscard]] std::optional<PB59::Recovery::RestartCustodyMarker> BeginPrewriteHold(
+        Player const* owner, PB59::TransactionAdmission::MutationScope const& scope,
+        PB59::Recovery::RestartStoreScope storeScope, PB59::Recovery::RestartAttempt attempt)
+    {
+        auto marker = DescribePrewriteHold(owner, scope, storeScope, attempt);
+        if (!marker || !hold.MarkPossiblySubmitted())
+            return std::nullopt;
+        prewriteStarted = true;
+        return marker;
+    }
+
     [[nodiscard]] bool MarkPossiblySubmitted(Player const* owner,
         PB59::TransactionAdmission::MutationScope const& scope)
     {
+        if (prewriteStarted)
+            return false;
         if (!completionBound || possiblySubmitted || !task || !task->GetTransaction() ||
             !Current(owner, operation, scope, stamp))
             return false;
@@ -8406,6 +8423,7 @@ private:
     std::shared_ptr<PB59::Recovery::ExpectedInventoryWrites const> expectedWrites;
     bool completionBound = false;
     bool possiblySubmitted = false;
+    bool prewriteStarted = false;
 };
 
 std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PreparePB59RecoverySavePayload(
