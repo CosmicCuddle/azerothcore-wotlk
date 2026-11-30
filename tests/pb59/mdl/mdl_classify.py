@@ -218,7 +218,9 @@ def classify_h4(steps):
     write, second, rollback, after = steps["H4.4"], steps["H4.5"], steps["H4.6"], steps["H4.7"]
     if not (_ok(steps, "H4.6") and _chain(steps, ["H4.5", "H4.6", "H4.7"])):
         return INCONCLUSIVE, "rollback did not succeed before the post-snapshot read"
-    if write["status"] == "ok" and rollback["end"] <= write["end"] and write["end"] < after["start"]:
+    # Concurrent with the snapshot: started before the rollback began (and, by the chain above, after the baseline).
+    if (write["status"] == "ok" and write["start"] < rollback["start"] and rollback["end"] <= write["end"] and
+            write["end"] < after["start"]):
         return REFUTED, "the writer completed only after the reader's rollback (excluded by the snapshot)"
     if not (write["status"] == "ok" and _after(steps, "H4.4", "H4.5")):
         return INCONCLUSIVE, "writer did not commit before the second read (timeout, error or still pending)"
