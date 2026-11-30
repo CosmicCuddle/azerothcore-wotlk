@@ -121,6 +121,33 @@ inline constexpr std::size_t SocketPathLimit = 107; // sun_path minus terminator
 
 // Evaluate the directory chain for `prefixes` (all must be trusted directories), optionally ending in a final entry
 // checked by `last`.
+[[nodiscard]] inline bool Related(std::string_view a, std::string_view b) noexcept
+{
+    return a == b || StartsWithComponent(a, b) || StartsWithComponent(b, a);
+}
+
+// The whole alias set is checked before any path is resolved, so the verdict never depends on alias order:
+// every link and target canonical; no two links are equal or nested
+// (overlap, duplicate or conflicting definitions); and no target is on, under or above any link, its own
+// included (chains and self-nesting).
+[[nodiscard]] inline bool ValidAliasSet(std::span<Alias const> aliases) noexcept
+{
+    for (std::size_t i = 0; i < aliases.size(); ++i)
+    {
+        auto const& a = aliases[i];
+        if (!Components(a.link) || !Components(a.target))
+            return false;
+        for (std::size_t j = 0; j < aliases.size(); ++j)
+        {
+            if (i != j && Related(a.link, aliases[j].link))
+                return false;
+            if (Related(a.target, aliases[j].link))
+                return false;
+        }
+    }
+    return true;
+}
+
 template<typename Last>
 [[nodiscard]] Finding Chain(std::span<PathRecord const> records, std::vector<std::string> const& prefixes,
     std::uint32_t serverUid, Last const& last)
@@ -150,6 +177,8 @@ template<typename Last>
     auto parts = Components(configured);
     if (!parts)
         return {Verdict::Refused, "socket path not a canonical absolute path"};
+    if (!ValidAliasSet(policy.aliases))
+        return {Verdict::Refused, "ambiguous or invalid alias policy"};
     std::string canonical(configured);
     for (auto const& alias : policy.aliases)
     {
