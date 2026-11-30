@@ -105,6 +105,15 @@ identified primary. Refusal uses the loader's existing failed-stage cleanup.
 It precedes `OnModuleDatabasesLoading`, `OnAfterDatabasesLoaded`, World startup
 auction and mail writes, and network admission.
 
+`PB59CustodyBoot.h` supplies the dormant decision for that callback. It
+requires one metadata row with the expected scope, format and restore
+epoch, and a completed attested snapshot. Any active owner or item key,
+unresolved forward root, or recovery child without an exact cleared
+parent prevents admission. The offline fixture uses the complete loader
+and this decision with fake connections. Its refusal paths never reach
+populate, update or preparation. Native provisioning and snapshot
+attestation still precede caller wiring.
+
 Keep the requirement to inspect the store independent of the AutoGear
 feature flag once provisioned. The reviewed deployment state must distinguish
 a legacy installation that has never enabled custody from a missing or
@@ -173,12 +182,16 @@ inventory evidence as well as these custody keys.
 
 1. **Allocate a generation.** After read-only startup admission, lock the
    metadata row `FOR UPDATE`, check scope, format and restore epoch, then
-   compare-and-set the previous generation to its successor. Require one
+   inspect prior custody with current locking reads on roots and both
+   active key tables. Refuse if any unresolved root or orphan remains.
+   Compare-and-set the previous generation to its successor. Require one
    affected row and a durable commit. Issue positive nonwrapping ordinals in
    process. If allocation is ambiguous, never use the candidate generation
    or its ordinals. Reopen and validate the store before a new allocation.
 2. **Insert a forward or recovery marker.** Lock metadata first to enforce
-   scope, current generation and capacity. For recovery, lock the exact
+   scope and current generation. Check forward owner capacity with a
+   bounded locking read after that lock so an earlier snapshot cannot hide
+   a committed owner. For recovery, lock the exact
    unresolved root and verify its active owner and operation binding.
    Use plain prepared inserts for the attempt, members and active keys.
    Check one affected row per insert. Shared keys require an exact locked
@@ -208,6 +221,12 @@ schemas have no marker tables. Give the marker runtime role insert/read
 access plus a narrowly scoped generation update. Verify that ordinary
 runtime roles lack clearance and DDL authority, including via broad
 grants or inherited roles.
+
+Use an exclusive metadata lock and shared current reads for custody
+rows. The MySQL profile needs to support those shared locks with SELECT
+alone, available from MySQL 8.0.22. Verify the exact metadata column
+grant on the reviewed instance before any native writer is connected.
+[MySQL locking reads](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html).
 
 Verify the committing session's identity, schema and server, the InnoDB
 table engines and exact durability settings. For a reviewed MySQL 8.0
@@ -278,7 +297,7 @@ writers need their own exclusion.
 | --- | --- |
 | `data/sql/updates/pending_db_characters/pb59_custody_v1.sql.in` | Review the additive InnoDB template. Provision explicitly with all writers stopped, outside the automatic importer. Treat partially applied DDL as unavailable. |
 | `src/server/database/Database/Implementation/CharacterDatabase.{h,cpp}` | Add typed prepared operations for marker insertion and membership on the writer connection. Keep optional store statements from breaking legacy startup. Use the existing typed transaction outcome and verify the marker-store durability preconditions separately. Keep reconciliation out of the ordinary runtime writer API. |
-| `src/server/database/Database/DatabaseLoader.{h,cpp}` and `src/server/apps/worldserver/Main.cpp` | Use the dormant loader overload for provisioned worldservers, with realm validation before the scan. Supply the reviewed store reader. Existing authserver and never-provisioned worldserver callers retain the default path. |
+| `src/server/database/Database/DatabaseLoader.{h,cpp}` and `src/server/apps/worldserver/Main.cpp` | Use the dormant loader overload for provisioned worldservers, with realm validation before the scan. Connect the boot decision to the authorized native attested reader. Existing authserver and never-provisioned worldserver callers retain the default path. |
 | `src/server/game/Entities/Player/PlayerStorage.cpp` | Adopt the dormant transition in the recovery orchestrator. Add one-shot dispatch following exact durable acknowledgement and separate marker settlement from task settlement. Replace the markerless submission route before any native use. |
 | `src/server/game/Entities/Player/PlayerPB59Inventory.cpp`, `Player.h` and the exact Playerbots integration head | Require independently bound forward custody before the first producer mutation. Cover subsequent retirement and original disposal with the reviewed RNDBOT-only proof. Prove other producers remain blocked while custody is unresolved. |
 

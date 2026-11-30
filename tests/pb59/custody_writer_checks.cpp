@@ -29,13 +29,27 @@ namespace
         bool operator==(Call const&) const = default;
     };
 
+    struct StoreImage
+    {
+        std::uint64_t generation = 0;
+        std::uint64_t activeOwners = 0;
+        bool unresolvedRoot = false;
+        bool activeOwnerKey = false;
+        bool activeItemKey = false;
+        bool orphanRecovery = false;
+    };
+
     struct Session
     {
+        explicit Session(StoreImage* shared = nullptr) : image(shared ? *shared : owned) {}
+
+        StoreImage owned;
+        StoreImage& image;
         std::vector<Call> calls;
-        std::uint64_t generation = 0;
         std::uint64_t stagedGeneration = 0;
-        std::uint64_t activeOwners = 0;
+        std::uint64_t snapshotOwners = 0;
         unsigned stagedRows = 0;
+        bool stagedRoot = false;
         unsigned committedRows = 0;
         std::size_t failAt = 0;
         std::optional<std::uint64_t> affectedOnFailure;
@@ -52,8 +66,9 @@ namespace
 
         bool BeginAttested() noexcept
         {
-            stagedGeneration = generation;
+            stagedGeneration = image.generation;
             stagedRows = 0;
+            stagedRoot = false;
             return Save("begin");
         }
 
@@ -62,9 +77,11 @@ namespace
             if (!Save(sql, params))
                 return std::nullopt;
             if (sql == Statement::LockStore)
-                return generation;
+                return image.generation;
+            if (sql == Statement::LockPriorCustody)
+                return image.unresolvedRoot || image.activeOwnerKey || image.activeItemKey || image.orphanRecovery;
             if (sql == Statement::CountActive)
-                return activeOwners;
+                return sql.find("FOR SHARE") != std::string_view::npos ? image.activeOwners : snapshotOwners;
             if (sql == Statement::LockRoot)
                 return rootOrdinal;
             if (sql == Statement::LockItemOwner)
@@ -80,6 +97,8 @@ namespace
                 stagedGeneration = std::get<std::uint64_t>(params.front());
             else
                 ++stagedRows;
+            if (sql == Statement::InsertForward)
+                stagedRoot = true;
             return 1;
         }
 
@@ -88,7 +107,8 @@ namespace
             bool const acknowledged = Save("commit");
             if (acknowledged || commitBeforeFailure)
             {
-                generation = stagedGeneration;
+                image.generation = stagedGeneration;
+                image.unresolvedRoot |= stagedRoot;
                 committedRows += stagedRows;
             }
             return acknowledged;
@@ -98,7 +118,7 @@ namespace
         {
             Save("abandon");
             stagedRows = 0;
-            stagedGeneration = generation;
+            stagedGeneration = image.generation;
         }
     };
 
@@ -117,12 +137,13 @@ namespace
         Session session;
         Writer writer(session, Scope);
         STORE_CHECK(writer.InsertForward(Evidence).status == WriteStatus::Refused && session.calls.empty());
-        STORE_CHECK(writer.AllocateGeneration() == 1 && session.generation == 1);
+        STORE_CHECK(writer.AllocateGeneration() == 1 && session.image.generation == 1);
         STORE_CHECK(session.calls == std::vector<Call>{
             {"begin"}, Expected(Statement::LockStore, Scope.installation, Scope.realm, Format, Scope.epoch),
+            Expected(Statement::LockPriorCustody, 9u, 3u, 9u, 3u, 9u, 3u, 9u, 3u),
             Expected(Statement::AdvanceGeneration, 1u, Scope.installation, Scope.realm, Format, Scope.epoch, 0u),
             {"commit"}});
-        STORE_CHECK(!writer.AllocateGeneration() && session.calls.size() == 4);
+        STORE_CHECK(!writer.AllocateGeneration() && session.calls.size() == 5);
         session.calls.clear();
         auto const first = writer.InsertForward(Evidence);
         STORE_CHECK(first.status == WriteStatus::InsertedDurably && first.attempt == Attempt{1, 1});
@@ -155,7 +176,7 @@ namespace
         }
         {
             Session session;
-            session.generation = std::numeric_limits<std::uint64_t>::max();
+            session.image.generation = std::numeric_limits<std::uint64_t>::max();
             Writer writer(session, Scope);
             STORE_CHECK(!writer.AllocateGeneration() && session.calls.size() == 3);
             STORE_CHECK(session.calls.back().name == "abandon");
@@ -181,8 +202,8 @@ namespace
             Session shifted;
             Writer other(shifted, Scope);
             STORE_CHECK(other.AllocateGeneration() == 1);
-            shifted.activeOwners = MaximumActiveOwners;
-            shifted.generation += generationChanged ? 1 : 0;
+            shifted.image.activeOwners = MaximumActiveOwners;
+            shifted.image.generation += generationChanged ? 1 : 0;
             shifted.calls.clear();
             auto const failed = other.InsertForward(Evidence);
             STORE_CHECK(failed.status == WriteStatus::Unconfirmed && failed.attempt == Attempt{1, 1});
@@ -193,14 +214,15 @@ namespace
 
     void CheckBrokenTransactions()
     {
-        for (std::size_t failure = 1; failure <= 4; ++failure)
+        for (std::size_t failure = 1; failure <= 5; ++failure)
         {
             Session session;
             Writer writer(session, Scope);
             session.failAt = failure;
             session.commitBeforeFailure = true;
             STORE_CHECK(!writer.AllocateGeneration());
-            STORE_CHECK(session.generation == (failure == 4 ? 1u : 0u) && session.calls.back().name == "abandon");
+            STORE_CHECK(session.image.generation == (failure == 5 ? 1u : 0u) &&
+                session.calls.back().name == "abandon");
             STORE_CHECK(!writer.AllocateGeneration() && writer.InsertForward(Evidence).status == WriteStatus::Refused);
             STORE_CHECK(session.calls.size() == failure + 1);
         }
@@ -311,6 +333,54 @@ namespace
             STORE_CHECK(session.calls.size() == (foreignItem ? 7u : 4u));
         }
     }
+
+    void CheckCurrentLockedCustody()
+    {
+        STORE_CHECK(Statement::LockPriorCustody.find("pb59_custody_active_owner") != std::string_view::npos);
+        STORE_CHECK(Statement::LockPriorCustody.find("pb59_custody_active_item") != std::string_view::npos);
+        STORE_CHECK(Statement::LockPriorCustody.find("kind = 1 AND cleared_at IS NULL") != std::string_view::npos);
+        STORE_CHECK(Statement::LockPriorCustody.find("c.kind = 2 AND NOT EXISTS") != std::string_view::npos);
+        for (auto member : {&StoreImage::unresolvedRoot, &StoreImage::activeOwnerKey, &StoreImage::activeItemKey,
+                 &StoreImage::orphanRecovery})
+        {
+            StoreImage prior;
+            prior.generation = 18;
+            prior.*member = true;
+            Session session(&prior);
+            Writer writer(session, Scope);
+            STORE_CHECK(!writer.AllocateGeneration() && prior.generation == 18);
+            STORE_CHECK(session.calls.size() == 4 && session.calls.back().name == "abandon");
+        }
+
+        StoreImage shared;
+        Session first(&shared);
+        Session second(&shared);
+        Writer firstWriter(first, Scope);
+        Writer secondWriter(second, Scope);
+        STORE_CHECK(firstWriter.AllocateGeneration() == 1);
+        STORE_CHECK(firstWriter.InsertForward(Evidence).status == WriteStatus::InsertedDurably &&
+            shared.unresolvedRoot);
+        STORE_CHECK(!secondWriter.AllocateGeneration() && shared.generation == 1);
+        STORE_CHECK(second.calls.size() == 4 && second.calls.back().name == "abandon");
+        first.calls.clear();
+        first.snapshotOwners = MaximumActiveOwners - 1;
+        shared.activeOwners = MaximumActiveOwners;
+        auto another = Evidence;
+        another.ownerGuid += 1;
+        STORE_CHECK(firstWriter.InsertForward(another).status == WriteStatus::Unconfirmed);
+        STORE_CHECK(first.calls.size() == 4 && first.calls.back().name == "abandon");
+
+        StoreImage empty;
+        Session oldSession(&empty);
+        Session newSession(&empty);
+        Writer oldWriter(oldSession, Scope);
+        Writer newWriter(newSession, Scope);
+        STORE_CHECK(oldWriter.AllocateGeneration() == 1);
+        STORE_CHECK(newWriter.AllocateGeneration() == 2);
+        STORE_CHECK(oldWriter.InsertForward(Evidence).status == WriteStatus::Unconfirmed);
+        auto const latest = newWriter.InsertForward(Evidence);
+        STORE_CHECK(latest.status == WriteStatus::InsertedDurably && latest.attempt == Attempt{2, 1});
+    }
 }
 
 int main()
@@ -320,6 +390,7 @@ int main()
     CheckBrokenTransactions();
     CheckRecovery();
     CheckRecoveryFaults();
+    CheckCurrentLockedCustody();
     if (Failures)
         return 1;
     std::cout << Checks << " custody writer checks PASS\n";
