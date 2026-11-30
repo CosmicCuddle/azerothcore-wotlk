@@ -713,3 +713,14 @@ The loader and boot suite passed 112 checks with GCC and Clang and caught
 six loader and six boot mutations in GCC. The writer passed 749 checks in
 optimized GCC and Clang. No server caller or database execution. Roll
 back by discarding the isolated draft.
+
+### PB59 acknowledged custody admissions (30 November 2026)
+
+Child of Core158 `1fa31b400efc55c2684fd1dfef0f5947c3c3a6ff`. The writer copies
+the inputs that will be bound to the transaction. A successful attested
+commit returns a move-only receipt. One consumption compares scope,
+attempt, operation, ordered items and, for recovery, the forward root
+and observer receipt. A lost acknowledgement returns no admission. The
+offline writer passed 1,039 checks with GCC optimized and Clang debug.
+The opt-in boot fixture still passes 112 checks. No native caller exists.
+Roll back by discarding the isolated draft.

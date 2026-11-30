@@ -34,19 +34,20 @@ with tempfile.TemporaryDirectory(prefix="pb59-custody-writer-") as temporary:
              "(void(LockGeneration()), false))\n            return unconfirmed;\n        std::array"),
             ("*active >= MaximumActiveOwners", "*active > MaximumActiveOwners"),
             ("_session.Execute(sql, params) == 1", "_session.Execute(sql, params).has_value()"),
-            ("return transaction.Commit() ? WriteResult{WriteStatus::InsertedDurably, attempt} : unconfirmed;\n"
-             "    }\n\n    [[nodiscard]] WriteResult InsertRecovery",
-             "return (void(transaction.Commit()), true) ? "
-             "WriteResult{WriteStatus::InsertedDurably, attempt} : unconfirmed;\n"
-             "    }\n\n    [[nodiscard]] WriteResult InsertRecovery"),
+            ("            return _committed;\n", "            return true;\n"),
             ("                _writer._generation = 0;\n", ""),
             ("!= root.ordinal)\n", "== std::nullopt)\n"),
             ("if (!ownership || *ownership > 1)", "if (!ownership)"),
             ("if (*ownership == 1)", "if (false)"),
-            ("writes.items.empty() ||", "false ||"),
+            ("evidence.writes.items.empty() ||", "false ||"),
             ("_scope.realm, _scope.installation, _scope.realm) != 0)",
              "_scope.realm, _scope.installation, _scope.realm) == std::nullopt)"),
             ("LIMIT 256 FOR SHARE) AS active_custody", "LIMIT 256) AS active_custody"),
+            ("std::exchange(_fresh, false) &&", "_fresh &&"),
+            ("std::exchange(other._fresh, false)", "other._fresh"),
+            ("_scope == scope &&", "(void(scope), true) &&"),
+            ("bound.receiptSerial == evidence.receiptSerial &&", ""),
+            ("&& std::ranges::equal(stored.items, current.items)", ""),
         ]
         for before, after in variants:
             if source.count(before) != 1:

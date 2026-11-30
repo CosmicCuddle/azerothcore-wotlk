@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 namespace PB59::Custody
@@ -24,6 +25,8 @@ struct StoreScope
     std::uint64_t installation = 0;
     std::uint32_t realm = 0;
     RestoreEpoch epoch{};
+
+    bool operator==(StoreScope const&) const = default;
 
     [[nodiscard]] bool Valid() const noexcept
     {
@@ -68,14 +71,6 @@ struct RecoveryEvidence
     std::uint16_t receiptSlot = 0;
     std::uint64_t receiptSerial = 0;
     std::uint64_t saveSequence = 0;
-};
-
-enum class WriteStatus { Refused, Unconfirmed, InsertedDurably };
-
-struct WriteResult
-{
-    WriteStatus status = WriteStatus::Refused;
-    Attempt attempt{};
 };
 
 namespace Statement
@@ -147,6 +142,80 @@ concept MarkerSession = requires(Session& session, std::string_view sql, std::sp
     { session.Abandon() } noexcept -> std::same_as<void>;
 };
 
+enum class WriteStatus { Refused, Unconfirmed, InsertedDurably };
+
+// A receipt grants only the exact acknowledged attempt. The caller must
+// still hold serialized owner authority and revalidate the current action.
+class AdmissionReceipt final
+{
+public:
+    AdmissionReceipt(AdmissionReceipt const&) = delete;
+    AdmissionReceipt& operator=(AdmissionReceipt const&) = delete;
+    AdmissionReceipt& operator=(AdmissionReceipt&&) = delete;
+
+    AdmissionReceipt(AdmissionReceipt&& other) noexcept
+        : _scope(other._scope), _attempt(other._attempt), _evidence(other._evidence), _items(other._items),
+        _count(other._count), _fresh(std::exchange(other._fresh, false)) {}
+
+    [[nodiscard]] bool ConsumeForward(StoreScope const& scope, Attempt attempt, ItemWriteEvidence const& writes) &&
+        noexcept
+    {
+        return Consume(scope, attempt, RecoveryEvidence{{}, writes});
+    }
+
+    [[nodiscard]] bool ConsumeRecovery(StoreScope const& scope, Attempt attempt, RecoveryEvidence const& evidence) &&
+        noexcept
+    {
+        return Consume(scope, attempt, evidence);
+    }
+
+private:
+    template<MarkerSession Session>
+    friend class Writer;
+
+    AdmissionReceipt(StoreScope scope, Attempt attempt, RecoveryEvidence evidence) noexcept
+        : _scope(scope), _attempt(attempt), _evidence(evidence), _count(evidence.writes.items.size())
+    {
+        std::ranges::copy(evidence.writes.items, _items.begin());
+        _evidence.writes.items = {};
+    }
+
+    [[nodiscard]] RecoveryEvidence Evidence() const noexcept
+    {
+        auto view = _evidence;
+        view.writes.items = std::span(_items).first(_count);
+        return view;
+    }
+
+    [[nodiscard]] bool Consume(StoreScope const& scope, Attempt attempt, RecoveryEvidence const& evidence) noexcept
+    {
+        auto const bound = Evidence();
+        auto const& stored = bound.writes;
+        auto const& current = evidence.writes;
+        return std::exchange(_fresh, false) && _scope == scope && _attempt == attempt &&
+            bound.root == evidence.root && bound.receiptSlot == evidence.receiptSlot &&
+            bound.receiptSerial == evidence.receiptSerial && bound.saveSequence == evidence.saveSequence &&
+            stored.ownerGuid == current.ownerGuid && stored.ownerIncarnation == current.ownerIncarnation &&
+            stored.sessionIncarnation == current.sessionIncarnation &&
+            stored.operationTicket == current.operationTicket && stored.stampSession == current.stampSession &&
+            stored.stampRevision == current.stampRevision && std::ranges::equal(stored.items, current.items);
+    }
+
+    StoreScope const _scope;
+    Attempt const _attempt;
+    RecoveryEvidence _evidence;
+    std::array<std::uint32_t, MaximumMembers> _items{};
+    std::size_t const _count;
+    bool _fresh = true;
+};
+
+struct WriteResult
+{
+    WriteStatus status = WriteStatus::Refused;
+    Attempt attempt{};
+    std::optional<AdmissionReceipt> admission = std::nullopt;
+};
+
 template<MarkerSession Session>
 class Writer final
 {
@@ -182,7 +251,9 @@ public:
         if (!_generation || _ordinal == std::numeric_limits<std::uint64_t>::max() || !evidence.Valid())
             return {};
         Attempt const attempt{_generation, ++_ordinal};
-        WriteResult const unconfirmed{WriteStatus::Unconfirmed, attempt};
+        AdmissionReceipt receipt(_scope, attempt, {{}, evidence});
+        auto const writes = receipt.Evidence().writes;
+        WriteResult unconfirmed{WriteStatus::Unconfirmed, attempt};
         Transaction transaction(*this);
         if (!_session.BeginAttested() || LockGeneration() != attempt.generation)
             return unconfirmed;
@@ -192,25 +263,30 @@ public:
             return unconfirmed;
 
         if (!ExecuteOne(Statement::InsertForward, _scope.installation, _scope.realm, attempt.generation,
-                attempt.ordinal, evidence.ownerGuid, evidence.ownerIncarnation, evidence.sessionIncarnation,
-                evidence.operationTicket, evidence.stampSession, evidence.stampRevision, evidence.items.size()) ||
-            !ExecuteOne(Statement::InsertOwner, _scope.installation, _scope.realm, evidence.ownerGuid,
+                attempt.ordinal, writes.ownerGuid, writes.ownerIncarnation, writes.sessionIncarnation,
+                writes.operationTicket, writes.stampSession, writes.stampRevision, writes.items.size()) ||
+            !ExecuteOne(Statement::InsertOwner, _scope.installation, _scope.realm, writes.ownerGuid,
                 attempt.generation, attempt.ordinal) ||
-            !InsertMembers(attempt, attempt, evidence.items))
+            !InsertMembers(attempt, attempt, writes.items))
             return unconfirmed;
-        return transaction.Commit() ? WriteResult{WriteStatus::InsertedDurably, attempt} : unconfirmed;
+        if (!transaction.Commit())
+            return unconfirmed;
+        return {WriteStatus::InsertedDurably, attempt, std::move(receipt)};
     }
 
     [[nodiscard]] WriteResult InsertRecovery(RecoveryEvidence const& evidence) noexcept
     {
-        auto const& root = evidence.root;
-        auto const& writes = evidence.writes;
-        if (!_generation || root.generation != _generation || !root.ordinal || root.ordinal > _ordinal ||
-            _ordinal == std::numeric_limits<std::uint64_t>::max() || !writes.Valid() || writes.items.empty() ||
+        if (!_generation || evidence.root.generation != _generation || !evidence.root.ordinal ||
+            evidence.root.ordinal > _ordinal || _ordinal == std::numeric_limits<std::uint64_t>::max() ||
+            !evidence.writes.Valid() || evidence.writes.items.empty() ||
             evidence.receiptSlot >= 256 || !evidence.receiptSerial || !evidence.saveSequence)
             return {};
         Attempt const attempt{_generation, ++_ordinal};
-        WriteResult const unconfirmed{WriteStatus::Unconfirmed, attempt};
+        AdmissionReceipt receipt(_scope, attempt, evidence);
+        auto const bound = receipt.Evidence();
+        auto const& root = bound.root;
+        auto const& writes = bound.writes;
+        WriteResult unconfirmed{WriteStatus::Unconfirmed, attempt};
         Transaction transaction(*this);
         if (!_session.BeginAttested() || LockGeneration() != attempt.generation)
             return unconfirmed;
@@ -220,11 +296,13 @@ public:
         if (!ExecuteOne(Statement::InsertRecovery, _scope.installation, _scope.realm, attempt.generation,
                 attempt.ordinal, root.generation, root.ordinal, writes.ownerGuid, writes.ownerIncarnation,
                 writes.sessionIncarnation,
-                writes.operationTicket, writes.stampSession, writes.stampRevision, evidence.receiptSlot,
-                evidence.receiptSerial, evidence.saveSequence, writes.items.size()) ||
+                writes.operationTicket, writes.stampSession, writes.stampRevision, bound.receiptSlot,
+                bound.receiptSerial, bound.saveSequence, writes.items.size()) ||
             !InsertMembers(attempt, root, writes.items))
             return unconfirmed;
-        return transaction.Commit() ? WriteResult{WriteStatus::InsertedDurably, attempt} : unconfirmed;
+        if (!transaction.Commit())
+            return unconfirmed;
+        return {WriteStatus::InsertedDurably, attempt, std::move(receipt)};
     }
 
 private:

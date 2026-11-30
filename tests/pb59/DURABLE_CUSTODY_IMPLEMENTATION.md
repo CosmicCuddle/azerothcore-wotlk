@@ -262,6 +262,16 @@ by a verified native connector before any caller may use it. The fixture
 simulates loss immediately after marker commit and partial writes before
 that commit. No database is opened.
 
+The writer copies the operation, ordered items and any recovery receipt
+before beginning the transaction. Only a successful attested commit
+returns a move-only admission receipt. Consuming it requires the exact
+scope and epoch, generation and ordinal, current operation and original
+item order. Recovery also binds the forward root and observer receipt.
+A moved or consumed receipt, an incorrect match or a lost commit
+acknowledgement cannot authorize another attempt. The native coordinator
+must still re-resolve the owner and bind the reserved store attempt to
+the exact holder before allowing mutation or task dispatch.
+
 ## Writers at the proposed integration tuple
 
 At PB86 `76243e964ce0ddb01a850169667b33b195786490`, acquire forward custody
