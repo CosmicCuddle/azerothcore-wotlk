@@ -435,6 +435,10 @@ static int CheckPairedNativeSave()
         auto const refused = store.TrySubmitPairedNativeSave(first, second, [&](auto const&) { ++builds; });
         WRITE_CHECK(capture && refused.status == Store::Admission::WriterUnavailable && builds == 0);
         WRITE_CHECK(fence.TryReserveCapture(first) && store.Idle() && TestQueue->Empty());
+        capture.reset();
+        auto writer = fence.TryTrackWrite(second);
+        WRITE_CHECK(writer && store.TrySubmitPairedNativeSave(first, second, [&](auto const&) { ++builds; }).status ==
+            Store::Admission::WriterUnavailable && builds == 0 && fence.TryReserveCapture(first));
     }
     {
         Pool pool;
@@ -454,11 +458,14 @@ static int CheckPairedNativeSave()
         });
         entered.wait();
         bool const bothHeld = !fence.TryReserveCapture(first) && !fence.TryReserveCapture(second);
+        bool const bothExclusive = !fence.TryTrackWrite(first) && !fence.TryTrackWrite(second) &&
+            !fence.TryTrackWritePair(second, first);
         store.CloseAdmission();
         bool const stillBuilding = !store.Idle() && TestQueue->Empty() && !store.PollOne();
         finish.count_down();
         producer.join();
         WRITE_CHECK(bothHeld && stillBuilding && sent.status == Store::Admission::Tracking);
+        WRITE_CHECK(bothExclusive);
         WRITE_CHECK(sent.ticket.guid == first && sent.ticket.secondGuid == second && TestQueue->Size() == 1);
         auto task = TakeTask();
         MySQLConnection executor;

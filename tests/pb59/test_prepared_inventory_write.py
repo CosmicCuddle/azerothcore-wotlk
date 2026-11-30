@@ -144,6 +144,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-prepared-inventory-write-") as tem
         if args.paired_writer_mutants:
             mutants += [
                 (work / fence_name, fence, " || a->uncertain || b->uncertain", ""),
+                (work / fence_name, fence, " && !entry->paired", ""),
+                (work / fence_name, fence, " || a->writers || b->writers", ""),
                 (work / header_name, bridge, " && (!_secondWriter || _secondWriter->MarkPossiblySubmitted())", ""),
                 (work / header_name, bridge, "(void)_secondWriter->Complete(settled);", "(void)settled;"),
                 (work / store_name, store, "{guid, ++_sequence, secondGuid}", "{guid, ++_sequence}"),

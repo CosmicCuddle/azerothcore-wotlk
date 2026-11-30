@@ -41,6 +41,7 @@ private:
         std::size_t writers = 0;
         bool capture = false;
         bool uncertain = false;
+        bool paired = false;
     };
 
     struct State
@@ -100,6 +101,7 @@ private:
             if constexpr (IsWriter)
             {
                 --_entry->writers;
+                _entry->paired = false;
                 _entry->uncertain |= uncertain;
             }
             else if (!uncertain)
@@ -175,13 +177,15 @@ public:
         std::lock_guard lock(_state->mutex);
         auto* a = FindEntry(first);
         auto* b = FindEntry(second, a);
-        if (!CanTrack(a) || !CanTrack(b) || a->uncertain || b->uncertain)
+        if (!CanTrack(a) || !CanTrack(b) || a->writers || b->writers || a->uncertain || b->uncertain)
             return std::nullopt;
 
         a->guid = first;
         b->guid = second;
         ++a->writers;
         ++b->writers;
+        a->paired = true;
+        b->paired = true;
         return std::pair{Writer(_state, a), Writer(_state, b)};
     }
 
@@ -232,7 +236,7 @@ private:
 
     static bool CanTrack(Entry const* entry) noexcept
     {
-        return entry && !entry->capture && entry->writers != std::numeric_limits<std::size_t>::max();
+        return entry && !entry->capture && !entry->paired && entry->writers != std::numeric_limits<std::size_t>::max();
     }
 
     template<bool IsWriter>

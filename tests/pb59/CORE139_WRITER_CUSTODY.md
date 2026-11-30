@@ -27,8 +27,10 @@ native account/grant, endpoint or schema evidence.
 ## Admission and ownership
 
 Reserve both distinct writer GUIDs under one fence lock before
-calling the synchronous builder. Capacity failure or an existing
-capture on either GUID refuses both. Once a builder starts, an
+calling the synchronous builder. An existing registered writer,
+capture or capacity failure refuses both. The admitted pair
+excludes other registered writers until each exact lease settles.
+Once a builder starts, an
 exception, rejected write or unknown outcome preserves uncertainty
 on both GUIDs. The paired path refuses another build while either
 GUID is uncertain. One pending slot owns the exact transaction and
