@@ -8631,6 +8631,10 @@ bool Player::PollPB59TrackedStandaloneSave(PB59TrackedInventoryWrites& writes)
         return true;
     if (completed->diagnostics)
         ReportPB59SaveResult(completed->diagnostics->identity, completed->diagnostics->evidence, completed->result);
+    else if (completed->ticket.secondGuid)
+        LOG_ERROR("entities.player", "PB59 paired save GUIDs {} and {} sequence {} outcome {} code {}; do not replay",
+            completed->ticket.guid, completed->ticket.secondGuid, completed->ticket.sequence,
+            static_cast<int>(completed->result.status), completed->result.executionCode);
     else
         LOG_ERROR("entities.player", "PB59 tracked save GUID {} sequence {} outcome {} code {}; do not replay",
             completed->ticket.guid, completed->ticket.sequence, static_cast<int>(completed->result.status),
@@ -8687,9 +8691,17 @@ public:
     {
         std::optional<RecoveryCompletion> recovery;
         bool drained;
+        bool custodyHeld;
     };
 
-    PB59InventorySaveService() : _standalone(_fence, CharacterDatabase), _recovery(_fence) {}
+    // Dormant process owner. Initialize the observer first so final holder
+    // cleanup can still consume its receipts during process teardown.
+    [[nodiscard]] static PB59InventorySaveService& ProcessOwner()
+    {
+        (void)PB59SaveObserver();
+        static PB59InventorySaveService service;
+        return service;
+    }
 
     [[nodiscard]] PB59::InventoryWriteSubmission TryStandalone(Player& owner, bool create, bool logout)
     {
@@ -8697,6 +8709,34 @@ public:
         if (!producer)
             return {Admission::Closed};
         return owner.TryPB59TrackedStandaloneSave(_standalone, create, logout);
+    }
+
+    // The caller retains both serialized owners throughout the synchronous
+    // builder. The supplied transaction is the only authorized database handoff.
+    template<typename Builder>
+    [[nodiscard]] PB59::InventoryWriteSubmission TryPairedInventoryWrite(Player& first, Player& second, Builder&& build)
+    {
+        Producer const producer(*this);
+        if (!producer)
+            return {Admission::Closed};
+
+        auto const eligible = [](Player const& owner)
+        {
+            auto const* session = owner.GetSession();
+            return session && session->GetPlayer() == &owner && !session->PlayerLoading() &&
+                !session->PlayerLogout() && owner.IsInWorld() && !owner.IsBeingTeleportedFar() &&
+                owner._pb59Equipment.InventoryMutationAllowed() && !owner.HasPB59UnsettledOriginals();
+        };
+        if (!eligible(first) || !eligible(second))
+            return {Admission::Declined};
+
+        auto const result = _standalone.TrySubmitPairedNativeSave(first.GetGUID().GetRawValue(),
+            second.GetGUID().GetRawValue(), std::forward<Builder>(build));
+        if (result.status == Admission::Uncertain)
+            LOG_ERROR("entities.player",
+                "PB59 paired save GUIDs {} and {} sequence {} outcome unavailable; do not replay",
+                result.ticket.guid, result.ticket.secondGuid, result.ticket.sequence);
+        return result;
     }
 
     [[nodiscard]] Admission TryRecovery(Player const* owner, PB59::Recovery::Operation operation,
@@ -8739,11 +8779,14 @@ public:
         bool const standaloneDrained = DrainPB59TrackedStandaloneSavesForShutdown(_standalone);
         auto recovery = _recovery.PollOne();
         std::lock_guard lock(_mutex);
-        return {std::move(recovery), _producers == 0 && standaloneDrained && _recovery.Idle()};
+        return {std::move(recovery), _producers == 0 && standaloneDrained && _recovery.Idle(),
+            _fence.HasUnresolvedCustody()};
     }
 
 private:
     friend class Player;
+
+    PB59InventorySaveService() : _standalone(_fence, CharacterDatabase), _recovery(_fence) {}
 
     using Readback = PB59PendingRecoverySaves::Readback;
     // Dormant synchronous diagnostic only. No caller or trusted connection factory yet.

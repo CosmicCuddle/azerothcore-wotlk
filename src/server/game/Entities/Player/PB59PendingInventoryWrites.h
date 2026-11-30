@@ -80,7 +80,7 @@ public:
     template<typename Builder>
     [[nodiscard]] Submission TrySubmit(std::uint64_t guid, Builder&& build)
     {
-        return Submit<false>(guid, std::forward<Builder>(build));
+        return Submit<false>(guid, 0, std::forward<Builder>(build));
     }
 
     // Once a native build is admitted it may have consumed dirty state.
@@ -90,7 +90,21 @@ public:
         requires std::is_void_v<std::invoke_result_t<Builder, SQLTransaction<Connection> const&>>
     [[nodiscard]] Submission TrySubmitNativeSave(std::uint64_t guid, Builder&& build)
     {
-        return Submit<true>(guid, [&](auto const& transaction, std::optional<NativeSaveDiagnostics>&)
+        return Submit<true>(guid, 0, [&](auto const& transaction, std::optional<NativeSaveDiagnostics>&)
+        {
+            std::invoke(std::forward<Builder>(build), transaction);
+        });
+    }
+
+    // A caller-owned two-character write has one builder and one terminal
+    // outcome. Both writer leases are held before the builder can mutate.
+    template<typename Builder>
+        requires std::is_void_v<std::invoke_result_t<Builder, SQLTransaction<Connection> const&>>
+    [[nodiscard]] Submission TrySubmitPairedNativeSave(std::uint64_t first, std::uint64_t second, Builder&& build)
+    {
+        if (!first || !second || first == second)
+            return {Admission::Declined};
+        return Submit<true>(first, second, [&](auto const& transaction, std::optional<NativeSaveDiagnostics>&)
         {
             std::invoke(std::forward<Builder>(build), transaction);
         });
@@ -104,7 +118,7 @@ public:
     {
         if (!guid || !player || !session)
             return {Admission::Declined};
-        return Submit<true>(guid, [&](auto const& transaction, std::optional<NativeSaveDiagnostics>& diagnostics)
+        return Submit<true>(guid, 0, [&](auto const& transaction, std::optional<NativeSaveDiagnostics>& diagnostics)
         {
             diagnostics.emplace(NativeSaveDiagnostics{{guid, player, session, 0}, {}});
             std::invoke(std::forward<Builder>(build), transaction, diagnostics->evidence);
@@ -118,7 +132,7 @@ public:
 
 private:
     template<bool NativeSave, typename Builder>
-    [[nodiscard]] Submission Submit(std::uint64_t guid, Builder&& build)
+    [[nodiscard]] Submission Submit(std::uint64_t guid, std::uint64_t secondGuid, Builder&& build)
     {
         Slot* slot = nullptr;
         Ticket ticket;
@@ -133,11 +147,12 @@ private:
             if (available == _slots.end())
                 return {Admission::Full};
             slot = &*available;
-            ticket = {guid, ++_sequence};
+            ticket = {guid, ++_sequence, secondGuid};
             slot->ticket = ticket;
         }
         Reservation reservation(*this, *slot);
-        auto write = Write::Prepare(_fence, _database, guid);
+        auto write = secondGuid ? Write::PreparePair(_fence, _database, guid, secondGuid) :
+            Write::Prepare(_fence, _database, guid);
         if (!write || !write->GetTransaction())
             return {Admission::WriterUnavailable};
         std::optional<NativeSaveDiagnostics> diagnostics;

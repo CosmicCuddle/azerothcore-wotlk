@@ -12,6 +12,8 @@ parser.add_argument("--completion-mutant", action="store_true")
 parser.add_argument("--native-save-mutants", action="store_true")
 parser.add_argument("--standalone-save-mutants", action="store_true")
 parser.add_argument("--shutdown-mutants", action="store_true")
+parser.add_argument("--paired-writer-mutants", action="store_true")
+parser.add_argument("--ubsan-trap", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 database = root / "src/server/database/Database"
@@ -48,6 +50,8 @@ standalone = "\n".join([
     section(storage, "void Player::DrainPB59CharacterSaveEvidence(", "// Dormant owner. Keep it alive"),
 ])
 flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread"]
+if args.ubsan_trap:
+    flags += ["-fsanitize=undefined", "-fsanitize-undefined-trap-on-error"]
 if args.ndebug:
     flags += ["-DNDEBUG", "-O2"]
 
@@ -69,11 +73,14 @@ with tempfile.TemporaryDirectory(prefix="pb59-prepared-inventory-write-") as tem
     (work / "TrackedStandaloneSaveDeclarations.inc").write_text(declarations, encoding="utf-8")
     header_name = "PB59PreparedInventoryWrite.h"
     store_name = "PB59PendingInventoryWrites.h"
+    fence_name = "PB59InventoryWriteFence.h"
     bridge = (player / header_name).read_text(encoding="utf-8")
     store = (player / store_name).read_text(encoding="utf-8")
+    fence = (player / fence_name).read_text(encoding="utf-8")
     # Keep quoted includes and variant headers in the same include tree.
     (work / header_name).write_text(bridge, encoding="utf-8")
     (work / store_name).write_text(store, encoding="utf-8")
+    (work / fence_name).write_text(fence, encoding="utf-8")
     includes = [argument for path in (work, player, database, queue) for argument in ("-I", str(path))]
     compile_fixture = args.compiler + flags + includes + [str(source), "-o", str(binary)]
     subprocess.run(compile_fixture, check=True, timeout=90)
@@ -89,14 +96,15 @@ with tempfile.TemporaryDirectory(prefix="pb59-prepared-inventory-write-") as tem
             raise RuntimeError(f"Expected ordinary dispatch to be caught. Got {result!r}")
         print("1/1 protected completion fault variant rejected by runtime assertion")
         definition_file.write_text(native, encoding="utf-8")
-    if args.mutants or args.native_save_mutants or args.standalone_save_mutants or args.shutdown_mutants:
+    if any((args.mutants, args.native_save_mutants, args.standalone_save_mutants, args.shutdown_mutants,
+            args.paired_writer_mutants)):
         mutants = []
         if args.mutants:
             mutants += [
                 (definition_file, native, "auto task = std::move(prepared._task);",
                  "auto task = std::make_unique<TransactionWithOutcomeTask>(BeginTransaction());"),
                 (work / header_name, bridge, "(void)_writer.Complete(settled);", "(void)settled;"),
-                (work / header_name, bridge, " || (!_nativeBuildStarted && !_writer.MarkPossiblySubmitted())", ""),
+                (work / header_name, bridge, " || (!_nativeBuildStarted && !MarkWriters())", ""),
                 (work / store_name, store, "return !entry.ticket.sequence;", "return !entry.write;"),
                 (work / store_name, store, "                reservation.Keep();\n", ""),
                 (work / store_name, store,
@@ -132,6 +140,15 @@ with tempfile.TemporaryDirectory(prefix="pb59-prepared-inventory-write-") as tem
                 (producer_file, standalone, "    writes.CloseAdmission();\n", ""),
                 (producer_file, standalone, "    while (PollPB59TrackedStandaloneSave(writes))\n        continue;",
                  "    PollPB59TrackedStandaloneSave(writes);"),
+            ]
+        if args.paired_writer_mutants:
+            mutants += [
+                (work / fence_name, fence, " || a->uncertain || b->uncertain", ""),
+                (work / fence_name, fence, " && !entry->paired", ""),
+                (work / fence_name, fence, " || a->writers || b->writers", ""),
+                (work / header_name, bridge, " && (!_secondWriter || _secondWriter->MarkPossiblySubmitted())", ""),
+                (work / header_name, bridge, "(void)_secondWriter->Complete(settled);", "(void)settled;"),
+                (work / store_name, store, "{guid, ++_sequence, secondGuid}", "{guid, ++_sequence}"),
             ]
         for target, original, before, after in mutants:
             if original.count(before) != 1:

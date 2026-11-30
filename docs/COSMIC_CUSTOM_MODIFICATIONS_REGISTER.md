@@ -621,3 +621,11 @@ Child of Core137 `ebbc99c9c8d30d5adcaa3d98cc93ab61ab2506f1`. Share strict `Decod
 ### PB59 recovery — combined real retained gate/local readback regression (29 Nov 2026)
 
 Test-only child of Core138 `a2f17937990b54f0ea4589f2b89358935a73011e`. `tests/pb59/real_local_gate_snapshot_checks.cpp` composes the existing same-session C API fixture with actual CharacterSaveEvidence Reserve/Seal/Complete/Inspect transitions, retained gate, complete value comparator and the one-shot local bound request. Exercises matching, wrong owner/durability, NULL versus empty, missing/unexpected rows, malformed bytes, final identity/schema refusal, independent gates, ambiguous receipt, wrong ticket, replay refusal, and separately held process-local writer fence. Matching comparison must not acknowledge receipt or release the fence. The receipt, C API responses, routing holder and fence placement are synthetic, not the native PlayerStorage owner. `test_real_local_gate_snapshot.py` pins 35 exact input blobs, checks Git hashes before building, extracts DB statement enum/binding declarations, and includes verify-only mode. Old real_gate_snapshot runner corrected to include PB59ReadbackTransactionControl.h extracted by Core137. Source verification: all 35 pins match draft tree; quoted include dependencies checked across 30 Player headers with no missing dependency in the manifest. Combined C++ compilation/execution and driver runtime remain pending; full checkout not available in this session's container, no fresh pass counts. Test blob `d028ab6389a4d266476c89651d78107bca4dd54f`, driver `156e953cd142de3b05a16068f9d2c90f71aae54b`, corrected older driver `35d146470c79ed353a78ccff03e3b19629adba83`. No src/runtime changes, actual SQL, database connections, peer trust, privilege changes, native server build, hold release, merge or deployment. Rollback discard draft child.
+
+### PB59 paired writer and process owner (30 November 2026)
+
+The Core139 child reserves both GUIDs before a paired inventory builder
+and settles them through one outcome. The dormant process owner carries
+retained receipts beyond drain and reports held custody separately.
+Native writers and restart remain integration dependencies. See the
+[writer and lifetime trace](../tests/pb59/CORE139_WRITER_CUSTODY.md).
