@@ -659,3 +659,18 @@ CharacterDatabase store and a startup check before updater SQL. Storage,
 schema, startup enforcement and native proof need owner review. The
 draft leaves AutoGear dormant. Roll back this isolated change by discarding
 the draft child.
+
+### PB59 startup pre-update check (30 November 2026)
+
+Child of Core153 `b686ffd0d11bdb8f2d49b3be2523653391adaa95`.
+The dormant `DatabaseLoader` overload requires an existing schema and a
+one-shot read-only callback before populate, update or statement
+preparation. Refusal or exception closes the opened pools in reverse order.
+The authserver and worldserver still call the original constructor.
+The complete loader with fake pools passed 37 assertions each in GCC and
+Clang debug and optimized modes. The six injected faults failed their
+assertions in both GCC modes. The updated
+[custody proposal](../tests/pb59/DURABLE_CUSTODY_IMPLEMENTATION.md)
+defines the reviewed column and key choices, statement behavior and writer
+dependencies. The draft contains no store implementation or runtime
+startup caller. Roll back by discarding the draft child.
