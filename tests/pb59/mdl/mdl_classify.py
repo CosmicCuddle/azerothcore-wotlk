@@ -218,10 +218,8 @@ def classify_h4(steps):
     write, second, rollback, after = steps["H4.4"], steps["H4.5"], steps["H4.6"], steps["H4.7"]
     if not (_ok(steps, "H4.6") and _chain(steps, ["H4.5", "H4.6", "H4.7"])):
         return INCONCLUSIVE, "rollback did not succeed before the post-snapshot read"
-    # Concurrent with the snapshot: started before the rollback began (and, by the chain above, after the baseline).
-    if (write["status"] == "ok" and write["start"] < rollback["start"] and rollback["end"] <= write["end"] and
-            write["end"] < after["start"]):
-        return REFUTED, "the writer completed only after the reader's rollback (excluded by the snapshot)"
+    # A writer finishing late is not evidence that the snapshot excluded it: elapsed time alone proves no lock wait
+    # (CS01 #80 7277614205), and H4 has no observer step. Only the second read's content can REFUTE H4.
     if not (write["status"] == "ok" and _after(steps, "H4.4", "H4.5")):
         return INCONCLUSIVE, "writer did not commit before the second read (timeout, error or still pending)"
     if second["status"] != "ok":
