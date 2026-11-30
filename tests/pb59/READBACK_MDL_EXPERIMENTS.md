@@ -9,7 +9,7 @@ here was executed.** Classifying a recorded run describes that run; it isn't pro
 |---|---|
 | `tests/pb59/mdl/mdl_experiments.sql` | **manual, design-only**: every line is a comment, so it contains no executable statement (setup and teardown included). It is a three-session design (A reader, B competitor, C observer) on a throwaway `mdl_probe` schema; steps H1–H4 are tagged `[Hn.step session]`, and observers query B's connection by `ID` |
 | `tests/pb59/mdl/mdl_classify.py` | an offline classifier with a strict transcript contract (see below): recorded JSON → CONFIRMED / REFUTED / INCONCLUSIVE per hypothesis |
-| `tests/pb59/mdl/test_mdl_classify.py` | synthetic transcripts that fix the classification rules (10 tests; 20 classifier mutants caught) |
+| `tests/pb59/mdl/test_mdl_classify.py` | synthetic transcripts that fix the classification rules (9 test methods) |
 
 Run the tests offline: `cd tests/pb59/mdl && python3 -B -m unittest test_mdl_classify`.
 
@@ -20,7 +20,7 @@ Run the tests offline: `cd tests/pb59/mdl && python3 -B -m unittest test_mdl_cla
 | H1 | Touching `t` inside the read-only snapshot (`SELECT 1 … LIMIT 0`) holds a shared metadata lock until the transaction ends | B's `ALTER` waits; C sees `Waiting for table metadata lock`; B finishes only after A's `ROLLBACK` | the `ALTER` completes while A is open |
 | H2 | DDL committed after the snapshot starts, but before A's first access to `t`, makes that access fail | A's first `SELECT` fails with 1412 (`ER_TABLE_DEF_CHANGED`) | A's `SELECT` succeeds |
 | H3 | A waiting `ALTER` doesn't change what A reads (and isn't evidence of protection) | A's second read equals its baseline, with no error | A's read errors or changes |
-| H4 | A snapshot doesn't exclude writers | B's `UPDATE` commits without waiting; A still sees the baseline; after `ROLLBACK`, A sees B's write | B is blocked or waits for A, or A sees the write inside the snapshot |
+| H4 | A snapshot doesn't exclude writers | B's `UPDATE` commits without waiting; A still sees the baseline; after `ROLLBACK`, A sees B's write | A sees the exact committed delta inside the snapshot; a late or blocked writer alone is INCONCLUSIVE |
 
 ### Strict transcript contract
 
@@ -48,7 +48,7 @@ missing step, or an unverified wait is INCONCLUSIVE, never REFUTED.
 | H1 | A's setup and first access complete before the ALTER starts, and A's rollback succeeds. **REFUTED:** the ALTER completes before the rollback starts. **CONFIRMED:** C's observer runs entirely while the ALTER is pending and before the rollback, with `target_conn` equal to B's `conn`, and returns exactly `Waiting for table metadata lock`; the ALTER then completes `ok` no earlier than the rollback's end. |
 | H2 | The snapshot (H2.1, H2.2) completes before the DDL starts, and the DDL completes `ok` before the first read starts. The rollback succeeds. 1412 → CONFIRMED; `ok` → REFUTED; anything else → INCONCLUSIVE. |
 | H3 | There is a completed, non-empty baseline before the ALTER. The wait is verified by C on B's connection while the ALTER is pending. The second read runs entirely inside that pending window. The rollback succeeds, and the ALTER completes after it. Identical rows → CONFIRMED; changed rows or 1412 → REFUTED; another errno or a timeout → INCONCLUSIVE. |
-| H4 | The baseline is `(id, v)` integer rows with exactly one `id = 1`. The rollback succeeds and ends before the post-snapshot read. **REFUTED:** B's UPDATE completes `ok` only after the rollback, or the second read equals the exact delta (`id = 1`, `v + 1`). **CONFIRMED:** B commits `ok` before the second read starts, the second read equals the baseline exactly, and the post-snapshot read equals the exact delta. A blocked or timed-out writer is INCONCLUSIVE. |
+| H4 | The baseline is `(id, v)` integer rows with exactly one `id = 1`. The rollback succeeds and ends before the post-snapshot read. **REFUTED** only when the second read equals the exact delta (`id = 1`, `v + 1`). A writer that finishes late is INCONCLUSIVE: elapsed time is not evidence of a lock wait, and H4 has no observer step. **CONFIRMED:** B commits `ok` before the second read starts, the second read equals the baseline exactly, and the post-snapshot read equals the exact delta. A blocked or timed-out writer is INCONCLUSIVE. |
 
 **Consequence for Core138's readback order** (`Inspect` → `Begin` → `Capture` → `Inspect`): a reorder to
 `Begin` → touch tables → `Inspect` → `Capture` → `Inspect` is proposed **only if** H1 and H2 are CONFIRMED on both
