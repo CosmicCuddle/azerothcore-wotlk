@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frozen Core138 real-gate/local-snapshot composition, simulated C API only.
+"""Integrated Core139/144 real-gate/local-snapshot composition, simulated C API only.
 
 The full retained gate, value comparator, receipt store and writer fence are
 compiled. Core database statement declarations are extracted, not a full
@@ -20,7 +20,7 @@ PINS = {
     "src/server/game/Entities/Player/PB59InventoryBatchPlan.h": "ff48af6849f6f7109655a0645ca5d80e7f82c98f",
     "src/server/game/Entities/Player/PB59InventorySlotFacts.h": "7844fbed52c0c25999eaa0d1cba6b888f18b522e",
     "src/server/game/Entities/Player/PB59CharacterSaveEvidence.h": "752bde5dcee5ae0ae36d258cd6080cde1042f4ef",
-    "src/server/game/Entities/Player/PB59InventoryWriteFence.h": "4a19170e2f28c717d5ede902b517bcaa65839849",
+    "src/server/game/Entities/Player/PB59InventoryWriteFence.h": "417d0c814012f337eb1b8d23ac71df2ea2209af1",
     "src/server/game/Entities/Player/PB59BoundSnapshotReadback.h": "dbcdfbf28e6c0ef42a2d0d915d817dd372f5dd0f",
     "src/server/game/Entities/Player/PB59SnapshotReadback.h": "a58267054f79eeab09ec9295ca5a5b98ae301cd6",
     "src/server/game/Entities/Player/PB59ExecuteDecodedReadback.h": "e1d042868d0e4691ea7865a3429c6baf6ee3b281",
@@ -79,7 +79,7 @@ def main():
     if not (args.client_include / "mysql.h").is_file():
         raise SystemExit("MySQL/MariaDB development headers required")
     flags = {"debug": ["-O0"], "optimized": ["-O2", "-DNDEBUG"],
-             "sanitize": ["-O1", "-g", "-fsanitize=address,undefined",
+             "sanitize": ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                           "-fno-omit-frame-pointer", "-D_GLIBCXX_ASSERTIONS"]}[args.mode]
     with tempfile.TemporaryDirectory(prefix="pb59-real-local-gate-") as directory:
         work = Path(directory)

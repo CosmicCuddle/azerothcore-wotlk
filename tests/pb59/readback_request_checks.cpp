@@ -75,6 +75,9 @@ int main()
     bad = Fixture{}; bad.record.evidence.itemCount = 65; CHECK(!bad.Open());
     bad = Fixture{}; bad.record.evidence.items[0]++; CHECK(!bad.Open());
     bad = Fixture{}; bad.record.evidence.questCount = 1; bad.record.evidence.quests[0] = 42; CHECK(!bad.Open());
+    // Ticket identity must match the operation incarnations at Open (not only at Begin).
+    bad = Fixture{}; bad.key.ticket.identity.player++; bad.record.ticket = bad.key.ticket; CHECK(!bad.Open());
+    bad = Fixture{}; bad.key.ticket.identity.session++; bad.record.ticket = bad.key.ticket; CHECK(!bad.Open());
     bad = Fixture{}; bad.expected.items.clear(); CHECK(!bad.Open());
     bad = Fixture{}; bad.expected.items[0].link.parameters[0] = P(uint64(77)); bad.expected.items[0].instance.parameters[1] = P(uint64(77)); CHECK(!bad.Open());
     bad = Fixture{}; bad.expected.items[0].instance.parameters.pop_back(); CHECK(!bad.Open());
