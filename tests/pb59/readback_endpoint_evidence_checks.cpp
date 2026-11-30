@@ -165,6 +165,9 @@ int main()
         std::array aboveOther{Alias{"/var/run", "/run"}, Alias{"/srv/x/y", "/srv"}};
         Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, aboveOther}) == Verdict::Refused,
             "E5 target above its own link refused in a larger set");
+        std::array underOther{Alias{"/var/run", "/run"}, Alias{"/srv/a", "/var/run/b"}};
+        Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, underOther}) == Verdict::Refused,
+            "a target under another alias's link refused (both nesting directions)");
         std::array disjoint2{Alias{"/var/run", "/run"}, Alias{"/var/tmpdir", "/srv/tmpdir"}};
         Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, disjoint2}) == Verdict::Trusted, "control: disjoint aliases trusted");
     }
