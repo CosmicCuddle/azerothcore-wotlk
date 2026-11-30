@@ -53,6 +53,7 @@
 #include "PB59CharacterSaveObserver.h"
 #include "PB59ExpectedInventoryWrites.h"
 #include "PB59RetainedInventoryReadback.h"
+#include "PB59RestartCustody.h"
 #include "PB59BoundSnapshotReadback.h"
 #include "PB59InventoryWriteFence.h"
 #include "PB59NativeRecoveryCollection.h"
@@ -8348,6 +8349,24 @@ private:
             return false;
         completionBound = observer.BindPreparedOutcome(*receipt, membership, *task);
         return completionBound;
+    }
+
+    // Prepare values for a future durable writer before handing off the native task.
+    [[nodiscard]] std::optional<PB59::Recovery::RestartCustodyMarker> DescribePrewriteHold(
+        Player const* owner, PB59::TransactionAdmission::MutationScope const& scope,
+        PB59::Recovery::RestartStoreScope storeScope, PB59::Recovery::RestartAttempt attempt) const
+    {
+        using Marker = PB59::Recovery::RestartCustodyMarker;
+        if (!completionBound || possiblySubmitted || !receipt || !task || !task->GetTransaction() ||
+            !Current(owner, operation, scope, stamp))
+            return std::nullopt;
+        auto const bound = observer.InspectBoundProtected(*receipt);
+        if (!bound || bound->evidence.incomplete)
+            return std::nullopt;
+
+        Marker marker{Marker::Version, storeScope, attempt, operation, stamp, bound->ticket,
+            static_cast<std::uint32_t>(bound->evidence.itemCount), bound->evidence.items};
+        return marker.Valid() ? std::optional(marker) : std::nullopt;
     }
 
     [[nodiscard]] bool MarkPossiblySubmitted(Player const* owner,

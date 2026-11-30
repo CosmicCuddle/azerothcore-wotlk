@@ -500,6 +500,7 @@ static int CheckPairedNativeSave()
             !fence.TryReserveCapture(second));
         WRITE_CHECK(store.TrySubmitPairedNativeSave(second, first, [&](auto const&) { ++builds; }).status ==
             Store::Admission::WriterUnavailable && builds == 1);
+        WRITE_CHECK(fence.TryTrackWrite(first) && fence.TryTrackWrite(second));
     }
     std::cout << Checks - before << " PB59 paired inventory writer checks PASS\n";
     return 0;
