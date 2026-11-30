@@ -119,6 +119,7 @@ class MdlClassifyTest(unittest.TestCase):
                   with_step(good(), "H4.4", status="timeout", end=40),
                   with_step(good(), "H4.4", status="timeout", end=36.5),   # timed out after rollback: not REFUTED
                   with_step(good(), "H4.4", status="blocked", end=36.5),
+                  with_step(good(), "H4.4", start=36.2, end=36.3),         # CS02: started after the rollback
                   with_step(good(), "H4.4", status="error", errno=1205),
                   with_step(good(), "H4.4", end=35.05),                    # not committed before the second read
                   with_step(good(), "H4.5", rows=[[1, 99], [2, 200]]),     # neither baseline nor delta
