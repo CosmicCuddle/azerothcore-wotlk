@@ -9,7 +9,7 @@ here was executed.** Classifying a recorded run describes that run; it isn't pro
 |---|---|
 | `tests/pb59/mdl/mdl_experiments.sql` | a three-session script design (A reader, B competitor, C observer) on a throwaway `mdl_probe` schema; steps H1–H4 tagged `[Hn.step session]` |
 | `tests/pb59/mdl/mdl_classify.py` | an offline classifier: recorded transcript JSON → CONFIRMED / REFUTED / INCONCLUSIVE per hypothesis; anything missing, malformed, duplicated, out of order or in the wrong session gives INCONCLUSIVE |
-| `tests/pb59/mdl/test_mdl_classify.py` | synthetic transcripts that fix the classification rules (8 tests, 13 mutants caught) |
+| `tests/pb59/mdl/test_mdl_classify.py` | synthetic transcripts that fix the classification rules (7 tests; 12 classifier mutants caught) |
 
 Run the tests offline: `cd tests/pb59/mdl && python3 -B -m unittest test_mdl_classify`.
 
