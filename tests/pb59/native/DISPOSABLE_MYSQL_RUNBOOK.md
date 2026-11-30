@@ -16,7 +16,7 @@ These create OS identities only, and install no packages.
 
 ```bash
 groupadd --system pb59probe
-useradd --system --no-create-home --shell /usr/sbin/nologin --gid pb59probe pb59mysqld
+useradd --system --no-create-home --shell /usr/sbin/nologin --user-group pb59mysqld   # own primary group
 useradd --system --no-create-home --shell /usr/sbin/nologin --groups pb59probe rbreader
 useradd --system --no-create-home --shell /usr/sbin/nologin rbother          # not in pb59probe
 install -d -o root -g root -m 0755 /srv/pb59
@@ -56,6 +56,7 @@ It then records `instance.env` with the PID and its `/proc` start time.
 
 ```bash
 $M <<'SQL'
+INSTALL PLUGIN auth_socket SONAME 'auth_socket.so';    -- not loaded by default in MySQL 8.0.46
 CREATE DATABASE probe;
 CREATE TABLE probe.character_inventory (guid INT UNSIGNED, bag INT UNSIGNED, slot TINYINT UNSIGNED, item INT UNSIGNED PRIMARY KEY);
 CREATE TABLE probe.item_instance (guid INT UNSIGNED PRIMARY KEY, itemEntry INT UNSIGNED, owner_guid INT UNSIGNED, durability SMALLINT UNSIGNED);
@@ -76,7 +77,7 @@ SQL
 | | Command | Record |
 |---|---|---|
 | A1 | `runuser -u rbreader -- mysql --no-defaults --socket=$SOCK --user=rbreader -e 'SELECT CURRENT_USER()'` and the controls `runuser -u rbother -- mysql --no-defaults --socket=$SOCK --user=rbreader -e 'SELECT 1'` (expect it can't reach the socket) and, as OS root, `mysql --no-defaults --socket=$SOCK --user=rbreader -e 'SELECT 1'` (expect auth_socket to refuse it) | the exit code, `CURRENT_USER()`, and the errno of each control |
-| A2 | `runuser -u rbreader -- strace -f -e trace=sendto,write,sendmsg -s 256 -o $PRIV/a2.strace mysql --no-defaults --socket=$SOCK --user=rbreader -e 'SELECT 1'` | **Private only.** The client's handshake-response bytes and their length. Post only "auth-response length N, zero password bytes". strace is present, so no install is needed; if it is missing, A2 stays unresolved. |
+| A2 | `strace -f -e trace=connect,sendto,write,sendmsg -s 1024 -xx -o $PRIV/a2.strace runuser -u rbreader -- mysql --no-defaults --socket=$SOCK --user=rbreader -e 'SELECT 1'` (strace runs as root: rbreader can't write into `$PRIV`). Superseded form: `runuser -u rbreader -- strace -f -e trace=sendto,write,sendmsg -s 256 -o $PRIV/a2.strace mysql --no-defaults --socket=$SOCK --user=rbreader -e 'SELECT 1'` | **Private only.** The client's handshake-response bytes and their length. Post only "auth-response length N, zero password bytes". strace is present, so no install is needed; if it is missing, A2 stays unresolved. |
 | A3 | Not in this run. It needs a fake handshake server, which is unwritten. Record the client defaults instead: `mysql --no-defaults --help \| grep -E 'enable-cleartext-plugin\|default-auth'` | the cleartext default; A3 stays **Unknown** |
 | A4 | `python3 -I tests/pb59/native/peercred.py $SOCK > $PRIV/a4.json` | pid, uid, start time and executable, checked against `instance.env` |
 | A5 | the same collector: SO_PEERCRED is read after `connect()` and before any byte is received or sent (`bytes_sent: 0`) | "pre-credential: path and peer facts; post-handshake: everything SQL" |
@@ -103,6 +104,11 @@ How to read the results:
 - **Operator facts are an attestation for this instance and this run only.** Each one is stamped with `ROOT`, the
   PID, the start time and the approval id. They are not a durable or continuous trust input, they are not reused
   for another instance, and they expire at teardown.
+
+**Collector note (observed 30 Nov):** `CURRENT_USER()` returns `rbreader@localhost`, while grantee columns
+return `'rbreader'@'localhost'`. A collector must normalize both to one form before `EvaluatePrivileges`, or the
+evaluator correctly refuses with "wrong account identity". `mysql --force -e` stops at the first error, so run each
+self query separately.
 
 ## 5. U7: H1–H4
 

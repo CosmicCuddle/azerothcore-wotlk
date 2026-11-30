@@ -55,7 +55,7 @@ check() {
     version=$("$MYSQLD" --no-defaults --version | awk '{print $3}')
     [[ "$version" == "$EXPECTED_VERSION" ]] || die "mysqld version $version is not $EXPECTED_VERSION"
     if pgrep -x mysqld >/dev/null; then die "another mysqld is running; refusing to share the host"; fi
-    echo "check: ok (mysqld $version, daemon user $DAEMON_USER, client group $CLIENT_GROUP, parent $PARENT)"
+    echo "check: ok (mysqld $version, daemon user $DAEMON_USER, client group $CLIENT_GROUP, parent $PARENT)" >&2
 }
 
 start() {
@@ -67,10 +67,12 @@ start() {
     # Root tree: daemon user + client group may traverse; nobody else. data/ and nofiles/ are daemon-only.
     chown -- "$DAEMON_USER:$CLIENT_GROUP" "$ROOT" "$ROOT/run"
     chmod 0750 -- "$ROOT" "$ROOT/run"
-    chown -- "$DAEMON_USER:$DAEMON_USER" "$ROOT/nofiles"
+    chown -- "$DAEMON_USER" "$ROOT/nofiles"
     chmod 0700 -- "$ROOT/nofiles"
-    touch -- "$log"; chown -- "$DAEMON_USER:$DAEMON_USER" "$log"; chmod 0600 -- "$log"
+    touch -- "$log"; chown -- "$DAEMON_USER" "$log"; chmod 0600 -- "$log"
     "$MYSQLD" --no-defaults --initialize-insecure --user="$DAEMON_USER" --datadir="$data" --log-error="$log"
+    # mysqld creates data/ 0750 with the daemon's primary group; the client group must never read it (30 Nov run).
+    chmod 0700 -- "$data"
     "$MYSQLD" --no-defaults --user="$DAEMON_USER" --datadir="$data" --socket="$sock" --pid-file="$pidf" \
         --log-error="$log" --skip-networking --mysqlx=OFF --skip-name-resolve --secure-file-priv="$ROOT/nofiles" \
         --local-infile=0 --default-time-zone=+00:00 &

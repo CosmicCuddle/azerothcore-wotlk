@@ -151,6 +151,13 @@ class RefusalTest(unittest.TestCase):
                     self.assertTrue(exe.startswith("/"))
         self.assertEqual(peercred.proc_facts(2**22 + 12345), (None, None))
 
+    def test_start_stdout_is_only_the_root_and_no_self_named_group(self):
+        """Native run 30 Nov: `check` output polluted start's stdout; `user:user` assumed a self-named group."""
+        text = (HERE / "disposable_mysql.sh").read_text()
+        self.assertIn('parent $PARENT)" >&2', text)
+        self.assertNotIn('"$DAEMON_USER:$DAEMON_USER"', text)
+        self.assertIn('chmod 0700 -- "$data"', text)
+
     def test_teardown_rejects_non_generated_roots_before_any_action(self):
         with tempfile.TemporaryDirectory() as d:
             r = subprocess.run(["bash", str(HERE / "disposable_mysql.sh"), "teardown", "--daemon-user", "nobody",
