@@ -20,9 +20,11 @@
 
 #include "Define.h"
 #include <functional>
+#include <optional>
 #include <queue>
 #include <stack>
 #include <string>
+#include <string_view>
 
 template <class T>
 class DatabaseWorkerPool;
@@ -33,6 +35,11 @@ class AC_DATABASE_API DatabaseLoader
 {
 public:
     DatabaseLoader(std::string const& logger, uint32 const defaultUpdateMask = 7, std::string_view modulesList = {});
+
+    // Requires existing databases and a single successful read-only check after
+    // opening them, before any updater or statement preparation can run.
+    DatabaseLoader(std::string const& logger, uint32 defaultUpdateMask, std::string_view modulesList,
+        std::function<bool()> preUpdateCheck);
 
     // Register a database to the loader (lazy implemented)
     template <class T>
@@ -62,6 +69,7 @@ private:
     bool PopulateDatabases();
     bool UpdateDatabases();
     bool PrepareStatements();
+    void CloseDatabases();
 
     using Predicate = std::function<bool()>;
     using Closer = std::function<void()>;
@@ -75,6 +83,7 @@ private:
     bool const _autoSetup;
     uint32 const _updateFlags;
 
+    std::optional<Predicate> _preUpdateCheck;
     std::queue<Predicate> _open, _populate, _update, _prepare;
     std::stack<Closer> _close;
 };
