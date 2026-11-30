@@ -39,7 +39,7 @@ struct Attempt
     bool operator==(Attempt const&) const = default;
 };
 
-struct ForwardEvidence
+struct ItemWriteEvidence
 {
     std::uint32_t ownerGuid = 0;
     std::uint64_t ownerIncarnation = 0;
@@ -47,19 +47,27 @@ struct ForwardEvidence
     std::uint64_t operationTicket = 0;
     std::uint64_t stampSession = 0;
     std::uint64_t stampRevision = 0;
-    std::span<std::uint32_t const> originals;
+    std::span<std::uint32_t const> items;
 
     [[nodiscard]] bool Valid() const noexcept
     {
         if (!ownerGuid || !ownerIncarnation || !sessionIncarnation || !operationTicket ||
-            !stampSession || !stampRevision || originals.size() > MaximumMembers)
+            !stampSession || !stampRevision || items.size() > MaximumMembers)
             return false;
-        for (std::size_t index = 0; index < originals.size(); ++index)
-            if (!originals[index] || std::ranges::find(originals.first(index), originals[index]) !=
-                originals.first(index).end())
+        for (std::size_t index = 0; index < items.size(); ++index)
+            if (!items[index] || std::ranges::find(items.first(index), items[index]) != items.first(index).end())
                 return false;
         return true;
     }
+};
+
+struct RecoveryEvidence
+{
+    Attempt root;
+    ItemWriteEvidence writes;
+    std::uint16_t receiptSlot = 0;
+    std::uint64_t receiptSerial = 0;
+    std::uint64_t saveSequence = 0;
 };
 
 enum class WriteStatus { Refused, Unconfirmed, InsertedDurably };
@@ -85,6 +93,18 @@ namespace Statement
         "INSERT INTO pb59_custody_attempt "
         "(installation_id, realm_id, generation, ordinal, kind, owner_guid, owner_incarnation, session_incarnation, "
         "operation_ticket, stamp_session, stamp_revision, item_count) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)";
+    inline constexpr std::string_view LockRoot =
+        "SELECT r.ordinal FROM pb59_custody_attempt AS r INNER JOIN pb59_custody_active_owner AS a "
+        "ON a.installation_id = r.installation_id AND a.realm_id = r.realm_id AND a.generation = r.generation "
+        "AND a.ordinal = r.ordinal AND a.owner_guid = r.owner_guid "
+        "WHERE r.installation_id = ? AND r.realm_id = ? AND r.generation = ? AND r.ordinal = ? "
+        "AND r.kind = 1 AND r.cleared_at IS NULL AND r.owner_guid = ? AND r.owner_incarnation = ? "
+        "AND r.session_incarnation = ? FOR UPDATE";
+    inline constexpr std::string_view InsertRecovery =
+        "INSERT INTO pb59_custody_attempt "
+        "(installation_id, realm_id, generation, ordinal, kind, root_generation, root_ordinal, owner_guid, "
+        "owner_incarnation, session_incarnation, operation_ticket, stamp_session, stamp_revision, receipt_slot, "
+        "receipt_serial, save_sequence, item_count) VALUES (?, ?, ?, ?, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     inline constexpr std::string_view InsertOwner =
         "INSERT INTO pb59_custody_active_owner (installation_id, realm_id, owner_guid, generation, ordinal) "
         "VALUES (?, ?, ?, ?, ?)";
@@ -94,6 +114,9 @@ namespace Statement
     inline constexpr std::string_view InsertItem =
         "INSERT INTO pb59_custody_active_item (installation_id, realm_id, item_guid, generation, ordinal) "
         "VALUES (?, ?, ?, ?, ?)";
+    inline constexpr std::string_view LockItemOwner =
+        "SELECT COALESCE((SELECT CASE WHEN generation = ? AND ordinal = ? THEN 1 ELSE 2 END "
+        "FROM pb59_custody_active_item WHERE installation_id = ? AND realm_id = ? AND item_guid = ? FOR UPDATE), 0)";
 }
 
 // The caller must establish exclusive read-only boot admission before allocating
@@ -138,7 +161,7 @@ public:
         return next;
     }
 
-    [[nodiscard]] WriteResult InsertForward(ForwardEvidence const& evidence) noexcept
+    [[nodiscard]] WriteResult InsertForward(ItemWriteEvidence const& evidence) noexcept
     {
         if (!_generation || _ordinal == std::numeric_limits<std::uint64_t>::max() || !evidence.Valid())
             return {};
@@ -154,19 +177,37 @@ public:
 
         if (!ExecuteOne(Statement::InsertForward, _scope.installation, _scope.realm, attempt.generation,
                 attempt.ordinal, evidence.ownerGuid, evidence.ownerIncarnation, evidence.sessionIncarnation,
-                evidence.operationTicket, evidence.stampSession, evidence.stampRevision, evidence.originals.size()) ||
+                evidence.operationTicket, evidence.stampSession, evidence.stampRevision, evidence.items.size()) ||
             !ExecuteOne(Statement::InsertOwner, _scope.installation, _scope.realm, evidence.ownerGuid,
-                attempt.generation, attempt.ordinal))
+                attempt.generation, attempt.ordinal) ||
+            !InsertMembers(attempt, attempt, evidence.items))
             return unconfirmed;
-        for (std::size_t index = 0; index < evidence.originals.size(); ++index)
-        {
-            std::uint32_t const item = evidence.originals[index];
-            if (!ExecuteOne(Statement::InsertMember, _scope.installation, _scope.realm, attempt.generation,
-                    attempt.ordinal, index, item) ||
-                !ExecuteOne(Statement::InsertItem, _scope.installation, _scope.realm, item,
-                    attempt.generation, attempt.ordinal))
-                return unconfirmed;
-        }
+        return transaction.Commit() ? WriteResult{WriteStatus::InsertedDurably, attempt} : unconfirmed;
+    }
+
+    [[nodiscard]] WriteResult InsertRecovery(RecoveryEvidence const& evidence) noexcept
+    {
+        auto const& root = evidence.root;
+        auto const& writes = evidence.writes;
+        if (!_generation || root.generation != _generation || !root.ordinal || root.ordinal > _ordinal ||
+            _ordinal == std::numeric_limits<std::uint64_t>::max() || !writes.Valid() || writes.items.empty() ||
+            evidence.receiptSlot >= 256 || !evidence.receiptSerial || !evidence.saveSequence)
+            return {};
+        Attempt const attempt{_generation, ++_ordinal};
+        WriteResult const unconfirmed{WriteStatus::Unconfirmed, attempt};
+        Transaction transaction(*this);
+        if (!_session.BeginAttested() || LockGeneration() != attempt.generation)
+            return unconfirmed;
+        if (ReadInteger(Statement::LockRoot, _scope.installation, _scope.realm, root.generation, root.ordinal,
+                writes.ownerGuid, writes.ownerIncarnation, writes.sessionIncarnation) != root.ordinal)
+            return unconfirmed;
+        if (!ExecuteOne(Statement::InsertRecovery, _scope.installation, _scope.realm, attempt.generation,
+                attempt.ordinal, root.generation, root.ordinal, writes.ownerGuid, writes.ownerIncarnation,
+                writes.sessionIncarnation,
+                writes.operationTicket, writes.stampSession, writes.stampRevision, evidence.receiptSlot,
+                evidence.receiptSerial, evidence.saveSequence, writes.items.size()) ||
+            !InsertMembers(attempt, root, writes.items))
+            return unconfirmed;
         return transaction.Commit() ? WriteResult{WriteStatus::InsertedDurably, attempt} : unconfirmed;
     }
 
@@ -199,9 +240,38 @@ private:
 
     [[nodiscard]] std::optional<std::uint64_t> LockGeneration() noexcept
     {
-        std::array const params{Parameter(_scope.installation), Parameter(_scope.realm),
-            Parameter(Format), Parameter(_scope.epoch)};
-        return _session.ReadInteger(Statement::LockStore, params);
+        return ReadInteger(Statement::LockStore, _scope.installation, _scope.realm, Format, _scope.epoch);
+    }
+
+    template<class... Args>
+    [[nodiscard]] std::optional<std::uint64_t> ReadInteger(std::string_view sql, Args const&... args) noexcept
+    {
+        std::array const params{Parameter(args)...};
+        return _session.ReadInteger(sql, params);
+    }
+
+    [[nodiscard]] bool InsertMembers(Attempt attempt, Attempt root, std::span<std::uint32_t const> items) noexcept
+    {
+        for (std::size_t index = 0; index < items.size(); ++index)
+        {
+            std::uint32_t const item = items[index];
+            if (!ExecuteOne(Statement::InsertMember, _scope.installation, _scope.realm, attempt.generation,
+                    attempt.ordinal, index, item))
+                return false;
+            if (attempt != root)
+            {
+                auto const ownership = ReadInteger(Statement::LockItemOwner, root.generation, root.ordinal,
+                    _scope.installation, _scope.realm, item);
+                if (!ownership || *ownership > 1)
+                    return false;
+                if (*ownership == 1)
+                    continue;
+            }
+            if (!ExecuteOne(Statement::InsertItem, _scope.installation, _scope.realm, item,
+                    root.generation, root.ordinal))
+                return false;
+        }
+        return true;
     }
 
     template<class... Args>
