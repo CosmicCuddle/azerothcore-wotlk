@@ -120,6 +120,10 @@ class MdlClassifyTest(unittest.TestCase):
                   with_step(good(), "H4.4", status="blocked", end=36.5),
                   with_step(good(), "H4.4", start=36.2, end=36.3),         # CS02: started after the rollback
                   with_step(good(), "H4.4", end=36.5),                     # finished late: timing is not a wait
+                  # CS02 #79 7279200868 test gaps M5/M7/M8:
+                  with_step(good(), "H4.6", start=35.1, end=35.2),         # M5: rollback starts as the read ends
+                  with_step(good(), "H4.4", start=33.05, end=33.2),        # M7: writer starts before baseline ends
+                  with_step(good(), "H4.5", status="timeout", rows=DELTA), # M8: failed second read carrying rows
                   with_step(good(), "H4.4", status="error", errno=1205),
                   with_step(good(), "H4.4", end=35.05),                    # not committed before the second read
                   with_step(good(), "H4.5", rows=[[1, 99], [2, 200]]),     # neither baseline nor delta
