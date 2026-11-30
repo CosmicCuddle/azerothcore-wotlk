@@ -674,3 +674,18 @@ assertions in both GCC modes. The updated
 defines the reviewed column and key choices, statement behavior and writer
 dependencies. The draft contains no store implementation or runtime
 startup caller. Roll back by discarding the draft child.
+
+### PB59 forward custody writer (30 November 2026)
+
+Child of Core154 `e5954e5449026313db7058bb98a8616f2878109c`. The manual
+`pb59_custody_v1.sql.in` template defines five empty InnoDB tables and
+stays outside updater and pending importer discovery. The dormant
+writer binds scoped generation allocation and the forward marker,
+owner and item keys in separate transactions. Exact affected counts
+and an attested commit are required. A failed or uncertain transaction
+discards the session and its generation before any further request.
+Scripted session fixtures passed 278 assertions in optimized GCC and
+Clang and debug Clang, with six injected faults each in optimized GCC
+and debug Clang. This is statement order and fault evidence offline.
+Native session attestation, startup reader and recovery insertion remain
+integration dependencies. Roll back the draft by discarding the child.

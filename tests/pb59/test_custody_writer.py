@@ -1,0 +1,47 @@
+"""Run prepared custody writes against a scripted session without opening a database."""
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--compiler", nargs="+", required=True)
+parser.add_argument("--ndebug", action="store_true")
+parser.add_argument("--mutants", action="store_true")
+args = parser.parse_args()
+
+fixture = Path(__file__).with_name("custody_writer_checks.cpp")
+root = fixture.resolve().parents[2]
+name = "PB59CustodyWriter.h"
+source = (root / "src/server/database/Database/Implementation" / name).read_text(encoding="utf-8")
+flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
+if args.ndebug:
+    flags += ["-DNDEBUG", "-O2"]
+
+with tempfile.TemporaryDirectory(prefix="pb59-custody-writer-") as temporary:
+    work = Path(temporary)
+    header = work / name
+    binary = work / "custody-writer.exe"
+    command = args.compiler + flags + ["-I", str(work), str(fixture), "-o", str(binary)]
+    header.write_text(source, encoding="utf-8")
+    subprocess.run(command, check=True, timeout=90)
+    subprocess.run([str(binary)], check=True, timeout=30)
+
+    if args.mutants:
+        variants = [
+            (" || !transaction.Commit()", ""),
+            (" || LockGeneration() != attempt.generation", ""),
+            ("*active >= MaximumActiveOwners", "*active > MaximumActiveOwners"),
+            ("_session.Execute(sql, params) == 1", "_session.Execute(sql, params).has_value()"),
+            ("return transaction.Commit() ?", "return (void(transaction.Commit()), true) ?"),
+            ("                _writer._generation = 0;\n", ""),
+        ]
+        for before, after in variants:
+            if source.count(before) != 1:
+                raise RuntimeError(f"Expected one mutation site for {before}")
+            header.write_text(source.replace(before, after), encoding="utf-8")
+            subprocess.run(command, check=True, timeout=90)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, check=False, timeout=30)
+            if result.returncode != 1 or not result.stderr.startswith("custody writer line "):
+                raise RuntimeError(f"Expected a fixture assertion after changing {before}. Got {result!r}")
+        print(f"{len(variants)}/{len(variants)} custody writer variants rejected by runtime assertions")
