@@ -227,6 +227,18 @@ before any restore or promotion. Reconcile the backup timeline and
 authorize a fresh epoch before restart. Absence or corruption of activation
 state must refuse on a provisioned installation.
 
+The forward-writer draft contains `pb59_custody_v1.sql.in` under the
+pending characters directory. Both the updater and pending importer match
+`.sql` files, so this suffix keeps the draft out of automatic application.
+The template creates only the five empty tables. It has no metadata seed,
+grants or destructive steps. Validate the exact server's DDL support and
+constraints before any approved provisioning. The dormant
+`PB59CustodyWriter.h` binds generation allocation and forward insert
+statements to a serialized session. Its session contract must be backed
+by a verified native connector before any caller may use it. The fixture
+simulates loss immediately after marker commit and partial writes before
+that commit. No database is opened.
+
 ## Writers at the proposed integration tuple
 
 At PB86 `76243e964ce0ddb01a850169667b33b195786490`, acquire forward custody
@@ -260,7 +272,7 @@ writers need their own exclusion.
 
 | File or interface | Proposed change |
 | --- | --- |
-| `data/sql/updates/pending_db_characters/` | Review the additive InnoDB metadata, attempt, membership and clearance audit schema as a versioned migration. Provision explicitly with all writers stopped. Treat partially applied DDL as unavailable. No migration is included in this patch. |
+| `data/sql/updates/pending_db_characters/pb59_custody_v1.sql.in` | Review the additive InnoDB template. Provision explicitly with all writers stopped, outside the automatic importer. Treat partially applied DDL as unavailable. |
 | `src/server/database/Database/Implementation/CharacterDatabase.{h,cpp}` | Add typed prepared operations for marker insertion and membership on the writer connection. Keep optional store statements from breaking legacy startup. Use the existing typed transaction outcome and verify the marker-store durability preconditions separately. Keep reconciliation out of the ordinary runtime writer API. |
 | `src/server/database/Database/DatabaseLoader.{h,cpp}` and `src/server/apps/worldserver/Main.cpp` | Use the dormant loader overload for provisioned worldservers, with realm validation before the scan. Supply the reviewed store reader. Existing authserver and never-provisioned worldserver callers retain the default path. |
 | `src/server/game/Entities/Player/PlayerStorage.cpp` | Adopt the dormant transition in the recovery orchestrator. Add one-shot dispatch following exact durable acknowledgement and separate marker settlement from task settlement. Replace the markerless submission route before any native use. |
