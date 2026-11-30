@@ -1,5 +1,7 @@
 #include "PB59CustodyWriter.h"
+#include <functional>
 #include <iostream>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -56,6 +58,7 @@ namespace
         std::optional<std::uint64_t> rootOrdinal = 1;
         std::uint64_t originalOwnership = 1;
         bool commitBeforeFailure = false;
+        std::function<void()> beforeBegin;
 
         bool Save(std::string_view name, std::span<Parameter const> params = {})
         {
@@ -66,6 +69,8 @@ namespace
 
         bool BeginAttested() noexcept
         {
+            if (beforeBegin)
+                beforeBegin();
             stagedGeneration = image.generation;
             stagedRows = 0;
             stagedRoot = false;
@@ -235,7 +240,8 @@ namespace
             session.failAt = failure;
             session.commitBeforeFailure = true;
             auto const refused = writer.InsertForward(Evidence);
-            STORE_CHECK(refused.status == WriteStatus::Unconfirmed && refused.attempt == Attempt{1, 1});
+            STORE_CHECK(refused.status == WriteStatus::Unconfirmed && refused.attempt == Attempt{1, 1} &&
+                !refused.admission);
             STORE_CHECK(session.committedRows == (failure == 10 ? 6u : 0u) && session.calls.back().name == "abandon");
             STORE_CHECK(writer.InsertForward(Evidence).status == WriteStatus::Refused);
             STORE_CHECK(session.calls.size() == failure + 1);
@@ -310,7 +316,8 @@ namespace
             session.failAt = failure;
             session.commitBeforeFailure = true;
             auto const uncertain = writer.InsertRecovery(RecoveryFor(root.attempt));
-            STORE_CHECK(uncertain.status == WriteStatus::Unconfirmed && uncertain.attempt == Attempt{1, 2});
+            STORE_CHECK(uncertain.status == WriteStatus::Unconfirmed && uncertain.attempt == Attempt{1, 2} &&
+                !uncertain.admission);
             STORE_CHECK(session.committedRows == (failure == 10 ? 10u : 6u));
             STORE_CHECK(writer.InsertRecovery(RecoveryFor(root.attempt)).status == WriteStatus::Refused);
             STORE_CHECK(session.calls.size() == failure + 1 && session.calls.back().name == "abandon");
@@ -381,6 +388,96 @@ namespace
         auto const latest = newWriter.InsertForward(Evidence);
         STORE_CHECK(latest.status == WriteStatus::InsertedDurably && latest.attempt == Attempt{2, 1});
     }
+
+    void CheckForwardAdmission()
+    {
+        static_assert(!std::is_default_constructible_v<AdmissionReceipt>);
+        static_assert(!std::is_copy_constructible_v<AdmissionReceipt>);
+        static_assert(!std::is_move_assignable_v<AdmissionReceipt>);
+
+        for (unsigned mismatch = 0; mismatch < 6; ++mismatch)
+        {
+            Session session;
+            Writer writer(session, Scope);
+            STORE_CHECK(writer.AllocateGeneration() == 1);
+            auto result = writer.InsertForward(Evidence);
+            STORE_CHECK(result.admission.has_value());
+            if (!result.admission)
+                continue;
+            auto receipt = std::move(*result.admission);
+            STORE_CHECK(!std::move(*result.admission).ConsumeForward(Scope, result.attempt, Evidence));
+            auto expected = Evidence;
+            auto scope = Scope;
+            auto attempt = result.attempt;
+            std::array<std::uint32_t, 2> const reordered{95, 71};
+            switch (mismatch)
+            {
+                case 1: ++scope.epoch.front(); break;
+                case 2: ++attempt.ordinal; break;
+                case 3: ++expected.sessionIncarnation; break;
+                case 4: ++expected.stampRevision; break;
+                case 5: expected.items = reordered; break;
+                default: break;
+            }
+            STORE_CHECK(std::move(receipt).ConsumeForward(scope, attempt, expected) == (mismatch == 0));
+            STORE_CHECK(!std::move(receipt).ConsumeForward(Scope, result.attempt, Evidence));
+        }
+
+        Session session;
+        Writer writer(session, Scope);
+        STORE_CHECK(writer.AllocateGeneration() == 1);
+        auto changed = Evidence;
+        auto items = Originals;
+        changed.items = items;
+        session.beforeBegin = [&]
+        {
+            changed.ownerGuid = 99;
+            items.front() = 70;
+        };
+        session.calls.clear();
+        auto captured = writer.InsertForward(changed);
+        STORE_CHECK(captured.admission && session.calls.size() == 10);
+        if (captured.admission && session.calls.size() == 10)
+        {
+            STORE_CHECK(session.calls[3] == Expected(Statement::InsertForward, 9u, 3u, 1u, 1u, 45u, 17u, 31u,
+                14u, 56u, 26u, 2u));
+            STORE_CHECK(session.calls[5] == Expected(Statement::InsertMember, 9u, 3u, 1u, 1u, 0u, 71u));
+            STORE_CHECK(std::move(*captured.admission).ConsumeForward(Scope, captured.attempt, Evidence));
+        }
+    }
+
+    void CheckRecoveryAdmission()
+    {
+        for (unsigned mismatch = 0; mismatch < 5; ++mismatch)
+        {
+            Session session;
+            Writer writer(session, Scope);
+            STORE_CHECK(writer.AllocateGeneration() == 1);
+            auto root = writer.InsertForward(Evidence);
+            auto const recovery = RecoveryFor(root.attempt);
+            auto child = writer.InsertRecovery(recovery);
+            STORE_CHECK(root.admission && child.admission);
+            if (!root.admission || !child.admission)
+                continue;
+            STORE_CHECK(!std::move(*root.admission).ConsumeRecovery(Scope, root.attempt, recovery));
+            auto expected = recovery;
+            bool accepted;
+            if (mismatch == 4)
+                accepted = std::move(*child.admission).ConsumeForward(Scope, child.attempt, recovery.writes);
+            else
+            {
+                if (mismatch == 1)
+                    ++expected.receiptSerial;
+                if (mismatch == 2)
+                    ++expected.root.ordinal;
+                if (mismatch == 3)
+                    ++expected.saveSequence;
+                accepted = std::move(*child.admission).ConsumeRecovery(Scope, child.attempt, expected);
+            }
+            STORE_CHECK(accepted == (mismatch == 0));
+            STORE_CHECK(!std::move(*child.admission).ConsumeRecovery(Scope, child.attempt, recovery));
+        }
+    }
 }
 
 int main()
@@ -391,6 +488,8 @@ int main()
     CheckRecovery();
     CheckRecoveryFaults();
     CheckCurrentLockedCustody();
+    CheckForwardAdmission();
+    CheckRecoveryAdmission();
     if (Failures)
         return 1;
     std::cout << Checks << " custody writer checks PASS\n";
