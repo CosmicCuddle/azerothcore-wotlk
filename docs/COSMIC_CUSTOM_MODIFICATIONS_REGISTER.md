@@ -633,3 +633,16 @@ Native writers and restart remain integration dependencies. See the
 ### PB59 integrated dormant custody baseline and regression pins (30 November 2026)
 
 Isolated child of Core146 `ec9254e364c8c3d30537acd2f56fb1bd1f452736` imports all 11 changed file blobs from reviewed Core144 `0a283b8c9923623c28f3e3d185107f3326ffdb74` (composition `2563ca746c73384f1a973c298a6326dc5c0fd93a`); original drafts preserved. Independent tester report coordination #52 comment 7276202798: prepared209, item1690, fence239 across GCC/Clang debug/optimized; pair controls42 including ASan/UBSan and TSan; independent mutations15/16, remaining stricter liveness gap delegated to Codex. Core139 driver deliberately repinned only the changed fence blob from `4a19170e2f28c717d5ede902b517bcaa65839849` to `417d0c814012f337eb1b8d23ac71df2ea2209af1` and added fatal sanitizer mode; new driver blob `81aafb4e0cd244d91a1b1a1c82f5ecb2d00f646d`. Added Grok's two ticket-identity Open refusal controls, exact test blob `d5098ce445c598233d3e082c4e947d8e6489a02c`; scratch evidence 45/45 and Q5/Q6 red controls previously reported, not a fresh composed-tree execution. All 11 Core144 blobs matched before two test-only follow-ups. New exact-tree pin verification and executable tests pending. No new runtime caller, native writer coverage, durable restart proof, authenticated database collector, release authority or production deployment. Rollback discard isolated draft; no live changes.
+
+### PB59 pre-write restart custody contract (30 November 2026)
+
+The isolated Core144 child describes the exact bound protected receipt
+before task submission and checks future marker acknowledgements and
+startup scans as values. A replay, uncertain marker, or unresolved scan
+cannot provide affirmative admission. Native login, logout and offline
+writer boundaries and migration requirements are recorded in the
+[restart custody contract](../tests/pb59/CORE144_RESTART_CUSTODY.md).
+
+### PB59 restart composition (30 November 2026)
+
+Core150 `4518b140627542db3346ce832151d2cb158524b2` plus all 11 non-register changed blobs from independently reviewed Core148 `80a3b56041d1e0fc49c5580620166b71a6597ec3` (composition `666938f4dcbe7a68b478f9888d2073f67d4ec68c`); all matched after import, register additions preserved without replacing prior entries. Grok independently reports 137/137 restart controls, contributor 87/1696/211 checks, no actual durable storage or startup enforcement. Core147 35/35 pins and 381/381 per six modes confirmed (#52 comment 7277491341). Latest composition runtime execution pending; no release authority. Known PB86 hidden-state and Core149 H4 classifier defects remain in separate correction lane. No native build, schema changes, startup, deployment or merge. Rollback discard isolated draft.

@@ -77,6 +77,7 @@ public:
         // no-write outcome still leaves those values unsaved.
         auto const settled = _nativeBuildStarted && !result.IsCommitted()
             ? DatabaseTransactionResult::FromExecutionCode(DatabaseTransactionResult::AmbiguousCode) : result;
+        // Both leases settle from this one task's exact result.
         (void)_writer.Complete(settled);
         if (_secondWriter)
             (void)_secondWriter->Complete(settled);
