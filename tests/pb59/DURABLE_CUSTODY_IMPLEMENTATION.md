@@ -88,10 +88,13 @@ untrustworthy scan is the smallest safe policy.
 
 `DatabaseLoader::Load` currently opens, populates, updates and prepares all
 pools before returning to `StartDB`. An after-`Load` hook would precede module
-hooks but follow updater SQL. For an installation where durable custody has
-been provisioned, put a read-only check directly after pool open and before
-populate or update. The callback must use an exclusively leased synchronous
-connection and a complete bounded result that does not rely on
+hooks but follow updater SQL. Also, `AddDatabase` can invoke
+`DBUpdater::Create` during pool open when the database is missing and auto
+setup is enabled. For a provisioned installation, select an open policy in
+`StartDB` that forbids auto-creation, then put a read-only check directly
+after pool open and before populate or update. The callback must use an
+exclusively leased synchronous connection, refuse any reconnect or replay,
+and consume a complete bounded result that does not rely on
 `PrepareStatements`, which runs later. Reject a missing, malformed,
 incomplete, unavailable or oversized store snapshot. Require a reviewed
 startup exclusion from other writers and a consistent snapshot on the
@@ -130,7 +133,7 @@ the marker by itself.
 | --- | --- |
 | `data/sql/updates/pending_db_characters/` | Review the additive InnoDB metadata, attempt, membership and clearance audit schema as a versioned migration. Provision explicitly with all writers stopped. Treat partially applied DDL as unavailable. No migration is included in this patch. |
 | `src/server/database/Database/Implementation/CharacterDatabase.{h,cpp}` | Add typed prepared operations for marker insertion and membership on the writer connection. Keep optional store statements from breaking legacy startup. Use the existing typed transaction outcome and verify the marker-store durability preconditions separately. Keep reconciliation out of the ordinary runtime writer API. |
-| `src/server/database/Database/DatabaseLoader.{h,cpp}` and `src/server/apps/worldserver/Main.cpp` | Add an optional caller-supplied pre-update predicate after pool open. Configure it in the worldserver for the reviewed installation, with realm validation before the scan and the existing cleanup on refusal. Other loader callers retain the default path. |
+| `src/server/database/Database/DatabaseLoader.{h,cpp}` and `src/server/apps/worldserver/Main.cpp` | Add an optional caller-supplied pre-update predicate after pool open and a strict open policy that suppresses updater auto-creation. Configure both in the worldserver for the reviewed installation, with realm validation before the scan and the existing cleanup on refusal. Other loader callers retain the default path. |
 | `src/server/game/Entities/Player/PlayerStorage.cpp` | Adopt the dormant transition in the recovery orchestrator. Add one-shot dispatch following exact durable acknowledgement and separate marker settlement from task settlement. Replace the markerless submission route before any native use. |
 | `src/server/game/Entities/Player/PlayerPB59Inventory.cpp`, `Player.h` and the exact Playerbots integration head | Require independently bound forward custody before the first producer mutation. Cover subsequent retirement and original disposal with the reviewed RNDBOT-only proof. Prove other producers remain blocked while custody is unresolved. |
 
@@ -159,7 +162,8 @@ disposable store. Observe the persisted marker, boot refusal before any
 writer, untouched or exactly reconciled item rows, and retained custody on
 ambiguous outcomes. Include refused duplicate admissions, stale actor
 replacement, competing offline and online writers, lost database connection,
-partial migrations, stale backup restore and audited conditional clearance.
+a missing database with auto setup configured, partial migrations, stale
+backup restore and audited conditional clearance.
 Prove a healthy empty store and a never-provisioned disabled installation
 follow their expected boot paths. The local fixture exercises only the
 in-memory holder transition. It never opens a database.
