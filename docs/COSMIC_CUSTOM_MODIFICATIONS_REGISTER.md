@@ -700,3 +700,16 @@ refuses. Recovery and key changes share the receipt transaction. A lost
 acknowledgement never admits the proposed write or releases the root.
 Offline fixtures passed 626 checks in GCC and Clang optimized with ten
 injected GCC faults caught. Roll back by discarding the isolated child.
+
+### PB59 read-only boot check and current custody reads (30 November 2026)
+
+Child of Core157 `fb3630b7c680e54f0675db346d8adaf2d1b19379`. The dormant
+boot check requires complete attested scope and custody results before
+the opt-in loader proceeds to updater work. Generation allocation locks
+metadata and refuses unresolved roots and orphan keys. Writer admission
+counts current owners under shared locks, after the metadata lock.
+Fixtures simulate a stale capacity view and competing allocator instances.
+The loader and boot suite passed 112 checks with GCC and Clang and caught
+six loader and six boot mutations in GCC. The writer passed 749 checks in
+optimized GCC and Clang. No server caller or database execution. Roll
+back by discarding the isolated draft.

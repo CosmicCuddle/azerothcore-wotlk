@@ -1,4 +1,5 @@
 #include "DatabaseLoader.h"
+#include "PB59CustodyBoot.h"
 #include "database_loader_fixture_stubs.h"
 #include <initializer_list>
 #include <iostream>
@@ -151,6 +152,120 @@ namespace
         LOADER_CHECK(!updateFails.Load());
         ExpectEvents({}, __LINE__);
     }
+
+    namespace Custody = PB59::Custody;
+
+    Custody::StoreScope const StartupScope{27, 1, {54}};
+
+    struct BootSession
+    {
+        bool begin = true;
+        std::optional<std::uint64_t> stores = 1;
+        std::optional<std::uint64_t> generation = 0;
+        std::optional<std::uint64_t> unresolved = 0;
+        bool finish = true;
+
+        bool BeginReadOnlyAttested() noexcept
+        {
+            Events.emplace_back("snapshot");
+            return begin;
+        }
+
+        std::optional<std::uint64_t> ReadInteger(std::string_view sql,
+            std::span<Custody::Parameter const> params) noexcept
+        {
+            namespace Statement = Custody::Statement;
+            if (sql == Statement::CountStores)
+            {
+                Events.emplace_back("count stores");
+                LOADER_CHECK(params.empty());
+                return stores;
+            }
+            if (sql == Statement::ReadStore)
+            {
+                Events.emplace_back("read store");
+                std::array const expected{Custody::Parameter(StartupScope.installation),
+                    Custody::Parameter(StartupScope.realm), Custody::Parameter(Custody::Format),
+                    Custody::Parameter(StartupScope.epoch)};
+                LOADER_CHECK(std::ranges::equal(params, expected));
+                return generation;
+            }
+            LOADER_CHECK(sql == Statement::HasUnresolvedCustody && params.empty());
+            Events.emplace_back("read custody");
+            return unresolved;
+        }
+
+        bool FinishReadOnly() noexcept
+        {
+            Events.emplace_back("finish snapshot");
+            return finish;
+        }
+
+        void Abandon() noexcept { Events.emplace_back("abandon snapshot"); }
+    };
+
+    void CheckCustodyBoot()
+    {
+        using Custody::BootStatus;
+        using namespace Custody::Statement;
+        LOADER_CHECK(HasUnresolvedCustody.find("pb59_custody_active_owner") != std::string_view::npos);
+        LOADER_CHECK(HasUnresolvedCustody.find("pb59_custody_active_item") != std::string_view::npos);
+        LOADER_CHECK(HasUnresolvedCustody.find("kind = 1 AND cleared_at IS NULL") != std::string_view::npos);
+        LOADER_CHECK(HasUnresolvedCustody.find("c.kind = 2 AND NOT EXISTS") != std::string_view::npos);
+
+        struct TestCase
+        {
+            BootSession session;
+            BootStatus expected;
+            std::size_t readSteps;
+            bool validScope = true;
+        };
+        std::array const cases{
+            TestCase{{}, BootStatus::Unconfirmed, 0, false},
+            TestCase{{.begin = false}, BootStatus::Unconfirmed, 1},
+            TestCase{{.stores = std::nullopt}, BootStatus::Unconfirmed, 2},
+            TestCase{{.stores = 0}, BootStatus::Unconfirmed, 2},
+            TestCase{{.stores = 2}, BootStatus::Unconfirmed, 2},
+            TestCase{{.generation = std::nullopt}, BootStatus::Unconfirmed, 3},
+            TestCase{{.unresolved = std::nullopt}, BootStatus::Unconfirmed, 4},
+            TestCase{{.unresolved = 2}, BootStatus::Unconfirmed, 4},
+            TestCase{{.finish = false}, BootStatus::Unconfirmed, 5},
+            TestCase{{.unresolved = 1}, BootStatus::Unresolved, 5},
+            TestCase{{}, BootStatus::Ready, 5},
+            TestCase{{.generation = 29}, BootStatus::Ready, 5},
+        };
+        std::array<std::string, 5> const steps{
+            "snapshot", "count stores", "read store", "read custody", "finish snapshot"};
+        for (auto [session, expected, readSteps, validScope] : cases)
+        {
+            CharacterPool characters("characters");
+            BootStatus actual = BootStatus::Unconfirmed;
+            DatabaseLoader loader("fixture", DatabaseLoader::DATABASE_MASK_ALL, {}, [&]
+            {
+                actual = Custody::InspectBeforeUpdates(session, validScope ? StartupScope : Custody::StoreScope{});
+                return actual == BootStatus::Ready;
+            });
+            loader.AddDatabase(characters, "Character");
+            LOADER_CHECK(loader.Load() == (expected == BootStatus::Ready));
+            LOADER_CHECK(actual == expected);
+            LOADER_CHECK(characters.connected == (expected == BootStatus::Ready));
+
+            std::vector<std::string> expectedEvents{"open characters"};
+            expectedEvents.insert(expectedEvents.end(), steps.begin(), steps.begin() + readSteps);
+            if (expected == BootStatus::Unconfirmed && validScope)
+                expectedEvents.emplace_back("abandon snapshot");
+            if (expected == BootStatus::Ready)
+            {
+                expectedEvents.emplace_back("populate characters");
+                expectedEvents.emplace_back("update characters");
+                expectedEvents.emplace_back("prepare characters");
+            }
+            else
+                expectedEvents.emplace_back("close characters");
+            LOADER_CHECK(Events == expectedEvents);
+            Events.clear();
+        }
+    }
 }
 
 int main()
@@ -160,6 +275,7 @@ int main()
     CheckRefusedPreflight();
     CheckInvalidAndInterruptedPreflight();
     CheckDisabledUpdatesAndLaterFailure();
+    CheckCustodyBoot();
     if (Failures)
         return 1;
     std::cout << Checks << " database loader preflight checks PASS\n";

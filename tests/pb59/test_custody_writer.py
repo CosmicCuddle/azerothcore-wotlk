@@ -44,6 +44,9 @@ with tempfile.TemporaryDirectory(prefix="pb59-custody-writer-") as temporary:
             ("if (!ownership || *ownership > 1)", "if (!ownership)"),
             ("if (*ownership == 1)", "if (false)"),
             ("writes.items.empty() ||", "false ||"),
+            ("_scope.realm, _scope.installation, _scope.realm) != 0)",
+             "_scope.realm, _scope.installation, _scope.realm) == std::nullopt)"),
+            ("LIMIT 256 FOR SHARE) AS active_custody", "LIMIT 256) AS active_custody"),
         ]
         for before, after in variants:
             if source.count(before) != 1:

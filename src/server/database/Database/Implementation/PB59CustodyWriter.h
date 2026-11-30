@@ -86,9 +86,22 @@ namespace Statement
     inline constexpr std::string_view AdvanceGeneration =
         "UPDATE pb59_custody_store SET last_generation = ? WHERE installation_id = ? AND realm_id = ? "
         "AND format_version = ? AND restore_epoch = ? AND last_generation = ?";
+    inline constexpr std::string_view LockPriorCustody =
+        "SELECT EXISTS (SELECT 1 FROM pb59_custody_active_owner "
+        "WHERE installation_id = ? AND realm_id = ? LIMIT 1 FOR SHARE) "
+        "OR EXISTS (SELECT 1 FROM pb59_custody_active_item "
+        "WHERE installation_id = ? AND realm_id = ? LIMIT 1 FOR SHARE) "
+        "OR EXISTS (SELECT 1 FROM pb59_custody_attempt "
+        "WHERE installation_id = ? AND realm_id = ? AND kind = 1 AND cleared_at IS NULL LIMIT 1 FOR SHARE) "
+        "OR EXISTS (SELECT 1 FROM pb59_custody_attempt AS c WHERE c.installation_id = ? AND c.realm_id = ? "
+        "AND c.kind = 2 AND NOT EXISTS (SELECT 1 FROM pb59_custody_attempt AS r "
+        "WHERE r.installation_id = c.installation_id AND r.realm_id = c.realm_id AND r.generation = c.root_generation "
+        "AND r.ordinal = c.root_ordinal AND r.kind = 1 AND r.cleared_at IS NOT NULL "
+        "AND r.owner_guid = c.owner_guid AND r.owner_incarnation = c.owner_incarnation "
+        "AND r.session_incarnation = c.session_incarnation FOR SHARE) LIMIT 1 FOR SHARE)";
     inline constexpr std::string_view CountActive =
         "SELECT COUNT(*) FROM (SELECT owner_guid FROM pb59_custody_active_owner "
-        "WHERE installation_id = ? AND realm_id = ? ORDER BY owner_guid LIMIT 256) AS active_custody";
+        "WHERE installation_id = ? AND realm_id = ? ORDER BY owner_guid LIMIT 256 FOR SHARE) AS active_custody";
     inline constexpr std::string_view InsertForward =
         "INSERT INTO pb59_custody_attempt "
         "(installation_id, realm_id, generation, ordinal, kind, owner_guid, owner_incarnation, session_incarnation, "
@@ -99,7 +112,7 @@ namespace Statement
         "AND a.ordinal = r.ordinal AND a.owner_guid = r.owner_guid "
         "WHERE r.installation_id = ? AND r.realm_id = ? AND r.generation = ? AND r.ordinal = ? "
         "AND r.kind = 1 AND r.cleared_at IS NULL AND r.owner_guid = ? AND r.owner_incarnation = ? "
-        "AND r.session_incarnation = ? FOR UPDATE";
+        "AND r.session_incarnation = ? FOR SHARE";
     inline constexpr std::string_view InsertRecovery =
         "INSERT INTO pb59_custody_attempt "
         "(installation_id, realm_id, generation, ordinal, kind, root_generation, root_ordinal, owner_guid, "
@@ -116,7 +129,7 @@ namespace Statement
         "VALUES (?, ?, ?, ?, ?)";
     inline constexpr std::string_view LockItemOwner =
         "SELECT COALESCE((SELECT CASE WHEN generation = ? AND ordinal = ? THEN 1 ELSE 2 END "
-        "FROM pb59_custody_active_item WHERE installation_id = ? AND realm_id = ? AND item_guid = ? FOR UPDATE), 0)";
+        "FROM pb59_custody_active_item WHERE installation_id = ? AND realm_id = ? AND item_guid = ? FOR SHARE), 0)";
 }
 
 // The caller must establish exclusive read-only boot admission before allocating
@@ -152,6 +165,9 @@ public:
             return std::nullopt;
         auto const previous = LockGeneration();
         if (!previous || *previous == std::numeric_limits<std::uint64_t>::max())
+            return std::nullopt;
+        if (ReadInteger(Statement::LockPriorCustody, _scope.installation, _scope.realm, _scope.installation,
+                _scope.realm, _scope.installation, _scope.realm, _scope.installation, _scope.realm) != 0)
             return std::nullopt;
         std::uint64_t const next = *previous + 1;
         if (!ExecuteOne(Statement::AdvanceGeneration, next, _scope.installation, _scope.realm, Format,
