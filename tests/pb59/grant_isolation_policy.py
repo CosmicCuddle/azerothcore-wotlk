@@ -24,8 +24,8 @@ rights. Any such object whose definer holds custody rights is a bridge for anyon
 refused. The inventory of stored objects must be attested, even if empty.
 
 Roles: world (worldserver/GM/modules), updater, writer, resolver, readback, dba, and system (the locked built-in
-accounts that define the sys-schema objects; attested locked, with no data-reaching global and no custody right). Bindings name the exact accounts per
-role. The dba account must not be bound to any service role, which covers credential reuse.
+accounts that define the sys-schema objects; attested locked, with no data-reaching global and no custody right).
+Bindings name the exact accounts per role. The dba account must not be bound to any service role, which covers credential reuse.
 """
 import re
 
