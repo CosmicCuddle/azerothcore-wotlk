@@ -29,6 +29,17 @@ public:
         return PreparedInventoryWrite(database, std::move(*writer), database.BeginTransaction());
     }
 
+    [[nodiscard]] static std::optional<PreparedInventoryWrite> PreparePair(
+        Fence& fence, Pool& database, std::uint64_t first, std::uint64_t second)
+    {
+        auto writers = fence.TryTrackWritePair(first, second);
+        if (!writers)
+            return std::nullopt;
+
+        return PreparedInventoryWrite(database, std::move(writers->first), database.BeginTransaction(),
+            std::move(writers->second));
+    }
+
     // Only the serialized producer may append, and only before Dispatch.
     [[nodiscard]] SQLTransaction<Connection> const& GetTransaction() const noexcept
     {
@@ -38,7 +49,7 @@ public:
     // True means we obtained a future. Queue rejection is a typed result, too.
     [[nodiscard]] bool Dispatch()
     {
-        if (!_prepared.GetTransaction() || (!_nativeBuildStarted && !_writer.MarkPossiblySubmitted()))
+        if (!_prepared.GetTransaction() || (!_nativeBuildStarted && !MarkWriters()))
             return false;
 
         _outcome = _database.AsyncCommitPreparedTransactionWithOutcome(std::move(_prepared));
@@ -67,6 +78,8 @@ public:
         auto const settled = _nativeBuildStarted && !result.IsCommitted()
             ? DatabaseTransactionResult::FromExecutionCode(DatabaseTransactionResult::AmbiguousCode) : result;
         (void)_writer.Complete(settled);
+        if (_secondWriter)
+            (void)_secondWriter->Complete(settled);
         return result;
     }
 
@@ -77,15 +90,23 @@ private:
     {
         if (!_prepared.GetTransaction() || _nativeBuildStarted)
             return false;
-        _nativeBuildStarted = _writer.MarkPossiblySubmitted();
+        _nativeBuildStarted = MarkWriters();
         return _nativeBuildStarted;
     }
 
-    PreparedInventoryWrite(Pool& database, Writer writer, SQLTransaction<Connection> transaction)
-        : _database(database), _writer(std::move(writer)), _prepared(std::move(transaction)) {}
+    [[nodiscard]] bool MarkWriters() noexcept
+    {
+        return _writer.MarkPossiblySubmitted() && (!_secondWriter || _secondWriter->MarkPossiblySubmitted());
+    }
+
+    PreparedInventoryWrite(Pool& database, Writer writer, SQLTransaction<Connection> transaction,
+        std::optional<Writer> secondWriter = std::nullopt)
+        : _database(database), _writer(std::move(writer)), _secondWriter(std::move(secondWriter)),
+          _prepared(std::move(transaction)) {}
 
     Pool& _database;
     Writer _writer;
+    std::optional<Writer> _secondWriter;
     PreparedTransactionWithOutcome<Connection> _prepared;
     std::future<DatabaseTransactionResult> _outcome;
     bool _nativeBuildStarted = false;

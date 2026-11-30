@@ -1136,7 +1136,8 @@ int Player::CheckSharedSaveService()
         ITEM_CHECK(!progress.drained && !progress.recovery && service._fence.TryTrackWrite(standaloneGuid));
         ITEM_CHECK(runNextTask() == 4);
         progress = service.PollShutdown();
-        ITEM_CHECK(progress.drained && progress.recovery && progress.recovery->operation == expected);
+        ITEM_CHECK(progress.drained && progress.custodyHeld && progress.recovery &&
+            progress.recovery->operation == expected);
         ITEM_CHECK(progress.recovery->record.result.IsCommitted() &&
             progress.recovery->settlement == Settlement::NeedsVerification);
         ITEM_CHECK(!service._fence.TryTrackWrite(expected.owner) && !service.PollShutdown().recovery);
@@ -1178,6 +1179,33 @@ int Player::CheckSharedSaveService()
         ITEM_CHECK(pendingDuringBuild && sent.status == Admission::Tracking);
         ITEM_CHECK(!service.PollShutdown().drained && RecoveryQueue->Size() == 1);
         ITEM_CHECK(runNextTask() == 1 && service.PollShutdown().drained && RecoveryQueue->Empty());
+    }
+    for (bool fail : {false, true})
+    {
+        PB59InventorySaveService service;
+        Player first, second;
+        second.owner.value = 72;
+        auto build = [&](auto const& transaction)
+        {
+            if (fail)
+                throw std::runtime_error("two-character builder failed after admission");
+            transaction->Append(new TrackedStatement(CHAR_REP_INVENTORY_ITEM, 4));
+        };
+        second.session.loading = true;
+        ITEM_CHECK(service.TryPairedInventoryWrite(first, second, build).status == Admission::Declined);
+        second.session.loading = false;
+        auto const sent = service.TryPairedInventoryWrite(first, second, build);
+        ITEM_CHECK(sent.status == (fail ? Admission::Uncertain : Admission::Tracking) &&
+            sent.ticket.guid == first.owner.value && sent.ticket.secondGuid == second.owner.value);
+        auto progress = service.PollShutdown();
+        ITEM_CHECK(progress.custodyHeld && progress.drained == fail);
+        ITEM_CHECK(service.TryPairedInventoryWrite(first, second, build).status == Admission::Closed);
+        if (!fail)
+        {
+            ITEM_CHECK(runNextTask() == 1);
+            progress = service.PollShutdown();
+        }
+        ITEM_CHECK(progress.drained && progress.custodyHeld == fail && RecoveryQueue->Empty());
     }
     {
         PB59InventorySaveService service;
@@ -1252,6 +1280,31 @@ int Player::CheckSharedSaveService()
         ITEM_CHECK(service._recovery.FinishRetainedReadback(std::move(*other), std::nullopt).outcome ==
             Readback::Outcome::ReadbackUnavailable);
         ITEM_CHECK(!service._fence.TryTrackWrite(256));
+    }
+    {
+        auto& original = PB59InventorySaveService::ProcessOwner();
+        PB59::Recovery::Operation expected;
+        {
+            InventoryBatchFixture fixture(701);
+            auto& oldOwner = fixture.inventory.player;
+            Ledger::MutationScope scope(oldOwner._pb59Transaction);
+            ITEM_CHECK(oldOwner.ArmRecovery(scope.GetTicket()));
+            expected = operation(oldOwner, scope);
+            ITEM_CHECK(original.TryRecovery(&oldOwner, expected, scope, fixture.stamp) == Admission::Tracking);
+        }
+        ITEM_CHECK(runNextTask() == 4);
+        auto const progress = original.PollShutdown();
+        ITEM_CHECK(progress.drained && progress.custodyHeld && progress.recovery);
+
+        auto& afterRelog = PB59InventorySaveService::ProcessOwner();
+        Player replacement;
+        replacement.owner.value = expected.owner;
+        ITEM_CHECK(&afterRelog == &original && afterRelog.PollShutdown().custodyHeld);
+        ITEM_CHECK(afterRelog.TryStandalone(replacement, false, false).status == Admission::Closed);
+        auto const retained = afterRelog.CopyRetainedRecoveryCompletion(expected, progress.recovery->stamp,
+            progress.recovery->record.ticket);
+        ITEM_CHECK(retained && retained->record.result.IsCommitted() &&
+            !afterRelog._fence.TryTrackWrite(expected.owner));
     }
     std::cout << Checks - before << " PB59 shared save lifecycle checks PASS\n";
     return 0;

@@ -165,11 +165,40 @@ public:
         return TryEnter<true>(guid);
     }
 
+    // Both owners enter together before a producer can mutate either inventory.
+    [[nodiscard]] std::optional<std::pair<Writer, Writer>> TryTrackWritePair(
+        std::uint64_t first, std::uint64_t second)
+    {
+        if (!first || !second || first == second)
+            return std::nullopt;
+
+        std::lock_guard lock(_state->mutex);
+        auto* a = FindEntry(first);
+        auto* b = FindEntry(second, a);
+        if (!CanTrack(a) || !CanTrack(b) || a->uncertain || b->uncertain)
+            return std::nullopt;
+
+        a->guid = first;
+        b->guid = second;
+        ++a->writers;
+        ++b->writers;
+        return std::pair{Writer(_state, a), Writer(_state, b)};
+    }
+
     // Holds out registered writers only during read-only capture. No recovery
     // submission or durable-state authority is granted by this reservation.
     [[nodiscard]] std::optional<Capture> TryReserveCapture(std::uint64_t guid)
     {
         return TryEnter<false>(guid);
+    }
+
+    [[nodiscard]] bool HasUnresolvedCustody() const
+    {
+        std::lock_guard lock(_state->mutex);
+        for (auto const& entry : _state->entries)
+            if (entry.writers || entry.capture || entry.uncertain)
+                return true;
+        return false;
     }
 
     // Consumes the exact capture for this fence and GUID. The exclusive entry
@@ -186,6 +215,26 @@ public:
     }
 
 private:
+    // Caller holds the state mutex. During pair admission the first
+    // candidate may still be an empty slot.
+    Entry* FindEntry(std::uint64_t guid, Entry const* reserved = nullptr) noexcept
+    {
+        Entry* unused = nullptr;
+        for (auto& candidate : _state->entries)
+        {
+            if (candidate.guid == guid)
+                return &candidate;
+            if (!candidate.guid && !unused && &candidate != reserved)
+                unused = &candidate;
+        }
+        return unused;
+    }
+
+    static bool CanTrack(Entry const* entry) noexcept
+    {
+        return entry && !entry->capture && entry->writers != std::numeric_limits<std::size_t>::max();
+    }
+
     template<bool IsWriter>
     std::optional<Lease<IsWriter>> TryEnter(std::uint64_t guid)
     {
@@ -193,26 +242,13 @@ private:
             return std::nullopt;
 
         std::lock_guard lock(_state->mutex);
-        Entry* entry = nullptr;
-        Entry* unused = nullptr;
-        for (auto& candidate : _state->entries)
-        {
-            if (candidate.guid == guid)
-            {
-                entry = &candidate;
-                break;
-            }
-            if (!candidate.guid && !unused)
-                unused = &candidate;
-        }
-        if (!entry)
-            entry = unused;
+        auto* entry = FindEntry(guid);
         if (!entry || entry->capture)
             return std::nullopt;
 
         if constexpr (IsWriter)
         {
-            if (entry->writers == std::numeric_limits<std::size_t>::max())
+            if (!CanTrack(entry))
                 return std::nullopt;
             ++entry->writers;
         }

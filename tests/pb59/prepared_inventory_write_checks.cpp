@@ -411,6 +411,93 @@ static int CheckStandaloneProducer()
     return 0;
 }
 
+static int CheckPairedNativeSave()
+{
+    constexpr std::uint64_t first = 123, second = 456;
+    unsigned const before = Checks;
+    {
+        Pool pool;
+        PB59::InventoryWriteFence<1> smallFence;
+        PB59::PendingInventoryWrites<1, 1, TestConnection> small(smallFence, pool);
+        unsigned builds = 0;
+        auto countBuild = [&](auto const&) { ++builds; };
+        WRITE_CHECK(small.TrySubmitPairedNativeSave(first, first, countBuild).status == Store::Admission::Declined);
+        WRITE_CHECK(small.TrySubmitPairedNativeSave(first, second, countBuild).status ==
+            Store::Admission::WriterUnavailable);
+        WRITE_CHECK(builds == 0 && small.Idle() && !smallFence.HasUnresolvedCustody());
+    }
+    {
+        Pool pool;
+        Fence fence;
+        Store store(fence, pool);
+        auto capture = fence.TryReserveCapture(second);
+        unsigned builds = 0;
+        auto const refused = store.TrySubmitPairedNativeSave(first, second, [&](auto const&) { ++builds; });
+        WRITE_CHECK(capture && refused.status == Store::Admission::WriterUnavailable && builds == 0);
+        WRITE_CHECK(fence.TryReserveCapture(first) && store.Idle() && TestQueue->Empty());
+    }
+    {
+        Pool pool;
+        Fence fence;
+        Store store(fence, pool);
+        std::latch entered(1), finish(1);
+        Store::Submission sent{Store::Admission::Declined};
+        std::thread producer([&]
+        {
+            sent = store.TrySubmitPairedNativeSave(first, second, [&](auto const& transaction)
+            {
+                entered.count_down();
+                finish.wait();
+                transaction->Append(std::string_view("first owner fixture"));
+                transaction->Append(std::string_view("second owner fixture"));
+            });
+        });
+        entered.wait();
+        bool const bothHeld = !fence.TryReserveCapture(first) && !fence.TryReserveCapture(second);
+        store.CloseAdmission();
+        bool const stillBuilding = !store.Idle() && TestQueue->Empty() && !store.PollOne();
+        finish.count_down();
+        producer.join();
+        WRITE_CHECK(bothHeld && stillBuilding && sent.status == Store::Admission::Tracking);
+        WRITE_CHECK(sent.ticket.guid == first && sent.ticket.secondGuid == second && TestQueue->Size() == 1);
+        auto task = TakeTask();
+        MySQLConnection executor;
+        task->SetConnection(&executor);
+        task->call();
+        WRITE_CHECK(executor.size == 2 && !fence.TryReserveCapture(first) && !fence.TryReserveCapture(second));
+        auto const result = store.PollOne();
+        WRITE_CHECK(result && result->ticket == sent.ticket && result->result.IsCommitted());
+        WRITE_CHECK(store.Idle() && !fence.HasUnresolvedCustody() && !store.PollOne());
+    }
+    for (bool throws : {false, true})
+    {
+        Pool pool;
+        Fence fence;
+        Store store(fence, pool);
+        TestQueue->Shutdown();
+        unsigned builds = 0;
+        auto const sent = store.TrySubmitPairedNativeSave(first, second, [&](auto const&)
+        {
+            ++builds;
+            if (throws)
+                throw std::runtime_error("injected two-owner build failure");
+        });
+        WRITE_CHECK(builds == 1 && sent.ticket.secondGuid == second && TestQueue->Empty());
+        auto const result = store.PollOne();
+        if (throws)
+            WRITE_CHECK(sent.status == Store::Admission::Uncertain && !result);
+        else
+            WRITE_CHECK(sent.status == Store::Admission::Tracking && result && result->ticket == sent.ticket &&
+                result->result.status == Status::NotEnqueued);
+        WRITE_CHECK(store.Idle() && fence.HasUnresolvedCustody() && !fence.TryReserveCapture(first) &&
+            !fence.TryReserveCapture(second));
+        WRITE_CHECK(store.TrySubmitPairedNativeSave(second, first, [&](auto const&) { ++builds; }).status ==
+            Store::Admission::WriterUnavailable && builds == 1);
+    }
+    std::cout << Checks - before << " PB59 paired inventory writer checks PASS\n";
+    return 0;
+}
+
 static int CheckTrackedNativeSave()
 {
     constexpr std::uint64_t guid = 123;
@@ -898,6 +985,8 @@ int main()
     if (auto const status = CheckPendingStore())
         return status;
     if (auto const status = CheckTrackedNativeSave())
+        return status;
+    if (auto const status = CheckPairedNativeSave())
         return status;
     if (auto const status = CheckStandaloneProducer())
         return status;
