@@ -758,6 +758,46 @@ int Player::CheckRecoveryPayload()
         ITEM_CHECK(result->record.evidence.itemCount == 2 && result->settlement == Settlement::NoWrite);
         ITEM_CHECK(!pending->PollCompletion() && !CharacterDatabase.committed && fence.TryTrackWrite(expected.owner));
     }
+    for (bool startPrewrite : {false, true})
+    {
+        PB59RecoveryWriteFence prewriteFence;
+        InventoryBatchFixture fixture;
+        auto& player = fixture.inventory.player;
+        Ledger::MutationScope scope(player._pb59Transaction);
+        ITEM_CHECK(player.ArmRecovery(scope.GetTicket()));
+        auto const expected = operation(player, scope);
+        PB59::Recovery::RestartStoreScope const storeScope{490, 1};
+        PB59::Recovery::RestartAttempt const attempt{11, 1};
+        auto pending = PreparePB59RecoverySavePayload(prewriteFence, &player, expected, scope, fixture.stamp);
+        ITEM_CHECK(pending && !pending->BeginPrewriteHold(&player, scope, storeScope, attempt));
+        ITEM_CHECK(pending->BindCompletion(&player, scope));
+        ITEM_CHECK(!pending->BeginPrewriteHold(&player, scope, {}, attempt));
+        ITEM_CHECK(!pending->BeginPrewriteHold(&player, scope, storeScope, {}));
+        ++player.session.incarnation;
+        ITEM_CHECK(!pending->BeginPrewriteHold(&player, scope, storeScope, attempt));
+        --player.session.incarnation;
+        if (startPrewrite)
+        {
+            auto const description = pending->DescribePrewriteHold(&player, scope, storeScope, attempt);
+            auto const marker = pending->BeginPrewriteHold(&player, scope, storeScope, attempt);
+            ITEM_CHECK(description && marker && *marker == *description);
+            ITEM_CHECK(!pending->BeginPrewriteHold(&player, scope, storeScope, attempt));
+            ITEM_CHECK(!pending->DescribePrewriteHold(&player, scope, storeScope, attempt));
+            unsigned reads = 0;
+            player.ownerReads = &reads;
+            ITEM_CHECK(!pending->MarkPossiblySubmitted(&player, scope) && !pending->PollCompletion());
+            player.ownerReads = nullptr;
+            ITEM_CHECK(!reads);
+            ITEM_CHECK(!prewriteFence.TryTrackWrite(expected.owner) && prewriteFence.TryTrackWrite(expected.owner + 1));
+        }
+        pending.reset();
+        auto const next = observer.ReserveProtected(expected.owner, expected.ownerIncarnation, expected.sessionIncarnation);
+        ITEM_CHECK(next.receipt && observer.AbandonProtected(*next.receipt) && observer.ConsumeProtected(*next.receipt));
+        ITEM_CHECK(!CharacterDatabase.committed && RecoveryQueue->Empty());
+        ITEM_CHECK(bool(prewriteFence.TryTrackWrite(expected.owner)) == !startPrewrite);
+        ITEM_CHECK(bool(prewriteFence.TryReserveCapture(expected.owner)) == !startPrewrite);
+        ITEM_CHECK(prewriteFence.HasUnresolvedCustody() == startPrewrite);
+    }
     for (bool bindBeforeReplacement : {false, true})
     {
         InventoryBatchFixture fixture;
