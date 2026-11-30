@@ -81,28 +81,49 @@ game schemas, and the store references only itself.
 --   GRANT DELETE ON acore_pb59_custody.pb59_custody_active_item  TO 'pb59resolver'@'localhost';
 ```
 
-**Negative tests** (`test_grant_isolation_policy.py`, 10 tests) model ordinary paths as grants on the role's
-account:
+### Checker contract (corrected per CS01 #80 7282155414)
 
-- world: any DELETE, UPDATE or SELECT on custody, any global ALL/DELETE/DROP, a clearance-column UPDATE;
-- updater: DROP, ALTER, CREATE or DELETE on custody, and a global ALTER or SUPER;
-- writer: DELETE, a full or clearance UPDATE, a schema-level INSERT, an unknown table, ALTER;
-- resolver: INSERT, DELETE on attempts or members, an UPDATE outside the clearance columns;
-- GRANT OPTION, a role, PROXY, a global grant on a service, an unattested account, a second writer, an unknown
-  role, a missing required privilege, a duplicate fact.
+`evaluate(attestation)` returns `(ACCEPTED | REFUSED | UNKNOWN, reasons)`. Refusals are collected first, so an
+incomplete attestation never masks an observed violation.
 
-The stock ALL on `acore_characters` passes, because custody is separate. 14 mutants: 13 killed. The survivor
-allows a *column*-level SELECT or INSERT for the writer, which is narrower than the table-level grant and therefore
-equivalent.
+- **Typed, complete attestation.** It must include all of the following, or the result is UNKNOWN:
+  - `profile`;
+  - `bindings` for every role: world, updater, writer, resolver, readback, dba and system;
+  - role, proxy and lock facts for exactly the bound accounts;
+  - the full grant inventory;
+  - the stored-object inventory, even if it is empty.
 
-**Limits.**
+  Exactly one writer and one resolver must be bound. A missing one is UNKNOWN; two of either is REFUSED.
+- **Supported profile only.** The attested profile must be MySQL 8.0 with `partial_revokes` OFF and
+  `lower_case_table_names` 0, 1 or 2. Anything else is UNKNOWN, and is still judged case-insensitively so that real
+  violations refuse. MariaDB and partial revokes would need their own rules and are not guessed.
+- **Schema-level grants are LIKE patterns.** `%` and `_` are wildcards and `\` escapes. Case folding follows
+  `lower_case_table_names`. A pattern that reaches `acore_pb59_custody` (for example `acore%`, `%`, or an unescaped
+  `acore_pb59_custody`) is REFUSED for every non-dba role. A dangling escape is UNKNOWN. Table and column names
+  are literal, compared under the same case rule.
+- **Every required privilege.** The writer needs SELECT and INSERT on all five tables plus
+  `UPDATE(last_generation)`. The resolver needs SELECT on all five, the four clearance-column UPDATEs, and DELETE on
+  both `active_*` tables. Anything missing is REFUSED as "not the provisioned profile"; anything beyond is REFUSED.
+- **Global grants.** A service may hold no global privilege except USAGE. Dynamic privileges count:
+  `SET_USER_ID` and `SYSTEM_USER` are refused.
+- **The `system` role.** It covers the locked built-in `mysql.sys`, `mysql.session` and `mysql.infoschema`.
+  These must be attested locked, may hold administrative globals, and may hold no data-reaching global and no
+  custody right.
+- **Stored objects.** Every trigger and event, and every `SQL SECURITY DEFINER` routine or view, runs with its
+  definer's rights. If the definer holds custody rights (writer, resolver or dba), or is not a bound account, the
+  object is a bridge and is REFUSED. INVOKER objects are judged by their caller's grants.
+- **DBA credential reuse.** An account bound to two roles, for example dba plus world, is REFUSED.
 
-- The account-to-role mapping is an operator attestation for one run. It is not proof and not continuous trust.
-- The facts come from privilege reads that are only as trustworthy as the endpoint (U1–U5).
-- `mysql.role_edges` and `mysql.proxies_priv` need an operator read. The run showed `role_edges` is not
-  self-readable (1142).
-- This judges grants, not row content. Triggers or tamper evidence (F1, options 2 and 3) remain Codex's store
-  design.
+**Tests:** `test_grant_isolation_policy.py`, 12 tests. Every rule is covered by an adversarial case that fails for
+that rule's own reason. 29 targeted mutants: all killed.
+
+**Still needs an operator.** The checker judges only what it is given. Completeness of the grant and stored-object
+inventories, including dynamic and routine grants (`mysql.procs_priv`, `mysql.global_grants`), and the
+account-to-role mapping are per-run operator attestations, never continuous trust.
+
+**Lifecycle (for Codex).** The custody schema must stay on the **same authoritative instance, in the same
+backup/restore unit,** as `acore_characters`. A restore that brings back one without the other breaks the custody
+invariants. Stock game-schema rights are unchanged; changing them needs owner review.
 
 ## 3. Coordination with Codex (F1)
 

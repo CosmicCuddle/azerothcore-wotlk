@@ -1,119 +1,217 @@
-"""Negative and positive cases for grant_isolation_policy.py. Pure; no database."""
+"""Adversarial cases for grant_isolation_policy.py (CS01 #80 7282155414). Pure; no database."""
+import copy
 import unittest
 
-from grant_isolation_policy import (ACTIVE, CLEARANCE_COLUMNS, CUSTODY_SCHEMA, TABLES, AccountFacts, Grant,
-                                    evaluate)
+from grant_isolation_policy import (ACCEPTED, ACTIVE, CLEARANCE_COLUMNS, CUSTODY_SCHEMA, REFUSED, TABLES, UNKNOWN,
+                                    evaluate, schema_pattern_matches)
 
 WORLD, UPD, WRITER, RES, READ, DBA = ("'acore'@'localhost'", "'acupdater'@'localhost'", "'pb59writer'@'localhost'",
                                       "'pb59resolver'@'localhost'", "'agreadback'@'localhost'", "'root'@'localhost'")
+SYS = "'mysql.sys'@'localhost'"
 S = CUSTODY_SCHEMA
 
 
-def accounts(**over):
-    base = {WORLD: AccountFacts("world", False, False), UPD: AccountFacts("updater", False, False),
-            WRITER: AccountFacts("writer", False, False), RES: AccountFacts("resolver", False, False),
-            READ: AccountFacts("readback", False, False), DBA: AccountFacts("dba", False, False)}
-    base.update(over)
-    return base
+def g(account, privilege, schema="", table="", column="", grantable=False):
+    return {"account": account, "privilege": privilege, "schema": schema, "table": table, "column": column,
+            "grantable": grantable}
 
 
-def good_grants():
-    g = [Grant(a, "USAGE") for a in (WORLD, UPD, WRITER, RES, READ)]
-    # Stock AzerothCore: ALL on the game schemas for world and updater. Fine: the custody schema is separate.
+def good():
+    grants = [g(a, "USAGE") for a in (WORLD, UPD, WRITER, RES, READ)]
     for priv in ("SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "LOCK TABLES"):
-        g += [Grant(WORLD, priv, "acore_characters"), Grant(UPD, priv, "acore_characters"),
-              Grant(UPD, priv, "acore_world")]
-    g += [Grant(WRITER, p, S, t) for t in TABLES for p in ("SELECT", "INSERT")]
-    g += [Grant(WRITER, "UPDATE", S, "pb59_custody_store", "last_generation")]
-    g += [Grant(RES, "SELECT", S, t) for t in TABLES]
-    g += [Grant(RES, "UPDATE", S, "pb59_custody_attempt", c) for c in CLEARANCE_COLUMNS]
-    g += [Grant(RES, "DELETE", S, t) for t in ACTIVE]
-    g += [Grant(READ, "SELECT", "acore_characters", t) for t in ("character_inventory", "item_instance",
-                                                                    "character_gifts")]
-    g += [Grant(DBA, "ALL PRIVILEGES", grantable=True)]
-    return g
+        grants += [g(WORLD, priv, "acore\\_characters"), g(UPD, priv, "acore\\_characters"),
+                   g(UPD, priv, "acore\\_world")]
+    grants += [g(WRITER, p, S, t) for t in TABLES for p in ("SELECT", "INSERT")]
+    grants += [g(WRITER, "UPDATE", S, "pb59_custody_store", "last_generation")]
+    grants += [g(RES, "SELECT", S, t) for t in TABLES]
+    grants += [g(RES, "UPDATE", S, "pb59_custody_attempt", c) for c in CLEARANCE_COLUMNS]
+    grants += [g(RES, "DELETE", S, t) for t in ACTIVE]
+    grants += [g(READ, "SELECT", "acore_characters", t) for t in ("character_inventory", "item_instance",
+                                                                   "character_gifts")]
+    grants += [g(DBA, "ALL PRIVILEGES", grantable=True), g(SYS, "SELECT", "sys", "sys_config")]
+    bindings = {"world": [WORLD], "updater": [UPD], "writer": [WRITER], "resolver": [RES], "readback": [READ],
+                "dba": [DBA], "system": [SYS]}
+    accounts = {a: {"any_role": False, "any_proxy": False, "locked": a == SYS}
+                for a in (WORLD, UPD, WRITER, RES, READ, DBA, SYS)}
+    objects = [{"type": "view", "schema": "sys", "name": "version", "definer": SYS, "sql_security": "INVOKER"},
+               {"type": "procedure", "schema": "sys", "name": "ps_setup_show_enabled", "definer": SYS,
+                "sql_security": "DEFINER"}]
+    return {"profile": {"flavor": "mysql", "partial_revokes": False, "lower_case_table_names": 0},
+            "bindings": bindings, "accounts": accounts, "grants": grants, "stored_objects": objects}
 
 
-class GrantIsolationTest(unittest.TestCase):
-    def violations(self, extra=(), drop=(), acc=None):
-        grants = [g for g in good_grants() if g not in drop] + list(extra)
-        return evaluate(acc or accounts(), grants)
+def changed(mutate):
+    att = copy.deepcopy(good())
+    mutate(att)
+    return evaluate(att)
 
-    def test_minimum_separated_roles_hold(self):
-        self.assertEqual(self.violations(), [])
 
-    def test_ordinary_world_gm_and_module_paths_cannot_touch_custody(self):
-        for g in (Grant(WORLD, "DELETE", S, "pb59_custody_active_owner"), Grant(WORLD, "UPDATE", S),
-                  Grant(WORLD, "SELECT", S, "pb59_custody_attempt"),      # even reads: no world path needs them
-                  Grant(WORLD, "ALL PRIVILEGES"), Grant(WORLD, "DELETE"), Grant(WORLD, "DROP"),
-                  Grant(WORLD, "UPDATE", S, "pb59_custody_attempt", "cleared_at")):
-            with self.subTest(g=g):
-                self.assertTrue(self.violations([g]))
+def add(*grants):
+    return lambda att: att["grants"].extend(grants)
 
-    def test_updater_cannot_alter_or_drop_custody(self):
-        for g in (Grant(UPD, "DROP", S), Grant(UPD, "ALTER", S, "pb59_custody_attempt"),
-                  Grant(UPD, "CREATE", S), Grant(UPD, "DELETE", S, "pb59_custody_active_item"),
-                  Grant(UPD, "ALTER"), Grant(UPD, "SUPER")):
-            with self.subTest(g=g):
-                self.assertTrue(self.violations([g]))
 
-    def test_writer_is_insert_only(self):
-        for g in (Grant(WRITER, "DELETE", S, "pb59_custody_active_owner"),
-                  Grant(WRITER, "UPDATE", S, "pb59_custody_attempt"),
-                  Grant(WRITER, "UPDATE", S, "pb59_custody_attempt", "cleared_at"),
-                  Grant(WRITER, "UPDATE", S, "pb59_custody_store", "restore_epoch"),
-                  Grant(WRITER, "UPDATE", S, "pb59_custody_store"),
-                  Grant(WRITER, "INSERT", S),                                   # schema-level
-                  Grant(WRITER, "SELECT", S, "unrelated_table"),
-                  Grant(WRITER, "ALTER", S, "pb59_custody_attempt"),
-                  Grant(WRITER, "SELECT", "acore_characters", "characters")):   # outside custody: not judged here
-            with self.subTest(g=g):
-                found = self.violations([g])
-                if g.schema == "acore_characters":
-                    self.assertEqual(found, [])     # the policy only constrains the custody schema
-                else:
-                    self.assertTrue(found)
+def drop(grant):
+    return lambda att: att["grants"].remove(grant)
 
-    def test_resolver_is_clearance_only(self):
-        for g in (Grant(RES, "INSERT", S, "pb59_custody_attempt"), Grant(RES, "DELETE", S, "pb59_custody_attempt"),
-                  Grant(RES, "UPDATE", S, "pb59_custody_attempt", "owner_guid"),
-                  Grant(RES, "UPDATE", S, "pb59_custody_store", "last_generation"),
-                  Grant(RES, "DELETE", S, "pb59_custody_member")):
-            with self.subTest(g=g):
-                self.assertTrue(self.violations([g]))
 
-    def test_grant_option_roles_proxies_and_globals(self):
-        self.assertTrue(self.violations([Grant(WRITER, "SELECT", S, TABLES[0], grantable=True)],
-                                        drop=[Grant(WRITER, "SELECT", S, TABLES[0])]))
-        self.assertTrue(self.violations(acc=accounts(**{WRITER: AccountFacts("writer", True, False)})))
-        self.assertTrue(self.violations(acc=accounts(**{WORLD: AccountFacts("world", False, True)})))
-        self.assertTrue(self.violations([Grant(READ, "SELECT")]))       # global SELECT reaches custody tables
-        self.assertTrue(self.violations([Grant(RES, "PROCESS")]))
+class PolicyTest(unittest.TestCase):
+    def verdict(self, mutate):
+        return changed(mutate)[0]
 
-    def test_role_mapping_errors(self):
-        self.assertTrue(self.violations([Grant("'ghost'@'localhost'", "USAGE")]))     # unattested account
-        self.assertTrue(self.violations(acc=accounts(**{"'w2'@'localhost'": AccountFacts("writer", False, False)})))
-        self.assertTrue(self.violations(acc=accounts(**{WRITER: AccountFacts("superuser", False, False)})))
-        self.assertEqual(evaluate({}, []), ["no account facts: policy unknown"])
-        # Each case below is otherwise clean, so only the mapping rule can report it.
-        w2 = "'pb59writer2'@'localhost'"
-        two = [Grant(w2, "USAGE")] + [Grant(w2, p, S, t) for t in TABLES for p in ("SELECT", "INSERT")]
-        self.assertEqual(self.violations(two, acc=accounts(**{w2: AccountFacts("writer", False, False)})),
-                         ["more than one writer account"])
-        odd = "'odd'@'localhost'"
-        self.assertEqual(self.violations([Grant(odd, "USAGE")], acc=accounts(**{odd: AccountFacts("superuser", False,
-                                                                                                  False)})),
-                         [f"{odd}: unknown role"])
+    def test_complete_minimum_profile_is_accepted(self):
+        self.assertEqual(evaluate(good()), (ACCEPTED, []))
+        self.assertEqual(self.verdict(lambda a: a["profile"].update(lower_case_table_names=1)), ACCEPTED)
 
-    def test_missing_required_writer_privilege_is_reported(self):
-        self.assertTrue(self.violations(drop=[Grant(WRITER, "INSERT", S, "pb59_custody_member")]))
-        self.assertTrue(self.violations(drop=[Grant(RES, "SELECT", S, "pb59_custody_attempt")]))
+    def reasons(self, mutate):
+        return " | ".join(changed(mutate)[1])
 
-    def test_duplicate_fact_is_reported(self):
-        self.assertTrue(self.violations([Grant(WRITER, "SELECT", S, TABLES[0])]))
+    def test_each_rule_reports_its_own_reason(self):
+        """Survivor-driven: each case below fails for exactly the rule under test."""
+        self.assertFalse(schema_pattern_matches("acore\\xpb59_custody", S, False))     # escape is literal
+        w2 = "'w2'@'localhost'"
+        def second_writer(a):
+            a["bindings"]["writer"].append(w2)
+            a["accounts"][w2] = {"any_role": False, "any_proxy": False, "locked": False}
+            a["grants"].extend([g(w2, "USAGE")] + [g(w2, p, S, t) for t in TABLES for p in ("SELECT", "INSERT")] +
+                               [g(w2, "UPDATE", S, "pb59_custody_store", "last_generation")])
+        self.assertEqual(changed(second_writer), (REFUSED, ["more than one writer account"]))
+        for role, account in (("writer", WRITER), ("resolver", RES), ("world", WORLD), ("updater", UPD)):
+            def unbind(a, role=role, account=account):
+                a["bindings"][role] = []
+                a["accounts"].pop(account)
+                a["grants"] = [x for x in a["grants"] if x["account"] != account]
+            with self.subTest(role=role):
+                self.assertEqual(changed(unbind), (UNKNOWN, [f"no {role} account bound"]))
+        self.assertIn("binding account not normalized",
+                      self.reasons(lambda a: a["bindings"].update(system=[SYS, "'mysql.evil'@'localhost'"])))
+        def grantable(a):
+            a["grants"].remove(g(WRITER, "SELECT", S, TABLES[0]))
+            a["grants"].append(g(WRITER, "SELECT", S, TABLES[0], grantable=True))
+        self.assertEqual(changed(grantable), (REFUSED, [f"{WRITER}: GRANT OPTION"]))
+        def upper_table(a):
+            a["profile"]["lower_case_table_names"] = 1
+            a["grants"].remove(g(WRITER, "SELECT", S, TABLES[0]))
+            a["grants"].append(g(WRITER, "SELECT", S, TABLES[0].upper()))
+        self.assertEqual(changed(upper_table), (ACCEPTED, []))
 
-    def test_dba_may_hold_globals_but_is_not_a_service(self):
-        self.assertEqual(self.violations([Grant(DBA, "DELETE", S, TABLES[1])]), [])
+    # (1) schema patterns, escapes, case
+    def test_pattern_matching(self):
+        self.assertTrue(schema_pattern_matches("acore%", S, False))
+        self.assertTrue(schema_pattern_matches("acore_pb59_custody", S, False))       # _ is a wildcard too
+        self.assertTrue(schema_pattern_matches("acore_pb59_custod_", S, False))
+        self.assertTrue(schema_pattern_matches("%", S, False))
+        self.assertFalse(schema_pattern_matches("acore\\_characters", S, False))
+        self.assertFalse(schema_pattern_matches("acore_characters", S, False))
+        self.assertFalse(schema_pattern_matches("acore\\%", S, False))                # escaped: literal %
+        self.assertFalse(schema_pattern_matches("ACORE%", S, False))
+        self.assertTrue(schema_pattern_matches("ACORE%", S, True))
+        self.assertIsNone(schema_pattern_matches("acore\\", S, False))
+
+    def test_wildcard_schema_grants_reaching_custody_are_refused(self):
+        for grant in (g(WORLD, "DELETE", "acore%"), g(UPD, "DROP", "%"), g(WORLD, "SELECT", "acore_pb59_%"),
+                      g(WORLD, "UPDATE", "acore_pb59_custod_"), g(WRITER, "INSERT", S),
+                      g(RES, "DELETE", "acore\\_pb59\\_custody"), g(READ, "SELECT", "a%y")):
+            with self.subTest(grant=grant):
+                self.assertEqual(self.verdict(add(grant)), REFUSED)
+
+    def test_case_folding_follows_the_attested_profile(self):
+        upper = g(WORLD, "DELETE", "ACORE%")
+        self.assertEqual(self.verdict(add(upper)), ACCEPTED)                           # lctn 0: no match
+        self.assertEqual(self.verdict(lambda a: (a["profile"].update(lower_case_table_names=1),
+                                                 a["grants"].append(upper))), REFUSED)
+        upper_table = g(WORLD, "DELETE", "ACORE_PB59_CUSTODY", "PB59_CUSTODY_ACTIVE_OWNER")
+        self.assertEqual(self.verdict(lambda a: (a["profile"].update(lower_case_table_names=2),
+                                                 a["grants"].append(upper_table))), REFUSED)
+
+    def test_unsupported_or_missing_profile_is_unknown(self):
+        for change in ({"partial_revokes": True}, {"flavor": "mariadb"}, {"lower_case_table_names": 3},
+                       {"lower_case_table_names": True}):
+            with self.subTest(change=change):
+                self.assertEqual(self.verdict(lambda a, c=change: a["profile"].update(c)), UNKNOWN)
+        self.assertEqual(self.verdict(lambda a: a.pop("profile")), UNKNOWN)
+        # A violation still refuses under an unknown profile, judged case-insensitively.
+        self.assertEqual(self.verdict(lambda a: (a["profile"].update(partial_revokes=True),
+                                                 a["grants"].append(g(WORLD, "DELETE", "ACORE%")))), REFUSED)
+        self.assertEqual(self.verdict(add(g(WORLD, "SELECT", "acore\\"))), UNKNOWN)   # dangling escape
+
+    # (2) completeness and exact bindings
+    def test_empty_or_partial_attestations_are_never_accepted(self):
+        self.assertEqual(evaluate(None)[0], UNKNOWN)
+        dba_only = {"profile": good()["profile"], "bindings": {r: [] for r in good()["bindings"]},
+                    "accounts": {}, "grants": [], "stored_objects": []}
+        dba_only["bindings"]["dba"] = [DBA]
+        dba_only["accounts"] = {DBA: {"any_role": False, "any_proxy": False, "locked": False}}
+        self.assertEqual(evaluate(dba_only)[0], UNKNOWN)
+        for mutate in (lambda a: a["bindings"].pop("system"), lambda a: a.pop("grants"),
+                       lambda a: a["bindings"].update(writer=[]), lambda a: a["bindings"].update(resolver=[]),
+                       lambda a: a["bindings"].update(world=[]), lambda a: a["accounts"].pop(UPD),
+                       lambda a: a["accounts"][WORLD].pop("locked"), lambda a: a.pop("stored_objects"),
+                       lambda a: a["grants"].append({"account": WORLD, "privilege": "select"})):
+            with self.subTest(mutate=mutate):
+                self.assertNotEqual(changed(mutate)[0], ACCEPTED)
+
+    def test_every_required_privilege_is_needed(self):
+        for grant in ([g(WRITER, "UPDATE", S, "pb59_custody_store", "last_generation")] +
+                      [g(WRITER, "INSERT", S, t) for t in TABLES] +
+                      [g(RES, "UPDATE", S, "pb59_custody_attempt", c) for c in CLEARANCE_COLUMNS] +
+                      [g(RES, "DELETE", S, t) for t in ACTIVE] + [g(RES, "SELECT", S, "pb59_custody_member")]):
+            with self.subTest(missing=grant):
+                verdict, reasons = changed(drop(grant))
+                self.assertEqual(verdict, REFUSED)
+                self.assertTrue(any("required privileges missing" in r for r in reasons))
+
+    def test_binding_errors(self):
+        for mutate in (lambda a: a["bindings"].update(writer=[WRITER, "'w2'@'localhost'"]),
+                       lambda a: a["bindings"].update(world=[WORLD, DBA]),            # dba credential reuse
+                       lambda a: a["bindings"].update(writer=[DBA]),
+                       lambda a: a["bindings"].update(world=["acore@localhost"]),     # not normalized
+                       lambda a: a["bindings"].update(system=["'mysql.evil'@'localhost'"]),
+                       add(g("'ghost'@'localhost'", "USAGE"))):
+            with self.subTest(mutate=mutate):
+                self.assertEqual(changed(mutate)[0], REFUSED)
+
+    # role-specific negatives (ordinary world, GM, module and updater paths)
+    def test_service_roles_outside_their_rights(self):
+        for grant in (g(WORLD, "SELECT", S, "pb59_custody_attempt"), g(WORLD, "ALL PRIVILEGES"),
+                      g(WORLD, "SET_USER_ID"), g(UPD, "ALTER", S, "pb59_custody_attempt"), g(UPD, "SUPER"),
+                      g(WRITER, "DELETE", S, "pb59_custody_active_owner"),
+                      g(WRITER, "UPDATE", S, "pb59_custody_attempt", "cleared_at"),
+                      g(WRITER, "SELECT", S, "unrelated"), g(RES, "INSERT", S, "pb59_custody_attempt"),
+                      g(RES, "UPDATE", S, "pb59_custody_attempt", "owner_guid"),
+                      g(RES, "DELETE", S, "pb59_custody_member"), g(READ, "SELECT"),
+                      g(WRITER, "SELECT", S, TABLES[0], grantable=True), g(SYS, "SELECT", S, TABLES[0]),
+                      g(SYS, "SELECT")):
+            with self.subTest(grant=grant):
+                self.assertEqual(self.verdict(add(grant)), REFUSED)
+        self.assertEqual(self.verdict(add(g(SYS, "SYSTEM_VARIABLES_ADMIN"))), ACCEPTED)  # admin, locked
+        self.assertEqual(self.verdict(add(g(DBA, "DELETE", S, TABLES[1]))), ACCEPTED)
+
+    def test_role_proxy_lock_and_duplicates(self):
+        self.assertEqual(self.verdict(lambda a: a["accounts"][WRITER].update(any_role=True)), REFUSED)
+        self.assertEqual(self.verdict(lambda a: a["accounts"][WORLD].update(any_proxy=True)), REFUSED)
+        self.assertEqual(self.verdict(lambda a: a["accounts"][SYS].update(locked=False)), REFUSED)
+        self.assertEqual(self.verdict(add(g(WRITER, "SELECT", S, TABLES[0]))), REFUSED)
+
+    # (3) definer-context stored objects
+    def test_definer_objects_that_bridge_custody_are_refused(self):
+        for obj in ({"type": "procedure", "schema": "acore_characters", "name": "p", "definer": WRITER,
+                     "sql_security": "DEFINER"},
+                    {"type": "view", "schema": "acore_characters", "name": "v", "definer": RES,
+                     "sql_security": "DEFINER"},
+                    {"type": "trigger", "schema": "acore_characters", "name": "t", "definer": RES,
+                     "sql_security": "INVOKER"},                                   # triggers always definer
+                    {"type": "event", "schema": "acore_characters", "name": "e", "definer": DBA,
+                     "sql_security": "INVOKER"},
+                    {"type": "function", "schema": "x", "name": "f", "definer": "'gone'@'localhost'",
+                     "sql_security": "DEFINER"}):
+            with self.subTest(obj=obj):
+                self.assertEqual(self.verdict(lambda a, o=obj: a["stored_objects"].append(o)), REFUSED)
+        harmless = [{"type": "procedure", "schema": "acore_characters", "name": "p", "definer": WRITER,
+                     "sql_security": "INVOKER"},
+                    {"type": "trigger", "schema": "acore_characters", "name": "t", "definer": WORLD,
+                     "sql_security": "DEFINER"}]
+        self.assertEqual(self.verdict(lambda a: a["stored_objects"].extend(harmless)), ACCEPTED)
+        self.assertEqual(self.verdict(lambda a: a["stored_objects"].append({"type": "macro"})), UNKNOWN)
 
 
 if __name__ == "__main__":
