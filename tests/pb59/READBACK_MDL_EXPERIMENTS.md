@@ -7,9 +7,9 @@ here was executed.** Classifying a recorded run describes that run; it isn't pro
 
 | File | Role |
 |---|---|
-| `tests/pb59/mdl/mdl_experiments.sql` | a three-session script design (A reader, B competitor, C observer) on a throwaway `mdl_probe` schema; steps H1–H4 tagged `[Hn.step session]` |
-| `tests/pb59/mdl/mdl_classify.py` | an offline classifier: recorded transcript JSON → CONFIRMED / REFUTED / INCONCLUSIVE per hypothesis; anything missing, malformed, duplicated, out of order or in the wrong session gives INCONCLUSIVE |
-| `tests/pb59/mdl/test_mdl_classify.py` | synthetic transcripts that fix the classification rules (7 tests; 12 classifier mutants caught) |
+| `tests/pb59/mdl/mdl_experiments.sql` | **manual, design-only**: every line is a comment, so it contains no executable statement (setup and teardown included). It is a three-session design (A reader, B competitor, C observer) on a throwaway `mdl_probe` schema; steps H1–H4 are tagged `[Hn.step session]`, and observers query B's connection by `ID` |
+| `tests/pb59/mdl/mdl_classify.py` | an offline classifier with a strict transcript contract (see below): recorded JSON → CONFIRMED / REFUTED / INCONCLUSIVE per hypothesis |
+| `tests/pb59/mdl/test_mdl_classify.py` | synthetic transcripts that fix the classification rules (9 test methods) |
 
 Run the tests offline: `cd tests/pb59/mdl && python3 -B -m unittest test_mdl_classify`.
 
@@ -22,7 +22,33 @@ Run the tests offline: `cd tests/pb59/mdl && python3 -B -m unittest test_mdl_cla
 | H3 | A waiting `ALTER` doesn't change what A reads (and isn't evidence of protection) | A's second read equals its baseline, with no error | A's read errors or changes |
 | H4 | A snapshot doesn't exclude writers | B's `UPDATE` commits without waiting; A still sees the baseline; after `ROLLBACK`, A sees B's write | B is blocked or waits for A, or A sees the write inside the snapshot |
 
-A timeout, any other errno, a missing observer row, or a wrong ordering is INCONCLUSIVE, never CONFIRMED.
+### Strict transcript contract
+
+- **Keys.** The top-level keys are exactly `flavor`, `version`, `events`. Each event has exactly `step`, `session`,
+  `conn` (the session's `CONNECTION_ID()`), `status`, `start`, `end`. In addition:
+  - `errno` is present if and only if `status` is `error`;
+  - `rows` appears only on SELECT steps, and is required when such a step is `ok`;
+  - `target_conn` appears only on the observer steps H1.5 and H3.5, and is required there.
+- **Values.** A step or status that isn't a known string is rejected; unhashable values are refused rather than
+  raised. Times must be finite numbers with `start <= end`, so NaN and Inf are rejected. Rows hold only ints and
+  strings.
+- **Sessions.** Each session keeps one connection, and the connections are distinct. Steps of one session never
+  overlap, and each step appears at most once.
+- **Ordering uses completion.** A step that must follow another starts only after that step has ended.
+- **Fail closed.** If any of the above is broken, the whole transcript is rejected. An exception inside a classifier
+  makes that hypothesis INCONCLUSIVE.
+
+### Premises per verdict
+
+Both CONFIRMED and REFUTED require every premise to be positively observed. A timeout, an unexpected errno, a
+missing step, or an unverified wait is INCONCLUSIVE, never REFUTED.
+
+| | Requirements |
+|---|---|
+| H1 | A's setup and first access complete before the ALTER starts, and A's rollback succeeds. **REFUTED:** the ALTER completes before the rollback starts. **CONFIRMED:** C's observer runs entirely while the ALTER is pending and before the rollback, with `target_conn` equal to B's `conn`, and returns exactly `Waiting for table metadata lock`; the ALTER then completes `ok` no earlier than the rollback's end. |
+| H2 | The snapshot (H2.1, H2.2) completes before the DDL starts, and the DDL completes `ok` before the first read starts. The rollback succeeds. 1412 → CONFIRMED; `ok` → REFUTED; anything else → INCONCLUSIVE. |
+| H3 | There is a completed, non-empty baseline before the ALTER. The wait is verified by C on B's connection while the ALTER is pending. The second read runs entirely inside that pending window. The rollback succeeds, and the ALTER completes after it. Identical rows → CONFIRMED; changed rows or 1412 → REFUTED; another errno or a timeout → INCONCLUSIVE. |
+| H4 | The baseline is `(id, v)` integer rows with exactly one `id = 1`. The rollback succeeds and ends before the post-snapshot read. **REFUTED** only when the second read equals the exact delta (`id = 1`, `v + 1`). A writer that finishes late is INCONCLUSIVE: elapsed time is not evidence of a lock wait, and H4 has no observer step. **CONFIRMED:** B commits `ok` before the second read starts, the second read equals the baseline exactly, and the post-snapshot read equals the exact delta. A blocked or timed-out writer is INCONCLUSIVE. |
 
 **Consequence for Core138's readback order** (`Inspect` → `Begin` → `Capture` → `Inspect`): a reorder to
 `Begin` → touch tables → `Inspect` → `Capture` → `Inspect` is proposed **only if** H1 and H2 are CONFIRMED on both
