@@ -123,6 +123,45 @@ int main()
     c.push_back(Sock("/running/x.sock"));
     Check(Path("/var/running/x.sock", c, WithAlias) == Verdict::Unknown, "alias matches whole components only");
 
+    // Alias policy ambiguity (#80 7275126370): validated as a set, independent of order and of the queried path.
+    {
+        auto o = a;
+        o.push_back(Dir("/srv"));
+        o.push_back(Dir("/srv/run"));
+        o.push_back(Dir("/srv/run/mysqld", MYSQL_UID));
+        o.push_back(Sock("/srv/run/mysqld/mysqld.sock"));
+        o[4] = Link("/var", "/srv"); // the /var record (index 4 is "/var" in `a`)
+        std::array overlap1{Alias{"/var", "/srv"}, Alias{"/var/run", "/run"}};
+        std::array overlap2{Alias{"/var/run", "/run"}, Alias{"/var", "/srv"}};
+        Check(Path(viaAlias, o, PathPolicy{MYSQL_UID, overlap1}) == Verdict::Refused, "overlapping aliases refused (order 1)");
+        Check(Path(viaAlias, o, PathPolicy{MYSQL_UID, overlap2}) == Verdict::Refused, "overlapping aliases refused (order 2)");
+        Check(Path(sock, Good(), PathPolicy{MYSQL_UID, overlap1}) == Verdict::Refused,
+            "an ambiguous policy refuses even for a path no alias matches");
+        std::array duplicate{Alias{"/var/run", "/run"}, Alias{"/var/run", "/run"}};
+        Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, duplicate}) == Verdict::Refused, "duplicate alias refused");
+        std::array conflict{Alias{"/var/run", "/tmp"}, Alias{"/var/run", "/run"}};
+        Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, conflict}) == Verdict::Refused, "conflicting alias refused");
+        std::array chain{Alias{"/var/run", "/run"}, Alias{"/run", "/srv/run"}};
+        Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, chain}) == Verdict::Refused, "chained alias refused");
+        for (std::array bad : {std::array{Alias{"/var/run", "/var/run"}}, std::array{Alias{"/var/run", "/var/run/x"}},
+                 std::array{Alias{"/var/run", "/var"}}, std::array{Alias{"var/run", "/run"}},
+                 std::array{Alias{"/var/run", "/run/"}}, std::array{Alias{"/", "/run"}}})
+            Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, bad}) == Verdict::Refused, "self-nested or malformed alias refused");
+        std::array disjoint{Alias{"/var/run", "/run"}, Alias{"/var/lock", "/run/lock"}};
+        Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, disjoint}) == Verdict::Trusted,
+            "control: distinct links whose targets nest are unambiguous");
+        for (std::string_view bad : {"relative", "/x/", "/x//y", "/x/../y"})
+        {
+            std::array unused{Alias{"/var/run", "/run"}, Alias{bad, "/srv/x"}};
+            std::array unusedTarget{Alias{"/var/run", "/run"}, Alias{"/srv/x", bad}};
+            Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, unused}) == Verdict::Refused &&
+                    Path(viaAlias, a, PathPolicy{MYSQL_UID, unusedTarget}) == Verdict::Refused,
+                "an unused malformed alias still refuses the policy");
+        }
+        std::array disjoint2{Alias{"/var/run", "/run"}, Alias{"/var/tmpdir", "/srv/tmpdir"}};
+        Check(Path(viaAlias, a, PathPolicy{MYSQL_UID, disjoint2}) == Verdict::Trusted, "control: disjoint aliases trusted");
+    }
+
     // U5 peer evidence.
     PeerExpectation const expected{MYSQL_UID, 4242, 900001, "/usr/sbin/mysqld"};
     PeerRecord const good{MYSQL_UID, 4242, std::uint64_t{900001}, std::string("/usr/sbin/mysqld")};
