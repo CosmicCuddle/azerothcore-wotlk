@@ -51,7 +51,9 @@ isolated grant audit:
    the binding (scope, endpoint, character schema) and the context it observed on its own authenticated connection:
    `VERSION()`, `@@server_uuid`, `@@partial_revokes`, `@@lower_case_table_names`, the normalized
    `CURRENT_USER()` and `CURRENT_ROLE()`.
-2. **One request.** The session hands the isolated audit exactly one `AuditRequest`, a capability.
+2. **One request.** The session hands the isolated audit exactly one `AuditRequest`, a capability. Only
+   `Challenge.request()` creates one, and only once. The challenge seals only for that exact object, so a second
+   request naming the same challenge cannot seal.
 3. **Audit.** The audit:
    - freezes the attestation to canonical JSON bytes, and evaluates only a copy parsed from those bytes, so later
      mutation of the caller's data reaches neither the verdict nor the digest;
@@ -59,8 +61,9 @@ isolated grant audit:
    - runs the exact checker bytes (hashed and executed from the same read);
    - refuses to deliver UNKNOWN facts;
    - seals the canonical record's hash into the challenge, at most once.
-4. **Accept.** `challenge.accept(delivery)` returns the record **at most once**, and any failure also consumes
-   the challenge. It rejects:
+4. **Accept.** `challenge.accept(delivery, reobserved)` returns the record **at most once**, and any failure also
+   consumes the challenge. `reobserved` is the session's **fresh** re-read of the same context on its
+   authenticated connection, just before the snapshot. Any drift from the context frozen at issue rejects. It rejects:
    - a delivery for another challenge;
    - bytes that don't match the sealed hash (for example a forged REFUSED → ACCEPTED);
    - non-canonical bytes;
@@ -68,6 +71,13 @@ isolated grant audit:
    - binding drift since the audit.
 
    The session then calls `Decide(record, challenge.expectation(...))`.
+
+**Serialization:** `request()`, the seal and `accept()` each take the challenge's lock, so exactly one of each
+wins under contention. The native session must keep the same single-owner order: issue → request → seal → accept.
+
+**Native acceptance precondition:** there must be no administrative grant or role change between issue and the
+snapshot. Equal frozen and fresh reads on the same connection cannot see a concurrent GRANT, REVOKE or role change
+by another account.
 
 **Nonce ownership (to agree with Codex):** the startup session issues and consumes the nonce. Matching a nonce
 alone is not single-use; `accept()` is.
