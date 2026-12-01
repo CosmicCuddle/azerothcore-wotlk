@@ -777,3 +777,16 @@ before persistence and preserves the separate commit and receipt checks.
 The offline writer fixture passes 1,219 checks with optimized GCC and
 debug Clang. The extracted item and startup fixtures pass 2,312 and 133
 checks respectively. Roll back by discarding the isolated draft.
+
+### PB59 forward actor binding (1 December 2026)
+
+Child of Core166 `c7f37360f46d9c271ac2f2fe4f4fa5aff64f61f1`. The private
+forward holder acquires the registered writer fence, captures the actor
+and ordered carried inventory, and retains custody before an owned marker
+request leaves the actor context. The current actor and exact single-use
+receipt must match before an injected command can run. Replaced sessions,
+changed positions, scope and receipt mismatches, and lost acknowledgement
+refuse execution. The extracted fixture passes 2,495 checks with GCC
+debug and optimized, including 183 forward actor checks. Native command
+activation and recovery lease transfer remain pending. Roll back by
+discarding the isolated draft.

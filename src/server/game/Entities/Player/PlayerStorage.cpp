@@ -593,7 +593,8 @@ std::optional<PB59::InventorySlotFacts> Player::CapturePB59InventorySlot(uint16 
     return facts;
 }
 
-std::optional<Player::PB59InventorySlotLinks> Player::ReadPB59InventorySlotLinks(uint16 pos) const
+std::optional<Player::PB59InventorySlotLinks> Player::ReadPB59InventorySlotLinks(uint16 pos,
+    bool includeForwardSlots) const
 {
     uint8 const bag = pos >> 8;
     uint8 const slot = pos & 255;
@@ -601,14 +602,16 @@ std::optional<Player::PB59InventorySlotLinks> Player::ReadPB59InventorySlotLinks
     if (owner.IsEmpty())
         return std::nullopt;
 
-    bool const equipment = bag == INVENTORY_SLOT_BAG_0 &&
-        slot < EQUIPMENT_SLOT_END && slot != EQUIPMENT_SLOT_BODY && slot != EQUIPMENT_SLOT_TABARD;
+    bool const equipment = bag == INVENTORY_SLOT_BAG_0 && slot < EQUIPMENT_SLOT_END &&
+        (includeForwardSlots || (slot != EQUIPMENT_SLOT_BODY && slot != EQUIPMENT_SLOT_TABARD));
     bool const backpack = bag == INVENTORY_SLOT_BAG_0 &&
         slot >= INVENTORY_SLOT_ITEM_START && slot < INVENTORY_SLOT_ITEM_END;
+    bool const equippedBag = includeForwardSlots && bag == INVENTORY_SLOT_BAG_0 &&
+        slot >= INVENTORY_SLOT_BAG_START && slot < INVENTORY_SLOT_BAG_END;
     Bag* container = nullptr;
     ObjectGuid containerGuid;
     ObjectGuid fieldGuid;
-    if (equipment || backpack)
+    if (equipment || backpack || equippedBag)
         fieldGuid = GetGuidValue(PLAYER_FIELD_INV_SLOT_HEAD + slot * 2);
     else if (bag >= INVENTORY_SLOT_BAG_START && bag < INVENTORY_SLOT_BAG_END)
     {
@@ -8286,6 +8289,8 @@ namespace
 
 class Player::PB59PreparedRecoverySave final
 {
+    friend class PB59PreparedForwardCustody;
+
 public:
     PB59PreparedRecoverySave(SaveObserver& observer, PB59RecoveryWriteFence const& fence,
         PB59::Recovery::Operation operation, PB59::Stamp stamp, PB59RecoveryWriteFence::RecoveryWrite hold,
@@ -8587,6 +8592,176 @@ std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PreparePB59RecoverySav
         return {};
     }
 }
+
+// Dormant outer-command guard. Prepare, BeginMarker and RunAfterMarker require
+// serialized actor access. Only StoreRequest can leave that context for I/O.
+class Player::PB59PreparedForwardCustody final
+{
+    struct ActorSnapshot
+    {
+        PB59::Stamp stamp;
+        uint32 owner = 0;
+        uint64 ownerIncarnation = 0;
+        uint64 sessionIncarnation = 0;
+        std::array<uint32, PB59::Custody::MaximumMembers> items{};
+        std::array<uint16, PB59::Custody::MaximumMembers> positions{};
+        struct Container
+        {
+            uint32 guid = 0;
+            uint32 slots = 0;
+            bool operator==(Container const&) const = default;
+        };
+        std::array<Container, INVENTORY_SLOT_BAG_END - INVENTORY_SLOT_BAG_START> bags{};
+        std::size_t count = 0;
+
+        bool operator==(ActorSnapshot const&) const = default;
+
+        [[nodiscard]] PB59::Custody::ItemWriteEvidence Evidence(PB59::Custody::Attempt attempt) const noexcept
+        {
+            // The forward command ticket is the reservation ordinal within
+            // this store generation. Recovery uses its own engine ticket.
+            return {owner, ownerIncarnation, sessionIncarnation, attempt.ordinal, stamp.session, stamp.revision,
+                std::span(items).first(count)};
+        }
+    };
+
+public:
+    class StoreRequest final
+    {
+    public:
+        StoreRequest(StoreRequest&&) noexcept = default;
+
+        template<PB59::Custody::MarkerSession Session>
+        [[nodiscard]] PB59::Custody::WriteResult Write(PB59::Custody::Writer<Session>& writer) && noexcept
+        {
+            return writer.InsertForward(std::move(_reservation), _actor.Evidence(_attempt));
+        }
+
+    private:
+        friend class PB59PreparedForwardCustody;
+
+        StoreRequest(PB59::Custody::ForwardReservation&& reservation, PB59::Custody::Attempt attempt,
+            ActorSnapshot const& actor) noexcept
+            : _reservation(std::move(reservation)), _attempt(attempt), _actor(actor) {}
+
+        PB59::Custody::ForwardReservation _reservation;
+        PB59::Custody::Attempt const _attempt;
+        ActorSnapshot const _actor;
+    };
+
+    PB59PreparedForwardCustody(PB59PreparedForwardCustody const&) = delete;
+    PB59PreparedForwardCustody& operator=(PB59PreparedForwardCustody const&) = delete;
+
+    [[nodiscard]] static std::unique_ptr<PB59PreparedForwardCustody> Prepare(PB59RecoveryWriteFence& fence,
+        Player const& actor, PB59::Custody::ForwardReservation&& reservation)
+    {
+        auto reserved = std::move(reservation);
+        auto const identity = reserved.Describe();
+        uint64 const raw = actor.GetGUID().GetRawValue();
+        if (!identity || !PB59PreparedRecoverySave::StoreGuidCounter<HighGuid::Player>(raw))
+            return {};
+
+        auto capture = fence.TryReserveCapture(raw);
+        if (!capture)
+            return {};
+        auto const snapshot = CaptureActor(actor);
+        if (!snapshot || !snapshot->Evidence(identity->attempt).Valid())
+            return {};
+        auto hold = fence.TryPromoteCapture(*capture, raw);
+        if (!hold)
+            return {};
+        return std::unique_ptr<PB59PreparedForwardCustody>(new PB59PreparedForwardCustody(
+            std::move(*hold), std::move(reserved), *identity, *snapshot));
+    }
+
+    [[nodiscard]] std::optional<StoreRequest> BeginMarker(Player const& actor)
+    {
+        if (!_reservation.Describe() || CaptureActor(actor) != _actor || !_hold.MarkPossiblySubmitted())
+            return std::nullopt;
+        _awaitingAdmission = true;
+        return StoreRequest(std::move(_reservation), _identity.attempt, _actor);
+    }
+
+    // Resolve the actor and re-evaluate command policy in the same serialized
+    // context before this call. No callback can run twice, even if it throws.
+    template<class Command>
+    [[nodiscard]] bool RunAfterMarker(Player& actor, PB59::Custody::AdmissionReceipt&& admission, Command&& command)
+    {
+        auto received = std::move(admission);
+        if (!std::exchange(_awaitingAdmission, false) || CaptureActor(actor) != _actor ||
+            !std::move(received).ConsumeForward(_identity.scope, _identity.attempt, _actor.Evidence(_identity.attempt)))
+            return false;
+        std::forward<Command>(command)(actor);
+        return true;
+    }
+
+private:
+    PB59PreparedForwardCustody(PB59RecoveryWriteFence::RecoveryWrite&& hold,
+        PB59::Custody::ForwardReservation&& reservation,
+        PB59::Custody::ForwardReservation::Description const& identity, ActorSnapshot const& actor) noexcept
+        : _hold(std::move(hold)), _reservation(std::move(reservation)), _identity(identity), _actor(actor) {}
+
+    [[nodiscard]] static std::optional<ActorSnapshot> CaptureActor(Player const& actor)
+    {
+        auto const stamp = actor.CapturePB59InventoryStamp();
+        if (!stamp || actor.m_itemUpdateQueueBlocked)
+            return std::nullopt;
+        ActorSnapshot snapshot{*stamp,
+            PB59PreparedRecoverySave::StoreGuidCounter<HighGuid::Player>(actor.GetGUID().GetRawValue()),
+            actor.GetPB59OwnerIncarnation(), actor.GetSession()->GetPB59SessionIncarnation()};
+
+        auto add = [&](uint8 bag, uint8 slot)
+        {
+            uint16 const pos = (uint16(bag) << 8) | slot;
+            auto const links = actor.ReadPB59InventorySlotLinks(pos, true);
+            if (!links)
+                return false;
+            if (!links->item)
+                return true;
+            auto const guid = PB59PreparedRecoverySave::StoreGuidCounter<HighGuid::Item>(
+                links->fieldGuid.GetRawValue());
+            if (!guid || snapshot.count == snapshot.items.size())
+                return false;
+            snapshot.positions[snapshot.count] = pos;
+            snapshot.items[snapshot.count++] = guid;
+            return true;
+        };
+
+        // Match the producer's item order, including body and tabard. Bag
+        // containers qualify the in-memory capture but are not marker members.
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+            if (!add(INVENTORY_SLOT_BAG_0, slot))
+                return std::nullopt;
+        for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+            if (!add(INVENTORY_SLOT_BAG_0, slot))
+                return std::nullopt;
+        for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+        {
+            uint16 const pos = (uint16(INVENTORY_SLOT_BAG_0) << 8) | slot;
+            auto const links = actor.ReadPB59InventorySlotLinks(pos, true);
+            if (!links)
+                return std::nullopt;
+            if (!links->item)
+                continue;
+            auto const* bag = actor.GetBagByPos(slot);
+            auto const guid = PB59PreparedRecoverySave::StoreGuidCounter<HighGuid::Item>(
+                links->fieldGuid.GetRawValue());
+            if (!bag || !guid || bag->GetBagSize() > MAX_BAG_SIZE)
+                return std::nullopt;
+            snapshot.bags[slot - INVENTORY_SLOT_BAG_START] = {guid, bag->GetBagSize()};
+            for (uint8 member = 0; member < bag->GetBagSize(); ++member)
+                if (!add(slot, member))
+                    return std::nullopt;
+        }
+        return snapshot;
+    }
+
+    PB59RecoveryWriteFence::RecoveryWrite _hold;
+    PB59::Custody::ForwardReservation _reservation;
+    PB59::Custody::ForwardReservation::Description const _identity;
+    ActorSnapshot const _actor;
+    bool _awaitingAdmission = false;
+};
 
 // The service owns the shared fence and keeps the pool available through submission and drain.
 // CloseAdmission stops adoption. Retiring producers must also discard their unadopted payloads.

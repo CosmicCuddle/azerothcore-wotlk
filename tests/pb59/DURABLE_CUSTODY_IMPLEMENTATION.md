@@ -319,6 +319,43 @@ custody held even after the queue drains. The raw item execution status
 remains recorded. A committed item task remains eligible for diagnostic
 readback while custody is held. The durable path has no production caller.
 
+## Binding the forward actor
+
+The private forward holder is dormant. An owner-context caller acquires
+the registered writer fence and captures the current Core inventory stamp,
+canonical Player GUID, owner incarnation, session incarnation, ordered
+originals and their positions. The capture includes all equipment,
+backpack and equipped bag contents. Bag identities and sizes are checked
+again on return. Bag containers are excluded from the durable membership
+to match the producer. Invalid links, noncanonical GUIDs and inventories
+over the store's 64-member capacity fail admission. An empty inventory
+can still require a marker because a factory grant may follow.
+
+The holder rechecks the capture and marks the lease before releasing an
+owned request containing the exact reservation and membership. The store
+records the reservation ordinal as the forward command ticket within its
+scoped generation. The marker request carries no Player, session, Item or
+plan pointers. On the serialized context a receipt can authorize one
+callback after the current actor and capture match the original and the
+receipt matches the forward kind, scope, generation, ordinal and evidence.
+A stale or mismatched reply consumes the callback admission. Losing the
+request or acknowledgement after issue retains the in-memory writer fence.
+
+The approved Playerbots producer at
+`bc80d1fd0ca2d4707bcf4002168519b163a1ad41` reaches that boundary in
+`TrainerAction.cpp:1251`, immediately before `PlayerbotsAutoGearExec::Execute`.
+The factory can grant even when stripping is skipped. Native continuation
+must re-resolve both players and their sessions, recheck sender progression
+and command eligibility, and rebuild source and plan data before running
+the guard. The thread-local recursion guard and stack-local source filter
+cannot span marker I/O. The native batch executor still owns its own
+transaction scope and requires `CanBegin()` at entry. A future native
+orchestrator must preserve the same exclusive writer-fence lease through
+any recovery handoff, since the recovery prepare path currently tries to
+acquire a fresh capture and will refuse while the forward lease is held.
+The native continuation, transfer and settlement have no callers in this
+patch.
+
 ## Writers at the proposed integration tuple
 
 At PB86 `76243e964ce0ddb01a850169667b33b195786490`, acquire forward custody
