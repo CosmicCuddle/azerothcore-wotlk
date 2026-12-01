@@ -1,6 +1,7 @@
 # PB59 grant-evidence handoff (checker → custody startup gate)
 
-Coordination #80 7311259341 (Codex), 7311796204 and 7313543529 (CS01). **Record format 2.** **Dormant and pure.** There is no caller, and no SQL,
+Coordination #80 7311259341 (Codex), 7311796204 and 7313543529 (CS01). **Record format 2.**
+**Dormant and pure.** There is no caller, and no SQL,
 grants, connection or clock is involved. It is not wired into `InspectBeforeUpdates`.
 
 ## Interface
@@ -86,7 +87,8 @@ These are the same names the Python emitter writes (`tests/pb59/grant_evidence_r
 
 ## Tests
 
-`tests/pb59/grant_evidence_checks.cpp`: **130 checks** (93 for format 1, plus 37 for format 2). They pass under g++ 13 with ASan+UBSan, g++ -O2 and
+`tests/pb59/grant_evidence_checks.cpp`: **130 checks** (93 for format 1, plus 37 for format 2).
+They pass under g++ 13 with ASan+UBSan, g++ -O2 and
 clang++ 18.
 
 - **Mismatch:** each bound field mismatched, for both an ACCEPTED and a REFUSED record.
