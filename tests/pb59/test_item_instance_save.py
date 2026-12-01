@@ -21,6 +21,7 @@ parser.add_argument("--prewrite-holder-mutants", action="store_true")
 parser.add_argument("--durable-boundary-mutants", action="store_true")
 parser.add_argument("--store-request-mutants", action="store_true")
 parser.add_argument("--store-adoption-mutants", action="store_true")
+parser.add_argument("--forward-actor-mutants", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 database = root / "src/server/database/Database"
@@ -52,6 +53,8 @@ definitions = "\n".join([
     section(item / "Item.cpp", "uint8 Item::GetBagSlot()", "bool Item::IsEquipped()"),
     section(item / "Container/Bag.cpp", "Item* Bag::GetItemByPos(", "std::string Bag::GetDebugInfo()"),
     section(player / "PlayerStorage.cpp", "Item* Player::GetItemByPos(uint16", "std::optional<PB59::Stamp>"),
+    section(player / "PlayerStorage.cpp", "std::optional<PB59::Stamp> Player::CapturePB59InventoryStamp() const",
+            "bool Player::CheckPB59InventoryBatchPlan("),
     section(player / "PlayerStorage.cpp", "Bag* Player::GetBagByPos(", "uint32 Player::GetFreeInventorySpace()"),
     section(player / "PlayerStorage.cpp", "std::optional<PB59::InventorySlotFacts> Player::CapturePB59InventorySlot(",
             "bool Player::SuspendPB59OriginalQueue("),
@@ -94,7 +97,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
             args.pending_recovery_mutants, args.shared_service_mutants, args.retained_completion_mutants,
             args.expected_write_mutants, args.retained_readback_mutants, args.custody_mutants,
             args.prewrite_holder_mutants, args.durable_boundary_mutants, args.store_request_mutants,
-            args.store_adoption_mutants)):
+            args.store_adoption_mutants, args.forward_actor_mutants)):
         variants = []
         if args.mutants:
             variants += [
@@ -237,6 +240,18 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
                  "if ((void(save.ConfirmStorePrewrite(owner, scope, std::move(offered))), false))"),
                 ("save.possiblySubmitted = true;", "save.possiblySubmitted = false;"),
                 ("expectedWrites, storeMarker};", "expectedWrites, std::nullopt};"),
+            ]
+        if args.forward_actor_mutants:
+            variants += [
+                (" || !_hold.MarkPossiblySubmitted()", ""),
+                ("std::exchange(_awaitingAdmission, false)", "_awaitingAdmission"),
+                ("std::exchange(_awaitingAdmission, false) || CaptureActor(actor) != _actor",
+                 "std::exchange(_awaitingAdmission, false)"),
+                ("!std::move(received).ConsumeForward(_identity.scope, _identity.attempt, "
+                 "_actor.Evidence(_identity.attempt))",
+                 "(void(received), false)"),
+                ("snapshot.positions[snapshot.count] = pos;", ""),
+                ("snapshot.bags[slot - INVENTORY_SLOT_BAG_START] = {guid, bag->GetBagSize()};", ""),
             ]
         for before, after in variants:
             if definitions.count(before) != 1:

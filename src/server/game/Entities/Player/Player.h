@@ -3112,7 +3112,8 @@ private:
         ObjectGuid containerGuid;
     };
     // Only for synchronous use in the serialized owner context.
-    [[nodiscard]] std::optional<PB59InventorySlotLinks> ReadPB59InventorySlotLinks(uint16 pos) const;
+    [[nodiscard]] std::optional<PB59InventorySlotLinks> ReadPB59InventorySlotLinks(uint16 pos,
+        bool includeForwardSlots = false) const;
     [[nodiscard]] std::optional<PB59InventorySlotLinks> CheckPB59InventoryItemSave(
         uint16 pos, Item const* expected) const;
     // Stages one live cell. Discard the entire prepared transaction on refusal or exception.
@@ -3125,6 +3126,7 @@ private:
         Transaction<CharacterDatabaseConnection>& transaction, PB59::SaveEvidence* membership = nullptr,
         PB59::Recovery::ExpectedInventoryWrites* expectedWrites = nullptr) const;
     class PB59PreparedRecoverySave;
+    class PB59PreparedForwardCustody;
     class PB59PendingRecoverySaves;
     class PB59InventorySaveService;
     using PB59RecoveryWriteFence = PB59::InventoryWriteFence<256>;

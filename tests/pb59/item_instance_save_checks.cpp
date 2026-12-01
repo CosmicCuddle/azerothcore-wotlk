@@ -276,7 +276,8 @@ class Player
 {
 public:
     struct PB59InventorySlotLinks { Item const* item; ObjectGuid fieldGuid; ObjectGuid containerGuid; };
-    std::optional<PB59InventorySlotLinks> ReadPB59InventorySlotLinks(uint16 pos) const;
+    std::optional<PB59InventorySlotLinks> ReadPB59InventorySlotLinks(uint16 pos,
+        bool includeForwardSlots = false) const;
     std::optional<PB59InventorySlotLinks> CheckPB59InventoryItemSave(uint16 pos, Item const* expected) const;
     bool AppendPB59InventoryItemSave(uint16 pos, Item const* expected,
         Transaction<CharacterDatabaseConnection>& transaction,
@@ -285,6 +286,7 @@ public:
         Transaction<CharacterDatabaseConnection>& transaction, PB59::SaveEvidence* membership = nullptr,
         PB59::Recovery::ExpectedInventoryWrites* expectedWrites = nullptr) const;
     class PB59PreparedRecoverySave;
+    class PB59PreparedForwardCustody;
     class PB59PendingRecoverySaves;
     class PB59InventorySaveService;
     using PB59RecoveryWriteFence = PB59::InventoryWriteFence<256>;
@@ -299,6 +301,8 @@ public:
     static int CheckRecoveryPayload();
     static int CheckPendingRecoverySaves();
     static int CheckSharedSaveService();
+    static int CheckForwardCustody();
+    std::optional<PB59::Stamp> CapturePB59InventoryStamp() const;
     std::optional<PB59::InventorySlotFacts> CapturePB59InventorySlot(uint16 pos) const;
     Item* GetItemByPos(uint16 pos) const;
     Item* GetItemByPos(uint8 bag, uint8 slot) const;
@@ -310,6 +314,7 @@ public:
     WorldSession* GetSession() const { return &session; }
     bool IsInWorld() const { return true; }
     bool IsAlive() const { return true; }
+    bool IsInCombat() const { return inCombat; }
     bool IsBeingTeleportedFar() const { return false; }
     bool IsBeingTeleportedNear() const { return false; }
     bool HasPB59UnsettledOriginals() const { return false; }
@@ -330,6 +335,7 @@ public:
     struct Timer { Item* item; EnchantmentSlot slot; uint32 leftduration; };
     ObjectGuid owner{0x1234567800000053}, loot{};
     mutable WorldSession session{this};
+    bool inCombat = false;
     bool m_itemUpdateQueueBlocked = false;
     std::vector<Timer> m_enchantDuration;
     std::set<ObjectGuid> m_refundableItems;
@@ -542,6 +548,7 @@ struct FixtureStoreSession
     bool durable = true;
     bool abandoned = false;
     std::size_t executions = 0;
+    std::array<uint64, PB59::Custody::MaximumMembers> forwardMembers{};
 
     bool BeginAttested() noexcept { return !abandoned; }
     bool CommitDurably() noexcept { return durable; }
@@ -570,6 +577,8 @@ struct FixtureStoreSession
         ++executions;
         if (sql == StoreStatement::AdvanceGeneration)
             generation = std::get<std::uint64_t>(params.front());
+        if (sql == StoreStatement::InsertMember)
+            forwardMembers[std::get<uint64>(params[4])] = std::get<uint64>(params[5]);
         return 1;
     }
 };
@@ -604,6 +613,257 @@ struct InventoryBatchFixture
     Item base;
     PB59::Stamp stamp;
 };
+
+int Player::CheckForwardCustody()
+{
+    using namespace PB59::Custody;
+    unsigned const before = Checks;
+    StoreScope const scope{490, 1, {3}};
+    auto place = [](Player& actor, Item& item, uint8 slot, uint32 counter)
+    {
+        item.guid = ObjectGuid::Create<HighGuid::Item>(counter);
+        item.owner = item.contained = actor.owner;
+        item.slot = slot;
+        actor.m_items[slot] = &item;
+        actor.fields[slot] = item.guid;
+    };
+
+    // The approved producer includes the cosmetic equipment slots and the
+    // bag contents in order, while the bag GUID itself stays out of the store.
+    {
+        InventoryBatchFixture fixture(83);
+        auto& actor = fixture.inventory.player;
+        Item shirt, tabard;
+        place(actor, shirt, EQUIPMENT_SLOT_BODY, 251);
+        place(actor, tabard, EQUIPMENT_SLOT_TABARD, 252);
+        PB59RecoveryWriteFence fence;
+        FixtureStoreSession session;
+        Writer writer(session, scope);
+        ITEM_CHECK(writer.AllocateGeneration() == 1);
+        auto reservation = writer.ReserveForwardAttempt();
+        ITEM_CHECK(reservation);
+        auto prepared = PB59PreparedForwardCustody::Prepare(fence, actor, std::move(*reservation));
+        ITEM_CHECK(prepared && session.executions == 1 && actor._pb59Transaction.CanBegin());
+        ITEM_CHECK(!actor.CapturePB59InventorySlot(shirt.GetPos()));
+        ITEM_CHECK(!fence.TryTrackWrite(83) && fence.TryTrackWrite(84));
+        auto request = prepared->BeginMarker(actor);
+        ITEM_CHECK(request && !prepared->BeginMarker(actor) && session.executions == 1);
+        auto result = std::move(*request).Write(writer);
+        ITEM_CHECK(result.status == WriteStatus::InsertedDurably && result.admission);
+        ITEM_CHECK(result.attempt == (Attempt{1, 1}) && session.executions == 11);
+        std::array const expectedMembers{251u, 252u, 50u, 41u, 0u};
+        ITEM_CHECK(std::ranges::equal(std::span(session.forwardMembers).first(expectedMembers.size()),
+            expectedMembers));
+        unsigned calls = 0;
+        bool permitted = false;
+        auto command = [&](Player& resolved)
+        {
+            ++calls;
+            permitted = &resolved == &actor && resolved._pb59Transaction.CanBegin() && !fence.TryTrackWrite(83);
+        };
+        ITEM_CHECK(prepared->RunAfterMarker(actor, std::move(*result.admission), command));
+        ITEM_CHECK(calls == 1 && permitted);
+        ITEM_CHECK(!prepared->RunAfterMarker(actor, std::move(*result.admission), command) && calls == 1);
+        ITEM_CHECK(!fence.TryTrackWrite(83));
+        prepared.reset();
+        ITEM_CHECK(!fence.TryTrackWrite(83) && fence.HasUnresolvedCustody());
+    }
+
+    enum class Refusal { Equipment, BagLink, Counter, Owner, Session, Combat, BusyWriter, Oversized, StaleReservation };
+    for (auto fault : {Refusal::Equipment, Refusal::BagLink, Refusal::Counter, Refusal::Owner, Refusal::Session,
+        Refusal::Combat, Refusal::BusyWriter, Refusal::Oversized, Refusal::StaleReservation})
+    {
+        InventoryBatchFixture fixture(fault == Refusal::Owner ? uint64(83) | (uint64(1) << 32) : 83);
+        auto& [actor, bag, member, position] = fixture.inventory;
+        PB59RecoveryWriteFence fence;
+        std::optional<PB59RecoveryWriteFence::Writer> busy;
+        std::array<Item, EQUIPMENT_SLOT_END + INVENTORY_SLOT_ITEM_END - INVENTORY_SLOT_ITEM_START + MAX_BAG_SIZE> full;
+        if (fault == Refusal::Equipment)
+            actor.fields[EQUIPMENT_SLOT_TABARD] = fixture.base.guid;
+        if (fault == Refusal::BagLink)
+            bag.links[member.slot] = fixture.base.guid;
+        if (fault == Refusal::Counter)
+        {
+            member.guid.value |= uint64(1) << 32;
+            bag.links[member.slot] = member.guid;
+        }
+        if (fault == Refusal::Session)
+            actor.session.incarnation = 0;
+        if (fault == Refusal::Combat)
+            actor.inCombat = true;
+        if (fault == Refusal::BusyWriter)
+        {
+            auto writer = fence.TryTrackWrite(83);
+            ITEM_CHECK(writer);
+            busy.emplace(std::move(*writer));
+        }
+        if (fault == Refusal::Oversized)
+        {
+            uint32 next = 0;
+            for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot, ++next)
+                place(actor, full[next], slot, 500 + next);
+            for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot, ++next)
+                place(actor, full[next], slot, 500 + next);
+            bag.size = MAX_BAG_SIZE;
+            for (uint8 slot = 0; slot < MAX_BAG_SIZE; ++slot, ++next)
+            {
+                auto& item = full[next];
+                item.guid = ObjectGuid::Create<HighGuid::Item>(500 + next);
+                item.owner = actor.owner;
+                item.contained = bag.guid;
+                item.m_container = &bag;
+                item.slot = slot;
+                bag.m_bagslot[slot] = &item;
+                bag.links[slot] = item.guid;
+            }
+        }
+        FixtureStoreSession session;
+        Writer writer(session, scope);
+        ITEM_CHECK(writer.AllocateGeneration() == 1);
+        auto reservation = writer.ReserveForwardAttempt();
+        ITEM_CHECK(reservation);
+        if (fault == Refusal::StaleReservation)
+            ITEM_CHECK(ForwardReservation(std::move(*reservation)).Describe());
+        ITEM_CHECK(!PB59PreparedForwardCustody::Prepare(fence, actor, std::move(*reservation)));
+        busy.reset();
+        ITEM_CHECK(session.executions == 1 && !fence.HasUnresolvedCustody() && fence.TryTrackWrite(actor.owner.value));
+    }
+
+    enum class Reply { Current, BeforeBegin, Dropped, Unconfirmed, WrongScope, WrongAttempt, WrongKind, WrongItems,
+        OtherActor, NewSession, ChangedRevision, MovedItem, ReplacedBag, InCombat, StaleBeforeBegin };
+    for (auto reply : {Reply::Current, Reply::BeforeBegin, Reply::Dropped, Reply::Unconfirmed, Reply::WrongScope,
+        Reply::WrongAttempt, Reply::WrongKind, Reply::WrongItems, Reply::OtherActor, Reply::NewSession,
+        Reply::ChangedRevision, Reply::MovedItem, Reply::ReplacedBag, Reply::InCombat, Reply::StaleBeforeBegin})
+    {
+        InventoryBatchFixture fixture(83), replacement(83);
+        auto& actor = fixture.inventory.player;
+        PB59RecoveryWriteFence fence;
+        FixtureStoreSession session, foreignSession;
+        Writer writer(session, scope);
+        StoreScope foreignScope = scope;
+        if (reply == Reply::WrongScope)
+            ++foreignScope.epoch.front();
+        Writer foreign(foreignSession, foreignScope);
+        ITEM_CHECK(writer.AllocateGeneration() == 1 && foreign.AllocateGeneration() == 1);
+        if (reply == Reply::WrongKind)
+            ITEM_CHECK(writer.ReserveForwardAttempt());
+        auto reservation = writer.ReserveForwardAttempt();
+        ITEM_CHECK(reservation);
+        uint64 const ordinal = reservation->ReservedAttempt()->ordinal;
+        auto prepared = PB59PreparedForwardCustody::Prepare(fence, actor, std::move(*reservation));
+        ITEM_CHECK(prepared);
+        if (reply == Reply::StaleBeforeBegin)
+        {
+            ++actor.session.incarnation;
+            ITEM_CHECK(!prepared->BeginMarker(actor));
+            prepared.reset();
+            ITEM_CHECK(!fence.HasUnresolvedCustody() && session.executions == 1);
+            continue;
+        }
+
+        std::array<uint32, 2> items{50, 41};
+        ItemWriteEvidence evidence{83, actor.GetPB59OwnerIncarnation(), actor.session.incarnation, ordinal,
+            fixture.stamp.session, fixture.stamp.revision, items};
+        auto foreignReservation = foreign.ReserveForwardAttempt();
+        ITEM_CHECK(foreignReservation);
+        if (reply == Reply::WrongAttempt)
+        {
+            // Leave ticket and evidence unchanged, so only the attempt differs.
+            auto skipped = std::move(*foreignReservation);
+            ITEM_CHECK(skipped.Describe());
+            foreignReservation.reset();
+            auto wrong = foreign.ReserveForwardAttempt();
+            ITEM_CHECK(wrong);
+            foreignReservation.emplace(std::move(*wrong));
+        }
+        if (reply == Reply::WrongItems)
+            ++items.back();
+
+        unsigned calls = 0;
+        auto command = [&](Player&) { ++calls; };
+        if (reply == Reply::BeforeBegin)
+        {
+            auto result = foreign.InsertForward(std::move(*foreignReservation), evidence);
+            ITEM_CHECK(result.admission && !prepared->RunAfterMarker(actor, std::move(*result.admission), command));
+            ITEM_CHECK(!calls);
+            prepared.reset();
+            ITEM_CHECK(!fence.HasUnresolvedCustody());
+            continue;
+        }
+
+        auto request = prepared->BeginMarker(actor);
+        ITEM_CHECK(request);
+        if (reply == Reply::Dropped)
+        {
+            request.reset();
+            prepared.reset();
+            ITEM_CHECK(fence.HasUnresolvedCustody() && !fence.TryTrackWrite(83));
+            continue;
+        }
+        session.durable = reply != Reply::Unconfirmed;
+        auto result = [&]
+        {
+            if (reply == Reply::WrongScope || reply == Reply::WrongAttempt || reply == Reply::WrongItems)
+                return foreign.InsertForward(std::move(*foreignReservation), evidence);
+            if (reply == Reply::WrongKind)
+            {
+                // Manufacture genuine recovery authority for the same actor.
+                // Use the same numeric attempt as the pending forward marker.
+                auto const root = foreign.InsertForward(std::move(*foreignReservation), evidence);
+                if (root.status != WriteStatus::InsertedDurably)
+                    return WriteResult{};
+                auto reserved = foreign.ReserveRecoveryAttempt(root.attempt);
+                return reserved ? foreign.InsertRecovery(std::move(*reserved), {root.attempt, evidence, 0, 1, 1}) :
+                    WriteResult{};
+            }
+            return std::move(*request).Write(writer);
+        }();
+        if (reply == Reply::Unconfirmed)
+        {
+            ITEM_CHECK(result.status == WriteStatus::Unconfirmed && !result.admission && session.abandoned);
+            prepared.reset();
+            ITEM_CHECK(!calls && fence.HasUnresolvedCustody() && !fence.TryTrackWrite(83));
+            continue;
+        }
+        if (reply == Reply::NewSession)
+            ++actor.session.incarnation;
+        if (reply == Reply::ChangedRevision)
+            actor._pb59Equipment.Invalidate();
+        if (reply == Reply::MovedItem)
+        {
+            actor.fields[fixture.base.slot] = {};
+            actor.m_items[fixture.base.slot] = nullptr;
+            place(actor, fixture.base, INVENTORY_SLOT_ITEM_START + 1, 50);
+        }
+        if (reply == Reply::ReplacedBag)
+        {
+            auto& bag = fixture.inventory.bag;
+            bag.guid = ObjectGuid::Create<HighGuid::Item>(299);
+            actor.fields[bag.slot] = bag.guid;
+            fixture.inventory.item.contained = bag.guid;
+        }
+        if (reply == Reply::InCombat)
+            actor.inCombat = true;
+
+        ITEM_CHECK(result.admission);
+        auto& resolved = reply == Reply::OtherActor ? replacement.inventory.player : actor;
+        ITEM_CHECK(prepared->RunAfterMarker(resolved, std::move(*result.admission), command) ==
+            (reply == Reply::Current));
+        ITEM_CHECK(calls == (reply == Reply::Current ? 1u : 0u));
+        if (reply == Reply::WrongScope || reply == Reply::WrongAttempt || reply == Reply::WrongKind ||
+            reply == Reply::WrongItems)
+        {
+            auto exact = std::move(*request).Write(writer);
+            ITEM_CHECK(exact.admission &&
+                !prepared->RunAfterMarker(actor, std::move(*exact.admission), command) && !calls);
+        }
+        prepared.reset();
+        ITEM_CHECK(fence.HasUnresolvedCustody() && !fence.TryTrackWrite(83));
+    }
+
+    std::cout << Checks - before << " PB59 forward actor custody checks PASS\n";
+    return 0;
+}
 
 static int CheckInventoryBatch()
 {
@@ -1683,6 +1943,8 @@ int main()
     if (auto const status = CheckInventoryLinks())
         return status;
     if (auto const status = CheckInventoryBatch())
+        return status;
+    if (auto const status = Player::CheckForwardCustody())
         return status;
     if (auto const status = Player::CheckRecoveryPayload())
         return status;
