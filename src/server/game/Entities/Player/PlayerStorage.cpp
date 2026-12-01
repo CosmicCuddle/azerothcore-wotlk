@@ -8291,13 +8291,19 @@ class Player::PB59PreparedRecoverySave final
 {
     friend class PB59PreparedForwardCustody;
 
-public:
+    struct ForwardRoot
+    {
+        PB59::Custody::StoreScope scope;
+        PB59::Custody::Attempt attempt;
+    };
+
     PB59PreparedRecoverySave(SaveObserver& observer, PB59RecoveryWriteFence const& fence,
-        PB59::Recovery::Operation operation, PB59::Stamp stamp, PB59RecoveryWriteFence::RecoveryWrite hold,
+        PB59::Recovery::Operation operation, PB59::Stamp stamp, std::optional<ForwardRoot> forwardRoot,
         CharacterDatabaseTransaction transaction)
-        : observer(observer), fence(fence), operation(operation), stamp(stamp), hold(std::move(hold)),
+        : observer(observer), fence(fence), operation(operation), stamp(stamp), forwardRoot(forwardRoot),
           task(std::in_place, std::move(transaction)) {}
 
+public:
     ~PB59PreparedRecoverySave()
     {
         if (!receipt)
@@ -8319,6 +8325,11 @@ public:
 private:
     friend class Player;
     friend class PB59PendingRecoverySaves;
+
+    [[nodiscard]] static std::unique_ptr<PB59PreparedRecoverySave> Stage(PB59RecoveryWriteFence const& fence,
+        Player const* owner, PB59::Recovery::Operation operation,
+        PB59::TransactionAdmission::MutationScope const& scope, PB59::Stamp stamp,
+        PB59RecoveryWriteFence::RecoveryWrite& lease, std::optional<ForwardRoot> root);
 
     using Readback = PB59::Recovery::RetainedInventoryReadback<256, PB59::Stamp>;
 
@@ -8428,6 +8439,8 @@ private:
         Player const* owner, PB59::TransactionAdmission::MutationScope const& scope,
         PB59::Recovery::RestartStoreScope storeScope, PB59::Recovery::RestartAttempt attempt)
     {
+        if (forwardRoot)
+            return std::nullopt;
         auto marker = DescribePrewriteHold(owner, scope, storeScope, attempt);
         if (!marker || !RetainPrewriteCustody())
             return std::nullopt;
@@ -8447,6 +8460,8 @@ private:
     {
         auto const reserved = reservation.Describe();
         if (!reserved)
+            return std::nullopt;
+        if (forwardRoot && (forwardRoot->scope != reserved->scope || forwardRoot->attempt != reserved->root))
             return std::nullopt;
         auto const marker = DescribePrewriteHold(owner, scope, {reserved->scope.installation, reserved->scope.realm},
             {reserved->attempt.generation, reserved->attempt.ordinal});
@@ -8494,7 +8509,8 @@ private:
 
     [[nodiscard]] bool RetainPrewriteCustody()
     {
-        if (!hold.MarkPossiblySubmitted())
+        // An inherited lease was already marked before the forward marker left.
+        if (!forwardRoot && !hold->MarkPossiblySubmitted())
             return false;
         prewriteStarted = true;
         return true;
@@ -8503,12 +8519,14 @@ private:
     [[nodiscard]] bool MarkPossiblySubmitted(Player const* owner,
         PB59::TransactionAdmission::MutationScope const& scope)
     {
+        if (forwardRoot)
+            return false;
         if (prewriteStarted)
             return false;
         if (!completionBound || possiblySubmitted || !task || !task->GetTransaction() ||
             !Current(owner, operation, scope, stamp))
             return false;
-        possiblySubmitted = hold.MarkPossiblySubmitted();
+        possiblySubmitted = hold->MarkPossiblySubmitted();
         return possiblySubmitted;
     }
 
@@ -8522,7 +8540,7 @@ private:
         receipt.reset();
         // A terminal item-task result cannot clear a committed marker.
         Completion completed{operation, stamp, *record, storeMarker && !record->result.IsCommitted()
-            ? PB59RecoveryWriteFence::RecoverySettlement::Uncertain : hold.Settle(record->result),
+            ? PB59RecoveryWriteFence::RecoverySettlement::Uncertain : hold->Settle(record->result),
             expectedWrites, storeMarker};
         if (completed.settlement != PB59RecoveryWriteFence::RecoverySettlement::NoWrite)
             retainedCompletion.emplace(completed);
@@ -8533,7 +8551,8 @@ private:
     PB59RecoveryWriteFence const& fence;
     PB59::Recovery::Operation const operation;
     PB59::Stamp const stamp;
-    PB59RecoveryWriteFence::RecoveryWrite hold;
+    std::optional<ForwardRoot> const forwardRoot;
+    std::optional<PB59RecoveryWriteFence::RecoveryWrite> hold;
     std::optional<PreparedTransactionWithOutcome<CharacterDatabaseConnection>> task;
     std::optional<SaveObserver::ProtectedReceipt> receipt;
     std::optional<StoreBinding> storeBinding;
@@ -8551,11 +8570,7 @@ std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PreparePB59RecoverySav
     PB59RecoveryWriteFence& fence, Player const* owner, PB59::Recovery::Operation operation,
     PB59::TransactionAdmission::MutationScope const& scope, PB59::Stamp stamp)
 {
-    auto current = [&]
-    {
-        return PB59PreparedRecoverySave::Current(owner, operation, scope, stamp);
-    };
-    if (!current())
+    if (!PB59PreparedRecoverySave::Current(owner, operation, scope, stamp))
         return {};
 
     try
@@ -8566,9 +8581,25 @@ std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PreparePB59RecoverySav
         auto hold = fence.TryPromoteCapture(*capture, operation.owner);
         if (!hold)
             return {};
+        return PB59PreparedRecoverySave::Stage(fence, owner, operation, scope, stamp, *hold, std::nullopt);
+    }
+    catch (std::bad_alloc const&)
+    {
+        return {};
+    }
+}
+
+std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PB59PreparedRecoverySave::Stage(
+    PB59RecoveryWriteFence const& fence, Player const* owner, PB59::Recovery::Operation operation,
+    PB59::TransactionAdmission::MutationScope const& scope, PB59::Stamp stamp,
+    PB59RecoveryWriteFence::RecoveryWrite& lease, std::optional<ForwardRoot> root)
+{
+    auto current = [&] { return Current(owner, operation, scope, stamp); };
+    try
+    {
         auto& observer = PB59SaveObserver();
-        auto prepared = std::make_unique<PB59PreparedRecoverySave>(observer, fence, operation, stamp,
-            std::move(*hold), CharacterDatabase.BeginTransaction());
+        auto prepared = std::unique_ptr<PB59PreparedRecoverySave>(new PB59PreparedRecoverySave(
+            observer, fence, operation, stamp, root, CharacterDatabase.BeginTransaction()));
         auto reservation = observer.ReserveProtected(
             operation.owner, operation.ownerIncarnation, operation.sessionIncarnation);
         if (!reservation.receipt)
@@ -8583,8 +8614,9 @@ std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PreparePB59RecoverySav
         prepared->expectedWrites =
             std::make_shared<PB59::Recovery::ExpectedInventoryWrites const>(std::move(expectedWrites));
 
-        // Only this holder owns the task and reserved receipt. Keep the
-        // observer reservation unsealed until actual submission is admitted.
+        // Keep the caller's lease through all fallible staging. Moving it into
+        // the finished payload leaves the same exclusive fence entry set.
+        prepared->hold.emplace(std::move(lease));
         return prepared;
     }
     catch (std::bad_alloc const&)
@@ -8671,7 +8703,7 @@ public:
         if (!hold)
             return {};
         return std::unique_ptr<PB59PreparedForwardCustody>(new PB59PreparedForwardCustody(
-            std::move(*hold), std::move(reserved), *identity, *snapshot));
+            fence, std::move(*hold), std::move(reserved), *identity, *snapshot));
     }
 
     [[nodiscard]] std::optional<StoreRequest> BeginMarker(Player const& actor)
@@ -8691,15 +8723,39 @@ public:
         if (!std::exchange(_awaitingAdmission, false) || CaptureActor(actor) != _actor ||
             !std::move(received).ConsumeForward(_identity.scope, _identity.attempt, _actor.Evidence(_identity.attempt)))
             return false;
+        _recoveryAdmitted = true;
         std::forward<Command>(command)(actor);
         return true;
     }
 
+    // Use the recovery stamp after the command's mutations. The inventory
+    // capture session must still match the one admitted for the forward write.
+    [[nodiscard]] std::unique_ptr<PB59PreparedRecoverySave> PrepareRecovery(PB59RecoveryWriteFence const& fence,
+        Player const* owner, PB59::Recovery::Operation operation,
+        PB59::TransactionAdmission::MutationScope const& scope, PB59::Stamp stamp)
+    {
+        if (!_recoveryAdmitted || &fence != &_fence || stamp.session != _actor.stamp.session ||
+            operation.owner != ObjectGuid::Create<HighGuid::Player>(_actor.owner).GetRawValue() ||
+            operation.ownerIncarnation != _actor.ownerIncarnation ||
+            operation.sessionIncarnation != _actor.sessionIncarnation ||
+            !PB59PreparedRecoverySave::Current(owner, operation, scope, stamp))
+            return {};
+
+        PB59PreparedRecoverySave::ForwardRoot const root{_identity.scope, _identity.attempt};
+        _recoveryAdmitted = false;
+        auto prepared = PB59PreparedRecoverySave::Stage(fence, owner, operation, scope, stamp, _hold, root);
+        _recoveryAdmitted = !prepared;
+        return prepared;
+    }
+
 private:
-    PB59PreparedForwardCustody(PB59RecoveryWriteFence::RecoveryWrite&& hold,
+    PB59PreparedForwardCustody(PB59RecoveryWriteFence const& fence, PB59RecoveryWriteFence::RecoveryWrite&& hold,
         PB59::Custody::ForwardReservation&& reservation,
         PB59::Custody::ForwardReservation::Description const& identity, ActorSnapshot const& actor) noexcept
-        : _hold(std::move(hold)), _reservation(std::move(reservation)), _identity(identity), _actor(actor) {}
+        : _fence(fence), _hold(std::move(hold)), _reservation(std::move(reservation)),
+          _identity(identity), _actor(actor)
+    {
+    }
 
     [[nodiscard]] static std::optional<ActorSnapshot> CaptureActor(Player const& actor)
     {
@@ -8756,11 +8812,13 @@ private:
         return snapshot;
     }
 
+    PB59RecoveryWriteFence const& _fence;
     PB59RecoveryWriteFence::RecoveryWrite _hold;
     PB59::Custody::ForwardReservation _reservation;
     PB59::Custody::ForwardReservation::Description const _identity;
     ActorSnapshot const _actor;
     bool _awaitingAdmission = false;
+    bool _recoveryAdmitted = false;
 };
 
 // The service owns the shared fence and keeps the pool available through submission and drain.

@@ -22,6 +22,7 @@ parser.add_argument("--durable-boundary-mutants", action="store_true")
 parser.add_argument("--store-request-mutants", action="store_true")
 parser.add_argument("--store-adoption-mutants", action="store_true")
 parser.add_argument("--forward-actor-mutants", action="store_true")
+parser.add_argument("--continuous-recovery-mutants", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 database = root / "src/server/database/Database"
@@ -97,7 +98,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
             args.pending_recovery_mutants, args.shared_service_mutants, args.retained_completion_mutants,
             args.expected_write_mutants, args.retained_readback_mutants, args.custody_mutants,
             args.prewrite_holder_mutants, args.durable_boundary_mutants, args.store_request_mutants,
-            args.store_adoption_mutants, args.forward_actor_mutants)):
+            args.store_adoption_mutants, args.forward_actor_mutants, args.continuous_recovery_mutants)):
         variants = []
         if args.mutants:
             variants += [
@@ -144,11 +145,13 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
                  "auto capture = fence.TryReserveCapture(operation.owner + 1);\n"
                  "        if (!capture)\n            return {};\n"
                  "        auto hold = fence.TryPromoteCapture(*capture, operation.owner + 1);"),
-                ("!task->GetTransaction() ||\n            !Current(owner, operation, scope, stamp)",
-                 "!task->GetTransaction() ||\n            (void(Current(owner, operation, scope, stamp)), false)"),
-                ("hold.Settle(record->result)", "PB59RecoveryWriteFence::RecoverySettlement::NoWrite"),
+                ("!task->GetTransaction() ||\n            !Current(owner, operation, scope, stamp))\n"
+                 "            return false;\n        possiblySubmitted =",
+                 "!task->GetTransaction() ||\n            (void(Current(owner, operation, scope, stamp)), false))\n"
+                 "            return false;\n        possiblySubmitted ="),
+                ("hold->Settle(record->result)", "PB59RecoveryWriteFence::RecoverySettlement::NoWrite"),
                 ("if (!record)\n            return std::nullopt;",
-                 "if (!record) { (void)hold.Settle(DatabaseTransactionResult::FromExecutionCode("
+                 "if (!record) { (void)hold->Settle(DatabaseTransactionResult::FromExecutionCode("
                  "DatabaseTransactionResult::NotEnqueuedCode)); return std::nullopt; }"),
             ]
         if args.pending_recovery_mutants:
@@ -252,6 +255,18 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
                  "(void(received), false)"),
                 ("snapshot.positions[snapshot.count] = pos;", ""),
                 ("snapshot.bags[slot - INVENTORY_SLOT_BAG_START] = {guid, bag->GetBagSize()};", ""),
+            ]
+        if args.continuous_recovery_mutants:
+            variants += [
+                ("!_recoveryAdmitted || &fence != &_fence", "&fence != &_fence"),
+                (" || &fence != &_fence", ""),
+                (" || stamp.session != _actor.stamp.session", ""),
+                ("            operation.sessionIncarnation != _actor.sessionIncarnation ||\n", ""),
+                ("        _recoveryAdmitted = false;\n        auto prepared", "        auto prepared"),
+                ("forwardRoot && (forwardRoot->scope != reserved->scope || forwardRoot->attempt != reserved->root)",
+                 "false"),
+                ("        if (forwardRoot)\n            return std::nullopt;\n        auto marker",
+                 "        auto marker"),
             ]
         for before, after in variants:
             if definitions.count(before) != 1:

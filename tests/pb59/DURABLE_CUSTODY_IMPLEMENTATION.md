@@ -350,11 +350,34 @@ and command eligibility, and rebuild source and plan data before running
 the guard. The thread-local recursion guard and stack-local source filter
 cannot span marker I/O. The native batch executor still owns its own
 transaction scope and requires `CanBegin()` at entry. A future native
-orchestrator must preserve the same exclusive writer-fence lease through
-any recovery handoff, since the recovery prepare path currently tries to
-acquire a fresh capture and will refuse while the forward lease is held.
-The native continuation, transfer and settlement have no callers in this
-patch.
+continuation can use the dormant handoff below under the same service
+fence.
+
+## Transferring the forward lease to recovery
+
+After a forward receipt admits the command, the same actor can stage a
+recovery save on the same fence. Recovery can use a newer inventory
+revision, within the original Core capture session, after mutations have
+changed the inventory. It also requires the original Player and session
+incarnations and the current quarantined recovery scope. The existing
+recovery-only path still obtains its own fence lease.
+
+The shared staging function builds the undispatched transaction and
+reserves the protected observer receipt before moving the lease into the
+payload. Failure during staging leaves the forward holder able to retry
+with the same exclusive lease. The handoff prevents re-entry during
+staging and a second transfer after success.
+
+The inherited lease is already marked submitted. Its recovery payload
+requires the exact forward root and store scope, including restore epoch,
+and can only enter the pending owner after a durable recovery receipt.
+Dropping the payload, losing a marker acknowledgement, declining queue
+admission or cancelling the item save keeps custody held. An item commit
+still requires persisted-state verification. The store checks that dirty
+items submitted for this recovery belong to the active forward root.
+Native integration must verify the recovery queue contains only eligible
+originals, especially when the command also staged new grants. This
+handoff remains dormant.
 
 ## Writers at the proposed integration tuple
 
