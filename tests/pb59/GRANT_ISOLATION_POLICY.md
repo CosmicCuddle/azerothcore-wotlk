@@ -81,10 +81,33 @@ game schemas, and the store references only itself.
 --   GRANT DELETE ON acore_pb59_custody.pb59_custody_active_item  TO 'pb59resolver'@'localhost';
 ```
 
-### Checker contract (corrected per CS01 #80 7282155414)
+### Checker contract (corrected per CS01 #80 7282155414 and 7308591977)
 
-`evaluate(attestation)` returns `(ACCEPTED | REFUSED | UNKNOWN, reasons)`. Refusals are collected first, so an
-incomplete attestation never masks an observed violation.
+There are two separate verdicts:
+
+- `evaluate_security(attestation)` returns `(ACCEPTED | REFUSED | UNKNOWN, reasons)` for **custody isolation
+  only**: can any ordinary path reach the custody tables? Refusals are collected first, so an incomplete
+  attestation never masks an observed violation.
+- `evaluate(attestation)` returns `{"security": ..., "readiness": (READY | NOT_READY | UNKNOWN, reasons)}`.
+  Readiness asks whether the bound accounts can operate:
+  - exactly one readback account is bound (its own least privilege is judged separately by U6
+    `EvaluatePrivileges`);
+  - the writer and the resolver hold every required privilege;
+  - the writer is not locked.
+
+  A **locked resolver is READY**: operator clearance may be intentionally disabled while inactive, and the checker
+  never asks for an operator account to be unlocked just to pass. READY implies ACCEPTED. Refused isolation gives
+  NOT_READY, and unknown isolation gives UNKNOWN.
+- **Typed failure.** Malformed input of any shape yields UNKNOWN or REFUSED: lists, dicts, sets, numbers, bytes,
+  None, or well-typed strings that no pattern accepts, anywhere in the profile, bindings, account facts, grants or
+  stored objects. It never raises an exception. Only validated accounts are ever used as keys or iterated later.
+  Reasons never echo an unvalidated value. A catch-all returns UNKNOWN for anything unforeseen, and tests show it
+  is not what handles the known malformed shapes.
+- **Exact version binding.** The profile must name an exactly reviewed product and `VERSION()` string from
+  `SUPPORTED_PROFILES`; today that is only `mysql` / `8.0.46-0ubuntu0.24.04.5`, the build of the 30 Nov run.
+  A missing version, `8.0.46` alone, any other build, or another flavour is UNKNOWN. The bound `system` accounts
+  must equal that build's built-ins (`mysql.infoschema`, `mysql.session`, `mysql.sys`); otherwise the inventory
+  is incomplete and the result is UNKNOWN.
 
 - **Typed, complete attestation.** It must include all of the following, or the result is UNKNOWN:
   - `profile`;
@@ -94,6 +117,8 @@ incomplete attestation never masks an observed violation.
   - the stored-object inventory, even if it is empty.
 
   Exactly one writer and one resolver must be bound. A missing one is UNKNOWN; two of either is REFUSED.
+  Missing *required* privileges no longer refuse isolation (a missing right weakens nothing); they make readiness
+  NOT_READY.
 - **Supported profile only.** The attested profile must be MySQL 8.0 with `partial_revokes` OFF and
   `lower_case_table_names` 0, 1 or 2. Anything else is UNKNOWN, and is still judged case-insensitively so that real
   violations refuse. MariaDB and partial revokes would need their own rules and are not guessed.
@@ -114,8 +139,13 @@ incomplete attestation never masks an observed violation.
   object is a bridge and is REFUSED. INVOKER objects are judged by their caller's grants.
 - **DBA credential reuse.** An account bound to two roles, for example dba plus world, is REFUSED.
 
-**Tests:** `test_grant_isolation_policy.py`, 12 tests. Every rule is covered by an adversarial case that fails for
-that rule's own reason. 29 targeted mutants: all killed.
+**Tests:** `test_grant_isolation_policy.py`, 22 tests. Every rule is covered by an adversarial case that fails for
+that rule's own reason. 29 targeted mutants: all killed (first round). The 7308591977 corrections add 10 tests:
+- typed failure: 232 malformed shapes, CS01's two reported crashes, top-level garbage and the catch-all;
+- version binding;
+- readiness.
+
+All 19 targeted mutants on the new logic are killed; a 20th found a redundant check, which was removed.
 
 **Still needs an operator.** The checker judges only what it is given. Completeness of the grant and stored-object
 inventories, including dynamic and routine grants (`mysql.procs_priv`, `mysql.global_grants`), and the
