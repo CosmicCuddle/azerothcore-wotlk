@@ -353,6 +353,32 @@ transaction scope and requires `CanBegin()` at entry. A future native
 continuation can use the dormant handoff below under the same service
 fence.
 
+## Resuming the forward command
+
+The forward holder keeps the original argument and AutoGear mode as
+values. It binds the sender's canonical GUID and Player and session
+incarnations before issuing the marker. The store request still carries
+only the bot's marker evidence. The sender must be in world with a
+session currently bound to that Player, outside login and logout.
+
+The serialized continuation consumes the exact receipt once. It resolves
+bot and sender by GUID and checks both against the admitted identities.
+The caller rebuilds a plan from the original command, the current sender
+and bot, and fresh progression, configuration, master and item source
+facts. The builder is read-only with respect to inventory and returns no
+plan on refusal. After planning, Core resolves both players again and
+checks the bot's original inventory capture before dispatching the whole
+executor. The resolver, builder and executor run synchronously in the same
+serialized context. The holder keeps no references into a prior plan,
+source filter or PlayerbotAI instance across I/O.
+
+One outer gate covers both strip and direct factory grants with zero
+strip operations, plus BiS and finishers within the shared executor. The
+gate holds the registered writer fence while leaving the per-batch
+transaction scope available. A refusal after marker issue keeps custody
+held. The injected producer exercises this contract offline. The native
+call path remains dormant.
+
 ## Transferring the forward lease to recovery
 
 After a forward receipt admits the command, the same actor can stage a
@@ -375,9 +401,13 @@ Dropping the payload, losing a marker acknowledgement, declining queue
 admission or cancelling the item save keeps custody held. An item commit
 still requires persisted-state verification. The store checks that dirty
 items submitted for this recovery belong to the active forward root.
-Native integration must verify the recovery queue contains only eligible
-originals, especially when the command also staged new grants. This
-handoff remains dormant.
+`AppendPB59InventorySaveBatch` collects the complete eligible dirty queue,
+including `ITEM_NEW` entries. The mixed-queue fixture stages two originals
+and one post-marker grant. The writer fails the active-root membership
+check, no recovery admission receipt is minted, the item task stays
+undispatched and custody remains held. Native integration must establish
+how that queue contains only the authorized original rows before recovery
+submission. This handoff remains dormant.
 
 ## Writers at the proposed integration tuple
 

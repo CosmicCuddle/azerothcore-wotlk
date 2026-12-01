@@ -23,6 +23,7 @@ parser.add_argument("--store-request-mutants", action="store_true")
 parser.add_argument("--store-adoption-mutants", action="store_true")
 parser.add_argument("--forward-actor-mutants", action="store_true")
 parser.add_argument("--continuous-recovery-mutants", action="store_true")
+parser.add_argument("--serialized-continuation-mutants", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 database = root / "src/server/database/Database"
@@ -98,7 +99,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
             args.pending_recovery_mutants, args.shared_service_mutants, args.retained_completion_mutants,
             args.expected_write_mutants, args.retained_readback_mutants, args.custody_mutants,
             args.prewrite_holder_mutants, args.durable_boundary_mutants, args.store_request_mutants,
-            args.store_adoption_mutants, args.forward_actor_mutants, args.continuous_recovery_mutants)):
+            args.store_adoption_mutants, args.forward_actor_mutants, args.continuous_recovery_mutants,
+            args.serialized_continuation_mutants)):
         variants = []
         if args.mutants:
             variants += [
@@ -246,10 +248,9 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
             ]
         if args.forward_actor_mutants:
             variants += [
-                (" || !_hold.MarkPossiblySubmitted()", ""),
+                (" ||\n            !_hold.MarkPossiblySubmitted()", ""),
                 ("std::exchange(_awaitingAdmission, false)", "_awaitingAdmission"),
-                ("std::exchange(_awaitingAdmission, false) || CaptureActor(actor) != _actor",
-                 "std::exchange(_awaitingAdmission, false)"),
+                (" && CaptureActor(*actor) == _actor", ""),
                 ("!std::move(received).ConsumeForward(_identity.scope, _identity.attempt, "
                  "_actor.Evidence(_identity.attempt))",
                  "(void(received), false)"),
@@ -267,6 +268,16 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
                  "false"),
                 ("        if (forwardRoot)\n            return std::nullopt;\n        auto marker",
                  "        auto marker"),
+            ]
+        if args.serialized_continuation_mutants:
+            variants += [
+                ("CaptureSender(sender) != _sender", "(void(CaptureSender(sender)), false)"),
+                (" && CaptureSender(*sender) == _sender", ""),
+                ("std::as_const(*actor), std::as_const(*sender), _request)",
+                 "std::as_const(*actor), std::as_const(*sender), CommandRequest{})"),
+                ("auto const [liveActor, liveSender] = resolvePlayers();",
+                 "auto const [liveActor, liveSender] = std::pair{actor, sender};"),
+                ("        if (!current(liveActor, liveSender))\n            return false;\n", ""),
             ]
         for before, after in variants:
             if definitions.count(before) != 1:
