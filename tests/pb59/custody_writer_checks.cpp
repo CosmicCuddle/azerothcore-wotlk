@@ -142,11 +142,17 @@ namespace
         return {name, {Parameter(args)...}};
     }
 
+    WriteResult WriteForward(Writer<Session>& writer, ItemWriteEvidence const& evidence)
+    {
+        auto reserved = writer.ReserveForwardAttempt();
+        return reserved ? writer.InsertForward(std::move(*reserved), evidence) : WriteResult{};
+    }
+
     void CheckWrite()
     {
         Session session;
         Writer writer(session, Scope);
-        STORE_CHECK(writer.InsertForward(Evidence).status == WriteStatus::Refused && session.calls.empty());
+        STORE_CHECK(WriteForward(writer, Evidence).status == WriteStatus::Refused && session.calls.empty());
         STORE_CHECK(writer.AllocateGeneration() == 1 && session.image.generation == 1);
         STORE_CHECK(session.calls == std::vector<Call>{
             {"begin"}, Expected(Statement::LockStore, Scope.installation, Scope.realm, Format, Scope.epoch),
@@ -155,7 +161,7 @@ namespace
             {"commit"}});
         STORE_CHECK(!writer.AllocateGeneration() && session.calls.size() == 5);
         session.calls.clear();
-        auto const first = writer.InsertForward(Evidence);
+        auto const first = WriteForward(writer, Evidence);
         STORE_CHECK(first.status == WriteStatus::InsertedDurably && first.attempt == Attempt{1, 1});
         STORE_CHECK(session.calls == std::vector<Call>{
             {"begin"}, Expected(Statement::LockStore, Scope.installation, Scope.realm, Format, Scope.epoch),
@@ -172,7 +178,7 @@ namespace
         auto empty = Evidence;
         empty.ownerGuid = 46;
         empty.items = {};
-        auto const second = writer.InsertForward(empty);
+        auto const second = WriteForward(writer, empty);
         STORE_CHECK(second.status == WriteStatus::InsertedDurably && second.attempt == Attempt{1, 2});
         STORE_CHECK(session.committedRows == 8 && session.calls.size() == 6);
     }
@@ -197,14 +203,14 @@ namespace
         session.calls.clear();
         auto invalid = Evidence;
         invalid.ownerGuid = 0;
-        STORE_CHECK(writer.InsertForward(invalid).status == WriteStatus::Refused);
+        STORE_CHECK(WriteForward(writer, invalid).status == WriteStatus::Refused);
         invalid = Evidence;
         std::array<std::uint32_t, 2> const duplicate{71, 71};
         invalid.items = duplicate;
-        STORE_CHECK(writer.InsertForward(invalid).status == WriteStatus::Refused);
+        STORE_CHECK(WriteForward(writer, invalid).status == WriteStatus::Refused);
         std::array<std::uint32_t, MaximumMembers + 1> const overflow{};
         invalid.items = overflow;
-        STORE_CHECK(writer.InsertForward(invalid).status == WriteStatus::Refused);
+        STORE_CHECK(WriteForward(writer, invalid).status == WriteStatus::Refused);
         STORE_CHECK(session.calls.empty());
 
         for (bool generationChanged : {false, true})
@@ -215,7 +221,7 @@ namespace
             shifted.image.activeOwners = MaximumActiveOwners;
             shifted.image.generation += generationChanged ? 1 : 0;
             shifted.calls.clear();
-            auto const failed = other.InsertForward(Evidence);
+            auto const failed = WriteForward(other, Evidence);
             STORE_CHECK(failed.status == WriteStatus::Unconfirmed && failed.attempt == Attempt{1, 1});
             STORE_CHECK(!shifted.committedRows && shifted.calls.back().name == "abandon");
             STORE_CHECK(shifted.calls.size() == (generationChanged ? 3u : 4u));
@@ -233,7 +239,7 @@ namespace
             STORE_CHECK(!writer.AllocateGeneration());
             STORE_CHECK(session.image.generation == (failure == 5 ? 1u : 0u) &&
                 session.calls.back().name == "abandon");
-            STORE_CHECK(!writer.AllocateGeneration() && writer.InsertForward(Evidence).status == WriteStatus::Refused);
+            STORE_CHECK(!writer.AllocateGeneration() && WriteForward(writer, Evidence).status == WriteStatus::Refused);
             STORE_CHECK(session.calls.size() == failure + 1);
         }
         for (std::size_t failure = 1; failure <= 10; ++failure)
@@ -244,11 +250,11 @@ namespace
             session.calls.clear();
             session.failAt = failure;
             session.commitBeforeFailure = true;
-            auto const refused = writer.InsertForward(Evidence);
+            auto const refused = WriteForward(writer, Evidence);
             STORE_CHECK(refused.status == WriteStatus::Unconfirmed && refused.attempt == Attempt{1, 1} &&
                 !refused.admission);
             STORE_CHECK(session.committedRows == (failure == 10 ? 6u : 0u) && session.calls.back().name == "abandon");
-            STORE_CHECK(writer.InsertForward(Evidence).status == WriteStatus::Refused);
+            STORE_CHECK(WriteForward(writer, Evidence).status == WriteStatus::Refused);
             STORE_CHECK(session.calls.size() == failure + 1);
         }
         for (std::uint64_t affected : {0u, 2u})
@@ -259,7 +265,7 @@ namespace
             session.calls.clear();
             session.failAt = 5;
             session.affectedOnFailure = affected;
-            STORE_CHECK(writer.InsertForward(Evidence).status == WriteStatus::Unconfirmed);
+            STORE_CHECK(WriteForward(writer, Evidence).status == WriteStatus::Unconfirmed);
             STORE_CHECK(!session.committedRows && session.calls.size() == 6 && session.calls.back().name == "abandon");
         }
     }
@@ -285,7 +291,7 @@ namespace
         Session session;
         Writer writer(session, Scope);
         STORE_CHECK(writer.AllocateGeneration() == 1);
-        auto const root = writer.InsertForward(Evidence);
+        auto const root = WriteForward(writer, Evidence);
         STORE_CHECK(root.status == WriteStatus::InsertedDurably);
         session.calls.clear();
 
@@ -323,7 +329,7 @@ namespace
             Session session;
             Writer writer(session, Scope);
             STORE_CHECK(writer.AllocateGeneration() == 1);
-            auto const root = writer.InsertForward(Evidence);
+            auto const root = WriteForward(writer, Evidence);
             STORE_CHECK(root.status == WriteStatus::InsertedDurably);
             session.calls.clear();
             session.failAt = failure;
@@ -340,7 +346,7 @@ namespace
             Session session;
             Writer writer(session, Scope);
             STORE_CHECK(writer.AllocateGeneration() == 1);
-            auto const root = writer.InsertForward(Evidence);
+            auto const root = WriteForward(writer, Evidence);
             STORE_CHECK(root.status == WriteStatus::InsertedDurably);
             session.calls.clear();
             auto recovery = RecoveryFor(root.attempt);
@@ -384,7 +390,7 @@ namespace
         Writer firstWriter(first, Scope);
         Writer secondWriter(second, Scope);
         STORE_CHECK(firstWriter.AllocateGeneration() == 1);
-        STORE_CHECK(firstWriter.InsertForward(Evidence).status == WriteStatus::InsertedDurably &&
+        STORE_CHECK(WriteForward(firstWriter, Evidence).status == WriteStatus::InsertedDurably &&
             shared.unresolvedRoot);
         STORE_CHECK(!secondWriter.AllocateGeneration() && shared.generation == 1);
         STORE_CHECK(second.calls.size() == 4 && second.calls.back().name == "abandon");
@@ -393,7 +399,7 @@ namespace
         shared.activeOwners = MaximumActiveOwners;
         auto another = Evidence;
         another.ownerGuid += 1;
-        STORE_CHECK(firstWriter.InsertForward(another).status == WriteStatus::Unconfirmed);
+        STORE_CHECK(WriteForward(firstWriter, another).status == WriteStatus::Unconfirmed);
         STORE_CHECK(first.calls.size() == 4 && first.calls.back().name == "abandon");
 
         StoreImage empty;
@@ -403,8 +409,8 @@ namespace
         Writer newWriter(newSession, Scope);
         STORE_CHECK(oldWriter.AllocateGeneration() == 1);
         STORE_CHECK(newWriter.AllocateGeneration() == 2);
-        STORE_CHECK(oldWriter.InsertForward(Evidence).status == WriteStatus::Unconfirmed);
-        auto const latest = newWriter.InsertForward(Evidence);
+        STORE_CHECK(WriteForward(oldWriter, Evidence).status == WriteStatus::Unconfirmed);
+        auto const latest = WriteForward(newWriter, Evidence);
         STORE_CHECK(latest.status == WriteStatus::InsertedDurably && latest.attempt == Attempt{2, 1});
     }
 
@@ -419,7 +425,7 @@ namespace
             Session session;
             Writer writer(session, Scope);
             STORE_CHECK(writer.AllocateGeneration() == 1);
-            auto result = writer.InsertForward(Evidence);
+            auto result = WriteForward(writer, Evidence);
             STORE_CHECK(result.admission.has_value());
             if (!result.admission)
                 continue;
@@ -454,7 +460,7 @@ namespace
             items.front() = 70;
         };
         session.calls.clear();
-        auto captured = writer.InsertForward(changed);
+        auto captured = WriteForward(writer, changed);
         STORE_CHECK(captured.admission && session.calls.size() == 10);
         if (captured.admission && session.calls.size() == 10)
         {
@@ -472,7 +478,7 @@ namespace
             Session session;
             Writer writer(session, Scope);
             STORE_CHECK(writer.AllocateGeneration() == 1);
-            auto root = writer.InsertForward(Evidence);
+            auto root = WriteForward(writer, Evidence);
             auto const recovery = RecoveryFor(root.attempt);
             auto child = WriteRecovery(writer, recovery);
             STORE_CHECK(root.admission && child.admission);
@@ -502,6 +508,77 @@ namespace
         }
     }
 
+    void CheckForwardReservation()
+    {
+        static_assert(!std::is_default_constructible_v<ForwardReservation>);
+        static_assert(!std::is_copy_constructible_v<ForwardReservation>);
+        static_assert(!std::is_same_v<ForwardReservation, RecoveryReservation>);
+
+        Session session;
+        Writer writer(session, Scope);
+        STORE_CHECK(!writer.ReserveForwardAttempt() && session.calls.empty());
+        STORE_CHECK(writer.AllocateGeneration() == 1);
+        session.calls.clear();
+        auto reserved = writer.ReserveForwardAttempt();
+        STORE_CHECK(reserved && reserved->ReservedAttempt() == Attempt{1, 1} && session.calls.empty());
+        if (!reserved)
+            return;
+        auto const described = reserved->Describe();
+        STORE_CHECK(described && described->scope == Scope && described->root == Attempt{} &&
+            described->attempt == Attempt{1, 1});
+        auto moved = std::move(*reserved);
+        STORE_CHECK(!reserved->Describe() && moved.ReservedAttempt() == Attempt{1, 1});
+        STORE_CHECK(writer.InsertForward(std::move(*reserved), Evidence).status == WriteStatus::Refused);
+        STORE_CHECK(session.calls.empty());
+
+        Session otherSession;
+        auto otherScope = Scope;
+        ++otherScope.epoch.front();
+        Writer other(otherSession, otherScope);
+        STORE_CHECK(other.AllocateGeneration() == 1);
+        otherSession.calls.clear();
+        STORE_CHECK(other.InsertForward(std::move(moved), Evidence).status == WriteStatus::Refused);
+        STORE_CHECK(!moved.Describe() && otherSession.calls.empty());
+        STORE_CHECK(writer.InsertForward(std::move(moved), Evidence).status == WriteStatus::Refused);
+
+        auto invalid = writer.ReserveForwardAttempt();
+        auto incomplete = Evidence;
+        incomplete.ownerGuid = 0;
+        STORE_CHECK(invalid && invalid->ReservedAttempt() == Attempt{1, 2});
+        if (!invalid)
+            return;
+        STORE_CHECK(writer.InsertForward(std::move(*invalid), incomplete).status == WriteStatus::Refused);
+        STORE_CHECK(writer.InsertForward(std::move(*invalid), Evidence).status == WriteStatus::Refused);
+        auto exact = writer.ReserveForwardAttempt();
+        auto later = writer.ReserveForwardAttempt();
+        STORE_CHECK(exact && later && exact->ReservedAttempt() == Attempt{1, 3} &&
+            later->ReservedAttempt() == Attempt{1, 4} && session.calls.empty());
+        if (!exact)
+            return;
+        auto const attempt = *exact->ReservedAttempt();
+        auto result = writer.InsertForward(std::move(*exact), Evidence);
+        STORE_CHECK(result.admission && result.attempt == attempt && !exact->Describe());
+        if (result.admission)
+            STORE_CHECK(std::move(*result.admission).ConsumeForward(Scope, attempt, Evidence));
+        session.calls.clear();
+        STORE_CHECK(writer.InsertForward(std::move(*exact), Evidence).status == WriteStatus::Refused);
+        STORE_CHECK(session.calls.empty());
+
+        StoreImage shared;
+        Session oldSession(&shared);
+        Session currentSession(&shared);
+        Writer oldWriter(oldSession, Scope);
+        Writer currentWriter(currentSession, Scope);
+        STORE_CHECK(oldWriter.AllocateGeneration() == 1);
+        auto oldReservation = oldWriter.ReserveForwardAttempt();
+        STORE_CHECK(oldReservation && currentWriter.AllocateGeneration() == 2);
+        if (!oldReservation)
+            return;
+        currentSession.calls.clear();
+        STORE_CHECK(currentWriter.InsertForward(std::move(*oldReservation), Evidence).status == WriteStatus::Refused);
+        STORE_CHECK(!oldReservation->Describe() && currentSession.calls.empty());
+    }
+
     void CheckRecoveryReservation()
     {
         static_assert(!std::is_default_constructible_v<RecoveryReservation>);
@@ -511,7 +588,7 @@ namespace
         Writer writer(session, Scope);
         STORE_CHECK(!writer.ReserveRecoveryAttempt({1, 1}) && session.calls.empty());
         STORE_CHECK(writer.AllocateGeneration() == 1);
-        auto const root = writer.InsertForward(Evidence);
+        auto const root = WriteForward(writer, Evidence);
         auto const expected = RecoveryFor(root.attempt);
         session.calls.clear();
         auto reserved = writer.ReserveRecoveryAttempt(root.attempt);
@@ -567,6 +644,7 @@ int main()
     CheckCurrentLockedCustody();
     CheckForwardAdmission();
     CheckRecoveryAdmission();
+    CheckForwardReservation();
     CheckRecoveryReservation();
     if (Failures)
         return 1;

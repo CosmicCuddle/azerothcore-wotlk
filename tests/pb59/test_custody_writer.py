@@ -49,9 +49,14 @@ with tempfile.TemporaryDirectory(prefix="pb59-custody-writer-") as temporary:
             ("_scope == scope &&", "(void(scope), true) &&"),
             ("bound.receiptSerial == evidence.receiptSerial &&", ""),
             ("&& std::ranges::equal(stored.items, current.items)", ""),
-            ("!std::exchange(reservation._fresh, false) ||", "!reservation._fresh ||"),
-            ("reservation._scope != _scope ||", ""),
+            ("std::exchange(reservation._fresh, false) &&", "reservation._fresh &&"),
+            ("reservation._scope == _scope &&", ""),
+            ("_generation && reservation._attempt.generation == _generation;", "_generation;"),
             (" || reservation._root != evidence.root", ""),
+            ("Attempt const attempt = reservation._attempt;\n"
+             "        AdmissionReceipt receipt(AdmissionReceipt::Kind::Forward,",
+             "Attempt const attempt{_generation, ++_ordinal};\n"
+             "        AdmissionReceipt receipt(AdmissionReceipt::Kind::Forward,"),
             ("AdmissionReceipt receipt(AdmissionReceipt::Kind::Forward,",
              "AdmissionReceipt receipt(AdmissionReceipt::Kind::Recovery,"),
         ]

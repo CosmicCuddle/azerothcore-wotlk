@@ -289,8 +289,13 @@ A moved or consumed receipt, an incorrect match or a lost commit
 acknowledgement cannot authorize another attempt. The native coordinator
 must still re-resolve the owner and bind the reserved store attempt to
 the exact holder before allowing mutation or task dispatch. Reserving the
-attempt assigns its identity without database I/O. A moved, mismatched or
-used reservation cannot submit another marker.
+attempt assigns its identity without database I/O. Forward and recovery
+reserve distinct move-only capabilities from the same monotone allocator.
+The caller can bind the forward key before the marker call, and the store
+uses that exact key even if later attempts have already been reserved.
+A moved, mismatched or used reservation cannot submit another marker.
+Reservation alone supplies identity. Marker admission still requires an
+attested commit and live actor revalidation before any mutable call.
 
 The prepared recovery holder can now package that reservation for the
 store writer. It binds the current Player and session, the exact observer
