@@ -6,6 +6,7 @@
 #include "PB59ExpectedInventoryWrites.h"
 #include "PB59NativeRecoveryCollection.h"
 #include "PB59CharacterSaveObserver.h"
+#include "PB59CustodyWriter.h"
 #include "PB59InventoryWriteFence.h"
 #include "PB59PendingInventoryWrites.h"
 #include "PB59TransactionAdmission.h"
@@ -66,9 +67,17 @@ enum EnchantmentSlot : uint8 { SlotZero };
 constexpr uint8 MAX_ITEM_PROTO_SPELLS = 5;
 constexpr uint8 MAX_ENCHANTMENT_SLOT = 12;
 
+enum class HighGuid { Player = 0, Item = 0x4000 };
+
 struct ObjectGuid
 {
     using LowType = uint32;
+    template<HighGuid Kind>
+    static ObjectGuid Create(LowType counter)
+    {
+        return {counter ? uint64(counter) | (uint64(Kind) << 48) : 0};
+    }
+
     uint64 value = 0;
     uint64 GetRawValue() const { return value; }
     LowType GetCounter() const { return static_cast<LowType>(value); }
@@ -526,6 +535,46 @@ static int CheckInventoryLinks()
     return 0;
 }
 
+namespace StoreStatement = PB59::Custody::Statement;
+struct FixtureStoreSession
+{
+    std::uint64_t generation = 0;
+    bool durable = true;
+    bool abandoned = false;
+    std::size_t executions = 0;
+
+    bool BeginAttested() noexcept { return !abandoned; }
+    bool CommitDurably() noexcept { return durable; }
+    void Abandon() noexcept { abandoned = true; }
+
+    std::optional<std::uint64_t> ReadInteger(std::string_view sql,
+        std::span<PB59::Custody::Parameter const> params) noexcept
+    {
+        if (sql == StoreStatement::LockStore)
+            return generation;
+        if (sql == StoreStatement::LockPriorCustody || sql == StoreStatement::CountActive)
+            return 0;
+        if (sql == StoreStatement::LockRoot)
+            return 1;
+        if (sql == StoreStatement::LockRootMember)
+        {
+            auto const item = std::get<std::uint64_t>(params.back());
+            return item == 50 || item == 41 ? std::optional<std::uint64_t>(1) : std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::uint64_t> Execute(std::string_view sql,
+        std::span<PB59::Custody::Parameter const> params) noexcept
+    {
+        ++executions;
+        if (sql == StoreStatement::AdvanceGeneration)
+            generation = std::get<std::uint64_t>(params.front());
+        return 1;
+    }
+};
+
+
 struct InventoryBatchFixture
 {
     explicit InventoryBatchFixture(uint64 guid = 0)
@@ -798,6 +847,112 @@ int Player::CheckRecoveryPayload()
         ITEM_CHECK(bool(prewriteFence.TryReserveCapture(expected.owner)) == !startPrewrite);
         ITEM_CHECK(prewriteFence.HasUnresolvedCustody() == startPrewrite);
     }
+    {
+        using namespace PB59::Custody;
+        StoreScope const storeScope{490, 1, {12}};
+        std::array<uint32, 2> const counters{50, 41};
+        for (unsigned fault = 0; fault < 12; ++fault)
+        {
+            PB59RecoveryWriteFence storeFence;
+            FixtureStoreSession session;
+            Writer writer(session, storeScope);
+            ITEM_CHECK(writer.AllocateGeneration() == 1);
+            std::optional<PB59PreparedRecoverySave::StoreRequest> request;
+            std::optional<RecoveryEvidence> expectedRecovery;
+            uint64 ownerGuid = 83;
+            bool const prepared = fault == 0 || fault >= 5;
+            {
+                if (fault == 3)
+                    ownerGuid |= uint64(1) << 32;
+                InventoryBatchFixture fixture(ownerGuid);
+                auto& player = fixture.inventory.player;
+                if (fault == 2)
+                {
+                    auto& item = fixture.inventory.item;
+                    item.guid.value |= uint64(1) << 32;
+                    fixture.inventory.bag.links[item.slot] = item.guid;
+                }
+                Ledger::MutationScope scope(player._pb59Transaction);
+                ITEM_CHECK(player.ArmRecovery(scope.GetTicket()));
+                auto const expected = operation(player, scope);
+                ItemWriteEvidence const forward{83, expected.ownerIncarnation, expected.sessionIncarnation,
+                    expected.ticket, fixture.stamp.session, fixture.stamp.revision, counters};
+                auto forwardReservation = writer.ReserveForwardAttempt();
+                ITEM_CHECK(forwardReservation);
+                auto root = writer.InsertForward(std::move(*forwardReservation), forward);
+                auto reservation = writer.ReserveRecoveryAttempt(root.attempt);
+                ITEM_CHECK(root.status == WriteStatus::InsertedDurably && reservation);
+                auto const oldExecutions = session.executions;
+                auto pending = PreparePB59RecoverySavePayload(storeFence, &player, expected, scope, fixture.stamp);
+                ITEM_CHECK(pending && pending->BindCompletion(&player, scope));
+                auto const marker = pending->DescribePrewriteHold(&player, scope, {490, 1}, {1, 2});
+                ITEM_CHECK(marker);
+                expectedRecovery.emplace(RecoveryEvidence{root.attempt, forward, uint16(marker->receipt.slot),
+                    marker->receipt.serial, marker->receipt.identity.sequence});
+                if (fault == 1)
+                    ++player.session.incarnation;
+                std::optional<RecoveryReservation> moved;
+                if (fault == 4)
+                    moved.emplace(std::move(*reservation));
+                auto staged = pending->BeginStorePrewriteHold(&player, scope, std::move(*reservation));
+                ITEM_CHECK(bool(staged) == prepared && session.executions == oldExecutions);
+                if (staged)
+                {
+                    ITEM_CHECK(!reservation->ReservedAttempt() && !pending->MarkPossiblySubmitted(&player, scope));
+                    if (fault < 6)
+                        request.emplace(std::move(*staged));
+                    else if (fault < 9)
+                    {
+                        auto result = std::move(*staged).Write(writer);
+                        ITEM_CHECK(root.admission && result.admission);
+                        if (fault == 7)
+                            ++player.session.incarnation;
+                        auto& admission = fault == 8 ? *root.admission : *result.admission;
+                        ITEM_CHECK(pending->ConfirmStorePrewrite(&player, scope, std::move(admission)) == (fault == 6));
+                        ITEM_CHECK(!pending->ConfirmStorePrewrite(&player, scope, std::move(*result.admission)));
+                        ITEM_CHECK(!pending->MarkPossiblySubmitted(&player, scope));
+                    }
+                    else
+                    {
+                        auto result = std::move(*staged).Write(writer);
+                        ITEM_CHECK(root.admission && result.admission);
+                        PB59PendingRecoverySaves pendingSaves(storeFence);
+                        if (fault == 9)
+                            pendingSaves.CloseAdmission();
+                        if (fault == 10)
+                            ++player.session.incarnation;
+                        unsigned submissions = 0;
+                        auto& admission = fault == 11 ? *root.admission : *result.admission;
+                        auto const status = pendingSaves.TrySubmitStoreRecovery(std::move(pending), &player, scope,
+                            std::move(admission), [&](auto&&) { ++submissions; });
+                        auto const refusal = fault == 9
+                            ? PB59::InventoryWriteAdmission::Closed : PB59::InventoryWriteAdmission::Declined;
+                        ITEM_CHECK(status == refusal && !submissions);
+                        ITEM_CHECK(pendingSaves.Idle() && !pendingSaves.PollOne());
+                        ITEM_CHECK(!std::move(admission).ConsumeRecovery(
+                            storeScope, result.attempt, *expectedRecovery));
+                    }
+                }
+                ITEM_CHECK((!pending || !pending->PollCompletion()) && RecoveryQueue->Empty());
+            }
+            ITEM_CHECK(storeFence.HasUnresolvedCustody() == prepared);
+            ITEM_CHECK(bool(storeFence.TryTrackWrite(ownerGuid)) == !prepared);
+            if (request)
+            {
+                session.durable = fault != 5;
+                auto result = std::move(*request).Write(writer);
+                ITEM_CHECK((result.attempt == Attempt{1, 2}));
+                auto const status = session.durable ? WriteStatus::InsertedDurably : WriteStatus::Unconfirmed;
+                ITEM_CHECK(result.status == status);
+                ITEM_CHECK(bool(result.admission) == session.durable && session.abandoned == !session.durable);
+                if (result.admission)
+                    ITEM_CHECK(std::move(*result.admission).ConsumeRecovery(
+                        storeScope, result.attempt, *expectedRecovery));
+                ITEM_CHECK(std::move(*request).Write(writer).status == WriteStatus::Refused);
+                ITEM_CHECK(!storeFence.TryTrackWrite(ownerGuid) && RecoveryQueue->Empty());
+            }
+        }
+    }
     for (bool bindBeforeReplacement : {false, true})
     {
         InventoryBatchFixture fixture;
@@ -1002,11 +1157,19 @@ int Player::CheckPendingRecoverySaves()
     {
         int code;
         Fault fault = Fault::None;
+        bool durable = false;
     };
     for (auto const scenario : {Scenario{0}, Scenario{991}, Scenario{Result::EmptyCode},
              Scenario{Result::NotEnqueuedCode}, Scenario{Result::CancelledBeforeExecutionCode},
-             Scenario{Result::CancelledBeforeExecutionCode, Fault::BeforeQueue}, Scenario{0, Fault::AfterQueue}})
+             Scenario{Result::CancelledBeforeExecutionCode, Fault::BeforeQueue}, Scenario{0, Fault::AfterQueue},
+             Scenario{0, Fault::None, true}, Scenario{991, Fault::None, true},
+             Scenario{Result::AmbiguousCode, Fault::None, true}, Scenario{Result::NotStartedCode, Fault::None, true},
+             Scenario{Result::EmptyCode, Fault::None, true}, Scenario{Result::NotEnqueuedCode, Fault::None, true},
+             Scenario{Result::CancelledBeforeExecutionCode, Fault::None, true},
+             Scenario{Result::CancelledBeforeExecutionCode, Fault::BeforeQueue, true},
+             Scenario{0, Fault::AfterQueue, true}})
     {
+        PB59::Custody::StoreScope const storeScope{490, 1, {12}};
         PB59RecoveryWriteFence fence;
         PB59PendingRecoverySaves pending(fence);
         PB59::Recovery::Operation expected;
@@ -1017,7 +1180,7 @@ int Player::CheckPendingRecoverySaves()
         bool const cancel = scenario.code == Result::CancelledBeforeExecutionCode;
         bool const queued = !reject && scenario.fault != Fault::BeforeQueue;
         {
-            InventoryBatchFixture fixture;
+            InventoryBatchFixture fixture(scenario.durable ? 83 : 0);
             auto& player = fixture.inventory.player;
             Ledger::MutationScope scope(player._pb59Transaction);
             ITEM_CHECK(player.ArmRecovery(scope.GetTicket()));
@@ -1028,10 +1191,38 @@ int Player::CheckPendingRecoverySaves()
             auto const queue = player.m_itemUpdateQueue;
             auto prepared = PreparePB59RecoverySavePayload(fence, &player, expected, scope, fixture.stamp);
             ITEM_CHECK(prepared);
+            std::optional<PB59::Custody::AdmissionReceipt> storeReceipt;
+            if (scenario.durable)
+            {
+                using namespace PB59::Custody;
+                std::array<uint32, 2> const counters{50, 41};
+                FixtureStoreSession storeSession;
+                Writer writer(storeSession, storeScope);
+                ITEM_CHECK(writer.AllocateGeneration() == 1);
+                ItemWriteEvidence const forward{83, expected.ownerIncarnation, expected.sessionIncarnation,
+                    expected.ticket, expectedStamp.session, expectedStamp.revision, counters};
+                auto forwardReservation = writer.ReserveForwardAttempt();
+                ITEM_CHECK(forwardReservation);
+                auto const root = writer.InsertForward(std::move(*forwardReservation), forward);
+                ITEM_CHECK(root.status == WriteStatus::InsertedDurably);
+                auto reservation = writer.ReserveRecoveryAttempt(root.attempt);
+                ITEM_CHECK(reservation && prepared->BindCompletion(&player, scope));
+                auto request = prepared->BeginStorePrewriteHold(&player, scope, std::move(*reservation));
+                ITEM_CHECK(request && RecoveryQueue->Empty());
+                auto result = std::move(*request).Write(writer);
+                ITEM_CHECK(result.admission && RecoveryQueue->Empty());
+                storeReceipt.emplace(std::move(*result.admission));
+            }
             if (reject)
                 RecoveryQueue->Shutdown();
             CharacterDatabase.dispatchFault = scenario.fault;
-            auto const submitted = pending.TrySubmit(std::move(prepared), &player, scope);
+            auto const submitted = storeReceipt
+                ? pending.TrySubmitStoreRecovery(std::move(prepared), &player, scope, std::move(*storeReceipt),
+                    [](auto&& task)
+                    {
+                        CharacterDatabase.AsyncCommitPreparedTransactionWithTransferredOutcome(std::move(task));
+                    })
+                : pending.TrySubmit(std::move(prepared), &player, scope);
             CharacterDatabase.dispatchFault = Fault::None;
             ITEM_CHECK(submitted == PB59::InventoryWriteAdmission::Tracking && !prepared && !pending.Idle());
             ITEM_CHECK(RecoveryQueue->Size() == (queued ? 1u : 0u));
@@ -1070,9 +1261,16 @@ int Player::CheckPendingRecoverySaves()
         ITEM_CHECK(completed->record.evidence.itemCount == 2 && completed->record.evidence.items[0] == base &&
             completed->record.evidence.items[1] == item);
         auto const settlement = scenario.code == 0 ? Settlement::NeedsVerification :
-            (scenario.code == 991 ? Settlement::Uncertain : Settlement::NoWrite);
+            (scenario.durable || scenario.code == 991 ? Settlement::Uncertain : Settlement::NoWrite);
         ITEM_CHECK(completed->settlement == settlement && pending.Idle() && !pending.PollOne());
         ITEM_CHECK(bool(fence.TryTrackWrite(expected.owner)) == (settlement == Settlement::NoWrite));
+        ITEM_CHECK(bool(completed->storeMarker) == scenario.durable);
+        if (completed->storeMarker)
+        {
+            ITEM_CHECK((completed->storeMarker->scope == storeScope &&
+                completed->storeMarker->root == PB59::Custody::Attempt{1, 1} &&
+                completed->storeMarker->attempt == PB59::Custody::Attempt{1, 2}));
+        }
         auto const ticket = completed->record.ticket;
         auto retained = pending.CopyRetainedCompletion(expected, expectedStamp, ticket);
         ITEM_CHECK(completed->expectedWrites && completed->expectedWrites->items.size() == 2);
@@ -1126,11 +1324,18 @@ int Player::CheckPendingRecoverySaves()
             ITEM_CHECK(fresh && fresh->record.result.executionCode == scenario.code &&
                 fresh->record.evidence.itemCount == 2 && fresh->expectedWrites == completed->expectedWrites &&
                 !fence.TryTrackWrite(expected.owner));
+            ITEM_CHECK(bool(fresh->storeMarker) == scenario.durable);
         }
         ITEM_CHECK(std::ranges::any_of(pending._saves, [&](auto const& save)
         {
             return save && save->operation == expected && !save->receipt && !save->task;
         }) == (settlement != Settlement::NoWrite));
+        if (scenario.durable)
+        {
+            for (auto& save : pending._saves)
+                save.reset();
+            ITEM_CHECK(fence.HasUnresolvedCustody() && !fence.TryTrackWrite(expected.owner));
+        }
         ITEM_CHECK(RecoveryQueue->Empty() && TrackedStatement::Live == 0);
     }
     std::cout << Checks - before << " PB59 pending protected recovery checks PASS\n";
