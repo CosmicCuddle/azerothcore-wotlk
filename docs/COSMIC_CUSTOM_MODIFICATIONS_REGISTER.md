@@ -753,3 +753,15 @@ custody retained. The extracted item fixture passes 1,833 checks in GCC
 debug and optimized. The prepared writer and custody store fixtures pass
 211 and 1,166 checks respectively. No database connection or live change.
 Roll back by discarding the isolated draft.
+
+### PB59 receipt-gated recovery queue custody (1 December 2026)
+
+Child of Core164 `b42388bff45e62650ae23cf54cd25561647c463c`. The dormant
+pending-save owner verifies the exact durable receipt and adopts the
+holder before an injected queue transfer. The completion keeps the original
+item result and scoped marker identity. Queue rejection, no-start,
+cancellation and uncertain execution retain inventory custody after drain
+and holder destruction. The extracted fixture passes 2,291 checks with
+GCC debug and optimized, including 615 pending recovery checks. The
+prepared writer fixture passes 211 checks. Local provider and queue doubles
+only. Roll back by discarding the isolated draft.

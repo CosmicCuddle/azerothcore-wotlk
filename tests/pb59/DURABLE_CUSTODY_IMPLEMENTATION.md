@@ -305,6 +305,15 @@ Confirmation leaves the item task undispatched and the markerless route
 closed. Dropping the holder cannot release the pre-write fence, even if
 marker acknowledgement is lost.
 
+The dormant pending-save owner also supports an injected queue transfer
+after exact receipt confirmation. It adopts the holder and its observer
+before transferring the task. The completion retains the scoped marker,
+forward root and recovery attempt. Queue rejection, cancellation,
+unstarted work and uncertain outcomes leave that marker's inventory
+custody held even after the queue drains. The raw item execution status
+remains recorded. A committed item task remains eligible for diagnostic
+readback while custody is held. The durable path has no production caller.
+
 ## Writers at the proposed integration tuple
 
 At PB86 `76243e964ce0ddb01a850169667b33b195786490`, acquire forward custody

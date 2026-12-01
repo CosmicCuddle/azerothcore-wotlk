@@ -8354,6 +8354,13 @@ private:
         StoreBinding _binding;
     };
 
+    struct StoreMarker
+    {
+        PB59::Custody::StoreScope scope;
+        PB59::Custody::Attempt root;
+        PB59::Custody::Attempt attempt;
+    };
+
     struct Completion
     {
         PB59::Recovery::Operation operation;
@@ -8361,6 +8368,7 @@ private:
         SaveObserver::Record record;
         PB59RecoveryWriteFence::RecoverySettlement settlement;
         std::shared_ptr<PB59::Recovery::ExpectedInventoryWrites const> expectedWrites;
+        std::optional<StoreMarker> storeMarker;
     };
 
     static bool Current(Player const* owner, PB59::Recovery::Operation const& operation,
@@ -8472,8 +8480,11 @@ private:
             !Current(owner, operation, scope, stamp))
             return false;
         auto const bound = observer.InspectBoundProtected(*receipt);
-        return bound && bound->ticket == binding->receipt &&
-            std::move(received).ConsumeRecovery(binding->scope, binding->attempt, binding->View());
+        if (!bound || bound->ticket != binding->receipt ||
+            !std::move(received).ConsumeRecovery(binding->scope, binding->attempt, binding->View()))
+            return false;
+        storeMarker.emplace(StoreMarker{binding->scope, binding->evidence.root, binding->attempt});
+        return true;
     }
 
     [[nodiscard]] bool RetainPrewriteCustody()
@@ -8504,7 +8515,10 @@ private:
         if (!record)
             return std::nullopt;
         receipt.reset();
-        Completion completed{operation, stamp, *record, hold.Settle(record->result), expectedWrites};
+        // A terminal item-task result cannot clear a committed marker.
+        Completion completed{operation, stamp, *record, storeMarker && !record->result.IsCommitted()
+            ? PB59RecoveryWriteFence::RecoverySettlement::Uncertain : hold.Settle(record->result),
+            expectedWrites, storeMarker};
         if (completed.settlement != PB59RecoveryWriteFence::RecoverySettlement::NoWrite)
             retainedCompletion.emplace(completed);
         return completed;
@@ -8518,6 +8532,7 @@ private:
     std::optional<PreparedTransactionWithOutcome<CharacterDatabaseConnection>> task;
     std::optional<SaveObserver::ProtectedReceipt> receipt;
     std::optional<StoreBinding> storeBinding;
+    std::optional<StoreMarker> storeMarker;
     std::optional<Completion> retainedCompletion;
     Readback readback;
     PB59::SaveEvidence membership;
@@ -8598,29 +8613,13 @@ public:
     [[nodiscard]] Admission TrySubmit(std::unique_ptr<PB59PreparedRecoverySave> prepared, Player const* owner,
         PB59::TransactionAdmission::MutationScope const& scope)
     {
-        std::lock_guard lock(_mutex);
-        if (_closed)
-            return Admission::Closed;
-        if (!prepared || &prepared->fence != &_fence)
-            return Admission::Declined;
-        auto slot = std::ranges::find_if(_saves, [](auto const& save) { return !save; });
-        if (slot == _saves.end())
-            return Admission::Full;
-        if (!prepared->BindCompletion(owner, scope) || !prepared->MarkPossiblySubmitted(owner, scope))
-            return Admission::Declined;
-
-        *slot = std::move(prepared);
-        auto& save = **slot;
-        try
+        return TryAdopt(std::move(prepared), [&](auto& save)
         {
-            CharacterDatabase.AsyncCommitPreparedTransactionWithTransferredOutcome(std::move(*save.task));
-        }
-        catch (...)
+            return save.BindCompletion(owner, scope) && save.MarkPossiblySubmitted(owner, scope);
+        }, [](auto&& task)
         {
-            // The observer still owns the exact outcome, even if queue admission throws.
-        }
-        save.task.reset();
-        return Admission::Tracking;
+            CharacterDatabase.AsyncCommitPreparedTransactionWithTransferredOutcome(std::move(task));
+        });
     }
 
     [[nodiscard]] std::optional<Completion> PollOne()
@@ -8700,6 +8699,52 @@ public:
 
 private:
     friend class Player;
+
+    // Dormant entry point. The caller holds the actor context. The submitter
+    // only transfers the task to the queue and must not re-enter this owner.
+    template<class Submit>
+    [[nodiscard]] Admission TrySubmitStoreRecovery(std::unique_ptr<PB59PreparedRecoverySave> prepared,
+        Player const* owner, PB59::TransactionAdmission::MutationScope const& scope,
+        PB59::Custody::AdmissionReceipt&& admission, Submit&& submit)
+    {
+        auto offered = std::move(admission);
+        return TryAdopt(std::move(prepared), [&](auto& save)
+        {
+            if (!save.ConfirmStorePrewrite(owner, scope, std::move(offered)))
+                return false;
+            save.possiblySubmitted = true;
+            return true;
+        }, std::forward<Submit>(submit));
+    }
+
+    template<class Admit, class Submit>
+    [[nodiscard]] Admission TryAdopt(std::unique_ptr<PB59PreparedRecoverySave> prepared,
+        Admit&& admit, Submit&& submit)
+    {
+        std::lock_guard lock(_mutex);
+        if (_closed)
+            return Admission::Closed;
+        if (!prepared || &prepared->fence != &_fence)
+            return Admission::Declined;
+        auto slot = std::ranges::find_if(_saves, [](auto const& save) { return !save; });
+        if (slot == _saves.end())
+            return Admission::Full;
+        if (!std::forward<Admit>(admit)(*prepared))
+            return Admission::Declined;
+
+        *slot = std::move(prepared);
+        auto& save = **slot;
+        try
+        {
+            std::forward<Submit>(submit)(std::move(*save.task));
+        }
+        catch (...)
+        {
+            // The observer still owns the exact outcome, even if queue admission throws.
+        }
+        save.task.reset();
+        return Admission::Tracking;
+    }
 
     // Caller holds _mutex. Do not arm a gate for an uncertain/no-write result.
     [[nodiscard]] PB59PreparedRecoverySave* FindRetainedReadback(Readback::Identity const& key) const
