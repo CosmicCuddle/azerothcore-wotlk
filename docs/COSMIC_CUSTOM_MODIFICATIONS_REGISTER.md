@@ -694,3 +694,110 @@ Core155 `8039078fd1974a13c4f5ff8ca930d7f5d28411de` + nine non-register Core153/1
 ### PB59 readback account identity and MDL regression checkpoint (30 November 2026)
 
 Core160 `de9335776fdb4fb8508f6ebf08c27d9dde2f1429` isolated successor; imports exact Claude Core151 `4648f877e686a19f841ac07dd776252cf51e64c9` identity header and fixture and Core149 `be69ad9de2b1baa1aef941c595d59b4986c54ced` MDL regression tests. CS01 independently hash-verified both identity source blobs and unchanged Core160 privilege header, ran 56 checks each in GCC 14.2 and Clang 17 debug (ASan/UBSan) and optimized, plus 1049 byte/length/roundtrip controls per compiler in sanitizer debug. No failures. MDL additions Claude-reported 9 methods, not independently rerun here. Normalization is dormant; no collector, database, new grants or startup wiring. Separate-schema proposal/checker and native harness excluded. No acceptance repin, compilation of frozen Core160 unaffected; rollback discard draft. No production change.
+
+### PB59 forward custody writer (30 November 2026)
+
+Child of Core154 `e5954e5449026313db7058bb98a8616f2878109c`. The manual
+`pb59_custody_v1.sql.in` template defines five empty InnoDB tables and
+stays outside updater and pending importer discovery. The dormant
+writer binds scoped generation allocation and the forward marker,
+owner and item keys in separate transactions. Exact affected counts
+and an attested commit are required. A failed or uncertain transaction
+discards the session and its generation before any further request.
+Scripted session fixtures passed 278 assertions in optimized GCC and
+Clang and debug Clang, with six injected faults each in optimized GCC
+and debug Clang. This is statement order and fault evidence offline.
+Native session attestation, startup reader and recovery insertion remain
+integration dependencies. Roll back the draft by discarding the child.
+
+### PB59 recovery marker linkage (30 November 2026)
+
+Child of Core156 `4d80d94bcf9a33e6ed96a0acfe955951b9d1b656`. The dormant
+writer locks the exact unresolved forward attempt and its active owner
+before staging a recovery receipt. An active key for the same root is
+reused, an absent key is inserted for that root, and competing custody
+refuses. Recovery and key changes share the receipt transaction. A lost
+acknowledgement never admits the proposed write or releases the root.
+Offline fixtures passed 626 checks in GCC and Clang optimized with ten
+injected GCC faults caught. Roll back by discarding the isolated child.
+
+### PB59 read-only boot check and current custody reads (30 November 2026)
+
+Child of Core157 `fb3630b7c680e54f0675db346d8adaf2d1b19379`. The dormant
+boot check requires complete attested scope and custody results before
+the opt-in loader proceeds to updater work. Generation allocation locks
+metadata and refuses unresolved roots and orphan keys. Writer admission
+counts current owners under shared locks, after the metadata lock.
+Fixtures simulate a stale capacity view and competing allocator instances.
+The loader and boot suite passed 112 checks with GCC and Clang and caught
+six loader and six boot mutations in GCC. The writer passed 749 checks in
+optimized GCC and Clang. No server caller or database execution. Roll
+back by discarding the isolated draft.
+
+### PB59 acknowledged custody admissions (30 November 2026)
+
+Child of Core158 `1fa31b400efc55c2684fd1dfef0f5947c3c3a6ff`. The writer copies
+the inputs that will be bound to the transaction. A successful attested
+commit returns a move-only receipt. One consumption compares scope,
+attempt, operation, ordered items and, for recovery, the forward root
+and observer receipt. A lost acknowledgement returns no admission. The
+offline writer passed 1,039 checks with GCC optimized and Clang debug.
+The opt-in boot fixture still passes 112 checks. No native caller exists.
+Roll back by discarding the isolated draft.
+
+### PB59 recovery reservation and store admission review (1 December 2026)
+
+Child of Core159 `d44c8b6ca682a3cfb3176de89b2dfb47ce590e9f`. The staged
+recovery holder can receive the exact store attempt before marker I/O.
+The move-only reservation is consumed even on mismatch. Receipts carry
+an immutable operation kind, and recovery validates the root and observer
+binding before comparison. Recovery can only use forward member rows with
+active item keys held by the same root. The provisioned boot decision
+requires an accepted effective-grant audit before opening a snapshot.
+The writer passes 1,166 checks and the loader passes 133 in GCC optimized
+and Clang debug. No native caller, privilege collector or store relocation.
+Roll back by discarding the isolated draft.
+
+### PB59 prepared recovery holder to store request (1 December 2026)
+
+Child of Core163 `776801a0a68b83fd829198a0a44a4284b4338b90`. The dormant
+prepared recovery holder accepts a move-only reservation from the store
+writer, validates canonical Player and Item GUIDs, binds its observer
+receipt and retains inventory custody before returning an owned request.
+The request can outlive the serialized actor and submit one marker through
+the writer. A live holder can match the exact reply once, with current
+actor and observer revalidation. The offline fixture checks stale actor,
+wrong GUIDs, moved reservation, wrong-kind reply, replay and lost
+acknowledgement. Confirmation leaves the item task undispatched with
+custody retained. The extracted item fixture passes 1,833 checks in GCC
+debug and optimized. The prepared writer and custody store fixtures pass
+211 and 1,166 checks respectively. No database connection or live change.
+Roll back by discarding the isolated draft.
+
+### PB59 receipt-gated recovery queue custody (1 December 2026)
+
+Child of Core164 `b42388bff45e62650ae23cf54cd25561647c463c`. The dormant
+pending-save owner verifies the exact durable receipt and adopts the
+holder before an injected queue transfer. The completion keeps the original
+item result and scoped marker identity. Queue rejection, no-start,
+cancellation and uncertain execution retain inventory custody after drain
+and holder destruction. The extracted fixture passes 2,291 checks with
+GCC debug and optimized, including 615 pending recovery checks. The
+prepared writer fixture passes 211 checks. Local provider and queue doubles
+only. Roll back by discarding the isolated draft.
+
+### PB59 forward marker reservation (1 December 2026)
+
+Child of Core165 `184a33726c34e8182a9099445ccdc685a4857862`. The dormant
+writer reserves the exact forward attempt before the marker call. Forward
+and recovery use distinct move-only reservations with a shared monotone
+allocator and scope checks. A refused, stale or moved reservation cannot
+write or be reused. This allows a future actor to bind the exact attempt
+before persistence and preserves the separate commit and receipt checks.
+The offline writer fixture passes 1,219 checks with optimized GCC and
+debug Clang. The extracted item and startup fixtures pass 2,312 and 133
+checks respectively. Roll back by discarding the isolated draft.
+
+### PB59 durable recovery integration review (1 December 2026)
+
+Isolated Core162 `e9862c5c04c3851b26d04ba8bb3af95ac063b293` successor staging the exact Core156–166 cumulative delta from Core154 `e5954e5449026313db7058bb98a8616f2878109c` to Core166 `c7f37360f46d9c271ac2f2fe4f4fa5aff64f61f1`. Six modified non-register base blobs matched exactly; five additive files; all Codex register additions retained. No protected pin input is changed. This is a review candidate only: contributor evidence for Core164–166 is not independent composition or native proof. Prior independent Core163 writer and receipt checks remain separate evidence. The manual `.sql.in` is an unapplied design template, not an approved migration. Core161 backup contract and Claude's unfinished policy stay in their separate drafts. Preserve the frozen Core160 build and current live behavior; native provider, activation, migration, final grants, forward actor integration, restart reconciliation, full native build and gameplay acceptance remain outstanding. Rollback: discard isolated draft without changing the live server or backups.

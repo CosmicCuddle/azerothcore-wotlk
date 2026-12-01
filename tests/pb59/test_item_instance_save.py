@@ -19,6 +19,8 @@ parser.add_argument("--retained-readback-mutants", action="store_true")
 parser.add_argument("--custody-mutants", action="store_true")
 parser.add_argument("--prewrite-holder-mutants", action="store_true")
 parser.add_argument("--durable-boundary-mutants", action="store_true")
+parser.add_argument("--store-request-mutants", action="store_true")
+parser.add_argument("--store-adoption-mutants", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 database = root / "src/server/database/Database"
@@ -82,7 +84,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
     (work / "CharacterDatabase.h").write_text("#pragma once\n", encoding="utf-8")
     extracted = work / "ItemInstanceSaveDefinitions.inc"
     extracted.write_text(definitions, encoding="utf-8")
-    include_paths = (work, database, player, root / "src/common/Utilities", root / "src/common/Threading")
+    include_paths = (work, database, database / "Implementation", player,
+                     root / "src/common/Utilities", root / "src/common/Threading")
     includes = [argument for path in include_paths for argument in ("-I", str(path))]
     compile_fixture = args.compiler + flags + includes + [str(source), "-o", str(binary)]
     subprocess.run(compile_fixture, check=True, timeout=90)
@@ -90,7 +93,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
     if any((args.mutants, args.batch_mutants, args.receipt_mutants, args.hold_mutants,
             args.pending_recovery_mutants, args.shared_service_mutants, args.retained_completion_mutants,
             args.expected_write_mutants, args.retained_readback_mutants, args.custody_mutants,
-            args.prewrite_holder_mutants, args.durable_boundary_mutants)):
+            args.prewrite_holder_mutants, args.durable_boundary_mutants, args.store_request_mutants,
+            args.store_adoption_mutants)):
         variants = []
         if args.mutants:
             variants += [
@@ -179,7 +183,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
                 ("        if (giftOwner)\n            expected->giftOwner.emplace",
                  "        if (false)\n            expected->giftOwner.emplace"),
                 (" || text->size() > PB59::Recovery::MaximumTextBytes", ""),
-                ("hold.Settle(record->result), expectedWrites", "hold.Settle(record->result), {}"),
+                ("expectedWrites, storeMarker};", "{}, storeMarker};"),
                 ("!expectedWrites || completionBound", "completionBound"),
             ]
         if args.retained_readback_mutants:
@@ -209,9 +213,30 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
             ]
         if args.durable_boundary_mutants:
             variants += [
-                (" || !hold.MarkPossiblySubmitted()", ""),
+                (" || !RetainPrewriteCustody()", ""),
                 ("        if (prewriteStarted)\n            return std::nullopt;\n", ""),
                 ("        if (prewriteStarted)\n            return false;\n", ""),
+            ]
+        if args.store_request_mutants:
+            variants += [
+                ("return ObjectGuid::Create<Kind>(counter).GetRawValue() == raw ? counter : 0;", "return counter;"),
+                ("        if (!RetainPrewriteCustody())\n"
+                 "            return std::nullopt;\n        storeBinding.emplace",
+                 "        storeBinding.emplace"),
+                ("marker->receipt.serial, marker->receipt.identity.sequence};",
+                 "marker->receipt.serial + 1, marker->receipt.identity.sequence};"),
+                ("std::exchange(storeBinding, std::nullopt)", "storeBinding"),
+                ("!Current(owner, operation, scope, stamp))\n            return false;\n        auto const bound",
+                 "(void(Current(owner, operation, scope, stamp)), false))\n"
+                 "            return false;\n        auto const bound"),
+            ]
+        if args.store_adoption_mutants:
+            variants += [
+                ("storeMarker && !record->result.IsCommitted()", "false"),
+                ("if (!save.ConfirmStorePrewrite(owner, scope, std::move(offered)))",
+                 "if ((void(save.ConfirmStorePrewrite(owner, scope, std::move(offered))), false))"),
+                ("save.possiblySubmitted = true;", "save.possiblySubmitted = false;"),
+                ("expectedWrites, storeMarker};", "expectedWrites, std::nullopt};"),
             ]
         for before, after in variants:
             if definitions.count(before) != 1:

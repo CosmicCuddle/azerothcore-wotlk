@@ -28,6 +28,9 @@ displace the forward marker or open a second operation for that owner.
 Update the startup format to recognize the linked records while refusing
 competing roots. Store only the evidence needed for fencing and reconciliation.
 Resolve all blocking attempts before retiring an allocator generation.
+A restart with an unresolved prior-generation root requires separate,
+exclusive, audited operator reconciliation. The normal marker writer
+cannot resume or clear an older root.
 Reject exhaustion, version mismatch and allocation collisions. A repeated
 key never grants a second admission.
 
@@ -105,6 +108,16 @@ identified primary. Refusal uses the loader's existing failed-stage cleanup.
 It precedes `OnModuleDatabasesLoading`, `OnAfterDatabasesLoaded`, World startup
 auction and mail writes, and network admission.
 
+`PB59CustodyBoot.h` supplies the dormant decision for that callback. It
+requires an accepted, scoped grant isolation audit before opening a
+snapshot. It then requires one metadata row with the expected scope,
+format and restore epoch, and a completed attested snapshot. Any active owner or item key,
+unresolved forward root, or recovery child without an exact cleared
+parent prevents admission. The offline fixture uses the complete loader
+and this decision with fake connections. Its refusal paths never reach
+populate, update or preparation. Native provisioning and snapshot
+attestation still precede caller wiring.
+
 Keep the requirement to inspect the store independent of the AutoGear
 feature flag once provisioned. The reviewed deployment state must distinguish
 a legacy installation that has never enabled custody from a missing or
@@ -167,23 +180,30 @@ and active keys to attempts. Check kind, owner, root, nullable field groups,
 receipt slot below 256 and exact contiguous membership at write and read.
 Start with at most 256 roots, one recovery child per root and 64 item members
 per attempt. Refuse incomplete originals or unbounded staged saves. Keep
-the whole owner fenced; bind any generated GUID before an operation could
-transfer or persist it outside that root. The operator needs expected
-inventory evidence as well as these custody keys.
+the whole owner fenced. Recovery accepts only items already in the exact
+forward membership with active keys for that root. Supporting new GUIDs
+requires a separate reviewed atomic proof of ownership and restart binding
+before they can transfer or persist. The operator needs expected inventory
+evidence as well as these custody keys.
 
 1. **Allocate a generation.** After read-only startup admission, lock the
    metadata row `FOR UPDATE`, check scope, format and restore epoch, then
-   compare-and-set the previous generation to its successor. Require one
+   inspect prior custody with current locking reads on roots and both
+   active key tables. Refuse if any unresolved root or orphan remains.
+   Compare-and-set the previous generation to its successor. Require one
    affected row and a durable commit. Issue positive nonwrapping ordinals in
    process. If allocation is ambiguous, never use the candidate generation
    or its ordinals. Reopen and validate the store before a new allocation.
 2. **Insert a forward or recovery marker.** Lock metadata first to enforce
-   scope, current generation and capacity. For recovery, lock the exact
+   scope and current generation. Check forward owner capacity with a
+   bounded locking read after that lock so an earlier snapshot cannot hide
+   a committed owner. For recovery, lock the exact
    unresolved root and verify its active owner and operation binding.
    Use plain prepared inserts for the attempt, members and active keys.
-   Check one affected row per insert. Shared keys require an exact locked
-   match to the same root. Duplicates, conflicts and ambiguous results grant
-   no admission. Commit each marker separately from protected writes.
+   Check one affected row per insert. Recovery verifies the exact locked
+   forward membership and active key before adding each child member.
+   Missing membership, conflicting keys and ambiguous results grant no
+   admission. Commit each marker separately from protected writes.
 3. **Scan before startup writes.** Use a consistent snapshot on an
    independently authenticated connection. Read metadata, both active key
    tables and unresolved roots with linked children. Bound results with
@@ -205,9 +225,19 @@ Prepare marker statements only on the opt-in adapter after verification.
 Never include them in the unconditional
 `CharacterDatabaseConnection::DoPrepareStatements` list because legacy
 schemas have no marker tables. Give the marker runtime role insert/read
-access plus a narrowly scoped generation update. Verify that ordinary
-runtime roles lack clearance and DDL authority, including via broad
-grants or inherited roles.
+access plus a narrowly scoped generation update. Provisioned startup must
+refuse unless the effective grant audit proves that ordinary worldserver,
+module, updater and maintenance identities lack custody writes, clearance
+and DDL authority. Include schema wildcard grants, inherited roles, proxy
+grants and indirect paths through stored objects. Keep the operator's
+provisioning and reconciliation authority separate from service identities.
+Claude owns the grant evidence collector. This draft does not implement it.
+
+Use an exclusive metadata lock and shared current reads for custody
+rows. The MySQL profile needs to support those shared locks with SELECT
+alone, available from MySQL 8.0.22. Verify the exact metadata column
+grant on the reviewed instance before any native writer is connected.
+[MySQL locking reads](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html).
 
 Verify the committing session's identity, schema and server, the InnoDB
 table engines and exact durability settings. For a reviewed MySQL 8.0
@@ -225,7 +255,69 @@ epoch in a deployment record independent of the database restore unit.
 An old backup in the same epoch can look current. Invalidate admission
 before any restore or promotion. Reconcile the backup timeline and
 authorize a fresh epoch before restart. Absence or corruption of activation
-state must refuse on a provisioned installation.
+state must refuse on a provisioned installation. If a dedicated custody
+schema is selected, bind its identity and the character schema to the same
+authoritative endpoint. Back up and restore them as a single consistent
+unit. A missing or stale member of the pair, unverifiable lineage or
+mismatched externally controlled restore epoch refuses startup.
+The store location remains unchanged in this draft.
+[Core161 paired restore contract](https://github.com/CosmicCuddle/azerothcore-wotlk/blob/6f1c6bfdecc77b73426738b7ee97b66c09304ddc/tests/pb59/CUSTODY_SCHEMA_BACKUP_RESTORE_CONTRACT.md).
+
+The forward-writer draft contains `pb59_custody_v1.sql.in` under the
+pending characters directory. Both the updater and pending importer match
+`.sql` files, so this suffix keeps the draft out of automatic application.
+The template creates only the five empty tables. It has no metadata seed,
+grants or destructive steps. Validate the exact server's DDL support and
+constraints before any approved provisioning. The dormant
+`PB59CustodyWriter.h` binds generation allocation and forward and linked
+recovery insert statements to a serialized session. A recovery task must
+prove the exact unresolved forward root, its active owner and the existing
+forward membership and active key for each item. Recovery adds no active
+item keys. The one-child constraint refuses another
+recovery marker. Its session contract must be backed
+by a verified native connector before any caller may use it. The fixture
+simulates loss immediately after marker commit and partial writes before
+that commit. No database is opened.
+
+The writer copies the operation, ordered items and any recovery receipt
+before beginning the transaction. Only a successful attested commit
+returns a move-only admission receipt. Consuming it requires the exact
+scope and epoch, generation and ordinal, current operation and original
+item order. The immutable receipt kind must match the consuming operation.
+Recovery also validates the expected forward root and observer receipt.
+A moved or consumed receipt, an incorrect match or a lost commit
+acknowledgement cannot authorize another attempt. The native coordinator
+must still re-resolve the owner and bind the reserved store attempt to
+the exact holder before allowing mutation or task dispatch. Reserving the
+attempt assigns its identity without database I/O. Forward and recovery
+reserve distinct move-only capabilities from the same monotone allocator.
+The caller can bind the forward key before the marker call, and the store
+uses that exact key even if later attempts have already been reserved.
+A moved, mismatched or used reservation cannot submit another marker.
+Reservation alone supplies identity. Marker admission still requires an
+attested commit and live actor revalidation before any mutable call.
+
+The prepared recovery holder can now package that reservation for the
+store writer. It binds the current Player and session, the exact observer
+receipt and the ordered saved items before retaining custody. The request
+owns the accepted item counters and holds the move-only reservation. The
+GUIDs must round-trip through Core's canonical Player and Item constructors
+before any counter is accepted. The request may outlive the Player object
+and holder, but it can only submit the marker. A live holder can consume
+the returned receipt once, after revalidating the current actor and the
+bound observer ticket. Failed or stale confirmation spends that handoff.
+Confirmation leaves the item task undispatched and the markerless route
+closed. Dropping the holder cannot release the pre-write fence, even if
+marker acknowledgement is lost.
+
+The dormant pending-save owner also supports an injected queue transfer
+after exact receipt confirmation. It adopts the holder and its observer
+before transferring the task. The completion retains the scoped marker,
+forward root and recovery attempt. Queue rejection, cancellation,
+unstarted work and uncertain outcomes leave that marker's inventory
+custody held even after the queue drains. The raw item execution status
+remains recorded. A committed item task remains eligible for diagnostic
+readback while custody is held. The durable path has no production caller.
 
 ## Writers at the proposed integration tuple
 
@@ -260,9 +352,9 @@ writers need their own exclusion.
 
 | File or interface | Proposed change |
 | --- | --- |
-| `data/sql/updates/pending_db_characters/` | Review the additive InnoDB metadata, attempt, membership and clearance audit schema as a versioned migration. Provision explicitly with all writers stopped. Treat partially applied DDL as unavailable. No migration is included in this patch. |
+| `data/sql/updates/pending_db_characters/pb59_custody_v1.sql.in` | Review the additive InnoDB template. Provision explicitly with all writers stopped, outside the automatic importer. Treat partially applied DDL as unavailable. |
 | `src/server/database/Database/Implementation/CharacterDatabase.{h,cpp}` | Add typed prepared operations for marker insertion and membership on the writer connection. Keep optional store statements from breaking legacy startup. Use the existing typed transaction outcome and verify the marker-store durability preconditions separately. Keep reconciliation out of the ordinary runtime writer API. |
-| `src/server/database/Database/DatabaseLoader.{h,cpp}` and `src/server/apps/worldserver/Main.cpp` | Use the dormant loader overload for provisioned worldservers, with realm validation before the scan. Supply the reviewed store reader. Existing authserver and never-provisioned worldserver callers retain the default path. |
+| `src/server/database/Database/DatabaseLoader.{h,cpp}` and `src/server/apps/worldserver/Main.cpp` | Use the dormant loader overload for provisioned worldservers, with realm validation before the scan. Connect the boot decision to the authorized native attested reader. Existing authserver and never-provisioned worldserver callers retain the default path. |
 | `src/server/game/Entities/Player/PlayerStorage.cpp` | Adopt the dormant transition in the recovery orchestrator. Add one-shot dispatch following exact durable acknowledgement and separate marker settlement from task settlement. Replace the markerless submission route before any native use. |
 | `src/server/game/Entities/Player/PlayerPB59Inventory.cpp`, `Player.h` and the exact Playerbots integration head | Require independently bound forward custody before the first producer mutation. Cover subsequent retirement and original disposal with the reviewed RNDBOT-only proof. Prove other producers remain blocked while custody is unresolved. |
 
