@@ -28,6 +28,9 @@ std::string const Version = "8.0.46-0ubuntu0.24.04.5";
 std::string const Uuid = "3f2b9c1e-5a7d-11f0-9c2e-0242ac120002";
 std::string const Socket = "/srv/pb59/pb59-mysql.T8oQnhz59g/run/mysqld.sock";
 std::string const Blob = "a33468f56a89b35ae5d9637a1ef2b4a25f80c7a3";
+std::string const Writer = "'pb59writer'@'localhost'";
+std::string const Nonce1 = "8c1f0e2d3b4a59687766554433221100";
+std::string const Digest = std::string(64, 'd');
 
 StoreScope Scope()
 {
@@ -51,6 +54,11 @@ Record Good()
     r.custodySchema = "acore_pb59_custody";
     r.characterSchema = "acore_characters";
     r.checkerBlob = Blob;
+    r.partialRevokes = false;
+    r.lowerCaseTableNames = 0;
+    r.principal = Writer;
+    r.startupNonce = Nonce1;
+    r.attestationDigest = Digest;
     r.collectedAt = Now - 60;
     r.security = Security::Accepted;
     r.readiness = Readiness::Ready;
@@ -68,8 +76,13 @@ Expectation Expected()
     e.custodySchema = "acore_pb59_custody";
     e.characterSchema = "acore_characters";
     e.checkerBlob = Blob;
+    e.partialRevokes = false;
+    e.lowerCaseTableNames = 0;
+    e.principal = Writer;
+    e.activeRoleNone = true;
+    e.startupNonce = Nonce1;
     e.now = Now;
-    e.maxAgeSeconds = 3600;
+    e.maxAgeSeconds = 600;
     return e;
 }
 
@@ -138,17 +151,17 @@ int main()
     }
 
     // Freshness: stale, future-dated, boundary.
-    Check(WithRecord([](Record& r) { r.collectedAt = Now - 3601; }) == GrantIsolation::Unverified, "stale");
-    Check(WithRecord([](Record& r) { r.collectedAt = Now - 3600; }) == GrantIsolation::Accepted, "exactly max age");
+    Check(WithRecord([](Record& r) { r.collectedAt = Now - 601; }) == GrantIsolation::Unverified, "stale");
+    Check(WithRecord([](Record& r) { r.collectedAt = Now - 600; }) == GrantIsolation::Accepted, "exactly max age");
     Check(WithRecord([](Record& r) { r.collectedAt = Now + 1; }) == GrantIsolation::Unverified, "future-dated");
     Check(WithRecord([](Record& r) { r.collectedAt = Now; }) == GrantIsolation::Accepted, "collected now");
-    Check(WithRecord([](Record& r) { r.collectedAt = Now - 7200; r.security = Security::Refused;
+    Check(WithRecord([](Record& r) { r.collectedAt = Now - 1200; r.security = Security::Refused;
         r.readiness = Readiness::NotReady; }) == GrantIsolation::Unverified, "stale refusal is not current");
 
     // Malformed records.
     std::vector<std::pair<std::string, std::function<void(Record&)>>> const malformed{
         {"format 0", [](Record& r) { r.format = 0; }},
-        {"format 2", [](Record& r) { r.format = 2; }},
+        {"format 3", [](Record& r) { r.format = 3; }},
         {"invalid scope", [](Record& r) { r.scope.installation = 0; }},
         {"zero epoch", [](Record& r) { r.scope.epoch.fill(0); }},
         {"realm 256", [](Record& r) { r.scope.realm = 256; }},
@@ -171,6 +184,16 @@ int main()
         {"zero time", [](Record& r) { r.collectedAt = 0; }},
         {"bad security enum", [](Record& r) { r.security = static_cast<Security>(7); }},
         {"bad readiness enum", [](Record& r) { r.readiness = static_cast<Readiness>(7); }},
+        {"record partial revokes", [](Record& r) { r.partialRevokes = true; }},
+        {"record lctn 3", [](Record& r) { r.lowerCaseTableNames = 3; }},
+        {"record principal unquoted", [](Record& r) { r.principal = "pb59writer@localhost"; }},
+        {"record principal upper host", [](Record& r) { r.principal = "'pb59writer'@'LOCALHOST'"; }},
+        {"record principal empty user", [](Record& r) { r.principal = "''@'localhost'"; }},
+        {"record short nonce", [](Record& r) { r.startupNonce = "8c1f"; }},
+        {"record upper nonce", [](Record& r) { r.startupNonce = "8C1F0E2D3B4A59687766554433221100"; }},
+        {"record short digest", [](Record& r) { r.attestationDigest = "dd"; }},
+        {"record upper digest", [](Record& r) { r.attestationDigest = std::string(64, 'D'); }},
+        {"format 1 record", [](Record& r) { r.format = 1; }},
     };
     for (auto const& [what, change] : malformed)
         Check(WithRecord(change) == GrantIsolation::Unverified, "malformed record: " + what);
@@ -213,7 +236,17 @@ int main()
         {"invalid scope", [](Expectation& e) { e.scope = StoreScope{}; }},
         {"no clock", [](Expectation& e) { e.now = 0; }},
         {"no max age", [](Expectation& e) { e.maxAgeSeconds = 0; }},
-        {"max age over a day", [](Expectation& e) { e.maxAgeSeconds = MaximumAgeSeconds + 1; }},
+        {"max age over the cap", [](Expectation& e) { e.maxAgeSeconds = MaximumAgeSeconds + 1; }},
+        {"max age of a day", [](Expectation& e) { e.maxAgeSeconds = 24 * 60 * 60; }},
+        {"partial revokes on", [](Expectation& e) { e.partialRevokes = true; }},
+        {"lctn 3", [](Expectation& e) { e.lowerCaseTableNames = 3; }},
+        {"lctn -1", [](Expectation& e) { e.lowerCaseTableNames = -1; }},
+        {"active role", [](Expectation& e) { e.activeRoleNone = false; }},
+        {"no principal", [](Expectation& e) { e.principal = {}; }},
+        {"unquoted principal", [](Expectation& e) { e.principal = "pb59writer@localhost"; }},
+        {"wildcard principal host", [](Expectation& e) { e.principal = "'pb59writer'@'%'"; }},
+        {"no nonce", [](Expectation& e) { e.startupNonce = {}; }},
+        {"zero nonce", [](Expectation& e) { e.startupNonce = "00000000000000000000000000000000"; }},
         {"no checker", [](Expectation& e) { e.checkerBlob = {}; }},
         {"no endpoint", [](Expectation& e) { e.endpoint = {}; }},
         {"no uuid", [](Expectation& e) { e.serverUuid = {}; }},
@@ -223,7 +256,74 @@ int main()
     for (auto const& [what, change] : badExpectations)
         Check(WithExpectation(change) == GrantIsolation::Unverified, "invalid expectation: " + what);
     Check(WithExpectation([](Expectation& e) { e.maxAgeSeconds = MaximumAgeSeconds; }) == GrantIsolation::Accepted,
-        "max age of exactly one day");
+        "max age of exactly the cap");
+    Check(MaximumAgeSeconds == 15 * 60, "the cap is 15 minutes, not the old 24 h");
+
+    // CS01 #80 7313543529: profile/context changes, replay and unsupported profile.
+    std::vector<std::pair<std::string, std::function<void(Expectation&)>>> const contextChanges{
+        {"lctn changed 0 -> 1", [](Expectation& e) { e.lowerCaseTableNames = 1; }},
+        {"lctn changed 0 -> 2", [](Expectation& e) { e.lowerCaseTableNames = 2; }},
+        {"principal changed", [](Expectation& e) { e.principal = "'pb59resolver'@'localhost'"; }},
+        {"same user, other host", [](Expectation& e) { e.principal = "'pb59writer'@'127.0.0.1'"; }},
+        {"next startup's nonce", [](Expectation& e) { e.startupNonce = "8c1f0e2d3b4a59687766554433221101"; }},
+    };
+    for (auto const& [what, change] : contextChanges)
+        Check(WithExpectation(change) == GrantIsolation::Unverified, "context change: " + what);
+    {
+        // The same audit replayed into a later startup: new nonce, still inside the age bound.
+        Expectation later = Expected();
+        later.startupNonce = "ffffffffffffffffffffffffffffffff";
+        later.now = Now + 30;
+        Check(Decide(Good(), later) == GrantIsolation::Unverified, "replay into a later startup");
+        Record refused = Good();
+        refused.security = Security::Refused;
+        refused.readiness = Readiness::NotReady;
+        Check(Decide(refused, later) == GrantIsolation::Unverified, "replayed refusal is not current either");
+    }
+    {
+        // A record audited under lctn 1, read by a session that now sees lctn 1: consistent, accepted.
+        Record r = Good();
+        r.lowerCaseTableNames = 1;
+        Expectation e = Expected();
+        e.lowerCaseTableNames = 1;
+        Check(Decide(r, e) == GrantIsolation::Accepted, "consistent lctn 1");
+    }
+    {
+        // partial_revokes ON on both sides is unsupported, never a match.
+        Record r = Good();
+        r.partialRevokes = true;
+        Expectation e = Expected();
+        e.partialRevokes = true;
+        Check(Decide(r, e) == GrantIsolation::Unverified, "paired partial_revokes ON");
+        Record lctn = Good();
+        lctn.lowerCaseTableNames = 5;
+        Expectation e5 = Expected();
+        e5.lowerCaseTableNames = 5;
+        Check(Decide(lctn, e5) == GrantIsolation::Unverified, "paired lctn 5");
+        Record nonce = Good();
+        nonce.startupNonce = "00000000000000000000000000000000";
+        Expectation n0 = Expected();
+        n0.startupNonce = nonce.startupNonce;
+        Check(Decide(nonce, n0) == GrantIsolation::Unverified, "paired zero nonce");
+        Record principal = Good();
+        principal.principal = "'pb59writer'@'%'";
+        Expectation pw = Expected();
+        pw.principal = principal.principal;
+        Check(Decide(principal, pw) == GrantIsolation::Unverified, "paired wildcard principal");
+        for (std::string const bad : {"ab'@'hos", "''@'localhost'", "'pb59writer'@''"})
+        {
+            Record r2 = Good();
+            r2.principal = bad;
+            Expectation e2 = Expected();
+            e2.principal = r2.principal;
+            Check(Decide(r2, e2) == GrantIsolation::Unverified, "paired malformed principal " + bad);
+        }
+        Record lneg = Good();
+        lneg.lowerCaseTableNames = -1;
+        Expectation eneg = Expected();
+        eneg.lowerCaseTableNames = -1;
+        Check(Decide(lneg, eneg) == GrantIsolation::Unverified, "paired lctn -1");
+    }
 
     // The handoff never returns Accepted for anything but the exact baseline shape: exhaust security x readiness.
     for (auto s : {Security::Accepted, Security::Refused, Security::Unknown})
