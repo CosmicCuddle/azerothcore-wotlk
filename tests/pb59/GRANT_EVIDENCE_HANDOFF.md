@@ -41,6 +41,66 @@ return PB59::Custody::GrantEvidence::Decide(record, expectation);   // PB59Grant
 Readiness never affects the decision. `ReadinessOf(record, expectation)` reports it separately, and only when
 `Decide` is Accepted; otherwise it is Unknown.
 
+## Trusted current-startup handoff (CS01 #80 7315402908)
+
+Core must not accept arbitrary stored JSON. The producer side is modelled in
+`tests/pb59/grant_evidence_handoff.py` (#151), as an in-process protocol between the startup session and an
+isolated grant audit:
+
+1. **Challenge.** The startup session issues one `Challenge` for this startup. It holds a random 16-byte nonce,
+   the binding (scope, endpoint, character schema) and the context it observed on its own authenticated connection:
+   `VERSION()`, `@@server_uuid`, `@@partial_revokes`, `@@lower_case_table_names`, the normalized
+   `CURRENT_USER()` and `CURRENT_ROLE()`.
+2. **One request.** The session hands the isolated audit exactly one `AuditRequest`, a capability.
+3. **Audit.** The audit:
+   - freezes the attestation to canonical JSON bytes, and evaluates only a copy parsed from those bytes, so later
+     mutation of the caller's data reaches neither the verdict nor the digest;
+   - requires the attested profile and the single writer to equal the observed context, with no active role;
+   - runs the exact checker bytes (hashed and executed from the same read);
+   - refuses to deliver UNKNOWN facts;
+   - seals the canonical record's hash into the challenge, at most once.
+4. **Accept.** `challenge.accept(delivery)` returns the record **at most once**, and any failure also consumes
+   the challenge. It rejects:
+   - a delivery for another challenge;
+   - bytes that don't match the sealed hash (for example a forged REFUSED → ACCEPTED);
+   - non-canonical bytes;
+   - a replay;
+   - binding drift since the audit.
+
+   The session then calls `Decide(record, challenge.expectation(...))`.
+
+**Nonce ownership (to agree with Codex):** the startup session issues and consumes the nonce. Matching a nonce
+alone is not single-use; `accept()` is.
+
+**This is not cryptography.** There is no signing and no key: it is capability discipline inside one process.
+Whoever holds the `AuditRequest` can seal one record, so the audit code is trusted as much as the session itself.
+Across a process or storage boundary none of this holds, and a stored, unauthenticated record must not be treated
+as trusted.
+
+**Grant-change window.** Grants can change between the audit's reads and the startup snapshot. The protocol bounds
+this window to one startup (one nonce, at most 15 minutes) but does not close it. Closing it needs one of:
+- (a) running the audit and the snapshot synchronized on the same connection, with no administrative change in
+  between; or
+- (b) exclusive control of grant changes: no account able to GRANT, REVOKE or alter roles while custody is live.
+
+Both are deployment and owner decisions.
+
+## Cross-language vectors
+
+`tests/pb59/grant_evidence_vectors.json` and `.inc` are generated on #151 by `grant_evidence_vectors.py` from the
+real handoff, at checker blob `a33468f5`. A staleness check runs there, and the copies here are byte-identical.
+
+The vectors are 20 cases: Accepted (3), Refused (1) and Unverified (16). They cover:
+- stale, future-dated and exact-age records;
+- the next startup's nonce, including a replayed refusal;
+- lctn, principal, active role, `partial_revokes`, server, build, endpoint, epoch and checker mismatches;
+- a cap exceeded;
+- a format-1 record;
+- a forged security value.
+
+`tests/pb59/grant_evidence_vector_checks.cpp` replays them through `Decide` and `ReadinessOf`: **41/41** under g++ 13
+ASan+UBSan, g++ -O2 and clang++ 18. Codex can use the same JSON for his record-parser tests.
+
 ## Freshness, replay and change (format 2)
 
 - **Current-startup evidence.** The session issues a nonce for each startup, and the audit must echo it. Evidence
