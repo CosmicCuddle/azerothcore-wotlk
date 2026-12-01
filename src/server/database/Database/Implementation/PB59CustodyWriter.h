@@ -237,6 +237,13 @@ struct WriteResult
 class RecoveryReservation final
 {
 public:
+    struct Description
+    {
+        StoreScope scope;
+        Attempt root;
+        Attempt attempt;
+    };
+
     RecoveryReservation(RecoveryReservation const&) = delete;
     RecoveryReservation& operator=(RecoveryReservation const&) = delete;
     RecoveryReservation& operator=(RecoveryReservation&&) = delete;
@@ -248,6 +255,13 @@ public:
     [[nodiscard]] std::optional<Attempt> ReservedAttempt() const noexcept
     {
         return _fresh ? std::optional(_attempt) : std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<Description> Describe() const noexcept
+    {
+        if (!_fresh)
+            return std::nullopt;
+        return Description{_scope, _root, _attempt};
     }
 
 private:

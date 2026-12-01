@@ -51,6 +51,7 @@
 #include "PB59VisibleEquipment.h"
 #include "PB59EffectBoundary.h"
 #include "PB59CharacterSaveObserver.h"
+#include "PB59CustodyWriter.h"
 #include "PB59ExpectedInventoryWrites.h"
 #include "PB59RetainedInventoryReadback.h"
 #include "PB59RestartCustody.h"
@@ -8316,6 +8317,43 @@ private:
 
     using Readback = PB59::Recovery::RetainedInventoryReadback<256, PB59::Stamp>;
 
+    struct StoreBinding
+    {
+        PB59::Custody::StoreScope scope;
+        PB59::Custody::Attempt attempt;
+        SaveObserver::Ticket receipt;
+        PB59::Custody::RecoveryEvidence evidence;
+        std::array<uint32, PB59::Custody::MaximumMembers> items;
+        std::size_t count;
+
+        [[nodiscard]] PB59::Custody::RecoveryEvidence View() const noexcept
+        {
+            auto view = evidence;
+            view.writes.items = std::span(items).first(count);
+            return view;
+        }
+    };
+
+    class StoreRequest final
+    {
+    public:
+        StoreRequest(StoreRequest&&) noexcept = default;
+
+        template<PB59::Custody::MarkerSession Session>
+        [[nodiscard]] PB59::Custody::WriteResult Write(PB59::Custody::Writer<Session>& writer) && noexcept
+        {
+            return writer.InsertRecovery(std::move(_reservation), _binding.View());
+        }
+
+    private:
+        friend class PB59PreparedRecoverySave;
+        StoreRequest(PB59::Custody::RecoveryReservation&& reservation, StoreBinding const& binding) noexcept
+            : _reservation(std::move(reservation)), _binding(binding) {}
+
+        PB59::Custody::RecoveryReservation _reservation;
+        StoreBinding _binding;
+    };
+
     struct Completion
     {
         PB59::Recovery::Operation operation;
@@ -8378,10 +8416,72 @@ private:
         PB59::Recovery::RestartStoreScope storeScope, PB59::Recovery::RestartAttempt attempt)
     {
         auto marker = DescribePrewriteHold(owner, scope, storeScope, attempt);
-        if (!marker || !hold.MarkPossiblySubmitted())
+        if (!marker || !RetainPrewriteCustody())
             return std::nullopt;
-        prewriteStarted = true;
         return marker;
+    }
+
+    // Convert only canonical native GUIDs to the store's counter columns.
+    template<HighGuid Kind>
+    [[nodiscard]] static uint32 StoreGuidCounter(uint64 raw)
+    {
+        auto const counter = ObjectGuid(raw).GetCounter();
+        return ObjectGuid::Create<Kind>(counter).GetRawValue() == raw ? counter : 0;
+    }
+
+    [[nodiscard]] std::optional<StoreRequest> BeginStorePrewriteHold(Player const* owner,
+        PB59::TransactionAdmission::MutationScope const& scope, PB59::Custody::RecoveryReservation&& reservation)
+    {
+        auto const reserved = reservation.Describe();
+        if (!reserved)
+            return std::nullopt;
+        auto const marker = DescribePrewriteHold(owner, scope, {reserved->scope.installation, reserved->scope.realm},
+            {reserved->attempt.generation, reserved->attempt.ordinal});
+        if (!marker || marker->itemCount > PB59::Custody::MaximumMembers)
+            return std::nullopt;
+
+        uint32 const ownerGuid = StoreGuidCounter<HighGuid::Player>(marker->operation.owner);
+        if (!ownerGuid)
+            return std::nullopt;
+        std::array<uint32, PB59::Custody::MaximumMembers> items{};
+        for (std::size_t index = 0; index < marker->itemCount; ++index)
+        {
+            items[index] = StoreGuidCounter<HighGuid::Item>(marker->items[index]);
+            if (!items[index])
+                return std::nullopt;
+        }
+        PB59::Custody::RecoveryEvidence const evidence{reserved->root,
+            {ownerGuid, marker->operation.ownerIncarnation, marker->operation.sessionIncarnation,
+                marker->operation.ticket, marker->stamp.session, marker->stamp.revision, {}},
+            static_cast<uint16>(marker->receipt.slot), marker->receipt.serial, marker->receipt.identity.sequence};
+        if (!RetainPrewriteCustody())
+            return std::nullopt;
+        storeBinding.emplace(StoreBinding{reserved->scope, reserved->attempt, marker->receipt, evidence,
+            items, marker->itemCount});
+        return StoreRequest(std::move(reservation), *storeBinding);
+    }
+
+    // Match once while still in the holder's serialized actor context.
+    // The caller must keep that context for any later dispatch integration.
+    [[nodiscard]] bool ConfirmStorePrewrite(Player const* owner,
+        PB59::TransactionAdmission::MutationScope const& scope, PB59::Custody::AdmissionReceipt&& admission)
+    {
+        auto received = std::move(admission);
+        auto const binding = std::exchange(storeBinding, std::nullopt);
+        if (!binding || !completionBound || possiblySubmitted || !receipt || !task || !task->GetTransaction() ||
+            !Current(owner, operation, scope, stamp))
+            return false;
+        auto const bound = observer.InspectBoundProtected(*receipt);
+        return bound && bound->ticket == binding->receipt &&
+            std::move(received).ConsumeRecovery(binding->scope, binding->attempt, binding->View());
+    }
+
+    [[nodiscard]] bool RetainPrewriteCustody()
+    {
+        if (!hold.MarkPossiblySubmitted())
+            return false;
+        prewriteStarted = true;
+        return true;
     }
 
     [[nodiscard]] bool MarkPossiblySubmitted(Player const* owner,
@@ -8417,6 +8517,7 @@ private:
     PB59RecoveryWriteFence::RecoveryWrite hold;
     std::optional<PreparedTransactionWithOutcome<CharacterDatabaseConnection>> task;
     std::optional<SaveObserver::ProtectedReceipt> receipt;
+    std::optional<StoreBinding> storeBinding;
     std::optional<Completion> retainedCompletion;
     Readback readback;
     PB59::SaveEvidence membership;

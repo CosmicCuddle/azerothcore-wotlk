@@ -737,3 +737,19 @@ requires an accepted effective-grant audit before opening a snapshot.
 The writer passes 1,166 checks and the loader passes 133 in GCC optimized
 and Clang debug. No native caller, privilege collector or store relocation.
 Roll back by discarding the isolated draft.
+
+### PB59 prepared recovery holder to store request (1 December 2026)
+
+Child of Core163 `776801a0a68b83fd829198a0a44a4284b4338b90`. The dormant
+prepared recovery holder accepts a move-only reservation from the store
+writer, validates canonical Player and Item GUIDs, binds its observer
+receipt and retains inventory custody before returning an owned request.
+The request can outlive the serialized actor and submit one marker through
+the writer. A live holder can match the exact reply once, with current
+actor and observer revalidation. The offline fixture checks stale actor,
+wrong GUIDs, moved reservation, wrong-kind reply, replay and lost
+acknowledgement. Confirmation leaves the item task undispatched with
+custody retained. The extracted item fixture passes 1,833 checks in GCC
+debug and optimized. The prepared writer and custody store fixtures pass
+211 and 1,166 checks respectively. No database connection or live change.
+Roll back by discarding the isolated draft.

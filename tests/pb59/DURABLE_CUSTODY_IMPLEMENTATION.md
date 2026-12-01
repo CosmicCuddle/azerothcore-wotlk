@@ -292,6 +292,19 @@ the exact holder before allowing mutation or task dispatch. Reserving the
 attempt assigns its identity without database I/O. A moved, mismatched or
 used reservation cannot submit another marker.
 
+The prepared recovery holder can now package that reservation for the
+store writer. It binds the current Player and session, the exact observer
+receipt and the ordered saved items before retaining custody. The request
+owns the accepted item counters and holds the move-only reservation. The
+GUIDs must round-trip through Core's canonical Player and Item constructors
+before any counter is accepted. The request may outlive the Player object
+and holder, but it can only submit the marker. A live holder can consume
+the returned receipt once, after revalidating the current actor and the
+bound observer ticket. Failed or stale confirmation spends that handoff.
+Confirmation leaves the item task undispatched and the markerless route
+closed. Dropping the holder cannot release the pre-write fence, even if
+marker acknowledgement is lost.
+
 ## Writers at the proposed integration tuple
 
 At PB86 `76243e964ce0ddb01a850169667b33b195786490`, acquire forward custody
