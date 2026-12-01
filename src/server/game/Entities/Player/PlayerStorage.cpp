@@ -62,6 +62,7 @@
 #include "WorldSession.h"
 #include <algorithm>
 #include <limits>
+#include <utility>
 #include "QueryHolder.h"
 #include "QuestDef.h"
 #include "RBAC.h"
@@ -8626,9 +8627,17 @@ std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PB59PreparedRecoverySa
 }
 
 // Dormant outer-command guard. Prepare, BeginMarker and RunAfterMarker require
-// serialized actor access. Only StoreRequest can leave that context for I/O.
+// serialized player access. Only StoreRequest can leave that context for I/O.
 class Player::PB59PreparedForwardCustody final
 {
+    struct SenderIdentity
+    {
+        uint32 guid = 0;
+        uint64 incarnation = 0;
+        uint64 session = 0;
+        bool operator==(SenderIdentity const&) const = default;
+    };
+
     struct ActorSnapshot
     {
         PB59::Stamp stamp;
@@ -8658,6 +8667,12 @@ class Player::PB59PreparedForwardCustody final
     };
 
 public:
+    struct CommandRequest
+    {
+        std::string argument;
+        bool bis = false;
+    };
+
     class StoreRequest final
     {
     public:
@@ -8685,12 +8700,14 @@ public:
     PB59PreparedForwardCustody& operator=(PB59PreparedForwardCustody const&) = delete;
 
     [[nodiscard]] static std::unique_ptr<PB59PreparedForwardCustody> Prepare(PB59RecoveryWriteFence& fence,
-        Player const& actor, PB59::Custody::ForwardReservation&& reservation)
+        Player const& actor, Player const& sender, CommandRequest request,
+        PB59::Custody::ForwardReservation&& reservation)
     {
         auto reserved = std::move(reservation);
         auto const identity = reserved.Describe();
         uint64 const raw = actor.GetGUID().GetRawValue();
-        if (!identity || !PB59PreparedRecoverySave::StoreGuidCounter<HighGuid::Player>(raw))
+        auto const initiatingSender = CaptureSender(sender);
+        if (!identity || !initiatingSender || !PB59PreparedRecoverySave::StoreGuidCounter<HighGuid::Player>(raw))
             return {};
 
         auto capture = fence.TryReserveCapture(raw);
@@ -8703,28 +8720,51 @@ public:
         if (!hold)
             return {};
         return std::unique_ptr<PB59PreparedForwardCustody>(new PB59PreparedForwardCustody(
-            fence, std::move(*hold), std::move(reserved), *identity, *snapshot));
+            fence, std::move(*hold), std::move(reserved), *identity, *snapshot, *initiatingSender, std::move(request)));
     }
 
-    [[nodiscard]] std::optional<StoreRequest> BeginMarker(Player const& actor)
+    [[nodiscard]] std::optional<StoreRequest> BeginMarker(Player const& actor, Player const& sender)
     {
-        if (!_reservation.Describe() || CaptureActor(actor) != _actor || !_hold.MarkPossiblySubmitted())
+        if (!_reservation.Describe() || CaptureActor(actor) != _actor || CaptureSender(sender) != _sender ||
+            !_hold.MarkPossiblySubmitted())
             return std::nullopt;
         _awaitingAdmission = true;
         return StoreRequest(std::move(_reservation), _identity.attempt, _actor);
     }
 
-    // Resolve the actor and re-evaluate command policy in the same serialized
-    // context before this call. No callback can run twice, even if it throws.
-    template<class Command>
-    [[nodiscard]] bool RunAfterMarker(Player& actor, PB59::Custody::AdmissionReceipt&& admission, Command&& command)
+    // Resolve must look up the current connected player by GUID. Rebuild is
+    // read-only and returns a fresh plan, or no plan on refusal. They and the
+    // entire executor must run without yielding on the same serialized context.
+    template<class Resolve, class Rebuild, class Execute>
+    [[nodiscard]] bool RunAfterMarker(PB59::Custody::AdmissionReceipt&& admission, Resolve&& resolve,
+        Rebuild&& rebuild, Execute&& execute)
     {
         auto received = std::move(admission);
-        if (!std::exchange(_awaitingAdmission, false) || CaptureActor(actor) != _actor ||
+        if (!std::exchange(_awaitingAdmission, false) ||
             !std::move(received).ConsumeForward(_identity.scope, _identity.attempt, _actor.Evidence(_identity.attempt)))
             return false;
+
+        auto resolvePlayers = [&]
+        {
+            return std::pair{resolve(ObjectGuid::Create<HighGuid::Player>(_actor.owner)),
+                resolve(ObjectGuid::Create<HighGuid::Player>(_sender.guid))};
+        };
+        auto current = [&](Player const* actor, Player const* sender)
+        {
+            return actor && sender && CaptureActor(*actor) == _actor && CaptureSender(*sender) == _sender;
+        };
+        auto const [actor, sender] = resolvePlayers();
+        if (!current(actor, sender))
+            return false;
+        auto plan = std::forward<Rebuild>(rebuild)(std::as_const(*actor), std::as_const(*sender), _request);
+        if (!plan)
+            return false;
+        // Source and policy hooks may have changed either player's context.
+        auto const [liveActor, liveSender] = resolvePlayers();
+        if (!current(liveActor, liveSender))
+            return false;
         _recoveryAdmitted = true;
-        std::forward<Command>(command)(actor);
+        std::forward<Execute>(execute)(*liveActor, *liveSender, std::move(*plan));
         return true;
     }
 
@@ -8751,10 +8791,25 @@ public:
 private:
     PB59PreparedForwardCustody(PB59RecoveryWriteFence const& fence, PB59RecoveryWriteFence::RecoveryWrite&& hold,
         PB59::Custody::ForwardReservation&& reservation,
-        PB59::Custody::ForwardReservation::Description const& identity, ActorSnapshot const& actor) noexcept
+        PB59::Custody::ForwardReservation::Description const& identity, ActorSnapshot const& actor,
+        SenderIdentity const& sender, CommandRequest&& request) noexcept
         : _fence(fence), _hold(std::move(hold)), _reservation(std::move(reservation)),
-          _identity(identity), _actor(actor)
+          _identity(identity), _actor(actor), _sender(sender), _request(std::move(request))
     {
+    }
+
+    [[nodiscard]] static std::optional<SenderIdentity> CaptureSender(Player const& sender)
+    {
+        auto const* session = sender.GetSession();
+        if (!session || session->GetPlayer() != &sender || session->PlayerLoading() || session->PlayerLogout() ||
+            !sender.IsInWorld())
+            return std::nullopt;
+        auto const guid = PB59PreparedRecoverySave::StoreGuidCounter<HighGuid::Player>(sender.GetGUID().GetRawValue());
+        auto const incarnation = sender.GetPB59OwnerIncarnation();
+        auto const sessionIncarnation = session->GetPB59SessionIncarnation();
+        if (!guid || !incarnation || !sessionIncarnation)
+            return std::nullopt;
+        return SenderIdentity{guid, incarnation, sessionIncarnation};
     }
 
     [[nodiscard]] static std::optional<ActorSnapshot> CaptureActor(Player const& actor)
@@ -8817,6 +8872,8 @@ private:
     PB59::Custody::ForwardReservation _reservation;
     PB59::Custody::ForwardReservation::Description const _identity;
     ActorSnapshot const _actor;
+    SenderIdentity const _sender;
+    CommandRequest const _request;
     bool _awaitingAdmission = false;
     bool _recoveryAdmitted = false;
 };

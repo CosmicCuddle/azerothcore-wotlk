@@ -303,6 +303,7 @@ public:
     static int CheckSharedSaveService();
     static int CheckForwardCustody();
     static int CheckContinuousRecoveryCustody();
+    static int CheckSerializedForwardContinuation();
     std::optional<PB59::Stamp> CapturePB59InventoryStamp() const;
     std::optional<PB59::InventorySlotFacts> CapturePB59InventorySlot(uint16 pos) const;
     Item* GetItemByPos(uint16 pos) const;
@@ -549,6 +550,7 @@ struct FixtureStoreSession
     bool durable = true;
     bool abandoned = false;
     std::size_t executions = 0;
+    uint64 missingRootMember = 0;
     std::array<uint64, PB59::Custody::MaximumMembers> forwardMembers{};
 
     bool BeginAttested() noexcept { return !abandoned; }
@@ -567,7 +569,10 @@ struct FixtureStoreSession
         if (sql == StoreStatement::LockRootMember)
         {
             auto const item = std::get<std::uint64_t>(params.back());
-            return item == 50 || item == 41 ? std::optional<std::uint64_t>(1) : std::nullopt;
+            if (item == 50 || item == 41)
+                return 1;
+            missingRootMember = item;
+            return std::nullopt;
         }
         return std::nullopt;
     }
@@ -615,6 +620,15 @@ struct InventoryBatchFixture
     PB59::Stamp stamp;
 };
 
+template<class Command>
+static bool RunForwardFixture(Player::PB59PreparedForwardCustody& prepared, Player& actor,
+    PB59::Custody::AdmissionReceipt&& admission, Command&& command)
+{
+    return prepared.RunAfterMarker(std::move(admission), [&](ObjectGuid) { return &actor; },
+        [](Player const&, Player const&, auto const&) { return std::optional(true); },
+        [&](Player& live, Player&, bool) { std::forward<Command>(command)(live); });
+}
+
 int Player::CheckForwardCustody()
 {
     using namespace PB59::Custody;
@@ -643,12 +657,12 @@ int Player::CheckForwardCustody()
         ITEM_CHECK(writer.AllocateGeneration() == 1);
         auto reservation = writer.ReserveForwardAttempt();
         ITEM_CHECK(reservation);
-        auto prepared = PB59PreparedForwardCustody::Prepare(fence, actor, std::move(*reservation));
+        auto prepared = PB59PreparedForwardCustody::Prepare(fence, actor, actor, {}, std::move(*reservation));
         ITEM_CHECK(prepared && session.executions == 1 && actor._pb59Transaction.CanBegin());
         ITEM_CHECK(!actor.CapturePB59InventorySlot(shirt.GetPos()));
         ITEM_CHECK(!fence.TryTrackWrite(83) && fence.TryTrackWrite(84));
-        auto request = prepared->BeginMarker(actor);
-        ITEM_CHECK(request && !prepared->BeginMarker(actor) && session.executions == 1);
+        auto request = prepared->BeginMarker(actor, actor);
+        ITEM_CHECK(request && !prepared->BeginMarker(actor, actor) && session.executions == 1);
         auto result = std::move(*request).Write(writer);
         ITEM_CHECK(result.status == WriteStatus::InsertedDurably && result.admission);
         ITEM_CHECK(result.attempt == (Attempt{1, 1}) && session.executions == 11);
@@ -662,9 +676,9 @@ int Player::CheckForwardCustody()
             ++calls;
             permitted = &resolved == &actor && resolved._pb59Transaction.CanBegin() && !fence.TryTrackWrite(83);
         };
-        ITEM_CHECK(prepared->RunAfterMarker(actor, std::move(*result.admission), command));
+        ITEM_CHECK(RunForwardFixture(*prepared, actor, std::move(*result.admission), command));
         ITEM_CHECK(calls == 1 && permitted);
-        ITEM_CHECK(!prepared->RunAfterMarker(actor, std::move(*result.admission), command) && calls == 1);
+        ITEM_CHECK(!RunForwardFixture(*prepared, actor, std::move(*result.admission), command) && calls == 1);
         ITEM_CHECK(!fence.TryTrackWrite(83));
         prepared.reset();
         ITEM_CHECK(!fence.TryTrackWrite(83) && fence.HasUnresolvedCustody());
@@ -725,7 +739,7 @@ int Player::CheckForwardCustody()
         ITEM_CHECK(reservation);
         if (fault == Refusal::StaleReservation)
             ITEM_CHECK(ForwardReservation(std::move(*reservation)).Describe());
-        ITEM_CHECK(!PB59PreparedForwardCustody::Prepare(fence, actor, std::move(*reservation)));
+        ITEM_CHECK(!PB59PreparedForwardCustody::Prepare(fence, actor, actor, {}, std::move(*reservation)));
         busy.reset();
         ITEM_CHECK(session.executions == 1 && !fence.HasUnresolvedCustody() && fence.TryTrackWrite(actor.owner.value));
     }
@@ -751,12 +765,12 @@ int Player::CheckForwardCustody()
         auto reservation = writer.ReserveForwardAttempt();
         ITEM_CHECK(reservation);
         uint64 const ordinal = reservation->ReservedAttempt()->ordinal;
-        auto prepared = PB59PreparedForwardCustody::Prepare(fence, actor, std::move(*reservation));
+        auto prepared = PB59PreparedForwardCustody::Prepare(fence, actor, actor, {}, std::move(*reservation));
         ITEM_CHECK(prepared);
         if (reply == Reply::StaleBeforeBegin)
         {
             ++actor.session.incarnation;
-            ITEM_CHECK(!prepared->BeginMarker(actor));
+            ITEM_CHECK(!prepared->BeginMarker(actor, actor));
             prepared.reset();
             ITEM_CHECK(!fence.HasUnresolvedCustody() && session.executions == 1);
             continue;
@@ -785,14 +799,14 @@ int Player::CheckForwardCustody()
         if (reply == Reply::BeforeBegin)
         {
             auto result = foreign.InsertForward(std::move(*foreignReservation), evidence);
-            ITEM_CHECK(result.admission && !prepared->RunAfterMarker(actor, std::move(*result.admission), command));
+            ITEM_CHECK(result.admission && !RunForwardFixture(*prepared, actor, std::move(*result.admission), command));
             ITEM_CHECK(!calls);
             prepared.reset();
             ITEM_CHECK(!fence.HasUnresolvedCustody());
             continue;
         }
 
-        auto request = prepared->BeginMarker(actor);
+        auto request = prepared->BeginMarker(actor, actor);
         ITEM_CHECK(request);
         if (reply == Reply::Dropped)
         {
@@ -848,7 +862,7 @@ int Player::CheckForwardCustody()
 
         ITEM_CHECK(result.admission);
         auto& resolved = reply == Reply::OtherActor ? replacement.inventory.player : actor;
-        ITEM_CHECK(prepared->RunAfterMarker(resolved, std::move(*result.admission), command) ==
+        ITEM_CHECK(RunForwardFixture(*prepared, resolved, std::move(*result.admission), command) ==
             (reply == Reply::Current));
         ITEM_CHECK(calls == (reply == Reply::Current ? 1u : 0u));
         if (reply == Reply::WrongScope || reply == Reply::WrongAttempt || reply == Reply::WrongKind ||
@@ -856,13 +870,162 @@ int Player::CheckForwardCustody()
         {
             auto exact = std::move(*request).Write(writer);
             ITEM_CHECK(exact.admission &&
-                !prepared->RunAfterMarker(actor, std::move(*exact.admission), command) && !calls);
+                !RunForwardFixture(*prepared, actor, std::move(*exact.admission), command) && !calls);
         }
         prepared.reset();
         ITEM_CHECK(fence.HasUnresolvedCustody() && !fence.TryTrackWrite(83));
     }
 
     std::cout << Checks - before << " PB59 forward actor custody checks PASS\n";
+    return 0;
+}
+
+int Player::CheckSerializedForwardContinuation()
+{
+    using namespace PB59::Custody;
+    using Ledger = PB59::TransactionAdmission;
+    unsigned const before = Checks;
+    StoreScope const scope{490, 1, {23}};
+    enum class Reply
+    {
+        DirectGrant, StripThenGrant, SenderUnbound, SenderLeftBeforeMarker, LostAcknowledgement,
+        MissingBot, MissingSender, ReplacedBot, ReplacedSender, ReloggedSender, Disabled,
+        UnknownProgression, SourcesUnavailable, MasterChanged, BotChangesInPlan, SenderChangesInPlan
+    };
+    for (auto reply : {Reply::DirectGrant, Reply::StripThenGrant, Reply::SenderUnbound,
+        Reply::SenderLeftBeforeMarker, Reply::LostAcknowledgement, Reply::MissingBot, Reply::MissingSender,
+        Reply::ReplacedBot, Reply::ReplacedSender, Reply::ReloggedSender, Reply::Disabled,
+        Reply::UnknownProgression, Reply::SourcesUnavailable, Reply::MasterChanged,
+        Reply::BotChangesInPlan, Reply::SenderChangesInPlan})
+    {
+        InventoryBatchFixture fixture(83), otherBot(83);
+        auto& bot = fixture.inventory.player;
+        Player sender, otherSender;
+        sender.owner = otherSender.owner = ObjectGuid::Create<HighGuid::Player>(84);
+        PB59RecoveryWriteFence fence;
+        FixtureStoreSession session;
+        Writer writer(session, scope);
+        ITEM_CHECK(writer.AllocateGeneration() == 1);
+        auto reserved = writer.ReserveForwardAttempt();
+        ITEM_CHECK(reserved);
+        if (reply == Reply::SenderUnbound)
+            sender.session.player = &otherSender;
+
+        std::string argument = "progression";
+        bool const bis = reply == Reply::StripThenGrant;
+        auto prepared = PB59PreparedForwardCustody::Prepare(fence, bot, sender, {argument, bis}, std::move(*reserved));
+        if (reply == Reply::SenderUnbound)
+        {
+            ITEM_CHECK(!prepared && !fence.HasUnresolvedCustody() && session.executions == 1);
+            continue;
+        }
+        ITEM_CHECK(prepared);
+        if (reply == Reply::SenderLeftBeforeMarker)
+            sender.session.logout = true;
+        auto request = prepared->BeginMarker(bot, sender);
+        if (reply == Reply::SenderLeftBeforeMarker)
+        {
+            ITEM_CHECK(!request && session.executions == 1);
+            prepared.reset();
+            ITEM_CHECK(!fence.HasUnresolvedCustody() && fence.TryTrackWrite(83));
+            continue;
+        }
+        ITEM_CHECK(request && session.executions == 1 && !fence.TryTrackWrite(83));
+
+        session.durable = reply != Reply::LostAcknowledgement;
+        auto result = std::move(*request).Write(writer);
+        if (reply == Reply::LostAcknowledgement)
+        {
+            ITEM_CHECK(result.status == WriteStatus::Unconfirmed && !result.admission);
+            prepared.reset();
+            ITEM_CHECK(fence.HasUnresolvedCustody() && !fence.TryTrackWrite(83));
+            continue;
+        }
+        ITEM_CHECK(result.admission);
+
+        Player* connectedBot = &bot;
+        Player* connectedSender = &sender;
+        if (reply == Reply::MissingBot || reply == Reply::ReplacedBot)
+            connectedBot = reply == Reply::MissingBot ? nullptr : &otherBot.inventory.player;
+        if (reply == Reply::MissingSender || reply == Reply::ReplacedSender)
+            connectedSender = reply == Reply::MissingSender ? nullptr : &otherSender;
+        if (reply == Reply::ReloggedSender)
+            ++sender.session.incarnation;
+
+        // These values can change while the durable reply is in flight. The
+        // continuation receives the original command values and only the live policies.
+        argument.assign("overwritten queue buffer");
+        bool const enabled = reply != Reply::Disabled;
+        bool const progressionKnown = reply != Reply::UnknownProgression;
+        bool const sourcesReady = reply != Reply::SourcesUnavailable;
+        Player const* master = reply == Reply::MasterChanged ? &otherSender : &sender;
+        struct Plan
+        {
+            unsigned cap;
+            unsigned sourcesVersion;
+            bool strip;
+        };
+        unsigned liveCap = 52;
+        unsigned liveSourcesVersion = 2;
+        unsigned rebuilds = 0, strips = 0, grants = 0;
+        bool correctInput = false, executorReady = false;
+        std::vector<ObjectGuid> lookups;
+        auto resolve = [&](ObjectGuid guid) -> Player*
+        {
+            lookups.push_back(guid);
+            if (guid == bot.owner)
+                return connectedBot;
+            if (guid == sender.owner)
+                return connectedSender;
+            return nullptr;
+        };
+        auto rebuild = [&](Player const& liveBot, Player const& liveSender,
+            PB59PreparedForwardCustody::CommandRequest const& input) -> std::optional<Plan>
+        {
+            ++rebuilds;
+            correctInput = &liveBot == &bot && &liveSender == &sender &&
+                input.argument == "progression" && input.bis == bis && !grants && !strips &&
+                !fence.TryTrackWrite(83) && session.executions == 7;
+            if (!enabled || !progressionKnown || !sourcesReady || &liveSender != master)
+                return std::nullopt;
+            if (reply == Reply::BotChangesInPlan)
+                bot._pb59Equipment.Invalidate();
+            if (reply == Reply::SenderChangesInPlan)
+                connectedSender = &otherSender;
+            return Plan{liveCap, liveSourcesVersion, input.bis};
+        };
+        auto execute = [&](Player& liveBot, Player& liveSender, Plan plan)
+        {
+            executorReady = &liveBot == &bot && &liveSender == &sender && liveBot._pb59Transaction.CanBegin() &&
+                plan.cap == 64 && plan.sourcesVersion == 3 && !fence.TryTrackWrite(83);
+            if (plan.strip)
+            {
+                Ledger::MutationScope batch(liveBot._pb59Transaction);
+                if (batch.GetTicket())
+                    ++strips;
+            }
+            ++grants;
+        };
+        liveCap = 64;
+        liveSourcesVersion = 3;
+        bool const accepted = reply == Reply::DirectGrant || reply == Reply::StripThenGrant;
+        bool const current = reply != Reply::MissingBot && reply != Reply::MissingSender &&
+            reply != Reply::ReplacedBot && reply != Reply::ReplacedSender && reply != Reply::ReloggedSender;
+        bool const rebuiltPlan = current && enabled && progressionKnown && sourcesReady && master == &sender;
+
+        ITEM_CHECK(!grants && !strips && !rebuilds);
+        ITEM_CHECK(prepared->RunAfterMarker(std::move(*result.admission), resolve, rebuild, execute) == accepted);
+        ITEM_CHECK(rebuilds == unsigned(current) && (correctInput || !current));
+        ITEM_CHECK(grants == unsigned(accepted) && strips == unsigned(accepted && bis) && executorReady == accepted);
+        ITEM_CHECK(lookups.size() == (rebuiltPlan ? 4u : 2u) && lookups[0] == bot.owner && lookups[1] == sender.owner);
+        if (rebuiltPlan)
+            ITEM_CHECK(lookups[2] == bot.owner && lookups[3] == sender.owner);
+        ITEM_CHECK(!prepared->RunAfterMarker(std::move(*result.admission), resolve, rebuild, execute));
+        ITEM_CHECK(lookups.size() == (rebuiltPlan ? 4u : 2u) && grants == unsigned(accepted));
+        prepared.reset();
+        ITEM_CHECK(fence.HasUnresolvedCustody() && !fence.TryTrackWrite(83));
+    }
+    std::cout << Checks - before << " PB59 serialized forward continuation checks PASS\n";
     return 0;
 }
 
@@ -1384,9 +1547,10 @@ int Player::CheckContinuousRecoveryCustody()
     unsigned const before = Checks;
     StoreScope const storeScope{490, 1, {17}};
     enum class Finish { Commit, Cancel, MissingForwardReceipt, NewCaptureSession, Markerless,
-        LostReply, WrongRecoveryReceipt, ClosedQueue };
+        LostReply, WrongRecoveryReceipt, ClosedQueue, MixedDirtyQueue };
     for (auto finish : {Finish::Commit, Finish::Cancel, Finish::MissingForwardReceipt, Finish::NewCaptureSession,
-        Finish::Markerless, Finish::LostReply, Finish::WrongRecoveryReceipt, Finish::ClosedQueue})
+        Finish::Markerless, Finish::LostReply, Finish::WrongRecoveryReceipt, Finish::ClosedQueue,
+        Finish::MixedDirtyQueue})
     {
         PB59RecoveryWriteFence fence, otherFence;
         PB59PendingRecoverySaves pending(fence);
@@ -1397,15 +1561,29 @@ int Player::CheckContinuousRecoveryCustody()
         auto& actor = fixture.inventory.player;
         auto reservation = writer.ReserveForwardAttempt();
         ITEM_CHECK(reservation);
-        auto forward = PB59PreparedForwardCustody::Prepare(fence, actor, std::move(*reservation));
+        auto forward = PB59PreparedForwardCustody::Prepare(fence, actor, actor, {}, std::move(*reservation));
         ITEM_CHECK(forward);
-        auto forwardRequest = forward->BeginMarker(actor);
+        auto forwardRequest = forward->BeginMarker(actor, actor);
         ITEM_CHECK(forwardRequest);
         auto root = std::move(*forwardRequest).Write(writer);
         ITEM_CHECK(root.admission);
+        Item grant;
         if (finish != Finish::MissingForwardReceipt)
-            ITEM_CHECK(forward->RunAfterMarker(actor, std::move(*root.admission),
-                [](Player& live) { live._pb59Equipment.Invalidate(); }));
+            ITEM_CHECK(RunForwardFixture(*forward, actor, std::move(*root.admission), [&](Player& live)
+            {
+                if (finish == Finish::MixedDirtyQueue)
+                {
+                    grant.guid = ObjectGuid::Create<HighGuid::Item>(51);
+                    grant.owner = grant.contained = live.owner;
+                    grant.slot = INVENTORY_SLOT_ITEM_START + 1;
+                    grant.uState = ITEM_NEW;
+                    grant.uQueuePos = static_cast<int32>(live.m_itemUpdateQueue.size());
+                    live.m_items[grant.slot] = &grant;
+                    live.fields[grant.slot] = grant.guid;
+                    live.m_itemUpdateQueue.push_back(&grant);
+                }
+                live._pb59Equipment.Invalidate();
+            }));
         if (finish == Finish::NewCaptureSession)
             actor._pb59Equipment.Bind();
 
@@ -1489,9 +1667,11 @@ int Player::CheckContinuousRecoveryCustody()
         ITEM_CHECK(request && RecoveryQueue->Empty() && !fence.TryTrackWrite(83));
         session.durable = finish != Finish::LostReply;
         auto reply = std::move(*request).Write(writer);
-        if (finish == Finish::LostReply)
+        if (finish == Finish::LostReply || finish == Finish::MixedDirtyQueue)
         {
             ITEM_CHECK(reply.status == WriteStatus::Unconfirmed && !reply.admission);
+            if (finish == Finish::MixedDirtyQueue)
+                ITEM_CHECK(session.missingRootMember == 51 && prepared->membership.itemCount == 3 && session.abandoned);
             prepared.reset();
             ITEM_CHECK(!fence.TryTrackWrite(83) && fence.HasUnresolvedCustody() && RecoveryQueue->Empty());
             ITEM_CHECK(TrackedStatement::Live == 0 && pending.Idle());
@@ -2120,6 +2300,8 @@ int main()
     if (auto const status = CheckInventoryBatch())
         return status;
     if (auto const status = Player::CheckForwardCustody())
+        return status;
+    if (auto const status = Player::CheckSerializedForwardContinuation())
         return status;
     if (auto const status = Player::CheckRecoveryPayload())
         return status;

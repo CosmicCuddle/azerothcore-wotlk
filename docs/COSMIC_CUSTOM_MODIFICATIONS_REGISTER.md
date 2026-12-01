@@ -802,3 +802,16 @@ durable recovery receipt to reach the pending save owner. Failed or
 cancelled writes keep custody held. Local GCC debug and optimized run
 2,697 assertions each, including 202 on the continuous handoff. Native
 command integration remains dormant. Roll back by discarding the draft.
+
+### PB59 serialized forward continuation (1 December 2026)
+
+Child of Core170 `7b828d92c882f3dde91752e218c4dd79f4c2f103`. The dormant
+holder binds the initiating sender and owns the original command
+argument and mode. After the exact receipt, it resolves both players,
+rebuilds policy and plan, and rechecks both identities and the bot's
+inventory before the shared executor. The direct-grant fixture exercises
+the same gate with zero strip operations and an available batch scope.
+The mixed dirty-queue fixture confirms a post-marker grant causes a
+recovery eligibility refusal while custody stays held. GCC passes 2,915
+assertions in each mode, including 187 serialized-continuation and 233
+continuous-recovery assertions. Roll back by discarding the draft.
