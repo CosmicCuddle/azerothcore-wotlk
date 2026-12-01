@@ -765,3 +765,15 @@ and holder destruction. The extracted fixture passes 2,291 checks with
 GCC debug and optimized, including 615 pending recovery checks. The
 prepared writer fixture passes 211 checks. Local provider and queue doubles
 only. Roll back by discarding the isolated draft.
+
+### PB59 forward marker reservation (1 December 2026)
+
+Child of Core165 `184a33726c34e8182a9099445ccdc685a4857862`. The dormant
+writer reserves the exact forward attempt before the marker call. Forward
+and recovery use distinct move-only reservations with a shared monotone
+allocator and scope checks. A refused, stale or moved reservation cannot
+write or be reused. This allows a future actor to bind the exact attempt
+before persistence and preserves the separate commit and receipt checks.
+The offline writer fixture passes 1,219 checks with optimized GCC and
+debug Clang. The extracted item and startup fixtures pass 2,312 and 133
+checks respectively. Roll back by discarding the isolated draft.

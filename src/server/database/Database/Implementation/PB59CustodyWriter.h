@@ -232,9 +232,12 @@ struct WriteResult
     std::optional<AdmissionReceipt> admission = std::nullopt;
 };
 
+enum class ReservationKind { Forward, Recovery };
+
 // Reserve identity before the native holder describes and retains custody.
-// This capability starts no I/O and grants no authority to dispatch a write.
-class RecoveryReservation final
+// This capability starts no I/O and grants no authority to dispatch an item write.
+template<ReservationKind Kind>
+class MarkerReservation final
 {
 public:
     struct Description
@@ -244,11 +247,11 @@ public:
         Attempt attempt;
     };
 
-    RecoveryReservation(RecoveryReservation const&) = delete;
-    RecoveryReservation& operator=(RecoveryReservation const&) = delete;
-    RecoveryReservation& operator=(RecoveryReservation&&) = delete;
+    MarkerReservation(MarkerReservation const&) = delete;
+    MarkerReservation& operator=(MarkerReservation const&) = delete;
+    MarkerReservation& operator=(MarkerReservation&&) = delete;
 
-    RecoveryReservation(RecoveryReservation&& other) noexcept
+    MarkerReservation(MarkerReservation&& other) noexcept
         : _scope(other._scope), _root(other._root), _attempt(other._attempt),
         _fresh(std::exchange(other._fresh, false)) {}
 
@@ -268,7 +271,7 @@ private:
     template<MarkerSession Session>
     friend class Writer;
 
-    RecoveryReservation(StoreScope scope, Attempt root, Attempt attempt) noexcept
+    MarkerReservation(StoreScope scope, Attempt root, Attempt attempt) noexcept
         : _scope(scope), _root(root), _attempt(attempt) {}
 
     StoreScope const _scope;
@@ -276,6 +279,9 @@ private:
     Attempt const _attempt;
     bool _fresh = true;
 };
+
+using ForwardReservation = MarkerReservation<ReservationKind::Forward>;
+using RecoveryReservation = MarkerReservation<ReservationKind::Recovery>;
 
 template<MarkerSession Session>
 class Writer final
@@ -307,11 +313,19 @@ public:
         return next;
     }
 
-    [[nodiscard]] WriteResult InsertForward(ItemWriteEvidence const& evidence) noexcept
+    [[nodiscard]] std::optional<ForwardReservation> ReserveForwardAttempt() noexcept
     {
-        if (!_generation || _ordinal == std::numeric_limits<std::uint64_t>::max() || !evidence.Valid())
+        if (!_generation || _ordinal == std::numeric_limits<std::uint64_t>::max())
+            return std::nullopt;
+        return ForwardReservation(_scope, {}, {_generation, ++_ordinal});
+    }
+
+    [[nodiscard]] WriteResult InsertForward(ForwardReservation&& reservation, ItemWriteEvidence const& evidence)
+        noexcept
+    {
+        if (!Spend(reservation) || !evidence.Valid())
             return {};
-        Attempt const attempt{_generation, ++_ordinal};
+        Attempt const attempt = reservation._attempt;
         AdmissionReceipt receipt(AdmissionReceipt::Kind::Forward, _scope, attempt, {{}, evidence});
         auto const writes = receipt.Evidence().writes;
         WriteResult unconfirmed{WriteStatus::Unconfirmed, attempt};
@@ -346,8 +360,7 @@ public:
     [[nodiscard]] WriteResult InsertRecovery(RecoveryReservation&& reservation, RecoveryEvidence const& evidence)
         noexcept
     {
-        if (!std::exchange(reservation._fresh, false) || reservation._scope != _scope ||
-            !_generation || reservation._attempt.generation != _generation || reservation._root != evidence.root ||
+        if (!Spend(reservation) || reservation._root != evidence.root ||
             !evidence.Valid())
             return {};
         Attempt const attempt = reservation._attempt;
@@ -375,6 +388,13 @@ public:
     }
 
 private:
+    template<ReservationKind Kind>
+    [[nodiscard]] bool Spend(MarkerReservation<Kind>& reservation) noexcept
+    {
+        return std::exchange(reservation._fresh, false) && reservation._scope == _scope &&
+            _generation && reservation._attempt.generation == _generation;
+    }
+
     class Transaction final
     {
     public:

@@ -877,7 +877,9 @@ int Player::CheckRecoveryPayload()
                 auto const expected = operation(player, scope);
                 ItemWriteEvidence const forward{83, expected.ownerIncarnation, expected.sessionIncarnation,
                     expected.ticket, fixture.stamp.session, fixture.stamp.revision, counters};
-                auto root = writer.InsertForward(forward);
+                auto forwardReservation = writer.ReserveForwardAttempt();
+                ITEM_CHECK(forwardReservation);
+                auto root = writer.InsertForward(std::move(*forwardReservation), forward);
                 auto reservation = writer.ReserveRecoveryAttempt(root.attempt);
                 ITEM_CHECK(root.status == WriteStatus::InsertedDurably && reservation);
                 auto const oldExecutions = session.executions;
@@ -1199,7 +1201,9 @@ int Player::CheckPendingRecoverySaves()
                 ITEM_CHECK(writer.AllocateGeneration() == 1);
                 ItemWriteEvidence const forward{83, expected.ownerIncarnation, expected.sessionIncarnation,
                     expected.ticket, expectedStamp.session, expectedStamp.revision, counters};
-                auto const root = writer.InsertForward(forward);
+                auto forwardReservation = writer.ReserveForwardAttempt();
+                ITEM_CHECK(forwardReservation);
+                auto const root = writer.InsertForward(std::move(*forwardReservation), forward);
                 ITEM_CHECK(root.status == WriteStatus::InsertedDurably);
                 auto reservation = writer.ReserveRecoveryAttempt(root.attempt);
                 ITEM_CHECK(reservation && prepared->BindCompletion(&player, scope));
