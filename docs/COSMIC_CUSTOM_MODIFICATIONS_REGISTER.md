@@ -790,3 +790,15 @@ refuse execution. The extracted fixture passes 2,495 checks with GCC
 debug and optimized, including 183 forward actor checks. Native command
 activation and recovery lease transfer remain pending. Roll back by
 discarding the isolated draft.
+
+### PB59 continuous forward-to-recovery custody (1 December 2026)
+
+Child of Core168 `f7e5da4dcec73fb50186a97926b5e228283d8180`. The admitted
+forward holder moves its existing marked writer fence lease into the
+recovery payload for the same actor, session and exact store root.
+Staging finishes before the move so allocation failure can be retried
+without admitting another writer. An inherited lease requires a matching
+durable recovery receipt to reach the pending save owner. Failed or
+cancelled writes keep custody held. Local GCC debug and optimized run
+2,697 assertions each, including 202 on the continuous handoff. Native
+command integration remains dormant. Roll back by discarding the draft.
