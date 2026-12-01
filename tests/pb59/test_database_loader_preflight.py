@@ -74,6 +74,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-loader-") as temporary:
         ])
     if args.boot_mutants:
         run_variants(copied_boot, boot_source, [
+            ("session.CheckGrantIsolation(scope) != GrantIsolation::Accepted",
+             "session.CheckGrantIsolation(scope) == GrantIsolation::Unverified"),
             ("session.ReadInteger(Statement::CountStores, {}) != 1",
              "!session.ReadInteger(Statement::CountStores, {})"),
             ("!session.ReadInteger(Statement::ReadStore, params)",

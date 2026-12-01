@@ -724,3 +724,16 @@ and observer receipt. A lost acknowledgement returns no admission. The
 offline writer passed 1,039 checks with GCC optimized and Clang debug.
 The opt-in boot fixture still passes 112 checks. No native caller exists.
 Roll back by discarding the isolated draft.
+
+### PB59 recovery reservation and store admission review (1 December 2026)
+
+Child of Core159 `d44c8b6ca682a3cfb3176de89b2dfb47ce590e9f`. The staged
+recovery holder can receive the exact store attempt before marker I/O.
+The move-only reservation is consumed even on mismatch. Receipts carry
+an immutable operation kind, and recovery validates the root and observer
+binding before comparison. Recovery can only use forward member rows with
+active item keys held by the same root. The provisioned boot decision
+requires an accepted effective-grant audit before opening a snapshot.
+The writer passes 1,166 checks and the loader passes 133 in GCC optimized
+and Clang debug. No native caller, privilege collector or store relocation.
+Roll back by discarding the isolated draft.

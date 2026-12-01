@@ -71,6 +71,12 @@ struct RecoveryEvidence
     std::uint16_t receiptSlot = 0;
     std::uint64_t receiptSerial = 0;
     std::uint64_t saveSequence = 0;
+
+    [[nodiscard]] bool Valid() const noexcept
+    {
+        return root.generation && root.ordinal && receiptSlot < 256 && receiptSerial && saveSequence &&
+            !writes.items.empty() && writes.Valid();
+    }
 };
 
 namespace Statement
@@ -122,9 +128,12 @@ namespace Statement
     inline constexpr std::string_view InsertItem =
         "INSERT INTO pb59_custody_active_item (installation_id, realm_id, item_guid, generation, ordinal) "
         "VALUES (?, ?, ?, ?, ?)";
-    inline constexpr std::string_view LockItemOwner =
-        "SELECT COALESCE((SELECT CASE WHEN generation = ? AND ordinal = ? THEN 1 ELSE 2 END "
-        "FROM pb59_custody_active_item WHERE installation_id = ? AND realm_id = ? AND item_guid = ? FOR SHARE), 0)";
+    inline constexpr std::string_view LockRootMember =
+        "SELECT 1 FROM pb59_custody_member AS m INNER JOIN pb59_custody_active_item AS a "
+        "ON a.installation_id = m.installation_id AND a.realm_id = m.realm_id AND a.generation = m.generation "
+        "AND a.ordinal = m.ordinal AND a.item_guid = m.item_guid "
+        "WHERE m.installation_id = ? AND m.realm_id = ? AND m.generation = ? AND m.ordinal = ? "
+        "AND m.item_guid = ? FOR SHARE";
 }
 
 // The caller must establish exclusive read-only boot admission before allocating
@@ -154,27 +163,30 @@ public:
     AdmissionReceipt& operator=(AdmissionReceipt&&) = delete;
 
     AdmissionReceipt(AdmissionReceipt&& other) noexcept
-        : _scope(other._scope), _attempt(other._attempt), _evidence(other._evidence), _items(other._items),
+        : _kind(other._kind), _scope(other._scope), _attempt(other._attempt), _evidence(other._evidence),
+        _items(other._items),
         _count(other._count), _fresh(std::exchange(other._fresh, false)) {}
 
     [[nodiscard]] bool ConsumeForward(StoreScope const& scope, Attempt attempt, ItemWriteEvidence const& writes) &&
         noexcept
     {
-        return Consume(scope, attempt, RecoveryEvidence{{}, writes});
+        return Consume(Kind::Forward, scope, attempt, RecoveryEvidence{{}, writes});
     }
 
     [[nodiscard]] bool ConsumeRecovery(StoreScope const& scope, Attempt attempt, RecoveryEvidence const& evidence) &&
         noexcept
     {
-        return Consume(scope, attempt, evidence);
+        return Consume(Kind::Recovery, scope, attempt, evidence);
     }
 
 private:
+    enum class Kind { Forward, Recovery };
+
     template<MarkerSession Session>
     friend class Writer;
 
-    AdmissionReceipt(StoreScope scope, Attempt attempt, RecoveryEvidence evidence) noexcept
-        : _scope(scope), _attempt(attempt), _evidence(evidence), _count(evidence.writes.items.size())
+    AdmissionReceipt(Kind kind, StoreScope scope, Attempt attempt, RecoveryEvidence evidence) noexcept
+        : _kind(kind), _scope(scope), _attempt(attempt), _evidence(evidence), _count(evidence.writes.items.size())
     {
         std::ranges::copy(evidence.writes.items, _items.begin());
         _evidence.writes.items = {};
@@ -187,12 +199,15 @@ private:
         return view;
     }
 
-    [[nodiscard]] bool Consume(StoreScope const& scope, Attempt attempt, RecoveryEvidence const& evidence) noexcept
+    [[nodiscard]] bool Consume(Kind kind, StoreScope const& scope, Attempt attempt,
+        RecoveryEvidence const& evidence) noexcept
     {
+        if (!std::exchange(_fresh, false) || _kind != kind || (kind == Kind::Recovery && !evidence.Valid()))
+            return false;
         auto const bound = Evidence();
         auto const& stored = bound.writes;
         auto const& current = evidence.writes;
-        return std::exchange(_fresh, false) && _scope == scope && _attempt == attempt &&
+        return _scope == scope && _attempt == attempt &&
             bound.root == evidence.root && bound.receiptSlot == evidence.receiptSlot &&
             bound.receiptSerial == evidence.receiptSerial && bound.saveSequence == evidence.saveSequence &&
             stored.ownerGuid == current.ownerGuid && stored.ownerIncarnation == current.ownerIncarnation &&
@@ -201,6 +216,7 @@ private:
             stored.stampRevision == current.stampRevision && std::ranges::equal(stored.items, current.items);
     }
 
+    Kind const _kind;
     StoreScope const _scope;
     Attempt const _attempt;
     RecoveryEvidence _evidence;
@@ -214,6 +230,37 @@ struct WriteResult
     WriteStatus status = WriteStatus::Refused;
     Attempt attempt{};
     std::optional<AdmissionReceipt> admission = std::nullopt;
+};
+
+// Reserve identity before the native holder describes and retains custody.
+// This capability starts no I/O and grants no authority to dispatch a write.
+class RecoveryReservation final
+{
+public:
+    RecoveryReservation(RecoveryReservation const&) = delete;
+    RecoveryReservation& operator=(RecoveryReservation const&) = delete;
+    RecoveryReservation& operator=(RecoveryReservation&&) = delete;
+
+    RecoveryReservation(RecoveryReservation&& other) noexcept
+        : _scope(other._scope), _root(other._root), _attempt(other._attempt),
+        _fresh(std::exchange(other._fresh, false)) {}
+
+    [[nodiscard]] std::optional<Attempt> ReservedAttempt() const noexcept
+    {
+        return _fresh ? std::optional(_attempt) : std::nullopt;
+    }
+
+private:
+    template<MarkerSession Session>
+    friend class Writer;
+
+    RecoveryReservation(StoreScope scope, Attempt root, Attempt attempt) noexcept
+        : _scope(scope), _root(root), _attempt(attempt) {}
+
+    StoreScope const _scope;
+    Attempt const _root;
+    Attempt const _attempt;
+    bool _fresh = true;
 };
 
 template<MarkerSession Session>
@@ -251,7 +298,7 @@ public:
         if (!_generation || _ordinal == std::numeric_limits<std::uint64_t>::max() || !evidence.Valid())
             return {};
         Attempt const attempt{_generation, ++_ordinal};
-        AdmissionReceipt receipt(_scope, attempt, {{}, evidence});
+        AdmissionReceipt receipt(AdmissionReceipt::Kind::Forward, _scope, attempt, {{}, evidence});
         auto const writes = receipt.Evidence().writes;
         WriteResult unconfirmed{WriteStatus::Unconfirmed, attempt};
         Transaction transaction(*this);
@@ -274,15 +321,23 @@ public:
         return {WriteStatus::InsertedDurably, attempt, std::move(receipt)};
     }
 
-    [[nodiscard]] WriteResult InsertRecovery(RecoveryEvidence const& evidence) noexcept
+    [[nodiscard]] std::optional<RecoveryReservation> ReserveRecoveryAttempt(Attempt root) noexcept
     {
-        if (!_generation || evidence.root.generation != _generation || !evidence.root.ordinal ||
-            evidence.root.ordinal > _ordinal || _ordinal == std::numeric_limits<std::uint64_t>::max() ||
-            !evidence.writes.Valid() || evidence.writes.items.empty() ||
-            evidence.receiptSlot >= 256 || !evidence.receiptSerial || !evidence.saveSequence)
+        if (!_generation || root.generation != _generation || !root.ordinal || root.ordinal > _ordinal ||
+            _ordinal == std::numeric_limits<std::uint64_t>::max())
+            return std::nullopt;
+        return RecoveryReservation(_scope, root, {_generation, ++_ordinal});
+    }
+
+    [[nodiscard]] WriteResult InsertRecovery(RecoveryReservation&& reservation, RecoveryEvidence const& evidence)
+        noexcept
+    {
+        if (!std::exchange(reservation._fresh, false) || reservation._scope != _scope ||
+            !_generation || reservation._attempt.generation != _generation || reservation._root != evidence.root ||
+            !evidence.Valid())
             return {};
-        Attempt const attempt{_generation, ++_ordinal};
-        AdmissionReceipt receipt(_scope, attempt, evidence);
+        Attempt const attempt = reservation._attempt;
+        AdmissionReceipt receipt(AdmissionReceipt::Kind::Recovery, _scope, attempt, evidence);
         auto const bound = receipt.Evidence();
         auto const& root = bound.root;
         auto const& writes = bound.writes;
@@ -349,19 +404,13 @@ private:
         for (std::size_t index = 0; index < items.size(); ++index)
         {
             std::uint32_t const item = items[index];
+            if (attempt != root && ReadInteger(Statement::LockRootMember, _scope.installation, _scope.realm,
+                    root.generation, root.ordinal, item) != 1)
+                return false;
             if (!ExecuteOne(Statement::InsertMember, _scope.installation, _scope.realm, attempt.generation,
                     attempt.ordinal, index, item))
                 return false;
-            if (attempt != root)
-            {
-                auto const ownership = ReadInteger(Statement::LockItemOwner, root.generation, root.ordinal,
-                    _scope.installation, _scope.realm, item);
-                if (!ownership || *ownership > 1)
-                    return false;
-                if (*ownership == 1)
-                    continue;
-            }
-            if (!ExecuteOne(Statement::InsertItem, _scope.installation, _scope.realm, item,
+            if (attempt == root && !ExecuteOne(Statement::InsertItem, _scope.installation, _scope.realm, item,
                     root.generation, root.ordinal))
                 return false;
         }
