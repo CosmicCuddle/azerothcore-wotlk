@@ -159,11 +159,19 @@ namespace
 
     struct BootSession
     {
+        Custody::GrantIsolation isolation = Custody::GrantIsolation::Accepted;
         bool begin = true;
         std::optional<std::uint64_t> stores = 1;
         std::optional<std::uint64_t> generation = 0;
         std::optional<std::uint64_t> unresolved = 0;
         bool finish = true;
+
+        Custody::GrantIsolation CheckGrantIsolation(Custody::StoreScope const& scope) noexcept
+        {
+            Events.emplace_back("check grant isolation");
+            LOADER_CHECK(scope == StartupScope);
+            return isolation;
+        }
 
         bool BeginReadOnlyAttested() noexcept
         {
@@ -207,6 +215,7 @@ namespace
     void CheckCustodyBoot()
     {
         using Custody::BootStatus;
+        using Custody::GrantIsolation;
         using namespace Custody::Statement;
         LOADER_CHECK(HasUnresolvedCustody.find("pb59_custody_active_owner") != std::string_view::npos);
         LOADER_CHECK(HasUnresolvedCustody.find("pb59_custody_active_item") != std::string_view::npos);
@@ -222,20 +231,22 @@ namespace
         };
         std::array const cases{
             TestCase{{}, BootStatus::Unconfirmed, 0, false},
-            TestCase{{.begin = false}, BootStatus::Unconfirmed, 1},
-            TestCase{{.stores = std::nullopt}, BootStatus::Unconfirmed, 2},
-            TestCase{{.stores = 0}, BootStatus::Unconfirmed, 2},
-            TestCase{{.stores = 2}, BootStatus::Unconfirmed, 2},
-            TestCase{{.generation = std::nullopt}, BootStatus::Unconfirmed, 3},
-            TestCase{{.unresolved = std::nullopt}, BootStatus::Unconfirmed, 4},
-            TestCase{{.unresolved = 2}, BootStatus::Unconfirmed, 4},
-            TestCase{{.finish = false}, BootStatus::Unconfirmed, 5},
-            TestCase{{.unresolved = 1}, BootStatus::Unresolved, 5},
-            TestCase{{}, BootStatus::Ready, 5},
-            TestCase{{.generation = 29}, BootStatus::Ready, 5},
+            TestCase{{.isolation = GrantIsolation::Unverified}, BootStatus::Unconfirmed, 1},
+            TestCase{{.isolation = GrantIsolation::Refused}, BootStatus::Unconfirmed, 1},
+            TestCase{{.begin = false}, BootStatus::Unconfirmed, 2},
+            TestCase{{.stores = std::nullopt}, BootStatus::Unconfirmed, 3},
+            TestCase{{.stores = 0}, BootStatus::Unconfirmed, 3},
+            TestCase{{.stores = 2}, BootStatus::Unconfirmed, 3},
+            TestCase{{.generation = std::nullopt}, BootStatus::Unconfirmed, 4},
+            TestCase{{.unresolved = std::nullopt}, BootStatus::Unconfirmed, 5},
+            TestCase{{.unresolved = 2}, BootStatus::Unconfirmed, 5},
+            TestCase{{.finish = false}, BootStatus::Unconfirmed, 6},
+            TestCase{{.unresolved = 1}, BootStatus::Unresolved, 6},
+            TestCase{{}, BootStatus::Ready, 6},
+            TestCase{{.generation = 29}, BootStatus::Ready, 6},
         };
-        std::array<std::string, 5> const steps{
-            "snapshot", "count stores", "read store", "read custody", "finish snapshot"};
+        std::array<std::string, 6> const steps{
+            "check grant isolation", "snapshot", "count stores", "read store", "read custody", "finish snapshot"};
         for (auto [session, expected, readSteps, validScope] : cases)
         {
             CharacterPool characters("characters");

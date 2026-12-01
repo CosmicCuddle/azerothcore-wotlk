@@ -5,6 +5,7 @@
 namespace PB59::Custody
 {
 enum class BootStatus { Unconfirmed, Unresolved, Ready };
+enum class GrantIsolation { Unverified, Refused, Accepted };
 
 namespace Statement
 {
@@ -27,12 +28,15 @@ namespace Statement
 
 // The caller must prove that provisioning/restore identity and writer
 // exclusion remain valid across boot. The session must own the authenticated
-// primary connection and prove the expected format, table shape and InnoDB
-// engines before opening one consistent read-only snapshot. Unavailable,
-// incomplete, extra or nonnumeric results cannot be returned as integers.
+// primary connection. It must accept the effective grant audit for this
+// scope and endpoint, then confirm identity continuity, the expected format,
+// table shape and InnoDB engines before opening one read-only snapshot.
+// Unavailable, incomplete, extra or nonnumeric results are not integers.
 template<class Session>
-concept StartupSession = requires(Session& session, std::string_view sql, std::span<Parameter const> params)
+concept StartupSession = requires(Session& session, StoreScope const& scope, std::string_view sql,
+    std::span<Parameter const> params)
 {
+    { session.CheckGrantIsolation(scope) } noexcept -> std::same_as<GrantIsolation>;
     { session.BeginReadOnlyAttested() } noexcept -> std::same_as<bool>;
     { session.ReadInteger(sql, params) } noexcept -> std::same_as<std::optional<std::uint64_t>>;
     { session.FinishReadOnly() } noexcept -> std::same_as<bool>;
@@ -46,7 +50,8 @@ template<StartupSession Session>
         return BootStatus::Unconfirmed;
     std::array const params{Parameter(scope.installation), Parameter(scope.realm),
         Parameter(Format), Parameter(scope.epoch)};
-    if (!session.BeginReadOnlyAttested() || session.ReadInteger(Statement::CountStores, {}) != 1 ||
+    if (session.CheckGrantIsolation(scope) != GrantIsolation::Accepted || !session.BeginReadOnlyAttested() ||
+        session.ReadInteger(Statement::CountStores, {}) != 1 ||
         !session.ReadInteger(Statement::ReadStore, params))
     {
         session.Abandon();
