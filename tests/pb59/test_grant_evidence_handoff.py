@@ -28,7 +28,7 @@ def run(attestation=None, challenge=None, checker=CHECKER):
 class HappyPathTest(unittest.TestCase):
     def test_one_challenge_one_delivery_one_record(self):
         challenge, delivery = run()
-        record = challenge.accept(delivery)
+        record = challenge.accept(delivery, challenge.observed_context)
         self.assertEqual((record["security"], record["readiness"]), ("ACCEPTED", "READY"))
         self.assertEqual(record["startup_nonce"], challenge.nonce)
         self.assertEqual(record["checker_blob"], CHECKER.blob)
@@ -38,7 +38,7 @@ class HappyPathTest(unittest.TestCase):
         att = good()
         att["grants"].append(g(READ, "SELECT"))
         challenge, delivery = run(att)
-        self.assertEqual(challenge.accept(delivery)["security"], "REFUSED")
+        self.assertEqual(challenge.accept(delivery, challenge.observed_context)["security"], "REFUSED")
 
     def test_nonces_are_random_per_startup(self):
         self.assertNotEqual(issue().nonce, issue().nonce)
@@ -53,16 +53,17 @@ class HappyPathTest(unittest.TestCase):
 class ReplayAndChallengeTest(unittest.TestCase):
     def test_accept_is_single_use(self):
         challenge, delivery = run()
-        challenge.accept(delivery)
+        challenge.accept(delivery, challenge.observed_context)
         with self.assertRaisesRegex(Rejected, "already consumed"):
-            challenge.accept(delivery)
+            challenge.accept(delivery, challenge.observed_context)
 
     def test_a_failed_accept_also_consumes(self):
         challenge, delivery = run()
         with self.assertRaises(Rejected):
-            challenge.accept(Delivery(challenge.nonce, delivery.record_bytes + b" "))
+            challenge.accept(Delivery(challenge.nonce, delivery.record_bytes + b" "),
+                             challenge.observed_context)
         with self.assertRaisesRegex(Rejected, "already consumed"):
-            challenge.accept(delivery)
+            challenge.accept(delivery, challenge.observed_context)
 
     def test_one_request_and_one_seal_per_challenge(self):
         challenge = issue()
@@ -77,14 +78,14 @@ class ReplayAndChallengeTest(unittest.TestCase):
         first, delivery = run()
         second, _ = run()
         with self.assertRaisesRegex(Rejected, "not for this challenge"):
-            second.accept(delivery)
+            second.accept(delivery, second.observed_context)
 
     def test_replaying_an_old_delivery_into_a_new_startup(self):
         _, old = run()
         fresh = issue()
         handoff.audit(fresh.request(), good(), CHECKER, collected_at=COLLECTED)
         with self.assertRaisesRegex(Rejected, "not for this challenge"):
-            fresh.accept(old)
+            fresh.accept(old, fresh.observed_context)
 
     def test_a_request_cannot_seal_into_another_challenge(self):
         a, b = issue(), issue()
@@ -96,7 +97,7 @@ class ReplayAndChallengeTest(unittest.TestCase):
         challenge = issue()
         forged = Delivery(challenge.nonce, handoff._canonical({"format": 2}))
         with self.assertRaisesRegex(Rejected, "sealed record"):
-            challenge.accept(forged)
+            challenge.accept(forged, challenge.observed_context)
 
     def test_invalid_challenges_are_refused(self):
         for kwargs in ({"binding": {}, "observed": OBSERVED}, {"binding": BINDING, "observed": {}},
@@ -113,7 +114,7 @@ class MutationTest(unittest.TestCase):
         tampered = delivery.record_bytes.replace(b'"REFUSED"', b'"ACCEPTED"').replace(b'"READY"', b'"NOT_READY"')
         self.assertNotEqual(tampered, delivery.record_bytes)
         with self.assertRaisesRegex(Rejected, "sealed record"):
-            challenge.accept(Delivery(challenge.nonce, tampered))
+            challenge.accept(Delivery(challenge.nonce, tampered), challenge.observed_context)
 
     def test_forged_refused_to_accepted_is_rejected(self):
         att = good()
@@ -121,7 +122,7 @@ class MutationTest(unittest.TestCase):
         challenge, delivery = run(att)
         forged = delivery.record_bytes.replace(b'"REFUSED"', b'"ACCEPTED"')
         with self.assertRaisesRegex(Rejected, "sealed record"):
-            challenge.accept(Delivery(challenge.nonce, forged))
+            challenge.accept(Delivery(challenge.nonce, forged), challenge.observed_context)
 
     def test_delivery_is_immutable(self):
         _, delivery = run()
@@ -150,7 +151,7 @@ class MutationTest(unittest.TestCase):
 
         hostile = rec.Checker(CHECKER.blob, Hostile(CHECKER))
         challenge, delivery = run(att, checker=hostile)
-        record = challenge.accept(delivery)
+        record = challenge.accept(delivery, challenge.observed_context)
         self.assertEqual(record["security"], "REFUSED")
         self.assertEqual(record["attestation_digest"], rec.attestation_digest(original))
 
@@ -178,7 +179,7 @@ class ContextTest(unittest.TestCase):
         att = good()
         att["profile"]["lower_case_table_names"] = 1
         challenge, delivery = run(att, challenge=issue(lower_case_table_names=1))
-        self.assertEqual(challenge.accept(delivery)["lower_case_table_names"], 1)
+        self.assertEqual(challenge.accept(delivery, challenge.observed_context)["lower_case_table_names"], 1)
 
     def test_principal_must_be_the_attested_writer(self):
         for user in (RES, READ, "'pb59writer'@'127.0.0.1'", "pb59writer@localhost"):
@@ -202,11 +203,136 @@ class ContextTest(unittest.TestCase):
                 with self.assertRaisesRegex(Rejected, "incomplete or unknown"):
                     run(att)
 
-    def test_accept_rechecks_the_challenge_binding(self):
+    def test_fresh_reobservation_must_equal_the_frozen_context(self):
+        """CS01 #80 7318714553: frozen startup context vs a fresh re-read on the authenticated connection."""
+        for change in ({"server_uuid": "3f2b9c1e-5a7d-11f0-9c2e-0242ac120003"},
+                       {"version": "8.0.47-0ubuntu0.24.04.5"}, {"lower_case_table_names": 1},
+                       {"partial_revokes": True}, {"current_user": "'pb59resolver'@'localhost'"},
+                       {"current_role": "r_custody"}, {"product": "mariadb"}):
+            with self.subTest(change=change):
+                challenge, delivery = run()
+                with self.assertRaisesRegex(Rejected, "changed since the challenge"):
+                    challenge.accept(delivery, dict(challenge.observed_context, **change))
+                with self.assertRaisesRegex(Rejected, "already consumed"):    # and the challenge is spent
+                    challenge.accept(delivery, challenge.observed_context)
+
+    def test_reobservation_must_be_complete(self):
+        for bad in (None, {}, dict(OBSERVED, extra=1), {k: v for k, v in OBSERVED.items() if k != "current_role"}):
+            with self.subTest(bad=bad):
+                challenge, delivery = run()
+                with self.assertRaisesRegex(Rejected, "re-observation incomplete"):
+                    challenge.accept(delivery, bad)
+
+    def test_observed_context_is_a_copy(self):
+        challenge = issue()
+        view = challenge.observed_context
+        view["server_uuid"] = "changed"
+        self.assertEqual(challenge.observed_context["server_uuid"], OBSERVED["server_uuid"])
+
+
+class RequestIdentityTest(unittest.TestCase):
+    """CS01 #80 7318714553: a challenge seals only for the exact request object it issued."""
+
+    def test_direct_construction_is_refused(self):
+        challenge = issue()
+        for token in ((), (None,), (object(),)):
+            with self.subTest(token=token), self.assertRaisesRegex(Rejected, "issued only by"):
+                handoff.AuditRequest(challenge, *token)
+
+    def test_a_second_request_object_for_the_same_challenge_cannot_seal(self):
+        challenge = issue()
+        issued = challenge.request()
+        twin = handoff.AuditRequest(challenge, handoff._ISSUE)    # bypassing request() on purpose
+        with self.assertRaisesRegex(Rejected, "seal refused"):
+            handoff.audit(twin, good(), CHECKER, collected_at=COLLECTED)
+        delivery = handoff.audit(issued, good(), CHECKER, collected_at=COLLECTED)   # the issued one still can
+        self.assertEqual(challenge.accept(delivery, challenge.observed_context)["security"], "ACCEPTED")
+
+    def test_a_request_for_an_unissued_challenge_cannot_seal(self):
+        challenge = issue()
+        stray = handoff.AuditRequest(challenge, handoff._ISSUE)    # challenge.request() never called
+        with self.assertRaisesRegex(Rejected, "seal refused"):
+            handoff.audit(stray, good(), CHECKER, collected_at=COLLECTED)
+
+
+class SerializationTest(unittest.TestCase):
+    """Issuance, sealing and consumption are serialized: under contention exactly one of each wins."""
+
+    def race(self, action, workers=16):
+        import threading
+        barrier, wins, losses = threading.Barrier(workers), [], []
+
+        def run_one():
+            barrier.wait()
+            try:
+                wins.append(action())
+            except Rejected:
+                losses.append(1)
+
+        threads = [threading.Thread(target=run_one) for _ in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return wins, len(losses)
+
+    def test_each_state_change_happens_under_the_challenge_lock(self):
+        """Deterministic form of the serialization contract: request, seal and accept each enter the lock, and the
+        state each one changes is written while it is held."""
+        import threading
+
+        class Spy:
+            def __init__(self):
+                self.inner, self.entered, self.held = threading.Lock(), [], False
+
+            def __enter__(self):
+                self.inner.acquire()
+                self.held = True
+                return self
+
+            def __exit__(self, *exc):
+                self.held = False
+                self.inner.release()
+
+        challenge = issue()
+        spy = Spy()
+        challenge._lock = spy
+        writes = []
+        original_setattr = Challenge.__setattr__
+
+        def tracking_setattr(obj, name, value):
+            if obj is challenge and name in ("_issued", "_sealed", "_accepted"):
+                writes.append((name, spy.held))
+            original_setattr(obj, name, value)
+
+        Challenge.__setattr__ = tracking_setattr
+        try:
+            request = challenge.request()
+            delivery = handoff.audit(request, good(), CHECKER, collected_at=COLLECTED)
+            challenge.accept(delivery, challenge.observed_context)
+        finally:
+            Challenge.__setattr__ = original_setattr
+        self.assertEqual([w[0] for w in writes], ["_issued", "_sealed", "_accepted"])
+        self.assertTrue(all(held for _, held in writes), writes)
+
+    def test_one_request_under_contention(self):
+        challenge = issue()
+        wins, losses = self.race(challenge.request)
+        self.assertEqual((len(wins), losses), (1, 15))
+
+    def test_one_seal_under_contention(self):
+        challenge = issue()
+        request = challenge.request()
+        wins, losses = self.race(lambda: handoff.audit(request, good(), CHECKER, collected_at=COLLECTED))
+        self.assertEqual((len(wins), losses), (1, 15))
+        self.assertEqual(challenge.accept(wins[0], challenge.observed_context)["security"], "ACCEPTED")
+
+    def test_one_accept_under_contention(self):
         challenge, delivery = run()
-        challenge._observed["server_uuid"] = "3f2b9c1e-5a7d-11f0-9c2e-0242ac120003"   # binding drift after audit
-        with self.assertRaisesRegex(Rejected, "binding differs"):
-            challenge.accept(delivery)
+        context = challenge.observed_context
+        wins, losses = self.race(lambda: challenge.accept(delivery, context))
+        self.assertEqual((len(wins), losses), (1, 15))
+        self.assertEqual(wins[0]["startup_nonce"], challenge.nonce)
 
     def test_rejection_messages_never_echo_input(self):
         secret = "SECRET-7f3a"

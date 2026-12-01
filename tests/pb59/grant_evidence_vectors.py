@@ -36,7 +36,7 @@ def delivered(mutate=lambda a: None):
     checker = rec.load_checker()
     challenge = handoff.Challenge.issue(binding=BINDING, observed=OBSERVED, nonce=NONCE)
     delivery = handoff.audit(challenge.request(), att, checker, collected_at=COLLECTED)
-    return challenge, challenge.accept(delivery), checker
+    return challenge, challenge.accept(delivery, challenge.observed_context), checker
 
 
 def vectors():
