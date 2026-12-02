@@ -284,7 +284,8 @@ public:
         PB59::Recovery::InventoryWriteValues* values = nullptr) const;
     bool AppendPB59InventorySaveBatch(PB59::Stamp const& stamp,
         Transaction<CharacterDatabaseConnection>& transaction, PB59::SaveEvidence* membership = nullptr,
-        PB59::Recovery::ExpectedInventoryWrites* expectedWrites = nullptr) const;
+        PB59::Recovery::ExpectedInventoryWrites* expectedWrites = nullptr,
+        std::optional<std::span<uint32 const>> originalItems = std::nullopt) const;
     class PB59PreparedRecoverySave;
     class PB59PreparedForwardCustody;
     class PB59PendingRecoverySaves;
@@ -304,6 +305,7 @@ public:
     static int CheckForwardCustody();
     static int CheckContinuousRecoveryCustody();
     static int CheckSerializedForwardContinuation();
+    static int CheckExactRecoveryMembership();
     std::optional<PB59::Stamp> CapturePB59InventoryStamp() const;
     std::optional<PB59::InventorySlotFacts> CapturePB59InventorySlot(uint16 pos) const;
     Item* GetItemByPos(uint16 pos) const;
@@ -550,7 +552,6 @@ struct FixtureStoreSession
     bool durable = true;
     bool abandoned = false;
     std::size_t executions = 0;
-    uint64 missingRootMember = 0;
     std::array<uint64, PB59::Custody::MaximumMembers> forwardMembers{};
 
     bool BeginAttested() noexcept { return !abandoned; }
@@ -569,10 +570,7 @@ struct FixtureStoreSession
         if (sql == StoreStatement::LockRootMember)
         {
             auto const item = std::get<std::uint64_t>(params.back());
-            if (item == 50 || item == 41)
-                return 1;
-            missingRootMember = item;
-            return std::nullopt;
+            return item == 50 || item == 41 ? std::optional<std::uint64_t>(1) : std::nullopt;
         }
         return std::nullopt;
     }
@@ -1592,6 +1590,19 @@ int Player::CheckContinuousRecoveryCustody()
         auto const stamp = *actor._pb59Equipment.Capture();
         PB59::Recovery::Operation const operation{83, actor.GetPB59OwnerIncarnation(), actor.session.incarnation,
             scope.GetTicket()};
+        if (finish == Finish::MixedDirtyQueue)
+        {
+            auto const prepares = CharacterDatabase.preparedCalls;
+            auto const queue = actor.m_itemUpdateQueue;
+            ITEM_CHECK(queue.size() == 4 && queue.back() == &grant);
+            ITEM_CHECK(!forward->PrepareRecovery(fence, &actor, operation, scope, stamp));
+            ITEM_CHECK(CharacterDatabase.preparedCalls == prepares && session.executions == 7 && !session.abandoned);
+            ITEM_CHECK(actor.m_itemUpdateQueue == queue && !grant.stateChanges && grant.GetState() == ITEM_NEW);
+            ITEM_CHECK(actor._pb59Equipment.InventoryQuarantined() && !fence.TryTrackWrite(83) && pending.Idle());
+            forward.reset();
+            ITEM_CHECK(fence.HasUnresolvedCustody() && !fence.TryTrackWrite(83) && RecoveryQueue->Empty());
+            continue;
+        }
         if (finish == Finish::MissingForwardReceipt || finish == Finish::NewCaptureSession)
         {
             ITEM_CHECK(!forward->PrepareRecovery(fence, &actor, operation, scope, stamp));
@@ -1667,11 +1678,9 @@ int Player::CheckContinuousRecoveryCustody()
         ITEM_CHECK(request && RecoveryQueue->Empty() && !fence.TryTrackWrite(83));
         session.durable = finish != Finish::LostReply;
         auto reply = std::move(*request).Write(writer);
-        if (finish == Finish::LostReply || finish == Finish::MixedDirtyQueue)
+        if (finish == Finish::LostReply)
         {
             ITEM_CHECK(reply.status == WriteStatus::Unconfirmed && !reply.admission);
-            if (finish == Finish::MixedDirtyQueue)
-                ITEM_CHECK(session.missingRootMember == 51 && prepared->membership.itemCount == 3 && session.abandoned);
             prepared.reset();
             ITEM_CHECK(!fence.TryTrackWrite(83) && fence.HasUnresolvedCustody() && RecoveryQueue->Empty());
             ITEM_CHECK(TrackedStatement::Live == 0 && pending.Idle());
@@ -1725,6 +1734,95 @@ int Player::CheckContinuousRecoveryCustody()
         ITEM_CHECK(pending.CopyRetainedCompletion(operation, stamp, completed->record.ticket));
     }
     std::cout << Checks - before << " PB59 continuous recovery custody checks PASS\n";
+    return 0;
+}
+
+int Player::CheckExactRecoveryMembership()
+{
+    using namespace PB59::Custody;
+    using Ledger = PB59::TransactionAdmission;
+    unsigned const before = Checks;
+    StoreScope const storeScope{490, 1, {26}};
+    enum class Mutation { MoveOriginal, DeleteOriginal, UnrelatedDirty, OnlyGrant };
+    for (auto change : {Mutation::MoveOriginal, Mutation::DeleteOriginal, Mutation::UnrelatedDirty,
+        Mutation::OnlyGrant})
+    {
+        PB59RecoveryWriteFence fence;
+        FixtureStoreSession session;
+        Writer writer(session, storeScope);
+        ITEM_CHECK(writer.AllocateGeneration() == 1);
+        InventoryBatchFixture fixture(83);
+        auto& actor = fixture.inventory.player;
+        if (change == Mutation::OnlyGrant)
+        {
+            actor.fields.fill({});
+            actor.m_items.fill(nullptr);
+            actor.m_itemUpdateQueue.clear();
+        }
+        auto reservation = writer.ReserveForwardAttempt();
+        ITEM_CHECK(reservation);
+        auto forward = PB59PreparedForwardCustody::Prepare(fence, actor, actor, {}, std::move(*reservation));
+        ITEM_CHECK(forward);
+        auto request = forward->BeginMarker(actor, actor);
+        ITEM_CHECK(request);
+        auto root = std::move(*request).Write(writer);
+        ITEM_CHECK(root.admission);
+        Item additional;
+        ITEM_CHECK(RunForwardFixture(*forward, actor, std::move(*root.admission), [&](Player& live)
+        {
+            if (change == Mutation::MoveOriginal || change == Mutation::DeleteOriginal)
+            {
+                live.m_items[fixture.base.slot] = nullptr;
+                live.fields[fixture.base.slot] = {};
+                if (change == Mutation::MoveOriginal)
+                {
+                    ++fixture.base.slot;
+                    live.m_items[fixture.base.slot] = &fixture.base;
+                    live.fields[fixture.base.slot] = fixture.base.guid;
+                }
+                else
+                    fixture.base.uState = ITEM_REMOVED;
+            }
+            else
+            {
+                additional.guid = ObjectGuid::Create<HighGuid::Item>(53);
+                additional.slot = INVENTORY_SLOT_ITEM_START + 1;
+                additional.owner = additional.contained = live.owner;
+                additional.uState = change == Mutation::OnlyGrant ? ITEM_NEW : ITEM_CHANGED;
+                additional.uQueuePos = static_cast<int32>(live.m_itemUpdateQueue.size());
+                live.m_items[additional.slot] = &additional;
+                live.fields[additional.slot] = additional.guid;
+                live.m_itemUpdateQueue.push_back(&additional);
+            }
+            live._pb59Equipment.Invalidate();
+        }));
+        Ledger::MutationScope scope(actor._pb59Transaction);
+        ITEM_CHECK(actor.ArmRecovery(scope.GetTicket()));
+        PB59::Recovery::Operation const operation{83, actor.GetPB59OwnerIncarnation(), actor.session.incarnation,
+            scope.GetTicket()};
+        auto const stamp = *actor._pb59Equipment.Capture();
+        auto const queue = actor.m_itemUpdateQueue;
+        auto const prepares = CharacterDatabase.preparedCalls;
+        auto payload = forward->PrepareRecovery(fence, &actor, operation, scope, stamp);
+        if (change == Mutation::MoveOriginal)
+        {
+            ITEM_CHECK(payload && payload->membership.itemCount == 2 && payload->expectedWrites->items.size() == 2);
+            auto const& values = payload->expectedWrites->items.front();
+            ITEM_CHECK(values.itemGuid == fixture.base.guid.value && payload->membership.items[0] == values.itemGuid);
+            ITEM_CHECK(std::get<uint8>(values.link.parameters.at(2).data) == fixture.base.slot);
+            auto const transaction = std::static_pointer_cast<InspectTransaction>(payload->task->GetTransaction());
+            ITEM_CHECK(MatchesStatement(values.link, transaction->StatementAt(0)));
+            ITEM_CHECK(MatchesStatement(values.instance, transaction->StatementAt(1)));
+        }
+        else
+            ITEM_CHECK(!payload && CharacterDatabase.preparedCalls == prepares);
+        ITEM_CHECK(actor.m_itemUpdateQueue == queue && session.executions == (change == Mutation::OnlyGrant ? 3u : 7u));
+        ITEM_CHECK(!additional.stateChanges && !fixture.base.stateChanges && !fence.TryTrackWrite(83));
+        payload.reset();
+        forward.reset();
+        ITEM_CHECK(fence.HasUnresolvedCustody() && !fence.TryTrackWrite(83) && RecoveryQueue->Empty());
+    }
+    std::cout << Checks - before << " PB59 exact recovery membership checks PASS\n";
     return 0;
 }
 
@@ -2306,6 +2404,8 @@ int main()
     if (auto const status = Player::CheckRecoveryPayload())
         return status;
     if (auto const status = Player::CheckContinuousRecoveryCustody())
+        return status;
+    if (auto const status = Player::CheckExactRecoveryMembership())
         return status;
     if (auto const status = Player::CheckPendingRecoverySaves())
         return status;

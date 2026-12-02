@@ -402,12 +402,20 @@ admission or cancelling the item save keeps custody held. An item commit
 still requires persisted-state verification. The store checks that dirty
 items submitted for this recovery belong to the active forward root.
 `AppendPB59InventorySaveBatch` collects the complete eligible dirty queue,
-including `ITEM_NEW` entries. The mixed-queue fixture stages two originals
-and one post-marker grant. The writer fails the active-root membership
-check, no recovery admission receipt is minted, the item task stays
-undispatched and custody remains held. Native integration must establish
-how that queue contains only the authorized original rows before recovery
-submission. This handoff remains dormant.
+including `ITEM_NEW` entries. For a handed-off forward root, every queued
+GUID must match a canonical original captured by the admitted command.
+Core validates the complete queue before preparing its first statement.
+An empty forward root supplies an empty allowed set. The legacy recovery
+entry keeps its current behavior. The store still validates each active
+root member independently at marker insertion.
+
+A relocated original can qualify under its current validated links. The
+fixture compares its updated link and instance statements with retained
+readback values. A mixed queue, orphaned original, unrelated dirty item or
+new-only grant refuses the whole recovery payload and leaves queue entries
+untouched. Refused staging retains the marked lease and quarantine. Such
+items remain held until their grant disposition can be verified. The
+handoff remains dormant.
 
 ## Writers at the proposed integration tuple
 
