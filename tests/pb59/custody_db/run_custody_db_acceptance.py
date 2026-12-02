@@ -23,9 +23,11 @@ from pathlib import Path
 
 EXPECTED_VERSION = "8.0.46-0ubuntu0.24.04.5"
 MYSQLD = "/usr/sbin/mysqld"
-CRASH_CASES = {"crash_before_commit", "crash_after_commit", "crash_during_recovery"}
+CRASH_CASES = {"crash_before_commit", "crash_after_commit", "crash_during_recovery", "clear_crash_before_commit",
+               "clear_crash_after_commit"}
 HEADERS = ["src/server/database/Database/Implementation/PB59CustodyWriter.h",
            "src/server/database/Database/Implementation/PB59CustodyBoot.h",
+           "src/server/database/Database/Implementation/PB59CustodyClearance.h",
            "data/sql/updates/pending_db_characters/pb59_custody_v1.sql.in",
            "tests/pb59/custody_db/mysql_marker_session.h",
            "tests/pb59/custody_db/custody_db_cases.cpp",

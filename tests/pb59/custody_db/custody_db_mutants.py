@@ -13,8 +13,9 @@ from pathlib import Path
 
 WRITER = "src/server/database/Database/Implementation/PB59CustodyWriter.h"
 BOOT = "src/server/database/Database/Implementation/PB59CustodyBoot.h"
+CLEARANCE = "src/server/database/Database/Implementation/PB59CustodyClearance.h"
 SCHEMA = "data/sql/updates/pending_db_characters/pb59_custody_v1.sql.in"
-COPY = [WRITER, BOOT, SCHEMA, "tests/pb59/custody_db/mysql_marker_session.h",
+COPY = [WRITER, BOOT, CLEARANCE, SCHEMA, "tests/pb59/custody_db/mysql_marker_session.h",
         "tests/pb59/custody_db/custody_db_cases.cpp", "tests/pb59/custody_db/run_custody_db_acceptance.py"]
 
 # (name, file, exact old text, new text, cases that must fail)
@@ -55,6 +56,22 @@ MUTANTS = [
      "        \"OR EXISTS (SELECT 1 FROM pb59_custody_active_item WHERE 0) \"\n"
      "        \"OR EXISTS (SELECT 1 FROM pb59_custody_attempt WHERE 0) \"",
      ["crash_after_commit", "lost_acknowledgement"]),
+    ("clearance_skips_inventory_verification", CLEARANCE,
+     "LockHistory(request) &&\n            _session.VerifyWholeInventory(request) && RecordAndRelease",
+     "LockHistory(request) &&\n            RecordAndRelease",
+     ["clear_refusals"]),
+    ("clearance_ignores_store_epoch", CLEARANCE,
+     "if (Read(Statement::LockStore, _scope.installation, _scope.realm, Format, _scope.epoch) != root.generation ||",
+     "if (false ||",
+     ["clear_refusals"]),
+    ("clearance_ignores_member_order", CLEARANCE,
+     "if (ReadAttempt(memberQuery, attempt, position) != items[position])",
+     "if (!ReadAttempt(memberQuery, attempt, position))",
+     ["clear_refusals"]),
+    ("clearance_ignores_recovery_child", CLEARANCE,
+     "ReadAttempt(ClearanceStatement::CountChildren, root) != std::uint64_t(request.recovery.has_value()))",
+     "!ReadAttempt(ClearanceStatement::CountChildren, root))",
+     ["clear_refusals"]),
 ]
 
 
