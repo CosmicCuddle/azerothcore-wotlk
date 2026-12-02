@@ -2,6 +2,7 @@
 
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -10,6 +11,10 @@
 
 namespace PB59::Recovery::ReadbackWire
 {
+// The complete durable write set can include carried items beyond the
+// original equipment captured by the native batch recovery engine.
+inline constexpr std::size_t MaximumReadbackItems = 64;
+
 // Diagnostic SQL only. Requires independently verified integer/text schema,
 // an exclusive connection and consistent snapshot. No execution or authority.
 // The extra byte and extra row are overflow sentinels, never accepted data.
@@ -65,8 +70,7 @@ std::string Select(std::array<QueryColumn, N> const& columns, std::string_view t
     // Only canonical single-realm item GUIDs, not arbitrary strings or low IDs.
     constexpr std::uint64_t prefix = std::uint64_t(0x4000) << 48;
     constexpr std::uint64_t lowMask = 0xffffffffULL;
-    constexpr std::size_t maximumItems = 19;
-    if (items.empty() || items.size() > maximumItems)
+    if (items.empty() || items.size() > MaximumReadbackItems)
         return std::nullopt;
     std::string keys;
     for (std::size_t i = 0; i < items.size(); ++i)

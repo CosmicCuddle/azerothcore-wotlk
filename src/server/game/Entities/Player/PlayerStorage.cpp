@@ -89,6 +89,9 @@
 //  see: https://github.com/azerothcore/azerothcore-wotlk/issues/9766
 #include "GridNotifiersImpl.h"
 
+static_assert(PB59::Recovery::ReadbackWire::MaximumReadbackItems == PB59::Custody::MaximumMembers);
+static_assert(PB59::Recovery::ReadbackWire::MaximumReadbackItems == PB59::SaveEvidence::Limit);
+
 /*********************************************************/
 /***                    STORAGE SYSTEM                 ***/
 /*********************************************************/

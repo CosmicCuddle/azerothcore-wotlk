@@ -18,19 +18,30 @@ int main()
         std::array<std::uint64_t,1> invalid{bad}; CHECK(!BuildReadbackQueryPlan(invalid));
     }
     ids[1]=ids[0]; CHECK(!BuildReadbackQueryPlan(ids));
-    std::array<std::uint64_t,20> many{};
-    for(std::size_t i=0;i<many.size();++i) many[i]=p|(i+1);
+    std::array<std::uint64_t, 65> many{};
+    for (std::size_t i = 0; i < many.size(); ++i)
+        many[i] = p | (i + 1);
     CHECK(!BuildReadbackQueryPlan(many));
-    auto max=BuildReadbackQueryPlan(std::span(many).first(19));
-    CHECK(max && max->rowLimit==19);
-    for(auto const* sql : {&max->links,&max->instances,&max->gifts})
+    for (std::size_t count : {19u, 20u, 64u})
     {
-        CHECK(sql->starts_with("SELECT "));
-        CHECK(sql->ends_with(" IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19) LIMIT 20"));
-        CHECK(sql->find(';')==std::string::npos);
-        CHECK(sql->find("JOIN")==std::string::npos);
-        CHECK(sql->find("DISTINCT")==std::string::npos);
+        auto const plan = BuildReadbackQueryPlan(std::span(many).first(count));
+        CHECK(plan && plan->rowLimit == count);
+        std::string keys = " IN (1";
+        for (std::size_t i = 2; i <= count; ++i)
+            keys += ',' + std::to_string(i);
+        keys += ") LIMIT " + std::to_string(count + 1);
+        for (auto const* sql : {&plan->links, &plan->instances, &plan->gifts})
+        {
+            CHECK(sql->starts_with("SELECT ") && sql->ends_with(keys));
+            CHECK(sql->find(';') == std::string::npos);
+            CHECK(sql->find("JOIN") == std::string::npos);
+            CHECK(sql->find("DISTINCT") == std::string::npos);
+        }
     }
+    many[63] = many[0];
+    CHECK(!BuildReadbackQueryPlan(std::span(many).first(64)));
+    many[63] = many[0] | (std::uint64_t(1) << 32);
+    CHECK(!BuildReadbackQueryPlan(std::span(many).first(64)));
     auto single=BuildReadbackQueryPlan(std::span(many).first(1));
     CHECK(single && single->rowLimit==1 && single->links.ends_with(" IN (1) LIMIT 2"));
     std::cout << checks << '/' << checks << " query-plan checks passed\n";

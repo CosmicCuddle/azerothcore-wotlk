@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PB59CompleteReadbackResult.h"
+#include "PB59ReadbackQueryPlan.h"
 #include "PB59ReadbackRowDecoder.h"
 
 namespace PB59::Recovery::ReadbackWire
@@ -15,7 +16,7 @@ class CapturedViews final
 public:
     explicit CapturedViews(typename CompleteReadbackResult<N>::Rows const& owned) noexcept
     {
-        if (owned.size() > MaximumOriginals)
+        if (owned.size() > MaximumReadbackItems)
             return;
         for (std::size_t i = 0; i < owned.size(); ++i)
         {
@@ -36,8 +37,8 @@ public:
         return {columns, std::span<Row const>(_rows).first(_size)};
     }
 private:
-    std::array<std::array<Cell, N>, MaximumOriginals> _cells{};
-    std::array<Row, MaximumOriginals> _rows{};
+    std::array<std::array<Cell, N>, MaximumReadbackItems> _cells{};
+    std::array<Row, MaximumReadbackItems> _rows{};
     std::size_t _size = 0;
     bool _valid = false;
 };
@@ -54,13 +55,14 @@ private:
     auto l = links.Take();
     auto i = instances.Take();
     auto g = gifts.Take();
-    if (!l || !i || !g || l->size() > MaximumOriginals || i->size() > MaximumOriginals || g->size() > MaximumOriginals)
+    if (!l || !i || !g || l->size() > MaximumReadbackItems || i->size() > MaximumReadbackItems ||
+        g->size() > MaximumReadbackItems)
         return std::nullopt;
     try
     {
         Detail::CapturedViews<4> lv(*l), gv(*g);
         Detail::CapturedViews<14> iv(*i);
-        return DecodeRows(lv.View(linkColumns), iv.View(instanceColumns), gv.View(giftColumns), MaximumOriginals);
+        return DecodeRows(lv.View(linkColumns), iv.View(instanceColumns), gv.View(giftColumns), MaximumReadbackItems);
     }
     catch (...)
     {

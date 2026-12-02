@@ -19,12 +19,18 @@ my_ulonglong affected;
 bool extra;
 std::array<std::string, 2> controlSql;
 std::array<std::string, 3> selectSql;
-void Reset(unsigned kind = 0)
+enum class WideFault { None, Overflow, Missing, Duplicate, WrongOwner, Malformed, Reconnect };
+unsigned expectedItems = 0;
+WideFault wideFault;
+
+void Reset(unsigned kind = 0, unsigned count = 1, WideFault injected = WideFault::None)
 {
     queries = frees = closes = cursor = width = 0;
     fault = kind; rows = 1; openResult = badCleanup = false;
     controls = controlFault = faultStep = warning = error = 0;
     threadId = 41; affected = 0; extra = false; controlSql = {}; selectSql = {};
+    expectedItems = count;
+    wideFault = injected;
 }
 template<std::size_t N>
 void Fields(std::array<QueryColumn, N> const& projection, std::array<Cell, N> const& source)
@@ -36,6 +42,33 @@ void Fields(std::array<QueryColumn, N> const& projection, std::array<Cell, N> co
         fields[i].name = names[i].data(); fields[i].name_length = names[i].size();
         fields[i].type = MYSQL_TYPE_VAR_STRING; fields[i].charsetnr = 63;
         if (source[i]) values[i] = std::string(*source[i]);
+    }
+}
+
+constexpr unsigned WideBag(unsigned index) { return 100 + index / 16; }
+constexpr unsigned WideSlot(unsigned index) { return index % 16; }
+
+void SetWideRow(unsigned index)
+{
+    bool const last = index + 1 == expectedItems;
+    auto const item = std::to_string(index + 7);
+    if (queries == 1)
+    {
+        values[0] = last && wideFault == WideFault::WrongOwner ? "18" : "17";
+        values[1] = std::to_string(WideBag(index));
+        values[2] = last && wideFault == WideFault::Malformed ? "256" : std::to_string(WideSlot(index));
+        values[3] = item;
+    }
+    else
+        values[0] = last && queries == 2 && wideFault == WideFault::Duplicate ? "7" : item;
+}
+
+void SetCellViews()
+{
+    for (std::size_t i = 0; i < width; ++i)
+    {
+        cells[i] = values[i] ? values[i]->data() : nullptr;
+        lengths[i] = values[i] ? values[i]->size() : 0;
     }
 }
 }
@@ -100,12 +133,18 @@ int STDCALL mysql_real_query(MYSQL*, char const* sql, unsigned long size)
         if (fault == 13) rows = 2;
     }
     else return 1;
-    if (fault == 14) rows = 0;
-    for (std::size_t i = 0; i < width; ++i)
+    if (expectedItems > 1)
     {
-        cells[i] = values[i] ? values[i]->data() : nullptr;
-        lengths[i] = values[i] ? values[i]->size() : 0;
+        rows = expectedItems;
+        if (queries == 2 && wideFault == WideFault::Missing)
+            --rows;
+        if (queries == 3 && wideFault == WideFault::Overflow)
+            ++rows;
+        if (queries == 3 && wideFault == WideFault::Reconnect)
+            ++threadId;
     }
+    if (fault == 14) rows = 0;
+    SetCellViews();
     return 0;
 }
 MYSQL_RES* STDCALL mysql_store_result(MYSQL*) { openResult = true; return &result; }
@@ -121,7 +160,18 @@ unsigned int STDCALL mysql_field_count(MYSQL*) { return width; }
 unsigned int STDCALL mysql_num_fields(MYSQL_RES*) { return width; }
 my_ulonglong STDCALL mysql_num_rows(MYSQL_RES*) { return rows; }
 MYSQL_FIELD* STDCALL mysql_fetch_fields(MYSQL_RES*) { return fields.data(); }
-MYSQL_ROW STDCALL mysql_fetch_row(MYSQL_RES*) { return cursor++ < rows ? cells.data() : nullptr; }
+MYSQL_ROW STDCALL mysql_fetch_row(MYSQL_RES*)
+{
+    if (cursor >= rows)
+        return nullptr;
+    if (expectedItems > 1)
+    {
+        SetWideRow(cursor);
+        SetCellViews();
+    }
+    ++cursor;
+    return cells.data();
+}
 unsigned long* STDCALL mysql_fetch_lengths(MYSQL_RES*) { return lengths.data(); }
 }
 unsigned checks = 0;
@@ -142,7 +192,7 @@ struct Holder
     Store::Record record;
     ExpectedInventoryWrites expected;
     unsigned deliveries = 0;
-    Holder()
+    explicit Holder(unsigned count = 1)
     {
         record.ticket = key.ticket;
         record.state = Store::State::Terminal;
@@ -154,9 +204,21 @@ struct Holder
             P(uint32(2)), P(uint32(5)), P(std::string("0 ")), P(uint32(0)), P(std::string("1 2 3 ")),
             P(int32(-186)), P(uint32(126)), P(uint32(41)), P(std::string("a\0b ", 4)), P(uint32(7))}};
         e.giftOwner = InventorySaveStatement{CHAR_UPD_GIFT_OWNER, {P(uint64(17)), P(uint32(7))}};
-        expected.items.push_back(e);
-        record.evidence.itemCount = 1;
-        record.evidence.items[0] = e.itemGuid;
+        for (unsigned index = 0; index < count; ++index)
+        {
+            auto const low = uint32(index + 7);
+            if (count > 1)
+            {
+                e.itemGuid = InventoryComparisonDetail::ItemPrefix | low;
+                e.link.parameters[1] = P(uint32(WideBag(index)));
+                e.link.parameters[2] = P(uint8(WideSlot(index)));
+                e.link.parameters[3] = P(low);
+                e.instance.parameters[13] = P(low);
+                e.giftOwner->parameters[1] = P(low);
+            }
+            expected.items.push_back(e);
+            record.evidence.AddItem(e.itemGuid);
+        }
     }
     auto Begin() { return retained.Begin(key, record, expected); }
     Readback::Observation FinishRetainedReadback(Readback::Request&& request, std::optional<InventoryReadbackRows> const& rows)
@@ -203,6 +265,47 @@ int main()
     {
         Holder h; h.record.evidence.items[0]++; CHECK(!h.Begin());
         h.record.evidence.items[0]--; CHECK(!h.Begin());
+    }
+    for (unsigned count : {19u, 20u, 64u})
+    {
+        Holder holder(count);
+        auto request = holder.Begin();
+        CHECK(request && request->Items().size() == count);
+        Reset(0, count);
+        auto job = Job::Run(std::move(*request), OwnedReadbackConnection(&connection), 41);
+        CHECK(controls == 2 && queries == 3 && frees == 3 && closes == 1 && !badCleanup);
+        for (auto const& sql : selectSql)
+            CHECK(sql.ends_with(std::to_string(count + 6) + ") LIMIT " + std::to_string(count + 1)));
+        auto observed = std::move(job).DeliverTo(holder);
+        CHECK(observed.outcome == O::ComparedValues && observed.comparison && observed.comparison->outcome == V::Match);
+    }
+    for (auto injected : {WideFault::Overflow, WideFault::Missing, WideFault::Duplicate,
+        WideFault::WrongOwner, WideFault::Malformed, WideFault::Reconnect})
+    {
+        Holder holder(64);
+        auto request = holder.Begin();
+        CHECK(request);
+        Reset(0, 64, injected);
+        auto job = Job::Run(std::move(*request), OwnedReadbackConnection(&connection), 41);
+        CHECK(controls == 2 && queries == 3 && closes == 1 && !badCleanup);
+        auto observed = std::move(job).DeliverTo(holder);
+        if (injected == WideFault::Overflow || injected == WideFault::Malformed || injected == WideFault::Reconnect)
+            CHECK(observed.outcome == O::ReadbackUnavailable && !observed.comparison);
+        else
+        {
+            auto const expected = injected == WideFault::Missing ? V::Missing :
+                injected == WideFault::Duplicate ? V::Duplicate : V::Mismatch;
+            CHECK(observed.outcome == O::ComparedValues && observed.comparison &&
+                observed.comparison->outcome == expected);
+        }
+    }
+    {
+        std::array<std::uint64_t, 65> overflow{};
+        for (std::size_t i = 0; i < overflow.size(); ++i)
+            overflow[i] = InventoryComparisonDetail::ItemPrefix | (i + 1);
+        Reset();
+        CHECK(!ExecuteSnapshotReadback(OwnedReadbackConnection(&connection), 41, overflow));
+        CHECK(!controls && !queries && closes == 1);
     }
     std::cout << checks << '/' << checks << " real gate snapshot checks passed\n";
 }
