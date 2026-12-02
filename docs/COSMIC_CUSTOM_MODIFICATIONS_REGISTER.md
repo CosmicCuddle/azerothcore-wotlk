@@ -826,3 +826,14 @@ and marked fence held. A qualifying relocated original keeps its current
 link and exact readback evidence. GCC passes 2,945 offline assertions in
 each mode. Native grant disposition remains pending. Roll back by
 discarding the draft.
+
+### PB59 forward service lifetime (2 December 2026)
+
+Child of Core172 `7ddfec7e0d640992415256eb707f4d87020e20b9`. The dormant
+save service owns issued forward holders and receives terminal outcomes
+from detached marker tasks. Shutdown closes new admissions and waits
+through marker I/O or an active serialized callback. Cancellation, lost
+acknowledgement and retired replies keep marked custody held. GCC
+debug and optimized pass 3,049 offline checks, including 104 on forward
+service lifetime. The restored extracted readback fixture passes 17
+checks. Roll back by discarding the isolated draft.

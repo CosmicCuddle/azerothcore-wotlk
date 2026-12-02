@@ -417,6 +417,25 @@ untouched. Refused staging retains the marked lease and quarantine. Such
 items remain held until their grant disposition can be verified. The
 handoff remains dormant.
 
+## Forward work during shutdown
+
+The save service owns the forward holder from marker issue through either
+the serialized continuation or retirement. A detached marker task carries
+value evidence and an opaque reply shared with its service slot. It
+publishes the actual writer outcome after marker I/O returns. Destroying
+an unstarted task publishes a terminal refusal. The shared reply remains
+separate from the actor and has no pointer back to the service.
+
+Closing the service stops new admissions and consumes only completed
+replies. An outstanding task prevents a drained result. A continuation
+already taken from its slot counts as an active producer through the
+callback. It can stage recovery with the original lease in that context.
+Discarding a completed reply, retiring an unstarted request or reporting
+an ambiguous outcome all preserve marked custody. The shutdown report's
+custody flag remains meaningful after the queues drain. The native
+provider, service-owned recovery marker dispatch and durable retirement
+remain separate integration work.
+
 ## Writers at the proposed integration tuple
 
 At PB86 `76243e964ce0ddb01a850169667b33b195786490`, acquire forward custody
