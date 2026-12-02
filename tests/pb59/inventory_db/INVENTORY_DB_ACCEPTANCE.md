@@ -27,7 +27,7 @@ It is a developer fixture, with the same isolation, approval and teardown rules 
 
 ## Cases and results
 
-All 9 cases pass (32 checks).
+All 10 cases pass (36 checks).
 
 | Case | Shows | Kind |
 |---|---|---|
@@ -38,6 +38,7 @@ All 9 cases pass (32 checks).
 | `crash_before_commit` | mysqld is SIGKILLed before COMMIT. After restart, the state is the initial one. | rollback |
 | `crash_after_commit` | mysqld is SIGKILLed after COMMIT. After restart, the state is the committed one. | durable |
 | `guid_reuse` | The grant 777 existed only in memory at the crash. Restart computes the next item GUID as `MAX(guid)+1 = 777`, and a different item for another character takes it. **GUID presence alone can't tell a durable grant from a never-persisted one.** | hazard |
+| `stack_merge_grant` | A stackable grant merges into an original stack (503, ×5) inside a bag. The only save is `UPDATE item_instance` on 503 (count 8). No item row is created, `MAX(guid)` is unchanged, and the bag link is unchanged. **The original's count is the only database evidence of the grant.** | original write |
 | `commit_order_inverted` | Two saves are submitted in order and committed in the opposite order (possible when `CharacterDatabase.WorkerThreads > 1`). The older save's `REPLACE` deletes the hearthstone's row and leaves the original at a stale slot. | hazard (configuration-dependent) |
 
 ## Acceptance criteria this evidence supports
@@ -50,7 +51,10 @@ All 9 cases pass (32 checks).
 3. **New grants need a trusted creation binding.** Proving "never persisted" or "durable" needs a binding that
    survives restart (for example, a durable reservation of the grant's GUID). Neither `ITEM_NEW` nor GUID presence is
    enough, because the startup allocator reissues unsaved GUIDs.
-4. **Commits must stay in order.** Character saves must commit in submission order. The default
+4. **A merged grant is an original write.** A grant that merges into an existing stack writes only that original's
+   row (Codex #80 7349692241). Disposition must classify it as an original change, and its outcome can only be read
+   as the exact count of that original's row within the same uptime.
+5. **Commits must stay in order.** Character saves must commit in submission order. The default
    `CharacterDatabase.WorkerThreads = 1` gives that. Any other setting needs its own ordering proof before AutoGear
    is enabled.
 

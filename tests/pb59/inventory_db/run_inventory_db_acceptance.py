@@ -119,15 +119,15 @@ def prepared(stmts, name, params):
     return f"PREPARE s FROM {literal(stmts[name])}; {sets}; EXECUTE s USING {using}; DEALLOCATE PREPARE s"
 
 
-def instance_params(guid, entry, owner):
-    return [entry, owner, 0, 0, 1, 0, CHARGES, 1, ENCHANTS, 0, 100, 0, "", guid]
+def instance_params(guid, entry, owner, count=1):
+    return [entry, owner, 0, 0, count, 0, CHARGES, 1, ENCHANTS, 0, 100, 0, "", guid]
 
 
-def save_item(stmts, guid, entry, state, bag, slot, owner=BOT):
+def save_item(stmts, guid, entry, state, bag, slot, owner=BOT, count=1):
     """The statements _SaveInventory + Item::SaveToDB append for one NEW or CHANGED item."""
     rep = "CHAR_REP_ITEM_INSTANCE" if state == "NEW" else "CHAR_UPD_ITEM_INSTANCE"
     return [prepared(stmts, "CHAR_REP_INVENTORY_ITEM", [owner, bag, slot, guid]),
-            prepared(stmts, rep, instance_params(guid, entry, owner))]
+            prepared(stmts, rep, instance_params(guid, entry, owner, count))]
 
 
 # Saved state before the command: the bot wears over-cap 501 (19019) in main hand (slot 15) and has a hearthstone 502
@@ -309,6 +309,28 @@ def case_guid_reuse(run):
     run.check("guid_presence_alone_cannot_prove_the_grant", len(instances) == 1)
 
 
+def case_stack_merge(run):
+    db = run.provision("stack_merge_grant")
+    # The bot carries a bag 504 in bag slot 19 holding an original stack 503 of 5 (entry 2589). A stackable grant of
+    # 3 merges into 503 (StoreNewItem returns the existing stack): the only save is 503 CHANGED, inside the bag.
+    c = Conn(run.server, db)
+    for sql in (save_item(run.stmts, 504, 4500, "NEW", 0, 19) +
+                save_item(run.stmts, 503, 2589, "NEW", 504, 0, count=5)):
+        c.query(sql)
+    before = c.query(run.stmts["STARTUP_MAX_ITEM"])[0]
+    c.query("START TRANSACTION")
+    for sql in save_item(run.stmts, 503, 2589, "CHANGED", 504, 0, count=8):
+        c.query(sql)
+    committed = c.query("COMMIT") is not None
+    after = c.query(run.stmts["STARTUP_MAX_ITEM"])[0]
+    c.close()
+    run.check("merge_committed", committed)
+    run.check("no_new_item_row_for_merged_grant", before == after == "776", f"{before}->{after}")
+    links, instances = run.readback(db, [503])
+    run.check("bag_link_unchanged", links == ["9001\t504\t0\t503"], links)
+    run.check("original_stack_count_is_only_evidence", [r.split("\t")[5] for r in instances] == ["8"], instances)
+
+
 def case_commit_order(run):
     db = run.provision("commit_order_inverted")
     # T1 (the recovery save) and T2 (a later save that moves 501 to 26 and the hearthstone 502 to 24) are submitted
@@ -386,6 +408,7 @@ def main():
         case_crash(run, "crash_after_commit", False)
         case_guid_reuse(run)
         case_commit_order(run)
+        case_stack_merge(run)
     finally:
         server.stop()
     report["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
