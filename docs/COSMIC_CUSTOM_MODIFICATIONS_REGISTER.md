@@ -837,3 +837,14 @@ acknowledgement and retired replies keep marked custody held. GCC
 debug and optimized pass 3,049 offline checks, including 104 on forward
 service lifetime. The restored extracted readback fixture passes 17
 checks. Roll back by discarding the isolated draft.
+
+### PB59 recovery marker service ownership (2 December 2026)
+
+Child of Core173 `a61226c264373b5a7caa4f6d6d723e3e48bc1ede`. The dormant
+save service owns the staged recovery transaction across linked marker
+I/O and passes it to the pending save owner only after exact receipt and
+actor validation. Shutdown includes both marker queues. Offline tests
+cover replay, stale actors, ambiguous replies, queue rejection and
+cancellation. GCC debug and optimized pass 3,190 assertions each,
+including 141 recovery marker service assertions. Native grant
+disposition remains pending. Roll back by discarding the draft.
