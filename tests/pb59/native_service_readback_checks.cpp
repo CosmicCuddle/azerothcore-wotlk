@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -26,7 +27,15 @@ template<class Session> concept MarkerSession = true;
 template<class Session> class Writer {};
 }
 struct Stamp {};
-namespace TransactionAdmission { struct MutationScope {}; }
+namespace TransactionAdmission {
+struct MutationScope {};
+enum class Work { ScheduledSave };
+struct Ledger {};
+struct ExternalScope {
+    ExternalScope(Ledger&, Work) {}
+    bool Admitted() const { return false; }
+};
+}
 namespace Recovery {
 struct Operation {};
 namespace ReadbackWire {
@@ -50,6 +59,7 @@ template<class R> struct BoundSnapshotReadback {
 }
 }
 using Admission = PB59::InventoryWriteAdmission;
+using uint32 = std::uint32_t;
 struct SaveObserver { struct Ticket {}; };
 inline SaveObserver& PB59SaveObserver() { static SaveObserver observer; return observer; }
 struct PB59RecoveryWriteFence { bool HasUnresolvedCustody() const { return false; } };
@@ -59,6 +69,9 @@ struct PB59TrackedInventoryWrites {
     PB59TrackedInventoryWrites(PB59RecoveryWriteFence&, int) {}
     void CloseAdmission() {}
     template<class... Args> PB59::InventoryWriteSubmission TrySubmitPairedNativeSave(Args&&...) {
+        return {Admission::Declined};
+    }
+    template<class... Args> PB59::InventoryWriteSubmission TrySubmitNativeSave(Args&&...) {
         return {Admission::Declined};
     }
 };
@@ -106,6 +119,9 @@ public:
     bool IsInWorld() const { return false; }
     bool IsBeingTeleportedFar() const { return false; }
     bool HasPB59UnsettledOriginals() const { return false; }
+    PB59::TransactionAdmission::Ledger _pb59Transaction;
+    bool AdditionalSaveDue(std::uint32_t) { return false; }
+    void AppendAdditionalSave(int) {}
     struct PB59PreparedForwardCustody {
         struct CommandRequest {};
         struct StoreRequest {

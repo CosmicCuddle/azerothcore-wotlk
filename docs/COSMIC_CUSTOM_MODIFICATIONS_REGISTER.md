@@ -848,3 +848,14 @@ cover replay, stale actors, ambiguous replies, queue rejection and
 cancellation. GCC debug and optimized pass 3,190 assertions each,
 including 141 recovery marker service assertions. Native grant
 disposition remains pending. Roll back by discarding the draft.
+
+### PB59 scheduled additional-save fence (2 December 2026)
+
+Child of Core174 `65424e509fe889e24f2b843d2f5b98d2f426dc7a`. The dormant
+service adapter acquires the shared writer fence before the scheduled
+save consumes its timer, categories or dirty inventory. It tracks the
+exact queued task through shutdown and blocks new capture after an
+uncertain outcome. The legacy tick and the adapter share the category
+builder. GCC passes 3,255 offline checks per mode, including 65 on the
+tracked adapter. Native tick routing remains pending. Roll back by
+discarding the isolated draft.

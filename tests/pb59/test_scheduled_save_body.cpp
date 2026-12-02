@@ -46,6 +46,8 @@ struct Player
         m_nextSave=1000;m_additionalSaveMask=0;m_additionalSaveTimer=0;
         if(onSave)onSave();
     }
+    bool AdditionalSaveDue(uint32);
+    void AppendAdditionalSave(CharacterDatabaseTransaction const&);
     void UpdateAdditionalSaves(uint32);
     void AutoSaveTick(uint32 p_time)
     {

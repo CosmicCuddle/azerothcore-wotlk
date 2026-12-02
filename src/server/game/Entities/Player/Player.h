@@ -2920,6 +2920,8 @@ protected:
     void _SaveCharacter(bool create, CharacterDatabaseTransaction trans);
     void _SaveInstanceTimeRestrictions(CharacterDatabaseTransaction trans);
     void _SavePlayerSettings(CharacterDatabaseTransaction trans);
+    [[nodiscard]] bool AdditionalSaveDue(uint32 elapsed);
+    void AppendAdditionalSave(CharacterDatabaseTransaction const& trans);
     void UpdateAdditionalSaves(uint32 p_time);
 
     /*********************************************************/

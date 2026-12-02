@@ -446,14 +446,45 @@ closed admission leaves the transaction undispatched and the marked
 fence held. Shutdown waits for both marker slots and the item queue.
 An item completion still requires the existing custody verification.
 
-Native disposition of grants requires authenticated creation and
-persistence provenance for each grant. Core can leave unverified dirty
-items held in quarantine. `ITEM_NEW` alone supplies no proof that a
-transaction was never handed off. Rare grants can schedule an additional
-inventory and gold save. The scheduled-save producer must share the
-activated writer fence or be demonstrably excluded before relying on a
-never-submitted proof. Persisted or uncertain grants require exact
-readback and recovery evidence before any disposition.
+## Scheduled additional inventory saves
+
+The timed additional save uses the same category builder for the legacy
+tick and the dormant service adapter. The adapter keeps its ledger scope
+through the synchronous builder, and the shared writer lease through
+the exact transaction outcome. A due save blocked by custody leaves its
+timer, full mask and dirty inventory intact. An admitted save builds all
+selected categories once. A new timer or mask scheduled by a callback
+remains pending independently. Errors after building begins preserve
+uncertainty in the fence and prevent new forward custody. The native tick
+continues to use its current entry until an integrated deployment selects
+the tracked adapter.
+
+## Minimum native wiring for recovery
+
+1. Establish the attested store provider and startup decision for the
+   exact candidate. Durable owner and item markers and restore scope must
+   be available before enabling the command.
+2. Register native inventory writers with the same service fence, or
+   prove their exclusion for a held owner. Route the additional-save tick
+   to the tracked adapter without fallback on refusal. Include full
+   autosave, logout/caller-owned transactions and module writers in the
+   admission proof. Drain all accepted producers and database work before
+   service retirement, and retain unresolved durable custody.
+3. Send the whole Playerbots command through the forward boundary.
+   Re-resolve the bot, sender and plan there. Retain the exact serialized
+   recovery scope through marker receipt, queue handoff and verification.
+   Exercise both the strip path and direct factory grants without a strip.
+4. Determine new-grant disposition using authenticated creation and
+   persistence provenance. Core can hold unverified dirty items in
+   quarantine. `ITEM_NEW` alone supplies no proof that a transaction was
+   never handed off. Native `StoreNewItem` can return a pre-existing item
+   after merging quantities into its stack. Bind a newly installed GUID
+   to its actual creation, and treat a merge as a change to the original.
+   Persisted or uncertain grants require exact readback before disposition.
+5. Prove these steps together on the composed disposable candidate. Cover
+   original gear, Altbot refusal, all-new grants, mixed queues, stack
+   merges, failed or ambiguous commits, restart and shutdown. Use the
+   native build and persistence evidence for the exact composed pins.
 
 ## Writers at the proposed integration tuple
 

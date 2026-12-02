@@ -29,13 +29,13 @@ def main():
         c = source[cursor]
         depth += (c == "{") - (c == "}")
         cursor += 1
-    additional = source[pos:cursor] + "\n"
+    additional = source[source.index("bool Player::AdditionalSaveDue("):cursor] + "\n"
     fixture = Path(__file__).with_suffix(".cpp")
     with tempfile.TemporaryDirectory(prefix="pb59-scheduled-save-") as tmp:
         work = Path(tmp)
         (work / "AutoSaveTick.inc").write_text(autosave, encoding="utf-8")
         (work / "UpdateAdditionalSaves.inc").write_text(additional, encoding="utf-8")
-        binary = work / "scheduled"
+        binary = work / "scheduled.exe"
         command = [args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror",
                    "-I", str(native), "-I", str(work), str(fixture), "-o", str(binary)]
         if args.sanitizers:

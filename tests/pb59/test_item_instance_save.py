@@ -27,6 +27,7 @@ parser.add_argument("--serialized-continuation-mutants", action="store_true")
 parser.add_argument("--recovery-write-set-mutants", action="store_true")
 parser.add_argument("--forward-service-mutants", action="store_true")
 parser.add_argument("--recovery-marker-service-mutants", action="store_true")
+parser.add_argument("--scheduled-save-service-mutants", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 database = root / "src/server/database/Database"
@@ -72,6 +73,8 @@ definitions = "\n".join([
     # This fixture exercises custody and shutdown. The independent snapshot fixture owns wire coverage.
     section(player / "PlayerStorage.cpp", "    PB59RecoveryWriteFence _fence;",
             "void Player::SaveToDB(bool create, bool logout)"),
+    section(player / "PlayerUpdates.cpp", "bool Player::AdditionalSaveDue(",
+            "// save only the data flagged by AdditionalSavingAddMask"),
 ])
 flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
 if args.ndebug:
@@ -104,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
             args.prewrite_holder_mutants, args.durable_boundary_mutants, args.store_request_mutants,
             args.store_adoption_mutants, args.forward_actor_mutants, args.continuous_recovery_mutants,
             args.serialized_continuation_mutants, args.recovery_write_set_mutants, args.forward_service_mutants,
-            args.recovery_marker_service_mutants)):
+            args.recovery_marker_service_mutants, args.scheduled_save_service_mutants)):
         variants = []
         if args.mutants:
             variants += [
@@ -308,6 +311,18 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
                  "(void(recoveryMarkersDrained), true) && _recovery.Idle()"),
                 ("        if (!result)\n            return std::nullopt;\n        if (result->status",
                  "        if (!result)\n            return Admission::Declined;\n        if (result->status"),
+            ]
+        if args.scheduled_save_service_mutants:
+            variants += [
+                ("PB59::TransactionAdmission::Work::ScheduledSave);\n        if (!admission.Admitted())",
+                 "PB59::TransactionAdmission::Work::ScheduledSave);\n        if (false)"),
+                ("        auto const result = _standalone.TrySubmitNativeSave(owner.GetGUID().GetRawValue(),",
+                 "        owner.m_additionalSaveTimer = 0;\n"
+                 "        auto const result = _standalone.TrySubmitNativeSave(owner.GetGUID().GetRawValue(),"),
+                ("auto const result = _standalone.TrySubmitNativeSave(owner.GetGUID().GetRawValue(),\n"
+                 "            [&](auto const& transaction) { owner.AppendAdditionalSave(transaction); });",
+                 "owner.AppendAdditionalSave(CharacterDatabase.BeginTransaction());\n"
+                 "        PB59::InventoryWriteSubmission const result{Admission::Tracking};"),
             ]
         for before, after in variants:
             if definitions.count(before) != 1:

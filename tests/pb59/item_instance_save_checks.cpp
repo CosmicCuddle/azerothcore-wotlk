@@ -268,8 +268,16 @@ struct WorldSession
     uint64 GetPB59SessionIncarnation() const { return incarnation; }
     bool PlayerLoading() const { return loading; }
     bool PlayerLogout() const { return logout; }
+    bool IsLoggingOut() const { return logout; }
     uint64 incarnation = 71;
     bool loading = false, logout = false;
+};
+
+enum : uint8
+{
+    ADDITIONAL_SAVING_INVENTORY_AND_GOLD = 1,
+    ADDITIONAL_SAVING_QUEST_STATUS = 2,
+    ADDITIONAL_SAVING_ACHIEVEMENTS = 4
 };
 
 class Player
@@ -304,6 +312,7 @@ public:
     static int CheckSharedSaveService();
     static int CheckForwardServiceLifetime();
     static int CheckRecoveryMarkerService();
+    static int CheckScheduledSaveService();
     static int CheckForwardCustody();
     static int CheckContinuousRecoveryCustody();
     static int CheckSerializedForwardContinuation();
@@ -324,6 +333,35 @@ public:
     bool IsBeingTeleportedFar() const { return false; }
     bool IsBeingTeleportedNear() const { return false; }
     bool HasPB59UnsettledOriginals() const { return false; }
+    bool AdditionalSaveDue(uint32 elapsed);
+    void AppendAdditionalSave(CharacterDatabaseTransaction const& transaction);
+    void SaveInventoryAndGoldToDB(CharacterDatabaseTransaction const& transaction)
+    {
+        RecordScheduledSave(1, transaction);
+        if (duringAdditionalSave)
+            duringAdditionalSave();
+    }
+    void _SaveQuestStatus(CharacterDatabaseTransaction const& transaction) { RecordScheduledSave(2, transaction); }
+    void _SaveDailyQuestStatus(CharacterDatabaseTransaction const& transaction) { RecordScheduledSave(3, transaction); }
+    void _SaveWeeklyQuestStatus(CharacterDatabaseTransaction const& transaction)
+    {
+        RecordScheduledSave(4, transaction);
+    }
+    void _SaveSeasonalQuestStatus(CharacterDatabaseTransaction const& transaction)
+    {
+        RecordScheduledSave(5, transaction);
+    }
+    void _SaveMonthlyQuestStatus(CharacterDatabaseTransaction const& transaction)
+    {
+        RecordScheduledSave(6, transaction);
+    }
+    void _SaveSkills(CharacterDatabaseTransaction const& transaction) { RecordScheduledSave(8, transaction); }
+    void SaveGoldToDB(CharacterDatabaseTransaction const& transaction) { RecordScheduledSave(9, transaction); }
+    void RecordScheduledSave(unsigned category, CharacterDatabaseTransaction const& transaction)
+    {
+        scheduledTrace.push_back(category);
+        transaction->Append(new TrackedStatement(CHAR_REP_INVENTORY_ITEM, 4));
+    }
     void SaveToDBWithEvidence(CharacterDatabaseTransaction transaction, bool, bool, PB59::SaveEvidence*)
     {
         transaction->Append(new TrackedStatement(CHAR_REP_INVENTORY_ITEM, 4));
@@ -348,6 +386,16 @@ public:
     std::vector<Item*> m_itemUpdateQueue;
     PB59::EquipmentCaptureState _pb59Equipment;
     PB59::TransactionAdmission _pb59Transaction;
+    uint32 m_additionalSaveTimer = 0;
+    uint8 m_additionalSaveMask = 0;
+    std::vector<unsigned> scheduledTrace;
+    struct AchievementSaveDouble
+    {
+        Player& owner;
+        void SaveToDB(CharacterDatabaseTransaction const& transaction) { owner.RecordScheduledSave(7, transaction); }
+    } scheduledAchievements{*this};
+    AchievementSaveDouble* m_achievementMgr = &scheduledAchievements;
+    std::function<void()> duringAdditionalSave;
     std::function<void()> duringStandaloneBuild;
     unsigned* ownerReads = nullptr;
     std::array<Item*, CURRENCYTOKEN_SLOT_END> m_items{};
@@ -2295,6 +2343,102 @@ int Player::CheckRecoveryMarkerService()
     return 0;
 }
 
+int Player::CheckScheduledSaveService()
+{
+    using Admission = PB59::InventoryWriteAdmission;
+    using Ledger = PB59::TransactionAdmission;
+    unsigned const before = Checks;
+    {
+        PB59InventorySaveService service;
+        InventoryBatchFixture fixture(83);
+        auto& owner = fixture.inventory.player;
+        owner.m_additionalSaveTimer = 3;
+        owner.m_additionalSaveMask = 7;
+        ITEM_CHECK(service.TryScheduledSave(owner, 2).status == Admission::Declined);
+        ITEM_CHECK(owner.m_additionalSaveTimer == 1 && owner.m_additionalSaveMask == 7);
+        owner.session.logout = true;
+        ITEM_CHECK(service.TryScheduledSave(owner, 1).status == Admission::Declined);
+        owner.session.logout = false;
+        auto capture = service._fence.TryReserveCapture(83);
+        ITEM_CHECK(capture);
+        ITEM_CHECK(service.TryScheduledSave(owner, 1).status == Admission::WriterUnavailable);
+        capture.reset();
+        {
+            Ledger::MutationScope mutation(owner._pb59Transaction);
+            ITEM_CHECK(mutation.GetTicket() && service.TryScheduledSave(owner, 1).status == Admission::Declined);
+        }
+        ITEM_CHECK(owner.m_additionalSaveTimer == 1 && owner.m_additionalSaveMask == 7 && owner.scheduledTrace.empty());
+        ITEM_CHECK(RecoveryQueue->Empty() && service._standalone.Idle() && TrackedStatement::Live == 0);
+        ITEM_CHECK(service.PollShutdown().drained && service.TryScheduledSave(owner, 1).status == Admission::Closed);
+        ITEM_CHECK(owner.m_additionalSaveTimer == 1 && owner.m_additionalSaveMask == 7);
+    }
+
+    enum class Outcome { Commit, CloseDuringBuild, RejectQueue, CancelQueue, Ambiguous, ThrowInBuild };
+    for (auto outcome : {Outcome::Commit, Outcome::CloseDuringBuild, Outcome::RejectQueue,
+        Outcome::CancelQueue, Outcome::Ambiguous, Outcome::ThrowInBuild})
+    {
+        PB59InventorySaveService service;
+        bool protectedBuilder = false, closeWaited = false;
+        {
+            InventoryBatchFixture fixture(83);
+            auto& owner = fixture.inventory.player;
+            owner.m_additionalSaveTimer = 1;
+            owner.m_additionalSaveMask = 7;
+            owner.duringAdditionalSave = [&]
+            {
+                protectedBuilder = !owner._pb59Transaction.CanBegin() && !service._fence.TryReserveCapture(83);
+                owner.m_additionalSaveTimer = 2'000;
+                owner.m_additionalSaveMask = ADDITIONAL_SAVING_QUEST_STATUS;
+                if (outcome == Outcome::CloseDuringBuild)
+                {
+                    auto const progress = service.PollShutdown();
+                    closeWaited = !progress.drained && progress.custodyHeld;
+                }
+                if (outcome == Outcome::ThrowInBuild)
+                    throw std::bad_alloc();
+            };
+            if (outcome == Outcome::RejectQueue)
+                RecoveryQueue->Shutdown();
+            auto const submitted = service.TryScheduledSave(owner, 1);
+            bool const built = outcome != Outcome::ThrowInBuild;
+            ITEM_CHECK(submitted.status == (built ? Admission::Tracking : Admission::Uncertain));
+            ITEM_CHECK(submitted.ticket.guid == 83 && submitted.ticket.sequence && protectedBuilder);
+            ITEM_CHECK(owner.m_additionalSaveTimer == 2'000 &&
+                owner.m_additionalSaveMask == ADDITIONAL_SAVING_QUEST_STATUS);
+            std::vector<unsigned> const expected = built ? std::vector<unsigned>{1, 2, 3, 4, 5, 6, 7, 8, 9} :
+                std::vector<unsigned>{1};
+            ITEM_CHECK(owner.scheduledTrace == expected && !CharacterDatabase.committed);
+            ITEM_CHECK(!service._fence.TryReserveCapture(83) && service._fence.TryReserveCapture(84));
+            if (outcome == Outcome::CloseDuringBuild)
+                ITEM_CHECK(closeWaited && service.TryScheduledSave(owner, 3'000).status == Admission::Closed);
+        }
+
+        // The actor is gone. The service still owns the queued task and lease.
+        if (outcome == Outcome::CancelQueue)
+            RecoveryQueue->Cancel();
+        else if (outcome != Outcome::RejectQueue && outcome != Outcome::ThrowInBuild)
+        {
+            SQLOperation* task = nullptr;
+            ITEM_CHECK(RecoveryQueue->Pop(task) && task);
+            MySQLConnection executor;
+            if (outcome == Outcome::Ambiguous)
+                executor.code = DatabaseTransactionResult::AmbiguousCode;
+            std::unique_ptr<SQLOperation> owned(task);
+            owned->SetConnection(&executor);
+            owned->call();
+            ITEM_CHECK(executor.statements == 9);
+        }
+        RecoveryQueue->Reset();
+        auto const final = service.PollShutdown();
+        bool const certain = outcome == Outcome::Commit || outcome == Outcome::CloseDuringBuild;
+        ITEM_CHECK(final.drained && final.custodyHeld == !certain && !final.recovery);
+        ITEM_CHECK(bool(service._fence.TryReserveCapture(83)) == certain);
+        ITEM_CHECK(TrackedStatement::Live == 0 && RecoveryQueue->Empty());
+    }
+    std::cout << Checks - before << " PB59 scheduled-save service checks PASS\n";
+    return 0;
+}
+
 int Player::CheckSharedSaveService()
 {
     using Ledger = PB59::TransactionAdmission;
@@ -2652,6 +2796,8 @@ int main()
     if (auto const status = Player::CheckForwardServiceLifetime())
         return status;
     if (auto const status = Player::CheckRecoveryMarkerService())
+        return status;
+    if (auto const status = Player::CheckScheduledSaveService())
         return status;
     return Player::CheckSharedSaveService();
 }
