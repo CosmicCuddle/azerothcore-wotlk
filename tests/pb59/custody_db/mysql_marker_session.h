@@ -15,6 +15,10 @@
 // acknowledgement. They exist only in this file.
 
 #include "PB59CustodyBoot.h"
+#if __has_include("PB59CustodyClearance.h")
+#include "PB59CustodyClearance.h"
+#define PB59_CUSTODY_DB_CLEARANCE 1
+#endif
 
 #include <mysql.h>
 
@@ -25,6 +29,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <variant>
 #include <vector>
 
 namespace PB59::CustodyDb
@@ -41,7 +47,7 @@ struct Durability
 
 enum class CommitFault { None, AcknowledgementLost };
 
-class MySqlSession final
+class MySqlSession
 {
 public:
     // Hook called before each statement the Writer or boot scan issues (index counts from 0 per session).
@@ -116,6 +122,7 @@ public:
         _mysql = nullptr;
     }
 
+
     // StartupSession
     [[nodiscard]] GrantIsolation CheckGrantIsolation(PB59::Custody::StoreScope const&) noexcept
     {
@@ -154,7 +161,7 @@ public:
         return value;
     }
 
-private:
+protected:
     std::nullopt_t Fail() noexcept
     {
         if (_mysql)
@@ -203,7 +210,9 @@ private:
         return mysql_errno(_mysql) == 0;
     }
 
-    [[nodiscard]] std::optional<std::uint64_t> Run(std::string_view sql, std::span<Parameter const> params,
+protected:
+    template<class P>
+    [[nodiscard]] std::optional<std::uint64_t> Run(std::string_view sql, std::span<P const> params,
         bool read) noexcept
     {
         if (!_mysql)
@@ -228,24 +237,35 @@ private:
         }
         std::vector<MYSQL_BIND> binds(params.size());
         std::vector<std::uint64_t> integers(params.size());
-        std::vector<RestoreEpoch> epochs(params.size());
+        std::vector<std::string> bytes(params.size());
         std::vector<unsigned long> lengths(params.size());
         for (std::size_t i = 0; i < params.size(); ++i)
         {
             std::memset(&binds[i], 0, sizeof(MYSQL_BIND));
-            if (auto const* value = std::get_if<std::uint64_t>(&params[i]))
+            bool integer = false;
+            std::visit([&](auto const& value) {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, std::uint64_t>)
+                {
+                    integers[i] = value;
+                    integer = true;
+                }
+                else if constexpr (std::is_same_v<T, std::string_view>)
+                    bytes[i].assign(value.data(), value.size());
+                else
+                    bytes[i].assign(reinterpret_cast<char const*>(value.data()), value.size());
+            }, params[i]);
+            if (integer)
             {
-                integers[i] = *value;
                 binds[i].buffer_type = MYSQL_TYPE_LONGLONG;
                 binds[i].buffer = &integers[i];
                 binds[i].is_unsigned = true;
             }
             else
             {
-                epochs[i] = std::get<RestoreEpoch>(params[i]);
-                lengths[i] = epochs[i].size();
+                lengths[i] = bytes[i].size();
                 binds[i].buffer_type = MYSQL_TYPE_BLOB;
-                binds[i].buffer = epochs[i].data();
+                binds[i].buffer = bytes[i].data();
                 binds[i].buffer_length = lengths[i];
                 binds[i].length = &lengths[i];
             }
@@ -301,4 +321,39 @@ private:
     std::size_t _statements = 0;
     std::vector<unsigned int> _errors;
 };
+#ifdef PB59_CUSTODY_DB_CLEARANCE
+// ClearanceSession, as a separate type: Core's InspectBeforeUpdates calls ReadInteger(sql, {}), which becomes
+// ambiguous if one session type also offers the ClearanceParameter overload. HARNESS ONLY: this session neither
+// authenticates an operator principal nor proves writer exclusion; VerifyWholeInventory returns the fixture's verdict.
+class MySqlClearanceSession final : public MySqlSession
+{
+public:
+    using MySqlSession::MySqlSession;
+    bool inventoryVerified = true;
+    std::size_t inventoryChecks = 0;
+
+    [[nodiscard]] bool BeginOperatorReconciliation(PB59::Custody::StoreScope const&) noexcept
+    {
+        return SameConnection() && DurabilityAttested() && Simple("START TRANSACTION");
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> ReadInteger(std::string_view sql,
+        std::span<PB59::Custody::ClearanceParameter const> params) noexcept
+    {
+        return Run(sql, params, true);
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> Execute(std::string_view sql,
+        std::span<PB59::Custody::ClearanceParameter const> params) noexcept
+    {
+        return Run(sql, params, false);
+    }
+
+    [[nodiscard]] bool VerifyWholeInventory(PB59::Custody::ClearanceRequest const&) noexcept
+    {
+        ++inventoryChecks;
+        return SameConnection() && inventoryVerified;
+    }
+};
+#endif
 }
