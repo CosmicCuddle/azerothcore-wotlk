@@ -9388,6 +9388,33 @@ public:
         return owner.TryPB59TrackedStandaloneSave(_standalone, create, logout);
     }
 
+    // Dormant scheduled-save entry for the serialized player tick. Acquire the
+    // service fence before the builder can consume the mask or dirty inventory.
+    [[nodiscard]] PB59::InventoryWriteSubmission TryScheduledSave(Player& owner, uint32 elapsed)
+    {
+        Producer const producer(*this);
+        if (!producer)
+            return {Admission::Closed};
+
+        auto const* session = owner.GetSession();
+        if (!session || session->GetPlayer() != &owner || session->PlayerLoading() || session->PlayerLogout() ||
+            !owner.IsInWorld() || !owner.AdditionalSaveDue(elapsed) ||
+            !owner._pb59Equipment.InventoryMutationAllowed() || owner.HasPB59UnsettledOriginals())
+            return {Admission::Declined};
+
+        PB59::TransactionAdmission::ExternalScope admission(owner._pb59Transaction,
+            PB59::TransactionAdmission::Work::ScheduledSave);
+        if (!admission.Admitted())
+            return {Admission::Declined};
+
+        auto const result = _standalone.TrySubmitNativeSave(owner.GetGUID().GetRawValue(),
+            [&](auto const& transaction) { owner.AppendAdditionalSave(transaction); });
+        if (result.status == Admission::Uncertain)
+            LOG_ERROR("entities.player", "PB59 scheduled save GUID {} sequence {} outcome unavailable; do not replay",
+                result.ticket.guid, result.ticket.sequence);
+        return result;
+    }
+
     // The caller retains both serialized owners throughout the synchronous
     // builder. The supplied transaction is the only authorized database handoff.
     template<typename Builder>

@@ -2698,31 +2698,26 @@ void Player::ProcessSpellQueue()
     }
 }
 
-// save only the data flagged by AdditionalSavingAddMask shortly after
-// important changes, so a crash loses at most a few seconds of them
-void Player::UpdateAdditionalSaves(uint32 p_time)
+bool Player::AdditionalSaveDue(uint32 elapsed)
 {
     if (!m_additionalSaveTimer || GetSession()->IsLoggingOut())
-        return;
+        return false;
 
-    if (m_additionalSaveTimer > p_time)
+    if (m_additionalSaveTimer > elapsed)
     {
-        m_additionalSaveTimer -= p_time;
-        return;
+        m_additionalSaveTimer -= elapsed;
+        return false;
     }
+    return true;
+}
 
-    // Admit the entire scheduled save before consuming its timer or mask.
-    // A deferred tick leaves both intact; never save only some categories.
-    PB59::TransactionAdmission::ExternalScope admission(_pb59Transaction,
-        PB59::TransactionAdmission::Work::ScheduledSave);
-    if (!admission.Admitted())
-        return;
-
-    uint8 mask = m_additionalSaveMask;
+// Call only after admission of the whole save. Work scheduled by a callback
+// gets its own timer and mask while this transaction is being built.
+void Player::AppendAdditionalSave(CharacterDatabaseTransaction const& trans)
+{
+    uint8 const mask = m_additionalSaveMask;
     m_additionalSaveTimer = 0;
     m_additionalSaveMask = 0;
-
-    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
 
     if (mask & ADDITIONAL_SAVING_INVENTORY_AND_GOLD)
         SaveInventoryAndGoldToDB(trans);
@@ -2747,6 +2742,21 @@ void Player::UpdateAdditionalSaves(uint32 p_time)
         _SaveSkills(trans);
         SaveGoldToDB(trans);
     }
+}
 
+// save only the data flagged by AdditionalSavingAddMask shortly after
+// important changes, so a crash loses at most a few seconds of them
+void Player::UpdateAdditionalSaves(uint32 p_time)
+{
+    if (!AdditionalSaveDue(p_time))
+        return;
+
+    PB59::TransactionAdmission::ExternalScope admission(_pb59Transaction,
+        PB59::TransactionAdmission::Work::ScheduledSave);
+    if (!admission.Admitted())
+        return;
+
+    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+    AppendAdditionalSave(trans);
     CharacterDatabase.CommitTransaction(trans);
 }
