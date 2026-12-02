@@ -869,3 +869,14 @@ recovery keeps its 19-item limit. The local simulated query-plan and
 retained snapshot fixtures pass 56 and 99 assertions per mode. Native
 provider integration and marker clearance remain pending. Roll back by
 discarding the isolated draft.
+
+### PB59 isolated operator clearance transaction (2 December 2026)
+
+Child of Core177 `8f52fd988f5275060a1a14add44de1772a19d171`. A dormant
+one-shot adapter checks the exact active root, ordered membership, linked
+history and active keys on a separately attested operator transaction.
+It requires verified whole-inventory evidence before conditionally
+recording the audit and releasing only the root's active keys together.
+Ambiguity keeps the result unconfirmed. GCC passes 2,461 scripted checks
+per mode. Actual operator attestation and native acceptance remain open.
+Roll back by discarding the isolated draft.

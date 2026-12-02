@@ -501,6 +501,29 @@ comparator. Overflow, malformed bytes or connection replacement refuse
 the complete readback. The gate consumes its request once. Native store
 attestation and durable clearance still require independent proof.
 
+## Dormant operator clearance transaction
+
+`PB59CustodyClearance.h` supplies a one-shot adapter for a separate
+operator session. The attempt is bound to the exact installation, realm,
+restore epoch and generation through the first metadata lock. The adapter
+checks the unresolved root, ordered original membership, linked recovery
+history and exact active keys. An independently authenticated operator
+adapter must establish writer exclusion and verify the reviewed whole
+inventory on that transaction before recording any clearance.
+
+The conditional write records the operator, reason and evidence digest on
+the forward attempt. It releases only that root's active owner and item
+keys in the same transaction. The history and character inventory remain
+available for reconciliation. A wrong or incomplete result aborts the
+attempt. Lost commit acknowledgement returns Unconfirmed and requires a
+fresh consistent scan. No native process fence is released by this adapter.
+
+The scripted tests exercise dispatch order, every failed step, exact
+affected counts and a durable commit with lost acknowledgement. The
+normal runtime marker writer has no clearance methods. Native provider
+and separate operator credentials, whole-inventory proof and disposable
+database acceptance are still required.
+
 ## Writers at the proposed integration tuple
 
 At PB86 `76243e964ce0ddb01a850169667b33b195786490`, acquire forward custody
