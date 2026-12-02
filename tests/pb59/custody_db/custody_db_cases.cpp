@@ -22,6 +22,9 @@ using namespace PB59::Custody;
 using PB59::CustodyDb::CommitFault;
 using PB59::CustodyDb::Durability;
 using PB59::CustodyDb::MySqlSession;
+#ifdef PB59_CUSTODY_DB_CLEARANCE
+using PB59::CustodyDb::MySqlClearanceSession;
+#endif
 
 namespace
 {
@@ -654,6 +657,267 @@ void CrashDuringRecovery()
     Check("boot_unresolved_after_restart", BootScan() == BootStatus::Unresolved);
 }
 
+#ifdef PB59_CUSTODY_DB_CLEARANCE
+// ---------------------------------------------------------------------------------------------------------------
+// Operator clearance (Core #179 PB59CustodyClearance.h), exact adapter and statements. The session does not
+// authenticate an operator or prove writer exclusion; VerifyWholeInventory returns the fixture's verdict.
+
+struct ClearanceFixture
+{
+    std::array<std::uint32_t, 3> items{101, 102, 103};
+    ItemWriteEvidence original{500, 11, 12, 13, 14, 15, items};
+    std::optional<ClearanceRecovery> recovery;
+
+    // Forward root (1,1) for owner 500 and, optionally, its recovery child (1,2), committed by the exact Writer.
+    bool Build(bool withRecovery)
+    {
+        MySqlSession s(options.socket, Database(), Expected());
+        Writer<MySqlSession> w(s, Scope());
+        if (w.AllocateGeneration() != 1u ||
+            w.InsertForward(std::move(*w.ReserveForwardAttempt()), original).status != WriteStatus::InsertedDurably)
+            return false;
+        if (!withRecovery)
+            return true;
+        RecoveryEvidence evidence{{1, 1}, ItemWriteEvidence{500, 11, 12, 13, 14, 16, items}, 0, 1, 1};
+        if (w.InsertRecovery(std::move(*w.ReserveRecoveryAttempt({1, 1})), evidence).status !=
+            WriteStatus::InsertedDurably)
+            return false;
+        recovery = ClearanceRecovery{{1, 2}, evidence};
+        return true;
+    }
+
+    ClearanceRequest Request(Resolution resolution) const
+    {
+        ClearanceDigest digest{};
+        digest.fill(0xAB);
+        return ClearanceRequest{Scope(), {1, 1}, original, recovery, "operator-1", resolution, digest};
+    }
+};
+
+ClearanceStatus RunClear(ClearanceRequest const& request, std::function<void(MySqlClearanceSession&)> setup = {})
+{
+    MySqlClearanceSession s(options.socket, Database(), Expected());
+    if (setup)
+        setup(s);
+    OperatorClearance<MySqlClearanceSession> clearance(s, Scope());
+    return clearance.Clear(request);
+}
+
+char const* Cleared(ClearanceStatus s)
+{
+    switch (s)
+    {
+        case ClearanceStatus::Refused: return "Refused";
+        case ClearanceStatus::Unconfirmed: return "Unconfirmed";
+        case ClearanceStatus::ClearedDurably: return "ClearedDurably";
+    }
+    return "?";
+}
+
+void ClearUnchangedLifecycle()
+{
+    Provision();
+    ClearanceFixture f;
+    Check("forward_root", f.Build(false));
+    Check("boot_unresolved_before_clearance", BootScan() == BootStatus::Unresolved);
+    std::size_t verified = 0;
+    auto const status = RunClear(f.Request(Resolution::VerifiedUnchanged), [&](MySqlClearanceSession& s) {
+        s.afterCommit = [&](bool) { verified = s.inventoryChecks; };
+    });
+    Check("cleared_durably", status == ClearanceStatus::ClearedDurably, Cleared(status));
+    Check("inventory_verified_once_inside_transaction", verified == 1, std::to_string(verified));
+    auto admin = Admin(Database());
+    Check("audit_written_keys_released_history_kept", Q(*admin, "SELECT CONCAT_WS('|', cleared_at IS NOT NULL, "
+        "resolved_by, resolution_code, HEX(evidence_digest)) FROM pb59_custody_attempt WHERE ordinal = 1") ==
+        "1|operator-1|1|" + [] { std::string hex; for (int i = 0; i < 32; ++i) hex += "AB"; return hex; }(),
+        Q(*admin, "SELECT HEX(evidence_digest) FROM pb59_custody_attempt WHERE ordinal = 1"));
+    Check("rows_after_clearance", Rows(*admin) == "1|3|0|0|1", Rows(*admin));
+    Check("boot_ready_after_clearance", BootScan() == BootStatus::Ready, Boot(BootScan()));
+    MySqlSession s(options.socket, Database(), Expected());
+    Writer<MySqlSession> next(s, Scope());
+    Check("next_writer_allocates_generation_2", next.AllocateGeneration() == 2u);
+    auto r = next.InsertForward(std::move(*next.ReserveForwardAttempt()), f.original);
+    Check("same_bot_same_items_geared_again", r.status == WriteStatus::InsertedDurably && r.attempt == Attempt{2, 1},
+        Status(r.status));
+    Check("rows_after_second_command", Rows(*admin) == "2|6|1|3|2", Rows(*admin));
+}
+
+void ClearRecovered()
+{
+    Provision();
+    ClearanceFixture f;
+    Check("forward_and_recovery", f.Build(true));
+    auto const status = RunClear(f.Request(Resolution::VerifiedRecovered));
+    Check("cleared_durably", status == ClearanceStatus::ClearedDurably, Cleared(status));
+    auto admin = Admin(Database());
+    Check("resolution_code_2", Q(*admin, "SELECT resolution_code FROM pb59_custody_attempt WHERE ordinal = 1") == "2");
+    Check("recovery_child_kept", Q(*admin, "SELECT CONCAT_WS(',', kind, root_ordinal, IFNULL(cleared_at, 'N')) FROM "
+        "pb59_custody_attempt WHERE ordinal = 2") == "2,1,N");
+    Check("keys_released", Rows(*admin) == "2|6|0|0|1", Rows(*admin));
+    Check("boot_ready", BootScan() == BootStatus::Ready, Boot(BootScan()));
+}
+
+void ExpectUnchanged(std::string const& prefix, ClearanceStatus status, ClearanceStatus expected, int attempts = 1)
+{
+    Check(prefix + "_status", status == expected, Cleared(status));
+    auto admin = Admin(Database());
+    std::string const rows = std::to_string(attempts) + "|" + std::to_string(3 * attempts) + "|1|3|1";
+    Check(prefix + "_nothing_cleared_or_released", Rows(*admin) == rows &&
+        Q(*admin, "SELECT COUNT(*) FROM pb59_custody_attempt WHERE cleared_at IS NOT NULL") == "0", Rows(*admin));
+    Check(prefix + "_boot_still_unresolved", BootScan() == BootStatus::Unresolved);
+}
+
+void ClearRefusals()
+{
+    Provision();
+    ClearanceFixture f;
+    Check("forward_and_recovery", f.Build(true));
+    auto request = f.Request(Resolution::VerifiedUnchanged);
+    request.recovery.reset();
+    ExpectUnchanged("unchanged_claim_with_recovery_child", RunClear(request), ClearanceStatus::Unconfirmed, 2);
+    request = f.Request(Resolution::VerifiedRecovered);
+    auto other = Scope();
+    other.epoch[0] ^= 0xFF;
+    request.scope = other;
+    {
+        MySqlClearanceSession s(options.socket, Database(), Expected());
+        OperatorClearance<MySqlClearanceSession> clearance(s, other);
+        ExpectUnchanged("other_restore_epoch", clearance.Clear(request), ClearanceStatus::Unconfirmed, 2);
+    }
+    request = f.Request(Resolution::VerifiedRecovered);
+    request.original.operationTicket = 99;
+    ExpectUnchanged("other_operation_ticket", RunClear(request), ClearanceStatus::Unconfirmed, 2);
+    std::array<std::uint32_t, 3> reordered{102, 101, 103};
+    request = f.Request(Resolution::VerifiedRecovered);
+    request.original.items = reordered;
+    request.recovery->evidence.writes.items = reordered;
+    ExpectUnchanged("reordered_members", RunClear(request), ClearanceStatus::Unconfirmed, 2);
+    ExpectUnchanged("inventory_not_verified", RunClear(f.Request(Resolution::VerifiedRecovered),
+        [](MySqlClearanceSession& s) { s.inventoryVerified = false; }), ClearanceStatus::Unconfirmed, 2);
+    {
+        MySqlClearanceSession s(options.socket, Database(), Expected());
+        OperatorClearance<MySqlClearanceSession> clearance(s, Scope());
+        s.inventoryVerified = false;
+        auto const first = clearance.Clear(f.Request(Resolution::VerifiedRecovered));
+        auto const second = clearance.Clear(f.Request(Resolution::VerifiedRecovered));
+        Check("adapter_is_one_shot", first == ClearanceStatus::Unconfirmed && second == ClearanceStatus::Refused,
+            std::string(Cleared(first)) + "," + Cleared(second));
+    }
+}
+
+void ClearMissingKey()
+{
+    Provision();
+    ClearanceFixture f;
+    Check("forward_root", f.Build(false));
+    auto admin = Admin(Database());
+    Check("operator_deleted_one_active_item", admin->Raw("DELETE FROM pb59_custody_active_item WHERE item_guid = 102"));
+    auto const status = RunClear(f.Request(Resolution::VerifiedUnchanged));
+    Check("missing_key_unconfirmed", status == ClearanceStatus::Unconfirmed, Cleared(status));
+    Check("root_not_cleared_remaining_keys_kept", Rows(*admin) == "1|3|1|2|1", Rows(*admin));
+    Check("boot_still_unresolved", BootScan() == BootStatus::Unresolved);
+}
+
+void ClearKilledMidway()
+{
+    Provision();
+    ClearanceFixture f;
+    Check("forward_root", f.Build(false));
+    auto killer = Admin(Database());
+    bool killed = false;
+    auto const status = RunClear(f.Request(Resolution::VerifiedUnchanged), [&](MySqlClearanceSession& s) {
+        s.beforeStatement = [&](std::string_view sql, std::size_t) {
+            if (!killed && sql.starts_with("DELETE FROM pb59_custody_active_owner"))
+                killed = killer->Raw("KILL CONNECTION " + std::to_string(s.Thread()));
+        };
+    });
+    Check("killed_after_audit_and_item_release", killed);
+    Check("unconfirmed", status == ClearanceStatus::Unconfirmed, Cleared(status));
+    auto admin = Admin(Database());
+    Check("audit_and_item_release_rolled_back", Rows(*admin) == "1|3|1|3|1" &&
+        Q(*admin, "SELECT COUNT(*) FROM pb59_custody_attempt WHERE cleared_at IS NOT NULL") == "0", Rows(*admin));
+    Check("boot_still_unresolved", BootScan() == BootStatus::Unresolved);
+}
+
+void ClearLostAcknowledgement()
+{
+    Provision();
+    ClearanceFixture f;
+    Check("forward_root", f.Build(false));
+    auto const status = RunClear(f.Request(Resolution::VerifiedUnchanged),
+        [](MySqlClearanceSession& s) { s.commitFault = CommitFault::AcknowledgementLost; });
+    Check("unconfirmed_without_release_authority", status == ClearanceStatus::Unconfirmed, Cleared(status));
+    auto admin = Admin(Database());
+    Check("clearance_is_nevertheless_durable", Rows(*admin) == "1|3|0|0|1", Rows(*admin));
+    Check("rescan_boot_ready", BootScan() == BootStatus::Ready);
+    auto const again = RunClear(f.Request(Resolution::VerifiedUnchanged));
+    Check("replay_of_cleared_root_unconfirmed", again == ClearanceStatus::Unconfirmed, Cleared(again));
+    Check("audit_not_rewritten", Q(*admin, "SELECT COUNT(*) FROM pb59_custody_attempt WHERE cleared_at IS NOT NULL")
+        == "1");
+}
+
+void ClearExcludesWriter()
+{
+    Provision();
+    ClearanceFixture f;
+    Check("forward_root", f.Build(false));
+    MySqlSession ws(options.socket, Database(), Expected());
+    Check("writer_lock_wait_timeout_1s", ws.Raw("SET SESSION innodb_lock_wait_timeout = 1"));
+    // Every Writer transaction starts with LockStore (SELECT ... FOR UPDATE on the store row); take the same lock
+    // from a second connection while the clearance transaction is open.
+    std::optional<std::string> during;
+    auto const status = RunClear(f.Request(Resolution::VerifiedUnchanged), [&](MySqlClearanceSession& s) {
+        s.beforeStatement = [&](std::string_view sql, std::size_t) {
+            if (!during && sql.starts_with("UPDATE pb59_custody_attempt SET cleared_at"))
+            {
+                during = ws.Scalar("SELECT last_generation FROM pb59_custody_store FOR UPDATE") ? "acquired"
+                    : "blocked " + Join(ws.Errors());
+            }
+        };
+    });
+    Check("cleared_durably", status == ClearanceStatus::ClearedDurably, Cleared(status));
+    Check("store_row_locked_against_writers_until_commit", during && during->find("1205") != std::string::npos,
+        during ? *during : "not reached");
+}
+
+void ClearCrash()
+{
+    bool const before = options.caseName == "clear_crash_before_commit";
+    if (options.phase == "write")
+    {
+        Provision();
+        ClearanceFixture f;
+        Check("forward_root", f.Build(false));
+        auto const status = RunClear(f.Request(Resolution::VerifiedUnchanged), [&](MySqlClearanceSession& s) {
+            if (before)
+                s.beforeStatement = [](std::string_view sql, std::size_t) {
+                    if (sql == "COMMIT")
+                        Hold("before_clearance_commit");
+                };
+            else
+                s.afterCommit = [](bool committed) {
+                    if (committed)
+                        Hold("after_clearance_commit");
+                };
+        });
+        Check("status", status == (before ? ClearanceStatus::Unconfirmed : ClearanceStatus::ClearedDurably),
+            Cleared(status));
+        return;
+    }
+    auto admin = Admin(Database());
+    if (before)
+    {
+        Check("uncleared_after_restart", Rows(*admin) == "1|3|1|3|1", Rows(*admin));
+        Check("boot_unresolved_after_restart", BootScan() == BootStatus::Unresolved);
+    }
+    else
+    {
+        Check("cleared_after_restart", Rows(*admin) == "1|3|0|0|1", Rows(*admin));
+        Check("boot_ready_after_restart", BootScan() == BootStatus::Ready);
+    }
+}
+#endif
+
 std::map<std::string, void (*)()> const Cases{
     {"schema_applies", SchemaApplies},
     {"empty_store_boot", EmptyStoreBoot},
@@ -675,6 +939,17 @@ std::map<std::string, void (*)()> const Cases{
     {"crash_before_commit", CrashBeforeCommit},
     {"crash_after_commit", CrashAfterCommit},
     {"crash_during_recovery", CrashDuringRecovery},
+#ifdef PB59_CUSTODY_DB_CLEARANCE
+    {"clear_unchanged_lifecycle", ClearUnchangedLifecycle},
+    {"clear_recovered", ClearRecovered},
+    {"clear_refusals", ClearRefusals},
+    {"clear_missing_key", ClearMissingKey},
+    {"clear_killed_midway", ClearKilledMidway},
+    {"clear_lost_acknowledgement", ClearLostAcknowledgement},
+    {"clear_excludes_writer", ClearExcludesWriter},
+    {"clear_crash_before_commit", ClearCrash},
+    {"clear_crash_after_commit", ClearCrash},
+#endif
 };
 }
 

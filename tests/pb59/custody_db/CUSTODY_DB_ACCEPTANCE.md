@@ -111,3 +111,33 @@ Each outcome is one of three kinds:
 - Grants, the endpoint and the restore epoch procedure, which are covered by the separate grant isolation work.
 - Clearance or reconciliation. There is no such operation in this contract, so no case can show custody being
   released after a successful command.
+
+## Operator clearance (Core #179 `PB59CustodyClearance.h`)
+
+These cases are compiled when `PB59CustodyClearance.h` is present. They run the exact `OperatorClearance` adapter
+and its statements, through `MySqlClearanceSession`.
+
+That session is a separate type for a reason: Core's `InspectBeforeUpdates` calls `ReadInteger(sql, {})`. One
+session type that offered both the `Parameter` and `ClearanceParameter` overloads would make that call ambiguous and
+fail to compile. A native provider needs separate startup and clearance session types, or distinct names.
+
+**Harness only.** The session does not authenticate an operator principal and does not prove writer exclusion.
+`VerifyWholeInventory` returns the fixture's verdict. The account and role cases (a sole operator principal, and
+ordinary roles excluded) are **not** run; they need separate approval.
+
+| Case | Real-server result | Outcome |
+|---|---|---|
+| `clear_unchanged_lifecycle` | Clearance writes the audit, releases the owner and item keys, and keeps the history and members. The boot scan goes from Unresolved to Ready. The next Writer allocates generation 2, and **the same bot with the same items is held again**. `VerifyWholeInventory` runs exactly once, inside the transaction. | success |
+| `clear_recovered` | A root with its recovery child is cleared with resolution 2. The child is kept, the keys are released and the boot scan is Ready. | success |
+| `clear_refusals` | Nothing is cleared and nothing is released, and the boot scan stays Unresolved, in each of these: an "unchanged" claim while a recovery child exists; another restore epoch; another operation ticket; reordered members; inventory not verified. The adapter is one-shot. | fail-closed |
+| `clear_missing_key` | With one active item key removed, nothing is cleared and the remaining keys are kept. | fail-closed |
+| `clear_killed_midway` | `KILL` after the audit UPDATE and the item DELETE, before the owner DELETE, rolls all three back. | fail-closed |
+| `clear_lost_acknowledgement` | The adapter reports Unconfirmed, but the clearance is durable and a re-scan shows Ready. A replay of the cleared root is Unconfirmed, and the audit isn't rewritten. | unconfirmed (re-scan resolves it) |
+| `clear_excludes_writer` | While the clearance transaction is open, a second connection's `LockStore` gets 1205. | serialization |
+| `clear_crash_before_commit` / `clear_crash_after_commit` | After SIGKILL and restart, the root is uncleared with keys intact (boot Unresolved) in the first case, and cleared (boot Ready) in the second. | fail-closed / success |
+
+The mutation controls add four clearance mutants, all caught (11/11 in total):
+- skipping inventory verification;
+- ignoring the store epoch;
+- ignoring member order;
+- ignoring the recovery child.
