@@ -433,8 +433,27 @@ callback. It can stage recovery with the original lease in that context.
 Discarding a completed reply, retiring an unstarted request or reporting
 an ambiguous outcome all preserve marked custody. The shutdown report's
 custody flag remains meaningful after the queues drain. The native
-provider, service-owned recovery marker dispatch and durable retirement
-remain separate integration work.
+provider and durable retirement remain separate integration work.
+
+## Recovery markers during shutdown
+
+The same service owns the complete prepared recovery transaction before
+its linked marker starts I/O. The serialized caller retains the exact
+native recovery scope. A completed marker can move the transaction into
+the pending-save owner only after current actor, scope and receipt
+validation. A dropped request, missing acknowledgement, stale actor or
+closed admission leaves the transaction undispatched and the marked
+fence held. Shutdown waits for both marker slots and the item queue.
+An item completion still requires the existing custody verification.
+
+Native disposition of grants requires authenticated creation and
+persistence provenance for each grant. Core can leave unverified dirty
+items held in quarantine. `ITEM_NEW` alone supplies no proof that a
+transaction was never handed off. Rare grants can schedule an additional
+inventory and gold save. The scheduled-save producer must share the
+activated writer fence or be demonstrably excluded before relying on a
+never-submitted proof. Persisted or uncertain grants require exact
+readback and recovery evidence before any disposition.
 
 ## Writers at the proposed integration tuple
 

@@ -303,6 +303,7 @@ public:
     static int CheckPendingRecoverySaves();
     static int CheckSharedSaveService();
     static int CheckForwardServiceLifetime();
+    static int CheckRecoveryMarkerService();
     static int CheckForwardCustody();
     static int CheckContinuousRecoveryCustody();
     static int CheckSerializedForwardContinuation();
@@ -2178,6 +2179,122 @@ int Player::CheckForwardServiceLifetime()
     return 0;
 }
 
+int Player::CheckRecoveryMarkerService()
+{
+    using namespace PB59::Custody;
+    using Ledger = PB59::TransactionAdmission;
+    using Admission = PB59::InventoryWriteAdmission;
+    using Settlement = PB59RecoveryWriteFence::RecoverySettlement;
+    unsigned const before = Checks;
+    enum class Phase
+    {
+        Commit, ClosedBeforeWrite, ClosedDuringWrite, Dropped, LostAck, StaleActor, Rejected, Cancelled
+    };
+    for (auto phase : {Phase::Commit, Phase::ClosedBeforeWrite, Phase::ClosedDuringWrite, Phase::Dropped,
+        Phase::LostAck, Phase::StaleActor, Phase::Rejected, Phase::Cancelled})
+    {
+        PB59InventorySaveService service, foreign;
+        FixtureStoreSession session;
+        Writer writer(session, {490, 1, {38}});
+        ITEM_CHECK(writer.AllocateGeneration() == 1);
+        InventoryBatchFixture fixture(83);
+        auto& actor = fixture.inventory.player;
+        auto initial = writer.ReserveForwardAttempt();
+        ITEM_CHECK(initial);
+        auto forward = PB59PreparedForwardCustody::Prepare(service._fence, actor, actor, {}, std::move(*initial));
+        ITEM_CHECK(forward);
+        auto forwardRequest = forward->BeginMarker(actor, actor);
+        ITEM_CHECK(forwardRequest);
+        auto root = std::move(*forwardRequest).Write(writer);
+        ITEM_CHECK(root.admission && RunForwardFixture(*forward, actor, std::move(*root.admission), [](Player&) {}));
+
+        Ledger::MutationScope scope(actor._pb59Transaction);
+        ITEM_CHECK(actor.ArmRecovery(scope.GetTicket()));
+        auto const stamp = *actor._pb59Equipment.Capture();
+        PB59::Recovery::Operation const operation{83, actor.GetPB59OwnerIncarnation(),
+            actor.session.incarnation, scope.GetTicket()};
+        auto payload = forward->PrepareRecovery(service._fence, &actor, operation, scope, stamp);
+        auto reservation = writer.ReserveRecoveryAttempt(root.attempt);
+        ITEM_CHECK(payload && reservation);
+        ITEM_CHECK(!foreign.BeginRecoveryMarker(payload, &actor, scope, std::move(*reservation)) && payload);
+        auto task = service.BeginRecoveryMarker(payload, &actor, scope, std::move(*reservation));
+        ITEM_CHECK(task && !payload && !service._fence.TryTrackWrite(83) && RecoveryQueue->Empty());
+        forward.reset();
+        auto const handle = task->Handle();
+        unsigned submissions = 0;
+        bool trackedBeforeQueue = false;
+        auto submit = [&](auto&& prepared)
+        {
+            ++submissions;
+            trackedBeforeQueue = !service._fence.TryTrackWrite(83);
+            CharacterDatabase.AsyncCommitPreparedTransactionWithTransferredOutcome(std::move(prepared));
+        };
+        ITEM_CHECK(foreign.ContinueRecovery(handle, &actor, scope, submit) == Admission::Declined);
+        ITEM_CHECK(!service.ContinueRecovery(handle, &actor, scope, submit) && !submissions);
+
+        if (phase == Phase::ClosedBeforeWrite || phase == Phase::Dropped)
+        {
+            auto const pending = service.PollShutdown();
+            ITEM_CHECK(!pending.drained && pending.custodyHeld && !pending.recovery);
+            ITEM_CHECK(service.ContinueRecovery(handle, &actor, scope, submit) == Admission::Closed);
+        }
+        bool waitedForCommit = false;
+        if (phase == Phase::ClosedDuringWrite)
+        {
+            session.beforeCommit = [&]
+            {
+                auto const pending = service.PollShutdown();
+                waitedForCommit = !pending.drained && pending.custodyHeld && !pending.recovery;
+            };
+        }
+        session.durable = phase != Phase::LostAck;
+        if (phase == Phase::Dropped)
+            task.reset();
+        else
+            std::move(*task).Write(writer);
+        if (phase == Phase::ClosedDuringWrite)
+            ITEM_CHECK(waitedForCommit);
+        if (phase == Phase::StaleActor)
+            ++actor.session.incarnation;
+        if (phase == Phase::Rejected)
+            RecoveryQueue->Shutdown();
+
+        bool const closed = phase == Phase::ClosedBeforeWrite || phase == Phase::ClosedDuringWrite ||
+            phase == Phase::Dropped;
+        bool const submitted = phase == Phase::Commit || phase == Phase::Rejected || phase == Phase::Cancelled;
+        auto const outcome = service.ContinueRecovery(handle, &actor, scope, submit);
+        ITEM_CHECK(outcome == (submitted ? Admission::Tracking : (closed ? Admission::Closed : Admission::Declined)));
+        ITEM_CHECK(submissions == unsigned(submitted) && trackedBeforeQueue == submitted);
+        ITEM_CHECK(service.ContinueRecovery(handle, &actor, scope, submit) ==
+            (closed ? Admission::Closed : Admission::Declined));
+
+        if (phase == Phase::Cancelled)
+            RecoveryQueue->Cancel();
+        if (phase == Phase::Commit)
+        {
+            MySQLConnection executor;
+            SQLOperation* task = nullptr;
+            ITEM_CHECK(RecoveryQueue->Pop(task) && task);
+            std::unique_ptr<SQLOperation> owned(task);
+            owned->SetConnection(&executor);
+            owned->call();
+            ITEM_CHECK(executor.statements == 4);
+        }
+        RecoveryQueue->Reset();
+        auto const final = service.PollShutdown();
+        ITEM_CHECK(final.drained && final.custodyHeld && bool(final.recovery) == submitted);
+        if (submitted)
+        {
+            ITEM_CHECK(final.recovery->storeMarker && final.recovery->storeMarker->root == root.attempt);
+            ITEM_CHECK(final.recovery->settlement ==
+                (phase == Phase::Commit ? Settlement::NeedsVerification : Settlement::Uncertain));
+        }
+        ITEM_CHECK(!service._fence.TryTrackWrite(83) && TrackedStatement::Live == 0 && RecoveryQueue->Empty());
+    }
+    std::cout << Checks - before << " PB59 recovery marker service checks PASS\n";
+    return 0;
+}
+
 int Player::CheckSharedSaveService()
 {
     using Ledger = PB59::TransactionAdmission;
@@ -2533,6 +2650,8 @@ int main()
     if (auto const status = Player::CheckPendingRecoverySaves())
         return status;
     if (auto const status = Player::CheckForwardServiceLifetime())
+        return status;
+    if (auto const status = Player::CheckRecoveryMarkerService())
         return status;
     return Player::CheckSharedSaveService();
 }

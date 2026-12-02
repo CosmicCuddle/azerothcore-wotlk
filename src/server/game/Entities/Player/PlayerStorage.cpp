@@ -8335,6 +8335,7 @@ public:
 private:
     friend class Player;
     friend class PB59PendingRecoverySaves;
+    friend class PB59InventorySaveService;
 
     [[nodiscard]] static std::unique_ptr<PB59PreparedRecoverySave> Stage(PB59RecoveryWriteFence const& fence,
         Player const* owner, PB59::Recovery::Operation operation,
@@ -9003,6 +9004,7 @@ public:
 
 private:
     friend class Player;
+    friend class PB59InventorySaveService;
 
     // Dormant entry point. The caller holds the actor context. The submitter
     // only transfers the task to the queue and must not re-enter this owner.
@@ -9140,16 +9142,17 @@ bool Player::DrainPB59TrackedStandaloneSavesForShutdown(PB59TrackedInventoryWrit
 // Dormant owner. Keep it alive through producer retirement, pool shutdown and recovery verification.
 class Player::PB59InventorySaveService final
 {
-    struct ForwardReply
+    struct MarkerReply
     {
         std::mutex mutex;
         std::optional<PB59::Custody::WriteResult> result;
     };
 
-    struct PendingForward
+    template<class Holder>
+    struct PendingMarker
     {
-        std::shared_ptr<ForwardReply> reply;
-        std::unique_ptr<PB59PreparedForwardCustody> holder;
+        std::shared_ptr<MarkerReply> reply;
+        std::unique_ptr<Holder> holder;
     };
 
     class Producer final
@@ -9188,32 +9191,34 @@ public:
 
     enum class ForwardProgress { Waiting, Refused, Executed };
 
-    class ForwardMarkerTask;
+    template<class Request>
+    class MarkerTask;
 
-    class ForwardHandle final
+    class MarkerHandle final
     {
     private:
         friend class PB59InventorySaveService;
-        friend class ForwardMarkerTask;
+        template<class Request> friend class MarkerTask;
 
-        explicit ForwardHandle(std::shared_ptr<ForwardReply> reply) noexcept : _reply(std::move(reply)) {}
+        explicit MarkerHandle(std::shared_ptr<MarkerReply> reply) noexcept : _reply(std::move(reply)) {}
 
-        std::shared_ptr<ForwardReply> _reply;
+        std::shared_ptr<MarkerReply> _reply;
     };
 
-    class ForwardMarkerTask final
+    template<class Request>
+    class MarkerTask final
     {
     public:
-        ForwardMarkerTask(ForwardMarkerTask&&) noexcept = default;
+        MarkerTask(MarkerTask&&) noexcept = default;
 
-        ~ForwardMarkerTask()
+        ~MarkerTask()
         {
             // A task that never entered the writer still completes for drain.
             if (_reply)
                 Publish(*_reply, {});
         }
 
-        [[nodiscard]] ForwardHandle Handle() const noexcept { return ForwardHandle(_reply); }
+        [[nodiscard]] MarkerHandle Handle() const noexcept { return MarkerHandle(_reply); }
 
         template<PB59::Custody::MarkerSession Session>
         void Write(PB59::Custody::Writer<Session>& writer) && noexcept
@@ -9226,19 +9231,21 @@ public:
     private:
         friend class PB59InventorySaveService;
 
-        ForwardMarkerTask(std::shared_ptr<ForwardReply> reply,
-            PB59PreparedForwardCustody::StoreRequest&& request) noexcept
+        MarkerTask(std::shared_ptr<MarkerReply> reply, Request&& request) noexcept
             : _reply(std::move(reply)), _request(std::move(request)) {}
 
-        static void Publish(ForwardReply& reply, PB59::Custody::WriteResult result) noexcept
+        static void Publish(MarkerReply& reply, PB59::Custody::WriteResult result) noexcept
         {
             std::lock_guard lock(reply.mutex);
             reply.result.emplace(std::move(result));
         }
 
-        std::shared_ptr<ForwardReply> _reply;
-        PB59PreparedForwardCustody::StoreRequest _request;
+        std::shared_ptr<MarkerReply> _reply;
+        Request _request;
     };
+
+    using ForwardMarkerTask = MarkerTask<PB59PreparedForwardCustody::StoreRequest>;
+    using RecoveryMarkerTask = MarkerTask<PB59PreparedRecoverySave::StoreRequest>;
 
     struct ShutdownProgress
     {
@@ -9270,7 +9277,7 @@ public:
 
         try
         {
-            auto reply = std::make_shared<ForwardReply>();
+            auto reply = std::make_shared<MarkerReply>();
             auto holder = PB59PreparedForwardCustody::Prepare(
                 _fence, actor, sender, std::move(command), std::move(reservation));
             if (!holder)
@@ -9278,7 +9285,7 @@ public:
             auto request = holder->BeginMarker(actor, sender);
             if (!request)
                 return std::nullopt;
-            *slot = PendingForward{reply, std::move(holder)};
+            *slot = PendingMarker{reply, std::move(holder)};
             return ForwardMarkerTask(std::move(reply), std::move(*request));
         }
         catch (std::bad_alloc const&)
@@ -9290,7 +9297,7 @@ public:
     // Run on the serialized actor context. The holder remains alive in this
     // producer through the callback, where custody can pass to recovery.
     template<class Resolve, class Rebuild, class Execute>
-    [[nodiscard]] ForwardProgress ContinueForward(ForwardHandle const& handle, Resolve&& resolve,
+    [[nodiscard]] ForwardProgress ContinueForward(MarkerHandle const& handle, Resolve&& resolve,
         Rebuild&& rebuild, Execute&& execute)
     {
         Producer const producer(*this);
@@ -9300,18 +9307,11 @@ public:
         std::optional<PB59::Custody::WriteResult> result;
         {
             std::lock_guard lock(_mutex);
-            if (_closed)
+            if (_closed || !TakeMarker(_forward, handle, holder, result))
                 return ForwardProgress::Refused;
-            auto slot = std::ranges::find(_forward, handle._reply, &PendingForward::reply);
-            if (slot == _forward.end())
-                return ForwardProgress::Refused;
-            std::lock_guard replyLock(slot->reply->mutex);
-            if (!slot->reply->result)
-                return ForwardProgress::Waiting;
-            result.emplace(std::move(*slot->reply->result));
-            holder = std::move(slot->holder);
-            slot->reply.reset();
         }
+        if (!result)
+            return ForwardProgress::Waiting;
         if (result->status != PB59::Custody::WriteStatus::InsertedDurably || !result->admission)
             return ForwardProgress::Refused;
         bool const executed = holder->RunAfterMarker(std::move(*result->admission), std::forward<Resolve>(resolve),
@@ -9320,6 +9320,64 @@ public:
                 std::forward<Execute>(execute)(*holder, actor, sender, std::forward<decltype(plan)>(plan));
             });
         return executed ? ForwardProgress::Executed : ForwardProgress::Refused;
+    }
+
+    // The serialized caller retains the exact native recovery scope. The
+    // service adopts the prepared transaction before marker I/O can begin.
+    [[nodiscard]] std::optional<RecoveryMarkerTask> BeginRecoveryMarker(
+        std::unique_ptr<PB59PreparedRecoverySave>& prepared, Player const* owner,
+        PB59::TransactionAdmission::MutationScope const& scope, PB59::Custody::RecoveryReservation&& reservation)
+    {
+        std::lock_guard lock(_mutex);
+        if (_closed || !prepared || &prepared->fence != &_fence || !prepared->forwardRoot)
+            return std::nullopt;
+        auto slot = std::ranges::find_if(_recoveryMarkers, [](auto const& pending) { return !pending.holder; });
+        if (slot == _recoveryMarkers.end())
+            return std::nullopt;
+
+        try
+        {
+            auto reply = std::make_shared<MarkerReply>();
+            if (!prepared->completionBound && !prepared->BindCompletion(owner, scope))
+                return std::nullopt;
+            auto request = prepared->BeginStorePrewriteHold(owner, scope, std::move(reservation));
+            if (!request)
+                return std::nullopt;
+            *slot = PendingMarker{reply, std::move(prepared)};
+            return RecoveryMarkerTask(std::move(reply), std::move(*request));
+        }
+        catch (std::bad_alloc const&)
+        {
+            return std::nullopt;
+        }
+    }
+
+    // No result means the exact detached task is still in flight. Queue
+    // admission consumes the staged payload only after receipt validation.
+    template<class Submit>
+    [[nodiscard]] std::optional<Admission> ContinueRecovery(MarkerHandle const& handle, Player const* owner,
+        PB59::TransactionAdmission::MutationScope const& scope, Submit&& submit)
+    {
+        Producer const producer(*this);
+        if (!producer)
+            return Admission::Closed;
+        if (!handle._reply)
+            return Admission::Declined;
+        std::unique_ptr<PB59PreparedRecoverySave> holder;
+        std::optional<PB59::Custody::WriteResult> result;
+        {
+            std::lock_guard lock(_mutex);
+            if (_closed)
+                return Admission::Closed;
+            if (!TakeMarker(_recoveryMarkers, handle, holder, result))
+                return Admission::Declined;
+        }
+        if (!result)
+            return std::nullopt;
+        if (result->status != PB59::Custody::WriteStatus::InsertedDurably || !result->admission)
+            return Admission::Declined;
+        return _recovery.TrySubmitStoreRecovery(std::move(holder), owner, scope, std::move(*result->admission),
+            std::forward<Submit>(submit));
     }
 
     [[nodiscard]] PB59::InventoryWriteSubmission TryStandalone(Player& owner, bool create, bool logout)
@@ -9398,8 +9456,10 @@ public:
         bool const standaloneDrained = DrainPB59TrackedStandaloneSavesForShutdown(_standalone);
         auto recovery = _recovery.PollOne();
         std::lock_guard lock(_mutex);
-        bool const forwardDrained = DrainClosedForwardMarkers();
-        return {std::move(recovery), _producers == 0 && forwardDrained && standaloneDrained && _recovery.Idle(),
+        bool const forwardDrained = DrainClosedMarkers(_forward);
+        bool const recoveryMarkersDrained = DrainClosedMarkers(_recoveryMarkers);
+        return {std::move(recovery), _producers == 0 && forwardDrained && standaloneDrained &&
+            recoveryMarkersDrained && _recovery.Idle(),
             _fence.HasUnresolvedCustody()};
     }
 
@@ -9408,12 +9468,31 @@ private:
 
     PB59InventorySaveService() : _standalone(_fence, CharacterDatabase), _recovery(_fence) {}
 
+    // Caller holds _mutex. Only a completed reply transfers its holder.
+    template<class Holder, std::size_t Capacity>
+    [[nodiscard]] static bool TakeMarker(std::array<PendingMarker<Holder>, Capacity>& pending,
+        MarkerHandle const& handle, std::unique_ptr<Holder>& holder, std::optional<PB59::Custody::WriteResult>& result)
+    {
+        auto slot = std::ranges::find(pending, handle._reply, &PendingMarker<Holder>::reply);
+        if (slot == pending.end())
+            return false;
+        std::lock_guard lock(slot->reply->mutex);
+        if (slot->reply->result)
+        {
+            result.emplace(std::move(*slot->reply->result));
+            holder = std::move(slot->holder);
+            slot->reply.reset();
+        }
+        return true;
+    }
+
     // Caller holds _mutex and has closed producer admission. Retire only
     // completed marker tasks. Destruction preserves their marked custody.
-    [[nodiscard]] bool DrainClosedForwardMarkers()
+    template<class Holder, std::size_t Capacity>
+    [[nodiscard]] static bool DrainClosedMarkers(std::array<PendingMarker<Holder>, Capacity>& markers)
     {
         bool drained = true;
-        for (auto& pending : _forward)
+        for (auto& pending : markers)
         {
             if (!pending.holder)
                 continue;
@@ -9455,7 +9534,8 @@ private:
     PB59RecoveryWriteFence _fence;
     PB59TrackedInventoryWrites _standalone;
     PB59PendingRecoverySaves _recovery;
-    std::array<PendingForward, 256> _forward{};
+    std::array<PendingMarker<PB59PreparedForwardCustody>, 256> _forward{};
+    std::array<PendingMarker<PB59PreparedRecoverySave>, 256> _recoveryMarkers{};
     std::mutex _mutex;
     std::size_t _producers = 0;
     bool _closed = false;

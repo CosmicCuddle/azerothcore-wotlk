@@ -16,6 +16,7 @@ struct InventoryWriteSubmission {
 namespace Custody {
 enum class WriteStatus { Refused, InsertedDurably };
 struct ForwardReservation {};
+struct RecoveryReservation {};
 struct AdmissionReceipt {};
 struct WriteResult {
     WriteStatus status = WriteStatus::Refused;
@@ -75,6 +76,7 @@ struct PB59PendingRecoverySaves {
     explicit PB59PendingRecoverySaves(PB59RecoveryWriteFence&) {}
     std::optional<Admission> AdmissionRefusal() const { return {}; }
     template<class... T> Admission TrySubmit(T&&...) { return Admission::Tracking; }
+    template<class... T> Admission TrySubmitStoreRecovery(T&&...) { return Admission::Tracking; }
     std::optional<Completion> PollOne() { return {}; }
     template<class... T> std::optional<Completion> CopyRetainedCompletion(T&&...) const { return {}; }
     std::optional<Readback::Request> BeginRetainedReadback(Readback::Identity const& key) {
@@ -112,6 +114,13 @@ public:
         template<class... Args> static std::unique_ptr<PB59PreparedForwardCustody> Prepare(Args&&...) { return {}; }
         std::optional<StoreRequest> BeginMarker(Player const&, Player const&) { return {}; }
         template<class... Args> bool RunAfterMarker(Args&&...) { return false; }
+    };
+    struct PB59PreparedRecoverySave {
+        using StoreRequest = PB59PreparedForwardCustody::StoreRequest;
+        PB59RecoveryWriteFence fence;
+        bool forwardRoot = false, completionBound = false;
+        template<class... Args> bool BindCompletion(Args&&...) { return false; }
+        template<class... Args> std::optional<StoreRequest> BeginStorePrewriteHold(Args&&...) { return {}; }
     };
     PB59::InventoryWriteSubmission TryPB59TrackedStandaloneSave(PB59TrackedInventoryWrites&, bool, bool) { return {Admission::Tracking}; }
     static int PreparePB59RecoverySavePayload(PB59RecoveryWriteFence&, Player const*, PB59::Recovery::Operation, PB59::TransactionAdmission::MutationScope const&, PB59::Stamp) { return 0; }
