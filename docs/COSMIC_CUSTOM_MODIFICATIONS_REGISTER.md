@@ -859,3 +859,13 @@ uncertain outcome. The legacy tick and the adapter share the category
 builder. GCC passes 3,255 offline checks per mode, including 65 on the
 tracked adapter. Native tick routing remains pending. Roll back by
 discarding the isolated draft.
+
+### PB59 complete durable readback (2 December 2026)
+
+Child of Core176 `533c3059d7d3570707098f88130a71fac824f109`. The dormant
+snapshot reader admits up to 64 exact retained write-set members, with
+the same per-field bounds and overflow checks. Native original-equipment
+recovery keeps its 19-item limit. The local simulated query-plan and
+retained snapshot fixtures pass 56 and 99 assertions per mode. Native
+provider integration and marker clearance remain pending. Roll back by
+discarding the isolated draft.

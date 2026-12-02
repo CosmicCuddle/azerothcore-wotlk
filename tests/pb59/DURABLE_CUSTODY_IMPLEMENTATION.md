@@ -486,6 +486,21 @@ the tracked adapter.
    merges, failed or ambiguous commits, restart and shutdown. Use the
    native build and persistence evidence for the exact composed pins.
 
+## Readback of the complete custody write set
+
+One authenticated read-only snapshot reads link, item-instance and gift
+rows for every member of the retained write set, up to 64. The query
+planner and the decoded routes share the capacity. Core checks at compile
+time that it matches both custody membership and save evidence. The
+native equipment recovery engine still supports 19 original moves.
+
+The three item-key queries retain their per-column byte limits and each
+asks for one extra row to detect overflow. They share the same connection
+and snapshot. Missing, duplicate and wrong-owner rows reach the exact
+comparator. Overflow, malformed bytes or connection replacement refuse
+the complete readback. The gate consumes its request once. Native store
+attestation and durable clearance still require independent proof.
+
 ## Writers at the proposed integration tuple
 
 At PB86 `76243e964ce0ddb01a850169667b33b195786490`, acquire forward custody

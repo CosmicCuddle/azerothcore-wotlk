@@ -15,7 +15,7 @@ namespace PB59::Recovery::ReadbackWire
 {
     try
     {
-        if (!BuildReadbackQueryPlan(items) || items.size() > MaximumOriginals)
+        if (!BuildReadbackQueryPlan(items))
             return std::nullopt;
         if (!QueryExecutionDetail::BeginReadOnlySnapshot(connection.get(), expectedThread))
             return std::nullopt;

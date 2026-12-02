@@ -12,7 +12,7 @@ namespace PB59::Recovery::ReadbackWire
 [[nodiscard]] inline std::optional<InventoryReadbackRows> ExecuteLocalDecodedReadback(
     LocalReadbackSettings const& settings, std::span<std::uint64_t const> items) noexcept
 {
-    if (items.empty() || items.size() > MaximumOriginals)
+    if (items.empty() || items.size() > MaximumReadbackItems)
         return std::nullopt;
     auto owned = ExecuteLocalMetadataCheckedReadback(settings, items);
     if (!owned)

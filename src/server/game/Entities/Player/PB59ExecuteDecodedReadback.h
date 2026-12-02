@@ -25,7 +25,7 @@ static_assert(InstanceProjection[13].bytes == MaximumTextBytes);
 [[nodiscard]] inline std::optional<InventoryReadbackRows> DecodeBufferedReadback(
     BufferedReadbackRows const& owned, std::size_t rowLimit) noexcept
 {
-    if (!rowLimit || rowLimit > MaximumOriginals)
+    if (!rowLimit || rowLimit > MaximumReadbackItems)
         return std::nullopt;
     try
     {
@@ -48,7 +48,7 @@ static_assert(InstanceProjection[13].bytes == MaximumTextBytes);
 [[nodiscard]] inline std::optional<InventoryReadbackRows> ExecuteDecodedReadback(
     OwnedReadbackConnection connection, unsigned long expectedThread, std::span<std::uint64_t const> items) noexcept
 {
-    if (items.empty() || items.size() > MaximumOriginals)
+    if (items.empty() || items.size() > MaximumReadbackItems)
         return std::nullopt;
     auto const rowLimit = items.size();
     auto owned = ExecuteReadbackQueries(std::move(connection), expectedThread, items);
