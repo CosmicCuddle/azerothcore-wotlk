@@ -25,6 +25,7 @@ parser.add_argument("--forward-actor-mutants", action="store_true")
 parser.add_argument("--continuous-recovery-mutants", action="store_true")
 parser.add_argument("--serialized-continuation-mutants", action="store_true")
 parser.add_argument("--recovery-write-set-mutants", action="store_true")
+parser.add_argument("--forward-service-mutants", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 database = root / "src/server/database/Database"
@@ -101,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
             args.expected_write_mutants, args.retained_readback_mutants, args.custody_mutants,
             args.prewrite_holder_mutants, args.durable_boundary_mutants, args.store_request_mutants,
             args.store_adoption_mutants, args.forward_actor_mutants, args.continuous_recovery_mutants,
-            args.serialized_continuation_mutants, args.recovery_write_set_mutants)):
+            args.serialized_continuation_mutants, args.recovery_write_set_mutants, args.forward_service_mutants)):
         variants = []
         if args.mutants:
             variants += [
@@ -288,6 +289,16 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
                  "originalItems && !originalItems->empty() && std::ranges::none_of(*originalItems, [guid]"),
                 ("auto const originals = root ? std::optional(originalItems) : std::nullopt;",
                  "auto const originals = (void(originalItems), std::optional<std::span<uint32 const>>{});"),
+            ]
+        if args.forward_service_mutants:
+            variants += [
+                ("        if (_closed)\n            return std::nullopt;\n"
+                 "        auto slot = std::ranges::find_if(_forward",
+                 "        auto slot = std::ranges::find_if(_forward"),
+                ("_producers == 0 && forwardDrained && standaloneDrained",
+                 "_producers == 0 && (void(forwardDrained), true) && standaloneDrained"),
+                ("            if (_reply)\n                Publish(*_reply, {});", ""),
+                ("auto reply = std::move(_reply);", "auto reply = _reply;"),
             ]
         for before, after in variants:
             if definitions.count(before) != 1:

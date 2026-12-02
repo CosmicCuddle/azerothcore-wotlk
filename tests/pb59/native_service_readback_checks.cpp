@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -6,8 +8,22 @@
 #include <stdexcept>
 #include <utility>
 namespace PB59 {
-enum class InventoryWriteAdmission { Closed, Tracking, Declined };
-struct InventoryWriteSubmission { InventoryWriteAdmission status; };
+enum class InventoryWriteAdmission { Closed, Tracking, Declined, Uncertain };
+struct InventoryWriteSubmission {
+    InventoryWriteAdmission status;
+    struct Ticket { unsigned guid, secondGuid, sequence; } ticket{};
+};
+namespace Custody {
+enum class WriteStatus { Refused, InsertedDurably };
+struct ForwardReservation {};
+struct AdmissionReceipt {};
+struct WriteResult {
+    WriteStatus status = WriteStatus::Refused;
+    std::optional<AdmissionReceipt> admission;
+};
+template<class Session> concept MarkerSession = true;
+template<class Session> class Writer {};
+}
 struct Stamp {};
 namespace TransactionAdmission { struct MutationScope {}; }
 namespace Recovery {
@@ -34,11 +50,16 @@ template<class R> struct BoundSnapshotReadback {
 }
 using Admission = PB59::InventoryWriteAdmission;
 struct SaveObserver { struct Ticket {}; };
-struct PB59RecoveryWriteFence {};
+inline SaveObserver& PB59SaveObserver() { static SaveObserver observer; return observer; }
+struct PB59RecoveryWriteFence { bool HasUnresolvedCustody() const { return false; } };
 inline int CharacterDatabase = 0;
+template<class... Args> void LOG_ERROR(Args&&...) {}
 struct PB59TrackedInventoryWrites {
     PB59TrackedInventoryWrites(PB59RecoveryWriteFence&, int) {}
     void CloseAdmission() {}
+    template<class... Args> PB59::InventoryWriteSubmission TrySubmitPairedNativeSave(Args&&...) {
+        return {Admission::Declined};
+    }
 };
 struct PB59PendingRecoverySaves {
     struct Completion {};
@@ -71,6 +92,27 @@ struct PB59PendingRecoverySaves {
 class Player {
 public:
     class PB59InventorySaveService;
+    struct Session {
+        Player* GetPlayer() const { return nullptr; }
+        bool PlayerLoading() const { return false; }
+        bool PlayerLogout() const { return false; }
+    };
+    struct Equipment { bool InventoryMutationAllowed() const { return true; } } _pb59Equipment;
+    struct Guid { unsigned GetRawValue() const { return 0; } };
+    Session* GetSession() const { return nullptr; }
+    Guid GetGUID() const { return {}; }
+    bool IsInWorld() const { return false; }
+    bool IsBeingTeleportedFar() const { return false; }
+    bool HasPB59UnsettledOriginals() const { return false; }
+    struct PB59PreparedForwardCustody {
+        struct CommandRequest {};
+        struct StoreRequest {
+            template<class Session> PB59::Custody::WriteResult Write(PB59::Custody::Writer<Session>&) && { return {}; }
+        };
+        template<class... Args> static std::unique_ptr<PB59PreparedForwardCustody> Prepare(Args&&...) { return {}; }
+        std::optional<StoreRequest> BeginMarker(Player const&, Player const&) { return {}; }
+        template<class... Args> bool RunAfterMarker(Args&&...) { return false; }
+    };
     PB59::InventoryWriteSubmission TryPB59TrackedStandaloneSave(PB59TrackedInventoryWrites&, bool, bool) { return {Admission::Tracking}; }
     static int PreparePB59RecoverySavePayload(PB59RecoveryWriteFence&, Player const*, PB59::Recovery::Operation, PB59::TransactionAdmission::MutationScope const&, PB59::Stamp) { return 0; }
     static bool PollPB59TrackedStandaloneSave(PB59TrackedInventoryWrites&) { return false; }

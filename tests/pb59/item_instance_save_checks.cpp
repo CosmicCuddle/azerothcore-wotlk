@@ -302,6 +302,7 @@ public:
     static int CheckRecoveryPayload();
     static int CheckPendingRecoverySaves();
     static int CheckSharedSaveService();
+    static int CheckForwardServiceLifetime();
     static int CheckForwardCustody();
     static int CheckContinuousRecoveryCustody();
     static int CheckSerializedForwardContinuation();
@@ -552,10 +553,16 @@ struct FixtureStoreSession
     bool durable = true;
     bool abandoned = false;
     std::size_t executions = 0;
+    std::function<void()> beforeCommit;
     std::array<uint64, PB59::Custody::MaximumMembers> forwardMembers{};
 
     bool BeginAttested() noexcept { return !abandoned; }
-    bool CommitDurably() noexcept { return durable; }
+    bool CommitDurably() noexcept
+    {
+        if (beforeCommit)
+            beforeCommit();
+        return durable;
+    }
     void Abandon() noexcept { abandoned = true; }
 
     std::optional<std::uint64_t> ReadInteger(std::string_view sql,
@@ -2055,6 +2062,122 @@ int Player::CheckPendingRecoverySaves()
     return 0;
 }
 
+int Player::CheckForwardServiceLifetime()
+{
+    using namespace PB59::Custody;
+    using Progress = PB59InventorySaveService::ForwardProgress;
+    using Ledger = PB59::TransactionAdmission;
+    unsigned const before = Checks;
+    enum class Phase { Open, BeforeStart, DropAfterClose, DuringCommit, AfterReply, DuringExecutor, LostAck };
+    for (auto phase : {Phase::Open, Phase::BeforeStart, Phase::DropAfterClose, Phase::DuringCommit,
+        Phase::AfterReply, Phase::DuringExecutor, Phase::LostAck})
+    {
+        PB59InventorySaveService service, foreign;
+        FixtureStoreSession session;
+        Writer writer(session, {490, 1, {31}});
+        ITEM_CHECK(writer.AllocateGeneration() == 1);
+        InventoryBatchFixture fixture(83), other(85);
+        auto& actor = fixture.inventory.player;
+        auto& otherActor = other.inventory.player;
+        Player sender;
+        sender.owner = ObjectGuid::Create<HighGuid::Player>(84);
+        auto reservation = writer.ReserveForwardAttempt();
+        ITEM_CHECK(reservation);
+        auto task = service.BeginForwardMarker(actor, sender, {"fresh request", false}, std::move(*reservation));
+        ITEM_CHECK(task && !service._fence.TryTrackWrite(83) && service._fence.TryTrackWrite(84));
+        auto const handle = task->Handle();
+        unsigned resolves = 0, rebuilds = 0, executions = 0;
+        bool activeCustody = false, drainedInsideExecutor = true, transferred = false;
+        auto resolve = [&](ObjectGuid id) -> Player*
+        {
+            ++resolves;
+            return id == actor.owner ? &actor : (id == sender.owner ? &sender : nullptr);
+        };
+        auto rebuild = [&](Player const&, Player const&, auto const& command)
+        {
+            ++rebuilds;
+            return command.argument == "fresh request" ? std::optional(60) : std::nullopt;
+        };
+        auto execute = [&](auto& holder, Player& bot, Player& master, int cap)
+        {
+            ++executions;
+            activeCustody = &bot == &actor && &master == &sender && cap == 60 && !service._fence.TryTrackWrite(83);
+            if (phase == Phase::DuringExecutor)
+            {
+                auto const progress = service.PollShutdown();
+                drainedInsideExecutor = progress.drained || !progress.custodyHeld;
+                Ledger::MutationScope batch(bot._pb59Transaction);
+                if (!bot.ArmRecovery(batch.GetTicket()))
+                    return;
+                PB59::Recovery::Operation const operation{83, bot.GetPB59OwnerIncarnation(),
+                    bot.session.incarnation, batch.GetTicket()};
+                auto const stamp = *bot._pb59Equipment.Capture();
+                auto payload = holder.PrepareRecovery(service._fence, &bot, operation, batch, stamp);
+                transferred = payload && !service._fence.TryTrackWrite(83);
+            }
+        };
+        ITEM_CHECK(foreign.ContinueForward(handle, resolve, rebuild, execute) == Progress::Refused);
+        ITEM_CHECK(service.ContinueForward(handle, resolve, rebuild, execute) == Progress::Waiting);
+        ITEM_CHECK(!resolves && !rebuilds && !executions);
+
+        bool const closedBeforeStart = phase == Phase::BeforeStart || phase == Phase::DropAfterClose;
+        if (closedBeforeStart)
+        {
+            auto const progress = service.PollShutdown();
+            ITEM_CHECK(!progress.drained && progress.custodyHeld && !service._fence.TryTrackWrite(83));
+            auto rejected = writer.ReserveForwardAttempt();
+            ITEM_CHECK(rejected && !service.BeginForwardMarker(otherActor, sender, {}, std::move(*rejected)));
+            ITEM_CHECK(service.ContinueForward(handle, resolve, rebuild, execute) == Progress::Refused);
+        }
+        bool outstandingInCommit = false;
+        if (phase == Phase::DuringCommit)
+        {
+            session.beforeCommit = [&]
+            {
+                auto const progress = service.PollShutdown();
+                outstandingInCommit = !progress.drained && progress.custodyHeld && !service._fence.TryTrackWrite(83);
+            };
+        }
+        session.durable = phase != Phase::LostAck;
+        if (phase == Phase::DropAfterClose)
+            task.reset();
+        else
+        {
+            auto detached = std::move(*task);
+            task.reset();
+            // Dropping the moved-from task cannot publish a fake early result.
+            if (phase == Phase::Open)
+                ITEM_CHECK(service.ContinueForward(handle, resolve, rebuild, execute) == Progress::Waiting);
+            std::move(detached).Write(writer);
+            auto const statements = session.executions;
+            std::move(detached).Write(writer);
+            ITEM_CHECK(session.executions == statements);
+        }
+        if (phase == Phase::DuringCommit)
+            ITEM_CHECK(outstandingInCommit);
+        if (phase == Phase::AfterReply || closedBeforeStart || phase == Phase::DuringCommit)
+        {
+            auto const progress = service.PollShutdown();
+            ITEM_CHECK(progress.drained && progress.custodyHeld);
+        }
+        bool const admitted = phase == Phase::Open || phase == Phase::DuringExecutor;
+        auto const observed = service.ContinueForward(handle, resolve, rebuild, execute);
+        ITEM_CHECK(observed == (admitted ? Progress::Executed : Progress::Refused));
+        ITEM_CHECK(executions == unsigned(admitted) && rebuilds == unsigned(admitted) && resolves == 4u * admitted);
+        ITEM_CHECK(activeCustody == admitted);
+        if (phase == Phase::DuringExecutor)
+            ITEM_CHECK(!drainedInsideExecutor && transferred);
+        ITEM_CHECK(service.ContinueForward(handle, resolve, rebuild, execute) == Progress::Refused);
+        ITEM_CHECK(executions == unsigned(admitted) && RecoveryQueue->Empty());
+        auto const final = service.PollShutdown();
+        ITEM_CHECK(final.drained && final.custodyHeld && !service._fence.TryTrackWrite(83));
+        if (phase == Phase::DropAfterClose)
+            ITEM_CHECK(session.executions == 1);
+    }
+    std::cout << Checks - before << " PB59 forward service lifetime checks PASS\n";
+    return 0;
+}
+
 int Player::CheckSharedSaveService()
 {
     using Ledger = PB59::TransactionAdmission;
@@ -2408,6 +2531,8 @@ int main()
     if (auto const status = Player::CheckExactRecoveryMembership())
         return status;
     if (auto const status = Player::CheckPendingRecoverySaves())
+        return status;
+    if (auto const status = Player::CheckForwardServiceLifetime())
         return status;
     return Player::CheckSharedSaveService();
 }
