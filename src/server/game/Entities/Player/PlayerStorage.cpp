@@ -690,7 +690,8 @@ bool Player::AppendPB59InventoryItemSave(uint16 pos, Item const* expected,
 
 bool Player::AppendPB59InventorySaveBatch(PB59::Stamp const& stamp,
     Transaction<CharacterDatabaseConnection>& transaction, PB59::SaveEvidence* membership,
-    PB59::Recovery::ExpectedInventoryWrites* expectedWrites) const
+    PB59::Recovery::ExpectedInventoryWrites* expectedWrites,
+    std::optional<std::span<uint32 const>> originalItems) const
 {
     auto eligible = [&]
     {
@@ -753,8 +754,16 @@ bool Player::AppendPB59InventorySaveBatch(PB59::Stamp const& stamp,
             // reaches an item getter without an independently located cell.
             if (!positions[index] || !CheckPB59InventoryItemSave(positions[index], queue[index]))
                 return false;
+            auto const guid = queue[index]->GetGUID();
+            // A durable forward root authorizes every statement or none.
+            // New and unrelated dirty items stay queued under the same fence.
+            if (originalItems && std::ranges::none_of(*originalItems, [guid](uint32 original)
+            {
+                return ObjectGuid::Create<HighGuid::Item>(original) == guid;
+            }))
+                return false;
             if (membership || expectedWrites)
-                captured.AddItem(queue[index]->GetGUID().GetRawValue());
+                captured.AddItem(guid.GetRawValue());
             hasWork = true;
         }
     if (!hasWork || captured.incomplete || !eligible() || m_itemUpdateQueue != queue)
@@ -8330,7 +8339,8 @@ private:
     [[nodiscard]] static std::unique_ptr<PB59PreparedRecoverySave> Stage(PB59RecoveryWriteFence const& fence,
         Player const* owner, PB59::Recovery::Operation operation,
         PB59::TransactionAdmission::MutationScope const& scope, PB59::Stamp stamp,
-        PB59RecoveryWriteFence::RecoveryWrite& lease, std::optional<ForwardRoot> root);
+        PB59RecoveryWriteFence::RecoveryWrite& lease, std::optional<ForwardRoot> root,
+        std::span<uint32 const> originalItems = {});
 
     using Readback = PB59::Recovery::RetainedInventoryReadback<256, PB59::Stamp>;
 
@@ -8593,7 +8603,8 @@ std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PreparePB59RecoverySav
 std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PB59PreparedRecoverySave::Stage(
     PB59RecoveryWriteFence const& fence, Player const* owner, PB59::Recovery::Operation operation,
     PB59::TransactionAdmission::MutationScope const& scope, PB59::Stamp stamp,
-    PB59RecoveryWriteFence::RecoveryWrite& lease, std::optional<ForwardRoot> root)
+    PB59RecoveryWriteFence::RecoveryWrite& lease, std::optional<ForwardRoot> root,
+    std::span<uint32 const> originalItems)
 {
     auto current = [&] { return Current(owner, operation, scope, stamp); };
     try
@@ -8608,8 +8619,10 @@ std::unique_ptr<Player::PB59PreparedRecoverySave> Player::PB59PreparedRecoverySa
         prepared->receipt.emplace(std::move(*reservation.receipt));
         auto const& transaction = prepared->task->GetTransaction();
         PB59::Recovery::ExpectedInventoryWrites expectedWrites;
+        auto const originals = root ? std::optional(originalItems) : std::nullopt;
         if (!transaction || !current() ||
-            !owner->AppendPB59InventorySaveBatch(stamp, *transaction, &prepared->membership, &expectedWrites) ||
+            !owner->AppendPB59InventorySaveBatch(stamp, *transaction, &prepared->membership,
+                &expectedWrites, originals) ||
             !current())
             return {};
         prepared->expectedWrites =
@@ -8783,7 +8796,8 @@ public:
 
         PB59PreparedRecoverySave::ForwardRoot const root{_identity.scope, _identity.attempt};
         _recoveryAdmitted = false;
-        auto prepared = PB59PreparedRecoverySave::Stage(fence, owner, operation, scope, stamp, _hold, root);
+        auto const originals = std::span(_actor.items).first(_actor.count);
+        auto prepared = PB59PreparedRecoverySave::Stage(fence, owner, operation, scope, stamp, _hold, root, originals);
         _recoveryAdmitted = !prepared;
         return prepared;
     }

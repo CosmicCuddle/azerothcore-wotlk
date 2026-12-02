@@ -3124,7 +3124,8 @@ private:
     // On refusal or exception, discard the entire undispatched transaction.
     [[nodiscard]] bool AppendPB59InventorySaveBatch(PB59::Stamp const& stamp,
         Transaction<CharacterDatabaseConnection>& transaction, PB59::SaveEvidence* membership = nullptr,
-        PB59::Recovery::ExpectedInventoryWrites* expectedWrites = nullptr) const;
+        PB59::Recovery::ExpectedInventoryWrites* expectedWrites = nullptr,
+        std::optional<std::span<uint32 const>> originalItems = std::nullopt) const;
     class PB59PreparedRecoverySave;
     class PB59PreparedForwardCustody;
     class PB59PendingRecoverySaves;

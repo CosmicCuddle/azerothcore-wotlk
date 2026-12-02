@@ -24,6 +24,7 @@ parser.add_argument("--store-adoption-mutants", action="store_true")
 parser.add_argument("--forward-actor-mutants", action="store_true")
 parser.add_argument("--continuous-recovery-mutants", action="store_true")
 parser.add_argument("--serialized-continuation-mutants", action="store_true")
+parser.add_argument("--recovery-write-set-mutants", action="store_true")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 database = root / "src/server/database/Database"
@@ -100,7 +101,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
             args.expected_write_mutants, args.retained_readback_mutants, args.custody_mutants,
             args.prewrite_holder_mutants, args.durable_boundary_mutants, args.store_request_mutants,
             args.store_adoption_mutants, args.forward_actor_mutants, args.continuous_recovery_mutants,
-            args.serialized_continuation_mutants)):
+            args.serialized_continuation_mutants, args.recovery_write_set_mutants)):
         variants = []
         if args.mutants:
             variants += [
@@ -132,9 +133,9 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
         if args.receipt_mutants:
             variants += [
                 (" || scope.GetTicket() != operation.ticket", ""),
-                ("stamp, *transaction, &prepared->membership, &expectedWrites)",
-                 "stamp, *CharacterDatabase.BeginTransaction(), &prepared->membership, &expectedWrites)"),
-                ("&expectedWrites) ||\n            !current())", "&expectedWrites))"),
+                ("stamp, *transaction, &prepared->membership,\n                &expectedWrites, originals)",
+                 "stamp, *CharacterDatabase.BeginTransaction(), &prepared->membership, &expectedWrites, originals)"),
+                ("&expectedWrites, originals) ||\n            !current())", "&expectedWrites, originals))"),
                 (" || captured.incomplete", ""),
                 ("        else if (observer.AbandonProtected(*receipt))\n"
                  "            (void)observer.ConsumeProtected(*receipt);", ""),
@@ -278,6 +279,15 @@ with tempfile.TemporaryDirectory(prefix="pb59-item-instance-save-") as temporary
                 ("auto const [liveActor, liveSender] = resolvePlayers();",
                  "auto const [liveActor, liveSender] = std::pair{actor, sender};"),
                 ("        if (!current(liveActor, liveSender))\n            return false;\n", ""),
+            ]
+        if args.recovery_write_set_mutants:
+            variants += [
+                ("originalItems && std::ranges::none_of(*originalItems, [guid]",
+                 "originalItems && false && std::ranges::none_of(*originalItems, [guid]"),
+                ("originalItems && std::ranges::none_of(*originalItems, [guid]",
+                 "originalItems && !originalItems->empty() && std::ranges::none_of(*originalItems, [guid]"),
+                ("auto const originals = root ? std::optional(originalItems) : std::nullopt;",
+                 "auto const originals = (void(originalItems), std::optional<std::span<uint32 const>>{});"),
             ]
         for before, after in variants:
             if definitions.count(before) != 1:

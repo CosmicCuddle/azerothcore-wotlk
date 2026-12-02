@@ -815,3 +815,14 @@ The mixed dirty-queue fixture confirms a post-marker grant causes a
 recovery eligibility refusal while custody stays held. GCC passes 2,915
 assertions in each mode, including 187 serialized-continuation and 233
 continuous-recovery assertions. Roll back by discarding the draft.
+
+### PB59 exact original recovery write set (2 December 2026)
+
+Child of Core171 `25f5cf38dc7bd66086c7e84fe7fb15d70d851e66`. The dormant
+forward handoff checks every dirty GUID against the exact original set
+before recovery statement construction. A mixed or empty-root new-only
+batch, deleted original or unrelated dirty item leaves the entire queue
+and marked fence held. A qualifying relocated original keeps its current
+link and exact readback evidence. GCC passes 2,945 offline assertions in
+each mode. Native grant disposition remains pending. Roll back by
+discarding the draft.
