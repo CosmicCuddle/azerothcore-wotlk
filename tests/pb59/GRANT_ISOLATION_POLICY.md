@@ -111,10 +111,12 @@ There are two separate verdicts:
 
 - **Typed, complete attestation.** It must include all of the following, or the result is UNKNOWN:
   - `profile`;
-  - `bindings` for every role: world, updater, writer, resolver, readback, dba and system;
+  - `bindings` for every role: world, updater, writer, resolver, readback, dba, system and role (MySQL roles);
   - role, proxy and lock facts for exactly the bound accounts;
   - the full grant inventory;
-  - the stored-object inventory, even if it is empty.
+  - the stored-object inventory, even if it is empty;
+  - the `role_graph` (D2): every `mysql.role_edges` edge (role, grantee, admin option), every
+    `mysql.default_roles` row, and the global `mandatory_roles` and `activate_all_roles_on_login` values.
 
   Exactly one writer and one resolver must be bound. A missing one is UNKNOWN; two of either is REFUSED.
   Missing *required* privileges no longer refuse isolation (a missing right weakens nothing); they make readiness
@@ -126,17 +128,75 @@ There are two separate verdicts:
   `lower_case_table_names`. A pattern that reaches `acore_pb59_custody` (for example `acore%`, `%`, or an unescaped
   `acore_pb59_custody`) is REFUSED for every non-dba role. A dangling escape is UNKNOWN. Table and column names
   are literal, compared under the same case rule.
-- **Every required privilege.** The writer needs SELECT and INSERT on all five tables plus
-  `UPDATE(last_generation)`. The resolver needs SELECT on all five, the four clearance-column UPDATEs, and DELETE on
-  both `active_*` tables. Anything missing is REFUSED as "not the provisioned profile"; anything beyond is REFUSED.
+- **Every required privilege.** The custody set is seven tables: the five custody tables plus the #184 grant
+  ledger (`pb59_custody_grant_set`, `pb59_custody_grant_candidate`). The writer needs SELECT on all seven, INSERT
+  on all but `pb59_custody_store` (the dba provisions the store row; disposable R1 showed the writer never inserts
+  it), `UPDATE(last_generation)`, and the schema `LOCK TABLES` below. The resolver needs SELECT on all seven, the
+  four clearance-column UPDATEs, DELETE on both `active_*` tables, and the schema `LOCK TABLES`. Anything missing is
+  NOT_READY; anything beyond is REFUSED.
+- **Locking-read exception (CS01 #80 7423123607 D1, option A).** On 8.0.46 `SELECT ... FOR UPDATE` needs more than
+  SELECT (disposable R1, R3, R8). Exactly `LOCK TABLES`, at schema level, on the literal custody schema
+  (`acore_pb59_custody`, or escaped `acore\_pb59\_custody`), without GRANT OPTION, is allowed for the writer
+  and the resolver only. Any wildcard pattern, any other privilege at schema level, any other role, a table-level
+  form, or a grant through a role stays REFUSED.
+- **Role graph (CS01 D2; disposable R7).** A granted role is part of the holder's rights whether or not it is
+  active or default, because the holder can run `SET ROLE ALL`. So:
+  - no service or system account may hold any role. Each one's effective rights are its own grants plus the grants
+    of every role it can reach transitively (roles granted to roles, cycles tolerated, and ordinary accounts granted
+    as roles), judged by the same rules, so a reason names the role that reaches custody
+    (`... (world) via role 'pb59_inner'@'%': custody privilege not allowed`);
+  - `WITH ADMIN OPTION` is named;
+  - `mandatory_roles` must be empty, and `activate_all_roles_on_login` OFF;
+  - a role edge whose role is not a bound account has unknown rights: UNKNOWN, unless a refusal already applies.
+    An edge granted to an unbound account is REFUSED;
+  - role accounts must be locked and unproxied, and a role account as the definer of a definer-context object is
+    REFUSED;
+  - an `any_role` fact that contradicts the graph is UNKNOWN, and the graph is still judged;
+  - roles held only by the dba, and roles nobody holds, are accepted.
 - **Global grants.** A service may hold no global privilege except USAGE. Dynamic privileges count:
   `SET_USER_ID` and `SYSTEM_USER` are refused.
-- **The `system` role.** It covers the locked built-in `mysql.sys`, `mysql.session` and `mysql.infoschema`.
-  These must be attested locked, may hold administrative globals, and may hold no data-reaching global and no
-  custody right.
+- **The `system` role: an exact built-in exception (CS01 #68 7425977446 §1).** It covers the built-in
+  `mysql.sys`, `mysql.session` and `mysql.infoschema` of exactly the supported build, and only exact facts:
+  - each must be attested locked and unproxied, and must hold no role (the role graph refuses any edge to it);
+  - **grants:** exactly the build's 24 grant facts, global and object-level, as the R6 observer read them on a
+    fresh 8.0.46 (for example `mysql.infoschema` global SELECT, `mysql.session` SUPER and SELECT on `mysql.user`,
+    `mysql.sys` TRIGGER on `sys`). Any extra fact is REFUSED, even an administrative global or a narrower column
+    grant. A GRANT OPTION is REFUSED. A missing fact is UNKNOWN: it is no longer the reviewed build;
+  - **objects:** the objects whose definer is a built-in must be exactly the build's inventory of 150 (100 views,
+    26 procedures, 22 functions, all INVOKER, plus two DEFINER triggers), compared as a digest of their (type,
+    schema, name, definer, SQL SECURITY). A difference is UNKNOWN. Definer-context objects may run as a built-in
+    only if they are the build's own: any other, including an INVOKER object turned DEFINER, is REFUSED. Those two
+    triggers must also match their reviewed definition digests (timing, event, table, orientation and statement);
+    a changed definition is REFUSED;
+  - under an unsupported build, no built-in grant or object is judged: UNKNOWN. The exception is never extended by
+    account name or version alone.
+  Every stored-object fact now carries `definition_sha256`, so the observer must read definitions as the dba.
+- **Character tables (CS01 #68 7425977446 §4: an isolated least-privilege proposal, not a live grant).** The
+  attestation names the bound `character_schema`: a literal name, distinct from the custody schema. The format-2
+  record refuses to emit unless it is exactly the startup binding's character schema.
+  - The protected-grant writer must hold exactly table-level `INSERT` on `item_instance` and `character_inventory`
+    there, which readiness requires. Any other right in that schema is REFUSED: another table, `SELECT`, `UPDATE`,
+    `DELETE`, `TRIGGER`, a column-level `INSERT`, a schema-level grant matching it, or `GRANT OPTION`. Without
+    `UPDATE` and `DELETE`, `REPLACE` and upserts are impossible (disposable W4).
+  - The operator (resolver) and readback accounts may hold nothing there beyond `SELECT` and schema-level
+    `LOCK TABLES`. Their reads are justified separately (U6, clearance), and any write is REFUSED. These additions
+    are never for the operator, world or observer.
+  - World and updater write character data by design and are not judged on that schema. **Not judged does not
+    mean attested safe** (CS01 #68 7426481252): their character permissions are outside this narrow rule. What
+    the policy requires of them is binding uniqueness and no protected-custody right. Their ordinary schema
+    mutations remain subject to the enforced writer exclusion.
+  - **Residual trust boundary.** `INSERT` can still mint arbitrary rows outside the application. These grants do
+    not authenticate a grant, and the database will not reject such a row. The dedicated principal and session,
+    inaccessible credentials, the bound sealed ledger, the native write owner, admission and drain, and the
+    duplicate-key refusal remain mandatory.
+  - **Separation (confirmed by CS01, #68 7426481252, for the initial isolated design):** the custody `writer` is
+    the one dedicated principal, and it also performs the two protected-grant `INSERT`s, on the exact physical
+    lease that holds custody. It is distinct from the world, updater, operator and readback accounts. No ordinary
+    server connection or shared credential may hold grant authority. If the provider can't keep this separation,
+    activation is refused and the design goes back for review.
 - **Stored objects.** Every trigger and event, and every `SQL SECURITY DEFINER` routine or view, runs with its
-  definer's rights. If the definer holds custody rights (writer, resolver or dba), or is not a bound account, the
-  object is a bridge and is REFUSED. INVOKER objects are judged by their caller's grants.
+  definer's rights. If the definer holds custody rights (writer, resolver, dba or a role), or is not a bound
+  account, the object is a bridge and is REFUSED. INVOKER objects are judged by their caller's grants.
 - **DBA credential reuse.** An account bound to two roles, for example dba plus world, is REFUSED.
 
 **Tests:** `test_grant_isolation_policy.py`, 22 tests. Every rule is covered by an adversarial case that fails for
@@ -146,6 +206,21 @@ that rule's own reason. 29 targeted mutants: all killed (first round). The 73085
 - readiness.
 
 All 19 targeted mutants on the new logic are killed; a 20th found a redundant check, which was removed.
+
+The D2 and D1-A extension (CS01 #80 7423123607) adds 15 tests, for 37 in total: R7's inactive role, nested roles,
+cycles, an ordinary account granted as a role, the lock exception not passing through a role, admin option, dba
+roles, the two global settings, unknown and unbound edges, fact/graph agreement, role account lock, proxy and
+definer, the exact lock exception and its boundaries, the store-row INSERT, and the grant ledger tables. Of 19
+targeted mutants, 18 are killed. The survivor stops a writer's `LOCK TABLES` reached through a role from counting
+for readiness; it is equivalent today, because any role on a service account is already refused.
+
+The R6 built-in correction adds 4 tests (41 in total) and makes the fixture's system accounts exactly the observed
+built-ins. 7 targeted mutants: 6 killed; the seventh found a redundant GRANT OPTION guard, which was removed.
+
+The CS01 §1/§4 extension (format change: `character_schema`, `definition_sha256`) adds 14 tests, for 55 in total.
+The fixture's built-in objects are the 150 observed (`builtin_objects_mysql_8.0.46.json`). 12 targeted mutants on
+the new rules: all killed. The format-2 vectors were regenerated with the new checker blob, and the handoff gained
+a test that the attested character schema must be the bound one.
 
 **Still needs an operator.** The checker judges only what it is given. Completeness of the grant and stored-object
 inventories, including dynamic and routine grants (`mysql.procs_priv`, `mysql.global_grants`), and the

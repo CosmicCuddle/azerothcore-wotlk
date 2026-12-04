@@ -1,0 +1,905 @@
+{
+ "_comment": "TEST-ONLY fixture: the 150 objects mysql.sys defines on a fresh MySQL 8.0.46-0ubuntu0.24.04.5, as the R6 observer read them (report r6b). Definer is 'mysql.sys'@'localhost' for all.",
+ "objects": [
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "extract_schema_from_file_name",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "extract_table_from_file_name",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "format_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "format_path",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "format_statement",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "format_time",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "list_add",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "list_drop",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "ps_is_account_enabled",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "ps_is_consumer_enabled",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "ps_is_instrument_default_enabled",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "ps_is_instrument_default_timed",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "ps_is_thread_instrumented",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "ps_thread_account",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "ps_thread_id",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "ps_thread_stack",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "ps_thread_trx_info",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "quote_identifier",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "sys_get_config",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "version_major",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "version_minor",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "function",
+   "schema": "sys",
+   "name": "version_patch",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "create_synonym_db",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "diagnostics",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "execute_prepared_stmt",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_disable_background_threads",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_disable_consumer",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_disable_instrument",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_disable_thread",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_enable_background_threads",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_enable_consumer",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_enable_instrument",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_enable_thread",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_reload_saved",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_reset_to_default",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_save",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_show_disabled",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_show_disabled_consumers",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_show_disabled_instruments",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_show_enabled",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_show_enabled_consumers",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_setup_show_enabled_instruments",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_statement_avg_latency_histogram",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_trace_statement_digest",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_trace_thread",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "ps_truncate_all_tables",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "statement_performance_analyzer",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "procedure",
+   "schema": "sys",
+   "name": "table_exists",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "trigger",
+   "schema": "sys",
+   "name": "sys_config_insert_set_user",
+   "sql_security": "DEFINER"
+  },
+  {
+   "type": "trigger",
+   "schema": "sys",
+   "name": "sys_config_update_set_user",
+   "sql_security": "DEFINER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "host_summary",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "host_summary_by_file_io",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "host_summary_by_file_io_type",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "host_summary_by_stages",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "host_summary_by_statement_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "host_summary_by_statement_type",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "innodb_buffer_stats_by_schema",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "innodb_buffer_stats_by_table",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "innodb_lock_waits",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "io_by_thread_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "io_global_by_file_by_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "io_global_by_file_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "io_global_by_wait_by_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "io_global_by_wait_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "latest_file_io",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "memory_by_host_by_current_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "memory_by_thread_by_current_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "memory_by_user_by_current_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "memory_global_by_current_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "memory_global_total",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "metrics",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "processlist",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "ps_check_lost_instrumentation",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "schema_auto_increment_columns",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "schema_index_statistics",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "schema_object_overview",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "schema_redundant_indexes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "schema_table_lock_waits",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "schema_table_statistics",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "schema_table_statistics_with_buffer",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "schema_tables_with_full_table_scans",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "schema_unused_indexes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "session",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "session_ssl_status",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "statement_analysis",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "statements_with_errors_or_warnings",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "statements_with_full_table_scans",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "statements_with_runtimes_in_95th_percentile",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "statements_with_sorting",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "statements_with_temp_tables",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "user_summary",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "user_summary_by_file_io",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "user_summary_by_file_io_type",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "user_summary_by_stages",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "user_summary_by_statement_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "user_summary_by_statement_type",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "version",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "wait_classes_global_by_avg_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "wait_classes_global_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "waits_by_host_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "waits_by_user_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "waits_global_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$host_summary",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$host_summary_by_file_io",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$host_summary_by_file_io_type",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$host_summary_by_stages",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$host_summary_by_statement_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$host_summary_by_statement_type",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$innodb_buffer_stats_by_schema",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$innodb_buffer_stats_by_table",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$innodb_lock_waits",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$io_by_thread_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$io_global_by_file_by_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$io_global_by_file_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$io_global_by_wait_by_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$io_global_by_wait_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$latest_file_io",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$memory_by_host_by_current_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$memory_by_thread_by_current_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$memory_by_user_by_current_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$memory_global_by_current_bytes",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$memory_global_total",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$processlist",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$ps_digest_95th_percentile_by_avg_us",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$ps_digest_avg_latency_distribution",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$ps_schema_table_statistics_io",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$schema_flattened_keys",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$schema_index_statistics",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$schema_table_lock_waits",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$schema_table_statistics",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$schema_table_statistics_with_buffer",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$schema_tables_with_full_table_scans",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$session",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$statement_analysis",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$statements_with_errors_or_warnings",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$statements_with_full_table_scans",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$statements_with_runtimes_in_95th_percentile",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$statements_with_sorting",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$statements_with_temp_tables",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$user_summary",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$user_summary_by_file_io",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$user_summary_by_file_io_type",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$user_summary_by_stages",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$user_summary_by_statement_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$user_summary_by_statement_type",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$wait_classes_global_by_avg_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$wait_classes_global_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$waits_by_host_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$waits_by_user_by_latency",
+   "sql_security": "INVOKER"
+  },
+  {
+   "type": "view",
+   "schema": "sys",
+   "name": "x$waits_global_by_latency",
+   "sql_security": "INVOKER"
+  }
+ ]
+}
