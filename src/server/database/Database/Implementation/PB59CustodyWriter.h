@@ -134,6 +134,23 @@ namespace GrantStatement
         "AND generation = ? AND ordinal = ? AND `position` = ? FOR UPDATE";
 }
 
+// Read is bound to the exact installation, realm, generation and ordinal.
+template<class Read>
+[[nodiscard]] bool LockGrantOriginals(Read&& read, Attempt root, ItemWriteEvidence const& original) noexcept
+{
+    if (read(GrantStatement::LockRoot, original.ownerGuid, original.ownerIncarnation, original.sessionIncarnation,
+            original.operationTicket, original.stampSession, original.stampRevision, original.items.size())
+            != root.ordinal ||
+        read(GrantStatement::CountOriginals) != original.items.size() ||
+        read(GrantStatement::CountActiveOriginals) != original.items.size())
+        return false;
+
+    for (std::size_t index = 0; index < original.items.size(); ++index)
+        if (read(GrantStatement::LockOriginalAt, index) != original.items[index])
+            return false;
+    return true;
+}
+
 namespace Statement
 {
     inline constexpr std::string_view LockStore =
@@ -240,6 +257,11 @@ public:
           _originals(other._originals), _candidates(other._candidates), _claimed(other._claimed),
           _originalCount(other._originalCount), _candidateCount(other._candidateCount),
           _live(std::exchange(other._live, false)) {}
+
+    [[nodiscard]] bool MatchesSealedItems(std::span<std::uint32_t const> items) const noexcept
+    {
+        return _live && std::ranges::equal(Candidates(), items);
+    }
 
     [[nodiscard]] bool Claim(StoreScope const& scope, Attempt root, AllocatorIncarnation const& allocator,
         ItemWriteEvidence const& original, std::uint32_t item) noexcept
@@ -596,19 +618,11 @@ public:
 private:
     [[nodiscard]] bool LockGrantOriginal(Attempt root, ItemWriteEvidence const& original) noexcept
     {
-        if (ReadInteger(GrantStatement::LockRoot, _scope.installation, _scope.realm, root.generation, root.ordinal,
-                original.ownerGuid, original.ownerIncarnation, original.sessionIncarnation, original.operationTicket,
-                original.stampSession, original.stampRevision, original.items.size()) != root.ordinal ||
-            ReadInteger(GrantStatement::CountOriginals, _scope.installation, _scope.realm, root.generation,
-                root.ordinal) != original.items.size() ||
-            ReadInteger(GrantStatement::CountActiveOriginals, _scope.installation, _scope.realm, root.generation,
-                root.ordinal) != original.items.size())
-            return false;
-        for (std::size_t index = 0; index < original.items.size(); ++index)
-            if (ReadInteger(GrantStatement::LockOriginalAt, _scope.installation, _scope.realm, root.generation,
-                    root.ordinal, index) != original.items[index])
-                return false;
-        return true;
+        auto read = [&](std::string_view sql, auto const&... tail)
+        {
+            return ReadInteger(sql, _scope.installation, _scope.realm, root.generation, root.ordinal, tail...);
+        };
+        return LockGrantOriginals(read, root, original);
     }
 
     template<ReservationKind Kind>

@@ -2,6 +2,7 @@
 
 #include "PB59CustodyClearance.h"
 #include "PB59InventoryReadbackComparison.h"
+#include "PB59SealedGrantRead.h"
 
 namespace PB59::Custody
 {
@@ -249,11 +250,11 @@ private:
                     return false;
 
                 std::ranges::sort(review->grants, {}, &ReviewedGrant::item);
-                if (!std::ranges::equal(*candidates, review->grants, {}, {}, &ReviewedGrant::item))
+                if (!std::ranges::equal(candidates->Items(), review->grants, {}, {}, &ReviewedGrant::item))
                     return false;
 
                 std::set<std::uint32_t> keys(request.original.items.begin(), request.original.items.end());
-                for (auto item : *candidates)
+                for (auto item : candidates->Items())
                     if (!keys.insert(item).second)
                         return false;
 
@@ -295,7 +296,7 @@ private:
         }
 
     private:
-        [[nodiscard]] std::optional<std::vector<std::uint32_t>> ReadCandidates(StoreScope const& scope, Attempt root)
+        [[nodiscard]] std::optional<SealedGrantItems> ReadCandidates(StoreScope const& scope, Attempt root) noexcept
         {
             auto read = [&](std::string_view sql, auto const&... tail)
             {
@@ -303,23 +304,7 @@ private:
                     ClearanceParameter(root.generation), ClearanceParameter(root.ordinal), ClearanceParameter(tail)...};
                 return ReadInteger(sql, parameters);
             };
-            auto const count = read(GrantStatement::LockSet, _transaction->allocator);
-            if (!count || *count > MaximumGrantCandidates || read(GrantStatement::CountCandidates) != *count)
-                return std::nullopt;
-
-            std::vector<std::uint32_t> candidates;
-            candidates.reserve(*count);
-            std::uint32_t previous = 0;
-            for (std::size_t position = 0; position < *count; ++position)
-            {
-                auto const item = read(GrantStatement::LockCandidateAt, position);
-                if (!item || *item <= previous || *item > std::numeric_limits<std::uint32_t>::max())
-                    return std::nullopt;
-
-                previous = static_cast<std::uint32_t>(*item);
-                candidates.push_back(previous);
-            }
-            return candidates;
+            return ReadSealedGrantItems(read, _transaction->allocator);
         }
 
         [[nodiscard]] bool Current() const noexcept

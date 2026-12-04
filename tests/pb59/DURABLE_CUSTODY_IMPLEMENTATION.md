@@ -628,6 +628,36 @@ and runtime cost on the composed schema. The native exclusive
 session, authenticated audit and native capture from the grant producer
 remain prerequisites.
 
+### Protected detached grant transaction
+
+`PB59ProtectedGrantWriter.h` is the grant producer's scoped transaction
+boundary. It requires a current RandomBot owner, the exact owner and
+session incarnations, operation ticket and stamp, and the original
+root and allocator. The session holds native writer exclusion and
+serialized owner custody while the adapter takes the shared store
+lock, locks the root and ordered originals, and reads the exact durable
+seal. The clearance proof uses the same seal decoder.
+
+The session attests the detached objects, destinations and item
+absence before effects. The adapter matches the complete persisted
+seal to the acknowledged receipt, then consumes each selected GUID's
+claim before any creation callback. A selected subset may materialize.
+Every unselected candidate stays in the ledger for later verification.
+The session owns the exact plan and revalidates the same item and
+physical transaction during creation notification, attachment and
+staged save. A change to the owner, plan, connection or allocator stops
+the next step. The root stamp stays tied to admission while the native
+session checks expected state changes from its own steps.
+
+After the first attempted callback, any partial result or ambiguous
+commit retains the native plan and its custody before the connection
+is abandoned. A confirmed commit alone reports success. Native
+integration must supply the detached Item ownership and the real
+creation, attachment and save operations inside that session.
+Disposable acceptance must exercise lock contention, callback
+invalidation, rollback and lost acknowledgement. The new adapter remains
+dormant.
+
 ### Durable admission for ordinary inventory writers
 
 `PB59DurableInventoryWriter.h` is the one-shot transaction boundary for
