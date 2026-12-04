@@ -3,6 +3,8 @@
 #include "PB59DurableInventoryWriter.h"
 #include "PB59SealedGrantRead.h"
 
+class Item;
+
 namespace PB59::Custody
 {
 enum class GrantActorKind { Unknown, Human, Altbot, RandomBot };
@@ -49,6 +51,8 @@ struct DetachedGrantPlan
 
 enum class GrantMaterializationStatus { Refused, Unconfirmed, Committed };
 
+class GrantCreationPermit;
+
 // The session owns the detached Item objects and the exact destination/save
 // plan across all calls. Its identity, ledger attestation, serialized owner
 // lifetime and exclusion of nonparticipating writers must remain current.
@@ -64,7 +68,7 @@ enum class GrantMaterializationStatus { Refused, Unconfirmed, Committed };
 template<class Session>
 concept ProtectedGrantSession = requires(Session& session, StoreScope const& scope,
     InventoryWriterTransaction const& transaction, std::string_view sql, std::span<Parameter const> parameters,
-    std::uint64_t plan, std::size_t position, std::uint32_t item)
+    std::uint64_t plan, std::size_t position, std::uint32_t item, GrantCreationPermit& permit)
 {
     { session.OpenGrantMaterialization(scope) } noexcept -> std::same_as<std::optional<InventoryWriterTransaction>>;
     { session.CurrentInventoryWrite() } noexcept -> std::same_as<std::optional<InventoryWriterTransaction>>;
@@ -72,12 +76,48 @@ concept ProtectedGrantSession = requires(Session& session, StoreScope const& sco
         -> std::same_as<std::optional<GrantMaterializationAuthority>>;
     { session.ReadInteger(transaction, sql, parameters) } noexcept -> std::same_as<std::optional<std::uint64_t>>;
     { session.InspectDetachedGrants(transaction, plan) } noexcept -> std::same_as<std::optional<DetachedGrantPlan>>;
-    { session.NotifyGrantCreation(transaction, plan, position, item) } noexcept -> std::same_as<bool>;
+    { session.NotifyGrantCreation(transaction, plan, position, item, permit) } noexcept -> std::same_as<bool>;
     { session.AttachGrant(transaction, plan, position, item) } noexcept -> std::same_as<bool>;
     { session.StageGrantSave(transaction, plan, position, item) } noexcept -> std::same_as<bool>;
     { session.CommitDurably(transaction) } noexcept -> std::same_as<bool>;
     { session.RetainGrantCustody(plan) } noexcept -> std::same_as<void>;
     { session.Abandon() } noexcept -> std::same_as<void>;
+};
+
+// Borrowed only during the synchronous native creation call. Only the
+// exact claimed pair and its current owner authority can spend this permit.
+class GrantCreationPermit final
+{
+public:
+    GrantCreationPermit(GrantCreationPermit const&) = delete;
+    GrantCreationPermit& operator=(GrantCreationPermit const&) = delete;
+
+private:
+    friend class ::Item;
+    template<ProtectedGrantSession>
+    friend class ProtectedGrantWriter;
+
+    using Verify = bool(*)(void const*) noexcept;
+    GrantCreationPermit(GrantActorIdentity actor, std::uint32_t item, void const* context, Verify verify) noexcept
+        : _actor(actor), _item(item), _context(context), _verify(verify) {}
+
+    [[nodiscard]] bool Current() const noexcept { return _verify(_context); }
+
+    [[nodiscard]] bool Consume(std::uint32_t item, std::uint32_t owner, std::uint64_t ownerIncarnation,
+        std::uint64_t sessionIncarnation) noexcept
+    {
+        if (_consumed || _item != item || _actor.owner != owner || _actor.ownerIncarnation != ownerIncarnation ||
+            _actor.sessionIncarnation != sessionIncarnation || !Current())
+            return false;
+        _consumed = true;
+        return true;
+    }
+
+    GrantActorIdentity _actor;
+    std::uint32_t _item;
+    void const* _context;
+    Verify _verify;
+    bool _consumed = false;
 };
 
 // No admission result escapes the transaction. Every selected GUID is
@@ -145,7 +185,10 @@ public:
         for (std::size_t position = 0; position < plan->items.size(); ++position)
         {
             auto const item = plan->items[position];
-            if (!_session.NotifyGrantCreation(*_transaction, serial, position, item) || !Current() ||
+            GrantCreationPermit permit(_authority->actor, item, this,
+                [](void const* writer) noexcept { return static_cast<ProtectedGrantWriter const*>(writer)->Current(); });
+            if (!_session.NotifyGrantCreation(*_transaction, serial, position, item, permit) ||
+                !permit._consumed || !Current() ||
                 !_session.AttachGrant(*_transaction, serial, position, item) || !Current() ||
                 !_session.StageGrantSave(*_transaction, serial, position, item) || !Current())
                 return GrantMaterializationStatus::Unconfirmed;

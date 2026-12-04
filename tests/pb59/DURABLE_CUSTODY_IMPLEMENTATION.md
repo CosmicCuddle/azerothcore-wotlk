@@ -658,6 +658,32 @@ Disposable acceptance must exercise lock contention, callback
 invalidation, rollback and lost acknowledgement. The new adapter remains
 dormant.
 
+### Native Item creation for a claimed grant
+
+`Item::ReservePB59Grant` validates the template and signed random
+variant and reserves the exact low GUID without constructing an Item.
+The older detached factory constructs an Object and can run
+`OnConstructObject` during that allocation. Grant preparation uses the
+GUID-only path so both the base lifecycle hook and owner-aware creation
+handlers occur after the sealed claim.
+
+`Item::MaterializePB59Grant` consumes the protected writer's ephemeral
+permit for the exact item, player and session incarnation under the
+native reservation. It initializes an actual Item for that GUID and
+fixed variant. The object remains privately owned while the native
+creation handlers run, with owner and contained fields set to the
+approved owner. The dispatcher checks authority, object lifetime and
+item state between handlers. If a handler deletes the Item, the owning
+slot is cleared before another handler or cleanup can use it.
+
+Successful creation leaves the object detached for the native
+attachment stage. The native session still needs to derive the exact
+destination, transfer ownership to inventory, and stage the save on
+its held CharacterDatabase transaction. Review the composed creation
+hooks against the retained owner authority and fixed variant before
+connecting the producer. The legacy Item factory and ordinary
+dispatch retain their existing entry points.
+
 ### Durable admission for ordinary inventory writers
 
 `PB59DurableInventoryWriter.h` is the one-shot transaction boundary for

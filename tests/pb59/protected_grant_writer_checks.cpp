@@ -2,6 +2,16 @@
 #include <iostream>
 #include <type_traits>
 
+class Item
+{
+public:
+    static bool Use(PB59::Custody::GrantCreationPermit& permit, std::uint32_t guid,
+        PB59::Custody::GrantActorIdentity const& actor)
+    {
+        return permit.Consume(guid, actor.owner, actor.ownerIncarnation, actor.sessionIncarnation);
+    }
+};
+
 namespace
 {
 using namespace PB59::Custody;
@@ -74,7 +84,8 @@ GrantSealReceipt Seal()
 enum class Fault
 {
     None, Open, ScopeLock, MissingRoot, MissingOriginal, MissingSeal, Count, Member, Inspect, ReconnectDuringRead,
-    OwnerChangesDuringCallback, ReplanAfterAttach, AllocatorChangesAfterSave, Callback, Attach, Save, Commit, AckLost
+    OwnerChangesDuringCallback, ReplanAfterAttach, AllocatorChangesAfterSave, Callback, Attach, Save, Commit, AckLost,
+    UnspentPermit
 };
 
 struct Session
@@ -184,7 +195,7 @@ struct Session
     }
 
     bool NotifyGrantCreation(InventoryWriterTransaction const& tx, std::uint64_t serial,
-        std::size_t position, std::uint32_t item) noexcept
+        std::size_t position, std::uint32_t item, GrantCreationPermit& permit) noexcept
     {
         CheckAction(tx, serial, position, item);
         CHECK(callbacks == position && attachments == position && saves == position);
@@ -192,6 +203,11 @@ struct Session
             static_cast<std::ptrdiff_t>(plan.items.size()));
         ++callbacks;
         events.push_back("notify");
+        if (fault == Fault::UnspentPermit)
+            return true;
+        CHECK(!Item::Use(permit, item + 1, authority.actor));
+        CHECK(Item::Use(permit, item, authority.actor));
+        CHECK(!Item::Use(permit, item, authority.actor));
         if (fault == Fault::OwnerChangesDuringCallback)
             ++authority.actor.sessionIncarnation;
         return fault != Fault::Callback;
@@ -325,6 +341,7 @@ void RequireRecovery()
             std::tuple{Fault::OwnerChangesDuringCallback, 1u, 0u, 0u, 0u},
             std::tuple{Fault::ReplanAfterAttach, 1u, 1u, 0u, 0u},
             std::tuple{Fault::AllocatorChangesAfterSave, 1u, 1u, 1u, 0u},
+            std::tuple{Fault::UnspentPermit, 1u, 0u, 0u, 0u},
             std::tuple{Fault::Callback, 1u, 0u, 0u, 0u},
             std::tuple{Fault::Attach, 1u, 1u, 0u, 0u},
             std::tuple{Fault::Save, 1u, 1u, 1u, 0u},

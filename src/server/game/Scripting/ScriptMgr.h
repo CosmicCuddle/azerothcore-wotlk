@@ -720,6 +720,8 @@ public: /* MiscScript */
     void OnConstructInstanceSave(InstanceSave* origin);
     void OnDestructInstanceSave(InstanceSave* origin);
     void OnItemCreate(Item* item, ItemTemplate const* itemProto, Player const* owner);
+    [[nodiscard]] bool OnPB59GrantItemCreate(Item* item, ItemTemplate const* itemProto, Player const* owner,
+        bool (*current)(void const*) noexcept, void const* context);
     bool CanApplySoulboundFlag(Item* item, ItemTemplate const* proto);
     bool CanItemApplyEquipSpell(Player* player, Item* item);
     bool CanSendAuctionHello(WorldSession const* session, ObjectGuid guid, Creature* creature);

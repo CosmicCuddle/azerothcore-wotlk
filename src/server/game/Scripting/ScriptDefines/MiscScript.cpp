@@ -64,6 +64,20 @@ void ScriptMgr::OnItemCreate(Item* item, ItemTemplate const* itemProto, Player c
     CALL_ENABLED_HOOKS(MiscScript, MISCHOOK_ON_ITEM_CREATE, script->OnItemCreate(item, itemProto, owner));
 }
 
+bool ScriptMgr::OnPB59GrantItemCreate(Item* item, ItemTemplate const* itemProto, Player const* owner,
+    bool (*current)(void const*) noexcept, void const* context)
+{
+    if (!current || !current(context))
+        return false;
+    CALL_ENABLED_BOOLEAN_HOOKS(MiscScript, MISCHOOK_ON_ITEM_CREATE, ([&]
+    {
+        if (!current(context))
+            return true;
+        script->OnItemCreate(item, itemProto, owner);
+        return !current(context);
+    })());
+}
+
 bool ScriptMgr::CanApplySoulboundFlag(Item* item, ItemTemplate const* proto)
 {
     CALL_ENABLED_BOOLEAN_HOOKS(MiscScript, MISCHOOK_CAN_APPLY_SOULBOUND_FLAG, !script->CanApplySoulboundFlag(item, proto));
