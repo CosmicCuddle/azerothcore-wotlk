@@ -891,3 +891,14 @@ sealed grant set. Stale bindings, missing or extra rows, external
 references and allocator changes hold custody. Native review
 authentication, grant capture, locked collection and writer exclusion
 remain pending. Roll back by discarding the isolated draft.
+
+### PB59 locked MySQL inventory collector (4 December 2026)
+
+Child of Core181 `69a2cb3d258678a0752b08ae303fca034225059a`. The dormant
+collector uses prepared locking reads on the operator's active
+connection, pages the complete owner inventory and verifies original and
+candidate keys with exact instance, link and gift queries. It detects
+durable references including the custom `recovery_item.ItemGuid` from
+stable Core. Failed reads and stale transaction identity refuse the scan.
+The native operator session and disposable MySQL acceptance remain
+pending. Roll back by discarding the isolated draft.
