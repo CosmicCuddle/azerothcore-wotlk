@@ -21,28 +21,38 @@ def g(account, privilege, schema="", table="", column="", grantable=False):
             "grantable": grantable}
 
 
+def writer_grants(account):
+    """The disposable R1 writer: no INSERT on the dba-provisioned store row, plus the D1-A schema LOCK TABLES."""
+    return ([g(account, "SELECT", S, t) for t in TABLES] + [g(account, "INSERT", S, t) for t in TABLES[1:]] +
+            [g(account, "UPDATE", S, "pb59_custody_store", "last_generation"), g(account, "LOCK TABLES", S)])
+
+
+def no_roles():
+    return {"edges": [], "default_roles": [], "mandatory_roles": "", "activate_all_roles_on_login": False}
+
+
 def good():
     grants = [g(a, "USAGE") for a in (WORLD, UPD, WRITER, RES, READ)]
     for priv in ("SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "INDEX", "LOCK TABLES"):
         grants += [g(WORLD, priv, "acore\\_characters"), g(UPD, priv, "acore\\_characters"),
                    g(UPD, priv, "acore\\_world")]
-    grants += [g(WRITER, p, S, t) for t in TABLES for p in ("SELECT", "INSERT")]
-    grants += [g(WRITER, "UPDATE", S, "pb59_custody_store", "last_generation")]
-    grants += [g(RES, "SELECT", S, t) for t in TABLES]
+    grants += writer_grants(WRITER)
+    grants += [g(RES, "SELECT", S, t) for t in TABLES] + [g(RES, "LOCK TABLES", S)]
     grants += [g(RES, "UPDATE", S, "pb59_custody_attempt", c) for c in CLEARANCE_COLUMNS]
     grants += [g(RES, "DELETE", S, t) for t in ACTIVE]
     grants += [g(READ, "SELECT", "acore_characters", t) for t in ("character_inventory", "item_instance",
                                                                    "character_gifts")]
     grants += [g(DBA, "ALL PRIVILEGES", grantable=True), g(SYS, "SELECT", "sys", "sys_config")]
     bindings = {"world": [WORLD], "updater": [UPD], "writer": [WRITER], "resolver": [RES], "readback": [READ],
-                "dba": [DBA], "system": list(SYSTEM)}
+                "dba": [DBA], "system": list(SYSTEM), "role": []}
     accounts = {a: {"any_role": False, "any_proxy": False, "locked": a in SYSTEM}
                 for a in (WORLD, UPD, WRITER, RES, READ, DBA) + SYSTEM}
     objects = [{"type": "view", "schema": "sys", "name": "version", "definer": SYS, "sql_security": "INVOKER"},
                {"type": "procedure", "schema": "sys", "name": "ps_setup_show_enabled", "definer": SYS,
                 "sql_security": "DEFINER"}]
     return {"profile": {"flavor": "mysql", "version": VERSION, "partial_revokes": False, "lower_case_table_names": 0},
-            "bindings": bindings, "accounts": accounts, "grants": grants, "stored_objects": objects}
+            "bindings": bindings, "accounts": accounts, "grants": grants, "stored_objects": objects,
+            "role_graph": no_roles()}
 
 
 def changed(mutate):
@@ -77,8 +87,7 @@ class PolicyTest(unittest.TestCase):
         def second_writer(a):
             a["bindings"]["writer"].append(w2)
             a["accounts"][w2] = {"any_role": False, "any_proxy": False, "locked": False}
-            a["grants"].extend([g(w2, "USAGE")] + [g(w2, p, S, t) for t in TABLES for p in ("SELECT", "INSERT")] +
-                               [g(w2, "UPDATE", S, "pb59_custody_store", "last_generation")])
+            a["grants"].extend([g(w2, "USAGE")] + writer_grants(w2))
         self.assertEqual(changed(second_writer), (REFUSED, ["more than one writer account"]))
         for role, account in (("writer", WRITER), ("resolver", RES), ("world", WORLD), ("updater", UPD)):
             def unbind(a, role=role, account=account):
@@ -92,7 +101,7 @@ class PolicyTest(unittest.TestCase):
         def grantable(a):
             a["grants"].remove(g(WRITER, "SELECT", S, TABLES[0]))
             a["grants"].append(g(WRITER, "SELECT", S, TABLES[0], grantable=True))
-        self.assertEqual(changed(grantable), (REFUSED, [f"{WRITER}: GRANT OPTION"]))
+        self.assertEqual(changed(grantable), (REFUSED, [f"{WRITER} (writer): GRANT OPTION"]))
         def upper_table(a):
             a["profile"]["lower_case_table_names"] = 1
             a["grants"].remove(g(WRITER, "SELECT", S, TABLES[0]))
@@ -157,7 +166,8 @@ class PolicyTest(unittest.TestCase):
 
     def test_every_required_privilege_is_needed_for_readiness_not_isolation(self):
         for grant in ([g(WRITER, "UPDATE", S, "pb59_custody_store", "last_generation")] +
-                      [g(WRITER, "INSERT", S, t) for t in TABLES] +
+                      [g(WRITER, "INSERT", S, t) for t in TABLES[1:]] + [g(WRITER, "LOCK TABLES", S)] +
+                      [g(RES, "LOCK TABLES", S)] +
                       [g(RES, "UPDATE", S, "pb59_custody_attempt", c) for c in CLEARANCE_COLUMNS] +
                       [g(RES, "DELETE", S, t) for t in ACTIVE] + [g(RES, "SELECT", S, "pb59_custody_member")]):
             with self.subTest(missing=grant):
@@ -356,6 +366,198 @@ class ReadinessTest(unittest.TestCase):
         unknown = self.both(lambda a: a["profile"].pop("version"))
         self.assertEqual(unknown["security"][0], UNKNOWN)
         self.assertEqual(unknown["readiness"], (UNKNOWN, ["custody isolation unknown"]))
+
+
+ROLE, INNER = "'pb59_custody_all'@'%'", "'pb59_inner'@'%'"
+
+
+def role_account(a, account, *grants):
+    a["bindings"]["role"].append(account)
+    a["accounts"][account] = {"any_role": False, "any_proxy": False, "locked": True}
+    a["grants"].extend([g(account, "USAGE")] + list(grants))
+
+
+def grant_role(a, role, grantee, admin=False, default=False):
+    a["role_graph"]["edges"].append({"role": role, "grantee": grantee, "admin": admin})
+    a["accounts"][grantee]["any_role"] = True
+    if default:
+        a["role_graph"]["default_roles"].append({"account": grantee, "role": role})
+
+
+class RoleGraphTest(unittest.TestCase):
+    """CS01 #80 7423123607 D2: a granted role is a privilege path even while inactive (disposable R7)."""
+
+    def result(self, mutate):
+        return changed(mutate)
+
+    def test_r7_inactive_non_default_role_on_the_writer_is_refused_and_named(self):
+        def r7(a):                      # exactly the disposable R7 shape: ALL on custody, granted, not default
+            role_account(a, ROLE, g(ROLE, "ALL PRIVILEGES", S))
+            grant_role(a, ROLE, WRITER)
+        verdict, reasons = self.result(r7)
+        self.assertEqual(verdict, REFUSED)
+        self.assertIn(f"{WRITER} (writer): holds role {ROLE}", reasons)
+        self.assertIn(f"{WRITER} (writer) via role {ROLE}: schema-level grant on {S} reaches custody", reasons)
+        self.assertIn(f"{WRITER}: role or proxy present", reasons)
+
+    def test_nested_roles_are_followed_transitively(self):
+        def nested(a):
+            role_account(a, INNER, g(INNER, "DELETE", S, "pb59_custody_active_item"))
+            role_account(a, ROLE)
+            grant_role(a, INNER, ROLE)
+            grant_role(a, ROLE, WORLD, default=True)
+        reasons = self.result(nested)[1]
+        self.assertIn(f"{WORLD} (world) via role {INNER}: custody privilege not allowed for this role", reasons)
+        self.assertNotIn(f"{WORLD} (world) via role {ROLE}: custody privilege not allowed for this role", reasons)
+
+    def test_cycles_terminate(self):
+        def cycle(a):
+            role_account(a, ROLE, g(ROLE, "SELECT", S, TABLES[0]))
+            role_account(a, INNER)
+            grant_role(a, INNER, ROLE)
+            grant_role(a, ROLE, INNER)
+            grant_role(a, ROLE, READ)
+        verdict, reasons = self.result(cycle)
+        self.assertEqual(verdict, REFUSED)
+        self.assertIn(f"{READ} (readback) via role {ROLE}: custody privilege not allowed for this role", reasons)
+
+    def test_an_ordinary_account_granted_as_a_role_carries_its_rights(self):
+        # GRANT 'pb59resolver'@'localhost' TO 'acore'@'localhost' is legal in MySQL 8: the world gets clearance rights.
+        verdict, reasons = self.result(lambda a: grant_role(a, RES, WORLD))
+        self.assertEqual(verdict, REFUSED)
+        self.assertIn(f"{WORLD} (world) via role {RES}: custody privilege not allowed for this role", reasons)
+        dba = self.result(lambda a: grant_role(a, DBA, UPD))[1]
+        self.assertIn(f"{UPD} (updater) via role {DBA}: global privilege reaches custody", dba)
+        self.assertIn(f"{UPD} (updater) via role {DBA}: GRANT OPTION", dba)
+
+    def test_the_lock_exception_does_not_pass_through_a_role_to_other_services(self):
+        def lock_role(a):
+            role_account(a, ROLE, g(ROLE, "LOCK TABLES", S))
+            grant_role(a, ROLE, UPD)
+        reasons = self.result(lock_role)[1]
+        self.assertIn(f"{UPD} (updater) via role {ROLE}: schema-level grant on {S} reaches custody", reasons)
+
+    def test_admin_option_is_named(self):
+        def admin(a):
+            role_account(a, ROLE)
+            grant_role(a, ROLE, RES, admin=True)
+        self.assertIn(f"{RES} (resolver): holds role {ROLE} WITH ADMIN OPTION", self.result(admin)[1])
+
+    def test_dba_roles_and_unreached_custody_roles_are_accepted(self):
+        def dba_role(a):
+            role_account(a, ROLE, g(ROLE, "ALL PRIVILEGES", S))
+            grant_role(a, ROLE, DBA, default=True)
+        self.assertEqual(self.result(dba_role), (ACCEPTED, []))
+        self.assertEqual(self.result(lambda a: role_account(a, ROLE, g(ROLE, "ALL PRIVILEGES", S))), (ACCEPTED, []))
+
+    def test_global_role_settings(self):
+        self.assertEqual(self.result(lambda a: a["role_graph"].update(mandatory_roles="`pb59_custody_all`@`%`")),
+                         (REFUSED, ["mandatory_roles is set: every account would hold those roles"]))
+        self.assertEqual(self.result(lambda a: a["role_graph"].update(activate_all_roles_on_login=True)),
+                         (REFUSED, ["activate_all_roles_on_login is ON"]))
+        for key, value in (("mandatory_roles", None), ("activate_all_roles_on_login", "OFF")):
+            with self.subTest(key=key):
+                self.assertEqual(self.result(lambda a, k=key, v=value: a["role_graph"].update({k: v}))[0], UNKNOWN)
+
+    def test_unknown_or_unbound_edges_fail_closed(self):
+        ghost = "'ghost'@'%'"
+        self.assertEqual(self.result(lambda a: (a["role_graph"]["edges"].append(
+            {"role": ghost, "grantee": DBA, "admin": False}), a["accounts"][DBA].update(any_role=True))),
+            (UNKNOWN, [f"{DBA}: holds a role that is not a bound account (rights unknown)"]))
+        self.assertEqual(self.result(lambda a: role_account(a, ROLE) or a["role_graph"]["edges"].append(
+            {"role": ROLE, "grantee": "'ghost'@'localhost'", "admin": False}))[0], REFUSED)
+        self.assertEqual(self.result(lambda a: a.pop("role_graph")), (UNKNOWN, ["role graph not attested"]))
+        self.assertEqual(self.result(lambda a: a["bindings"].pop("role"))[0], UNKNOWN)
+        for bad in ({"role": ROLE}, {"role": ROLE, "grantee": WRITER, "admin": "N"}, [ROLE, WRITER], None):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.result(lambda a, b=bad: a["role_graph"]["edges"].append(b))[0], UNKNOWN)
+
+    def test_role_facts_must_agree_with_the_graph(self):
+        self.assertEqual(self.result(lambda a: a["accounts"][DBA].update(any_role=True)),
+                         (UNKNOWN, [f"{DBA}: any_role fact contradicts the role graph"]))
+        def hidden(a):                  # an edge the per-account fact denies is still judged from the graph
+            role_account(a, ROLE)
+            grant_role(a, ROLE, WRITER)
+            a["accounts"][WRITER]["any_role"] = False
+        verdict, reasons = self.result(hidden)
+        self.assertEqual(verdict, REFUSED)
+        self.assertIn(f"{WRITER} (writer): holds role {ROLE}", reasons)
+        self.assertIn(f"{WRITER}: any_role fact contradicts the role graph", reasons)
+        self.assertEqual(self.result(lambda a: a["role_graph"]["default_roles"].append(
+            {"account": WRITER, "role": ROLE})), (UNKNOWN, [f"{WRITER}: default role without a matching role edge"]))
+
+    def test_role_accounts_must_be_locked_and_unproxied(self):
+        def unlocked(a):
+            role_account(a, ROLE)
+            a["accounts"][ROLE]["locked"] = False
+        self.assertEqual(self.result(unlocked), (REFUSED, [f"{ROLE}: role account not locked"]))
+        def proxied(a):
+            role_account(a, ROLE)
+            a["accounts"][ROLE]["any_proxy"] = True
+        self.assertEqual(self.result(proxied), (REFUSED, [f"{ROLE}: proxy present"]))
+        definer = {"type": "procedure", "schema": "acore_characters", "name": "p", "definer": ROLE,
+                   "sql_security": "DEFINER"}
+        self.assertEqual(self.result(lambda a: role_account(a, ROLE) or a["stored_objects"].append(definer))[0],
+                         REFUSED)
+
+
+class LockTablesExceptionTest(unittest.TestCase):
+    """CS01 #80 7423123607 D1-A: exactly LOCK TABLES, schema-level, literal custody schema, writer and resolver."""
+
+    def test_exact_exception_is_accepted_and_required_for_readiness(self):
+        self.assertEqual(evaluate_both(good())["readiness"], (READY, []))
+        escaped = lambda a: (a["grants"].remove(g(RES, "LOCK TABLES", S)),
+                             a["grants"].append(g(RES, "LOCK TABLES", "acore\\_pb59\\_custody")))
+        att = copy.deepcopy(good())
+        escaped(att)
+        self.assertEqual(evaluate_both(att), {"security": (ACCEPTED, []), "readiness": (READY, [])})
+        for account in (WRITER, RES):
+            with self.subTest(account=account):
+                att = copy.deepcopy(good())
+                att["grants"].remove(g(account, "LOCK TABLES", S))
+                result = evaluate_both(att)
+                self.assertEqual(result["security"], (ACCEPTED, []))
+                self.assertEqual(result["readiness"][0], NOT_READY)
+
+    def test_boundaries(self):
+        for grant in (g(WORLD, "LOCK TABLES", S), g(UPD, "LOCK TABLES", S), g(READ, "LOCK TABLES", S),
+                      g(SYS, "LOCK TABLES", S), g(WRITER, "LOCK TABLES", "acore%"), g(RES, "LOCK TABLES", "%"),
+                      g(WRITER, "LOCK TABLES", "acore_pb59_custod_"), g(WRITER, "LOCK TABLES"),
+                      g(WRITER, "SELECT", S), g(RES, "CREATE TEMPORARY TABLES", S),
+                      g(WRITER, "LOCK TABLES", S, TABLES[0])):
+            with self.subTest(grant=grant):
+                self.assertEqual(changed(add(grant))[0], REFUSED)
+        def grantable(a):
+            a["grants"].remove(g(WRITER, "LOCK TABLES", S))
+            a["grants"].append(g(WRITER, "LOCK TABLES", S, grantable=True))
+        self.assertEqual(changed(grantable), (REFUSED, [f"{WRITER} (writer): GRANT OPTION",
+                                                       f"{WRITER} (writer): schema-level grant on {S} reaches "
+                                                       "custody"]))
+        upper = lambda a: (a["grants"].remove(g(WRITER, "LOCK TABLES", S)),
+                           a["grants"].append(g(WRITER, "LOCK TABLES", S.upper())))
+        att = copy.deepcopy(good())
+        upper(att)                                    # lctn 0: another schema, so the writer lacks the exception
+        self.assertEqual(evaluate_both(att)["security"], (ACCEPTED, []))
+        self.assertEqual(evaluate_both(att)["readiness"][0], NOT_READY)
+        self.assertEqual(changed(lambda a: (a["profile"].update(lower_case_table_names=1), upper(a)))[0], ACCEPTED)
+
+    def test_writer_may_not_insert_the_store_row(self):
+        self.assertEqual(changed(add(g(WRITER, "INSERT", S, "pb59_custody_store"))),
+                         (REFUSED, [f"{WRITER} (writer): custody privilege not allowed for this role"]))
+
+    def test_grant_ledger_tables_are_custody(self):
+        for grant in (g(WORLD, "SELECT", S, "pb59_custody_grant_set"),
+                      g(RES, "INSERT", S, "pb59_custody_grant_candidate"),
+                      g(WRITER, "DELETE", S, "pb59_custody_grant_set"),
+                      g(WRITER, "UPDATE", S, "pb59_custody_grant_candidate")):
+            with self.subTest(grant=grant):
+                self.assertEqual(changed(add(grant))[0], REFUSED)
+        for missing in (g(WRITER, "INSERT", S, "pb59_custody_grant_set"),
+                        g(RES, "SELECT", S, "pb59_custody_grant_candidate")):
+            with self.subTest(missing=missing):
+                att = copy.deepcopy(good())
+                att["grants"].remove(missing)
+                self.assertEqual(evaluate_both(att)["readiness"][0], NOT_READY)
 
 if __name__ == "__main__":
     unittest.main()

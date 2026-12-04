@@ -111,10 +111,12 @@ There are two separate verdicts:
 
 - **Typed, complete attestation.** It must include all of the following, or the result is UNKNOWN:
   - `profile`;
-  - `bindings` for every role: world, updater, writer, resolver, readback, dba and system;
+  - `bindings` for every role: world, updater, writer, resolver, readback, dba, system and role (MySQL roles);
   - role, proxy and lock facts for exactly the bound accounts;
   - the full grant inventory;
-  - the stored-object inventory, even if it is empty.
+  - the stored-object inventory, even if it is empty;
+  - the `role_graph` (D2): every `mysql.role_edges` edge (role, grantee, admin option), every
+    `mysql.default_roles` row, and the global `mandatory_roles` and `activate_all_roles_on_login` values.
 
   Exactly one writer and one resolver must be bound. A missing one is UNKNOWN; two of either is REFUSED.
   Missing *required* privileges no longer refuse isolation (a missing right weakens nothing); they make readiness
@@ -126,17 +128,39 @@ There are two separate verdicts:
   `lower_case_table_names`. A pattern that reaches `acore_pb59_custody` (for example `acore%`, `%`, or an unescaped
   `acore_pb59_custody`) is REFUSED for every non-dba role. A dangling escape is UNKNOWN. Table and column names
   are literal, compared under the same case rule.
-- **Every required privilege.** The writer needs SELECT and INSERT on all five tables plus
-  `UPDATE(last_generation)`. The resolver needs SELECT on all five, the four clearance-column UPDATEs, and DELETE on
-  both `active_*` tables. Anything missing is REFUSED as "not the provisioned profile"; anything beyond is REFUSED.
+- **Every required privilege.** The custody set is seven tables: the five custody tables plus the #184 grant
+  ledger (`pb59_custody_grant_set`, `pb59_custody_grant_candidate`). The writer needs SELECT on all seven, INSERT
+  on all but `pb59_custody_store` (the dba provisions the store row; disposable R1 showed the writer never inserts
+  it), `UPDATE(last_generation)`, and the schema `LOCK TABLES` below. The resolver needs SELECT on all seven, the
+  four clearance-column UPDATEs, DELETE on both `active_*` tables, and the schema `LOCK TABLES`. Anything missing is
+  NOT_READY; anything beyond is REFUSED.
+- **Locking-read exception (CS01 #80 7423123607 D1, option A).** On 8.0.46 `SELECT ... FOR UPDATE` needs more than
+  SELECT (disposable R1, R3, R8). Exactly `LOCK TABLES`, at schema level, on the literal custody schema
+  (`acore_pb59_custody`, or escaped `acore\_pb59\_custody`), without GRANT OPTION, is allowed for the writer
+  and the resolver only. Any wildcard pattern, any other privilege at schema level, any other role, a table-level
+  form, or a grant through a role stays REFUSED.
+- **Role graph (CS01 D2; disposable R7).** A granted role is part of the holder's rights whether or not it is
+  active or default, because the holder can run `SET ROLE ALL`. So:
+  - no service or system account may hold any role. Each one's effective rights are its own grants plus the grants
+    of every role it can reach transitively (roles granted to roles, cycles tolerated, and ordinary accounts granted
+    as roles), judged by the same rules, so a reason names the role that reaches custody
+    (`... (world) via role 'pb59_inner'@'%': custody privilege not allowed`);
+  - `WITH ADMIN OPTION` is named;
+  - `mandatory_roles` must be empty, and `activate_all_roles_on_login` OFF;
+  - a role edge whose role is not a bound account has unknown rights: UNKNOWN, unless a refusal already applies.
+    An edge granted to an unbound account is REFUSED;
+  - role accounts must be locked and unproxied, and a role account as the definer of a definer-context object is
+    REFUSED;
+  - an `any_role` fact that contradicts the graph is UNKNOWN, and the graph is still judged;
+  - roles held only by the dba, and roles nobody holds, are accepted.
 - **Global grants.** A service may hold no global privilege except USAGE. Dynamic privileges count:
   `SET_USER_ID` and `SYSTEM_USER` are refused.
 - **The `system` role.** It covers the locked built-in `mysql.sys`, `mysql.session` and `mysql.infoschema`.
   These must be attested locked, may hold administrative globals, and may hold no data-reaching global and no
   custody right.
 - **Stored objects.** Every trigger and event, and every `SQL SECURITY DEFINER` routine or view, runs with its
-  definer's rights. If the definer holds custody rights (writer, resolver or dba), or is not a bound account, the
-  object is a bridge and is REFUSED. INVOKER objects are judged by their caller's grants.
+  definer's rights. If the definer holds custody rights (writer, resolver, dba or a role), or is not a bound
+  account, the object is a bridge and is REFUSED. INVOKER objects are judged by their caller's grants.
 - **DBA credential reuse.** An account bound to two roles, for example dba plus world, is REFUSED.
 
 **Tests:** `test_grant_isolation_policy.py`, 22 tests. Every rule is covered by an adversarial case that fails for
@@ -146,6 +170,13 @@ that rule's own reason. 29 targeted mutants: all killed (first round). The 73085
 - readiness.
 
 All 19 targeted mutants on the new logic are killed; a 20th found a redundant check, which was removed.
+
+The D2 and D1-A extension (CS01 #80 7423123607) adds 15 tests, for 37 in total: R7's inactive role, nested roles,
+cycles, an ordinary account granted as a role, the lock exception not passing through a role, admin option, dba
+roles, the two global settings, unknown and unbound edges, fact/graph agreement, role account lock, proxy and
+definer, the exact lock exception and its boundaries, the store-row INSERT, and the grant ledger tables. Of 19
+targeted mutants, 18 are killed. The survivor stops a writer's `LOCK TABLES` reached through a role from counting
+for readiness; it is equivalent today, because any role on a service account is already refused.
 
 **Still needs an operator.** The checker judges only what it is given. Completeness of the grant and stored-object
 inventories, including dynamic and routine grants (`mysql.procs_priv`, `mysql.global_grants`), and the
