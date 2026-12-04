@@ -1,0 +1,13 @@
+-- REVIEW-ONLY DRAFT (CS01 #80 7423123607 D4, #68 7422747988). Not an update file: the DBUpdater and the pending
+-- importer load only *.sql, and this file is outside data/sql. Apply only after owner approval, with world writers
+-- stopped (see COLLECTOR_DB_ACCEPTANCE.md "D4 migration"): a long-open transaction on a table holds its metadata
+-- lock, and a waiting ALTER then queues every new statement on that table behind it.
+--
+-- Four non-unique secondary keys for the PB59 whole-inventory collector's reference lookups
+-- (PB59WholeInventoryCollector.h ReadReference). Names checked against stable Core c748fe78 base and updates and the
+-- IP/Playerbots character SQL: none of these tables already has a key on these columns or with these names.
+-- ALGORITHM=INPLACE, LOCK=NONE makes MySQL refuse rather than silently copy or block writes.
+ALTER TABLE `recovery_item` ADD KEY `idx_pb59_item_guid` (`ItemGuid`), ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `item_loot_storage` ADD KEY `idx_pb59_container_guid` (`containerGUID`), ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `character_aura` ADD KEY `idx_pb59_item_guid` (`itemGuid`), ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `character_inventory` ADD KEY `idx_pb59_bag_guid` (`bag`, `guid`), ALGORITHM=INPLACE, LOCK=NONE;

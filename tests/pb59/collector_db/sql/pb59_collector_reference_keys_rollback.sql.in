@@ -1,0 +1,6 @@
+-- REVIEW-ONLY DRAFT rollback for pb59_collector_reference_keys.sql.in. Drops exactly the four keys it adds; no data
+-- change. Same preconditions (owner approval, world writers stopped).
+ALTER TABLE `recovery_item` DROP KEY `idx_pb59_item_guid`, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `item_loot_storage` DROP KEY `idx_pb59_container_guid`, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `character_aura` DROP KEY `idx_pb59_item_guid`, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE `character_inventory` DROP KEY `idx_pb59_bag_guid`, ALGORITHM=INPLACE, LOCK=NONE;

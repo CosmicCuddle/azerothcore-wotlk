@@ -41,10 +41,17 @@ TABLES = ["character_inventory", "item_instance", "character_gifts", "mail_items
           "recovery_item"]
 ENCHANTS = " ".join(["0"] * 36) + " "
 OWNER, FOREIGN, UNRELATED, BIG, SMALL = 9001, 9002, 9100, 9200, 9003
-INDEXES = ["ALTER TABLE recovery_item ADD KEY idx_pb59_itemguid (ItemGuid)",
-           "ALTER TABLE item_loot_storage ADD KEY idx_pb59_container (containerGUID)",
-           "ALTER TABLE character_aura ADD KEY idx_pb59_itemguid (itemGuid)",
-           "ALTER TABLE character_inventory ADD KEY idx_pb59_bag_guid (bag, guid)"]
+KEYS_SQL = Path(__file__).resolve().parent / "sql" / "pb59_collector_reference_keys.sql.in"
+KEYS_ROLLBACK = Path(__file__).resolve().parent / "sql" / "pb59_collector_reference_keys_rollback.sql.in"
+
+
+def statements(path):
+    """The exact statements of a review-only .sql.in draft, without comments."""
+    text = "\n".join(line for line in path.read_text().splitlines() if not line.startswith("--"))
+    return [part.strip() for part in text.split(";") if part.strip()]
+
+
+INDEXES = statements(KEYS_SQL)
 
 
 def die(message):

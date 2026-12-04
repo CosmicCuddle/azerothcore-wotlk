@@ -18,8 +18,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_collector_db_acceptance import (DATABASE, EXPECTED_VERSION, HEADERS, MIGRATION, MYSQLD, PLAYER,  # noqa: E402
-                                         SOURCE, STABLE_CORE, TABLES, Server, blob, die, section)
+from run_collector_db_acceptance import (DATABASE, EXPECTED_VERSION, HEADERS, INDEXES, MIGRATION, MYSQLD,  # noqa
+                                         PLAYER, SOURCE, STABLE_CORE, TABLES, Server, blob, die, section)
 
 CUSTODY = "data/sql/updates/pending_db_characters/pb59_custody_v1.sql.in"
 GRANTS = "data/sql/updates/pending_db_characters/pb59_custody_grants_v1.sql.in"
@@ -45,7 +45,7 @@ def build(work):
     return binary
 
 
-def provision(server, db):
+def provision(server, db, keys=False):
     if server.sql(f"CREATE DATABASE {db}", "mysql") is None:
         die(f"create {db}")
     for table in TABLES:
@@ -58,6 +58,8 @@ def provision(server, db):
     for label, sql in (("migration", migration), ("custody schema", templates[0]), ("grant ledger", templates[1])):
         if server.sql("", db, stdin=sql) is None:
             die(f"{label} for {db}")
+    if keys and server.sql("", db, stdin=";\n".join(INDEXES) + ";") is None:
+        die(f"review-only collector keys for {db}")
 
 
 def main():
@@ -65,6 +67,7 @@ def main():
     p.add_argument("--root", required=True, type=Path)
     p.add_argument("--approval", required=True)
     p.add_argument("--allow-root-daemon", action="store_true")
+    p.add_argument("--with-keys", action="store_true", help="apply the review-only collector key draft")
     args = p.parse_args()
     if not args.approval.startswith("owner-approved:") or len(args.approval) <= len("owner-approved:"):
         die("--approval must be owner-approved:<reference>")
@@ -92,7 +95,7 @@ def main():
         server.start()
         for index, case in enumerate(cases):
             db = f"pb59e_{index}"
-            provision(server, db)
+            provision(server, db, keys=args.with_keys)
             r = subprocess.run([str(binary), str(server.sock), db, EXPECTED_VERSION, case], capture_output=True,
                                text=True, timeout=120)
             produced = [json.loads(line) for line in r.stdout.splitlines() if line.startswith("{")]
@@ -109,7 +112,7 @@ def main():
                 "tests/pb59/custody_db/mysql_marker_session.h", "tests/pb59/collector_db/clearance_e2e_case.cpp",
                 "tests/pb59/collector_db/run_clearance_e2e_acceptance.py"):
         sources[rel] = blob((SOURCE / rel).read_bytes())
-    report = {"approval": args.approval, "release_acceptance": False,
+    report = {"approval": args.approval, "release_acceptance": False, "with_keys": args.with_keys,
               "scope": "test-only: #179/#181/#182 whole-inventory clearance end to end on a real disposable MySQL; "
                        "harness review/grant evidence; synthetic rows",
               "sources": sources, "checks": checks, "cases": len(cases), "total_checks": len(checks),
