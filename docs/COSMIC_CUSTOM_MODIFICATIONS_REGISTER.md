@@ -925,3 +925,15 @@ keeps that admission on the same transaction through commit. It also
 refuses unreadable footprints and unknown acknowledgements. Native
 writers and disposable MySQL acceptance remain pending. Roll back by
 discarding the isolated draft.
+
+### PB59 protected detached grant transaction (4 December 2026)
+
+Child of Core185 `7ca38191384c4e3b85c2b12c3def43877cb779a3`. A dormant
+grant adapter locks the active forward root, matches the full persisted
+seal against its acknowledged receipt and consumes the selected
+RandomBot item claims before callbacks. It checks actor and transaction
+continuity between creation, attachment and save. Partial effects and
+unknown commits retain the native plan. The clearance reader shares
+the seal validation. Native Item and connection wiring and disposable
+MySQL acceptance remain open. Roll back by discarding the isolated
+draft.
