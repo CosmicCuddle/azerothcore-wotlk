@@ -684,6 +684,30 @@ hooks against the retained owner authority and fixed variant before
 connecting the producer. The legacy Item factory and ordinary
 dispatch retain their existing entry points.
 
+### Physical grant transaction and native save staging
+
+`MySqlGrantTransaction` takes exclusive ownership of a dedicated,
+already attested MySQL connection. The default database is the custody
+schema. The Characters schema is supplied by the provider and qualified
+for both `INSERT` statements. The adapter refuses an existing
+transaction or enabled reconnect, checks the client thread and server
+`CONNECTION_ID()` at open and before commit, and checks transaction
+continuity through the fixed custody reads and inventory inserts.
+
+`Player::StagePB59AttachedGrantSave` reads the exact live links and new
+item fields while the forward ticket and owner reservation are current.
+It reuses the normal item serializer for charges and enchantments. The
+driver issues a one-shot save permit after attachment, bound to the
+locked transaction, owner and candidate GUID. Duplicate item or slot
+keys refuse the insert pair. Failure invalidates the connection for
+further writes. Close discards uncommitted rows, and an uncertain commit
+is never replayed.
+
+The C API fixture exercises the exact adapter with synthetic MySQL
+responses. Acceptance needs the native destination and item owner,
+the role-bound provider and real InnoDB cases for duplicate keys,
+disconnect, rollback and lost acknowledgement on the pinned schema.
+
 ### Durable admission for ordinary inventory writers
 
 `PB59DurableInventoryWriter.h` is the one-shot transaction boundary for

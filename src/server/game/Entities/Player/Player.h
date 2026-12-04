@@ -663,6 +663,12 @@ namespace PB59::Recovery
     struct InventoryWriteValues;
     struct Operation;
 }
+namespace PB59::Custody
+{
+    class GrantSavePermit;
+    class MySqlGrantTransaction;
+    struct InventoryWriterTransaction;
+}
 
 class Quest;
 class Spell;
@@ -1134,6 +1140,11 @@ public:
     [[nodiscard]] bool CheckPB59InventoryBatchPlan(uint64 owner, uint64 ownerIncarnation,
         uint64 sessionIncarnation, PB59::Stamp const& stamp,
         std::span<PB59::InventoryBatchMove const> moves) const;
+    // Stage the exact new object on the protected, already locked connection.
+    [[nodiscard]] bool StagePB59AttachedGrantSave(uint16 pos, Item const* expected,
+        PB59::TransactionAdmission::Ticket ticket, PB59::Custody::MySqlGrantTransaction& writer,
+        PB59::Custody::InventoryWriterTransaction const& transaction,
+        PB59::Custody::GrantSavePermit& permit) const noexcept;
     // Synchronous serialized owner/world-context only. Owns policy callbacks,
     // reservation protection, native moves and reverse restoration. No DB commit.
     [[nodiscard]] PB59::InventoryBatchResult ExecutePB59InventoryBatchPlan(uint64 owner,

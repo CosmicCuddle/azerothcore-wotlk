@@ -364,6 +364,53 @@ void Item::UpdateDuration(Player* owner, uint32 diff)
     SetState(ITEM_CHANGED, owner);                          // save new time in database
 }
 
+namespace
+{
+std::string ItemSaveCharges(Item const& item)
+{
+    std::ostringstream stream;
+    for (uint8 index = 0; index < MAX_ITEM_PROTO_SPELLS; ++index)
+        stream << item.GetSpellCharges(index) << ' ';
+    return stream.str();
+}
+
+std::string ItemSaveEnchantments(Item const& item)
+{
+    std::ostringstream stream;
+    for (uint8 index = 0; index < MAX_ENCHANTMENT_SLOT; ++index)
+    {
+        auto const slot = EnchantmentSlot(index);
+        stream << item.GetEnchantmentId(slot) << ' ' << item.GetEnchantmentDuration(slot) << ' ' <<
+            item.GetEnchantmentCharges(slot) << ' ';
+    }
+    return stream.str();
+}
+}
+
+bool Item::CapturePB59GrantInstance(PB59::Custody::GrantStorageRow& row) const
+{
+    auto const duration = GetUInt32Value(ITEM_FIELD_DURATION);
+    auto const property = GetItemRandomPropertyId();
+    auto const durability = GetUInt32Value(ITEM_FIELD_DURABILITY);
+    if (GetState() != ITEM_NEW || GetCount() != 1 || IsInWorld() || PB59HasObjectUpdatePending() ||
+        duration > std::numeric_limits<int32>::max() || !std::in_range<int16>(property) ||
+        durability > std::numeric_limits<uint16>::max() || m_text.size() > PB59::Recovery::MaximumTextBytes)
+        return false;
+
+    row.entry = GetEntry();
+    row.creator = GetGuidValue(ITEM_FIELD_CREATOR).GetCounter();
+    row.giftCreator = GetGuidValue(ITEM_FIELD_GIFTCREATOR).GetCounter();
+    row.flags = GetUInt32Value(ITEM_FIELD_FLAGS);
+    row.playedTime = GetUInt32Value(ITEM_FIELD_CREATE_PLAYED_TIME);
+    row.duration = static_cast<int32>(duration);
+    row.randomProperty = static_cast<int16>(property);
+    row.durability = static_cast<uint16>(durability);
+    row.charges = ItemSaveCharges(*this);
+    row.enchantments = ItemSaveEnchantments(*this);
+    row.text = m_text;
+    return true;
+}
+
 bool Item::AppendItemInstanceSave(Transaction<CharacterDatabaseConnection>& transaction,
     PB59::Recovery::InventoryWriteValues* expected) const
 {
@@ -383,21 +430,9 @@ bool Item::AppendItemInstanceSave(Transaction<CharacterDatabaseConnection>& tran
     instance->SetData(++index, GetCount());
     instance->SetData(++index, GetUInt32Value(ITEM_FIELD_DURATION));
 
-    std::ostringstream ssSpells;
-    for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
-        ssSpells << GetSpellCharges(i) << ' ';
-    instance->SetData(++index, ssSpells.str());
-
+    instance->SetData(++index, ItemSaveCharges(*this));
     instance->SetData(++index, GetUInt32Value(ITEM_FIELD_FLAGS));
-
-    std::ostringstream ssEnchants;
-    for (uint8 i = 0; i < MAX_ENCHANTMENT_SLOT; ++i)
-    {
-        ssEnchants << GetEnchantmentId(EnchantmentSlot(i)) << ' ';
-        ssEnchants << GetEnchantmentDuration(EnchantmentSlot(i)) << ' ';
-        ssEnchants << GetEnchantmentCharges(EnchantmentSlot(i)) << ' ';
-    }
-    instance->SetData(++index, ssEnchants.str());
+    instance->SetData(++index, ItemSaveEnchantments(*this));
     instance->SetData(++index, GetItemRandomPropertyId());
     instance->SetData(++index, GetUInt32Value(ITEM_FIELD_DURABILITY));
     instance->SetData(++index, GetUInt32Value(ITEM_FIELD_CREATE_PLAYED_TIME));

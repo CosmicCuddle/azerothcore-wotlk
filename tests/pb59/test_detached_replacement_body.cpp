@@ -1,25 +1,31 @@
 #include "PB59ProtectedGrantWriter.h"
 #include "EquipmentCaptureState.h"
 #include "PB59RecoveryUpdateObservation.h"
+#include "PB59RecoveryEvidence.h"
 #include <cassert>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 using uint32 = std::uint32_t;
 using uint8 = std::uint8_t;
 using int32 = std::int32_t;
+using int16 = std::int16_t;
+using uint16 = std::uint16_t;
 constexpr unsigned ITEM_CLASS_ARMOR=4, ITEM_CLASS_WEAPON=2, INVTYPE_NON_EQUIP=0,
     INVTYPE_BODY=4, INVTYPE_TABARD=19, INVTYPE_BAG=18, INVTYPE_QUIVER=27,
     INVTYPE_AMMO=24, INVTYPE_RELIC=28, ITEM_QUALITY_HEIRLOOM=7,
     NULL_SLOT=255, PROP_ENCHANTMENT_SLOT_0=7, MAX_INSPECTED_ENCHANTMENT_SLOT=7,
-    DEFAULT_NON_CROSSREALM_REALM_ID=0, MAX_ITEM_PROTO_SPELLS=5;
+    DEFAULT_NON_CROSSREALM_REALM_ID=0, MAX_ITEM_PROTO_SPELLS=5, MAX_ENCHANTMENT_SLOT=12;
 
 enum Field { ITEM_FIELD_OWNER, ITEM_FIELD_CONTAINED, ITEM_FIELD_STACK_COUNT, ITEM_FIELD_MAXDURABILITY,
-    ITEM_FIELD_DURABILITY, ITEM_FIELD_DURATION, ITEM_FIELD_CREATE_PLAYED_TIME };
+    ITEM_FIELD_DURABILITY, ITEM_FIELD_DURATION, ITEM_FIELD_CREATE_PLAYED_TIME, ITEM_FIELD_CREATOR,
+    ITEM_FIELD_GIFTCREATOR, ITEM_FIELD_FLAGS, ITEM_FIELD_END };
 enum class HighGuid { Item, Player };
+enum EnchantmentSlot : uint8 {};
 
 struct ObjectGuid
 {
@@ -35,13 +41,25 @@ struct ObjectGuid
 };
 ObjectGuid const ObjectGuid::Empty{};
 
+class Item;
 struct Player;
+namespace PB59
+{
+struct TransactionAdmission
+{
+    using Ticket = std::uint64_t;
+    enum class Access { Forward };
+    bool CanAccess(Ticket ticket, Access) const { return ticket == 5; }
+};
+}
+
 struct WorldSession
 {
     Player const* player = nullptr;
     std::uint64_t incarnation = 18;
     Player const* GetPlayer() const { return player; }
-    bool PlayerLoading() const { return false; }
+    bool loading = false;
+    bool PlayerLoading() const { return loading; }
     bool PlayerLogout() const { return false; }
     std::uint64_t GetPB59SessionIncarnation() const { return incarnation; }
 };
@@ -50,6 +68,15 @@ struct Player
     struct Equipment { bool held = true; bool InventoryQuarantined() const { return held; } } equipment;
     WorldSession session{this};
     std::uint64_t incarnation = 7;
+    Equipment& _pb59Equipment = equipment;
+    PB59::TransactionAdmission _pb59Transaction;
+    Item const* staged = nullptr;
+    uint16 stagedPosition = 0;
+    struct SlotLinks { ObjectGuid fieldGuid, containerGuid; };
+    std::optional<SlotLinks> CheckPB59InventoryItemSave(uint16 pos, Item const* expected) const;
+    bool StagePB59AttachedGrantSave(uint16 pos, Item const* expected, PB59::TransactionAdmission::Ticket,
+        PB59::Custody::MySqlGrantTransaction&, PB59::Custody::InventoryWriterTransaction const&,
+        PB59::Custody::GrantSavePermit&) const noexcept;
     ObjectGuid GetGUID() const { return {123}; }
     WorldSession const* GetSession() const { return &session; }
     Equipment const& GetPB59EquipmentState() const { return equipment; }
@@ -94,7 +121,6 @@ std::map<uint32, std::vector<Ench>> RandomItemEnch;
 uint32 suffixFactor=25;
 uint32 GenerateEnchSuffixFactor(uint32) { return suffixFactor; }
 
-class Item;
 enum class HookFault { None, DeleteItem, Mutate, OwnerLost, Exception, ConstructorOwnerLost };
 struct ScriptMgr
 {
@@ -128,7 +154,7 @@ public:
     static inline bool wrongProperty = false, queueUnexpected = false, worldUnexpected = false;
     uint32 entry = 0, slot = 0;
     int32 property = 0;
-    std::array<uint32, 7> fields{};
+    std::array<uint32, ITEM_FIELD_END> fields{};
     std::array<int32, 5> charges{};
     bool queued = false, world = false, m_lootGenerated = false, mb_in_trade = false;
     uint32 m_refundRecipient = 0, m_paidMoney = 0, m_paidExtendedCost = 0;
@@ -141,6 +167,7 @@ public:
     bool Create(ObjectGuid::LowType, uint32, Player const*);
     bool CreateInternal(ObjectGuid::LowType, uint32, Player const*, bool);
     static std::unique_ptr<Item> CreatePB59Detached(uint32, int32);
+    bool CapturePB59GrantInstance(PB59::Custody::GrantStorageRow&) const;
 
 #include "grant_api.inc"
 
@@ -149,6 +176,11 @@ public:
     void SetGuidValue(Field f, ObjectGuid v) { fields[f]=v.id; }
     void SetUInt32Value(Field f, uint32 v) { fields[f]=v; }
     void SetSpellCharges(uint8 i, int32 v) { charges[i]=v; }
+    int32 GetSpellCharges(uint8 i) const { return charges[i]; }
+    uint32 GetUInt32Value(Field f) const { return fields[f]; }
+    uint32 GetEnchantmentId(EnchantmentSlot slot) const { return slot == 1 ? 91 : 0; }
+    uint32 GetEnchantmentDuration(EnchantmentSlot) const { return 0; }
+    uint32 GetEnchantmentCharges(EnchantmentSlot) const { return 0; }
     void SetSlot(uint32 v) { slot=v; }
 
     void SetItemRandomProperties(int32 p)
@@ -182,6 +214,7 @@ public:
 
 #include "init.inc"
 #include "factory.inc"
+#include "grant_storage.inc"
 
 struct Hook
 {
@@ -213,6 +246,35 @@ Hook firstHook{true}, secondHook{false};
     return true
 
 #include "checked.inc"
+
+class PB59::Custody::MySqlGrantTransaction
+{
+public:
+    InventoryWriterTransaction witness;
+    bool current = true;
+    std::optional<GrantStorageRow> inserted;
+    std::optional<InventoryWriterTransaction> CurrentInventoryWrite() const
+    {
+        return current ? std::optional(witness) : std::nullopt;
+    }
+    bool InsertGrant(InventoryWriterTransaction const& transaction, GrantSavePermit& permit,
+        GrantStorageRow const& row)
+    {
+        if (CurrentInventoryWrite() != transaction || !permit.Consume(transaction, row.owner, row.item))
+            return false;
+        inserted = row;
+        return true;
+    }
+};
+
+std::optional<Player::SlotLinks> Player::CheckPB59InventoryItemSave(uint16 pos, Item const* expected) const
+{
+    if (!expected || expected != staged || pos != stagedPosition)
+        return std::nullopt;
+    return SlotLinks{expected->GetGUID(), {34}};
+}
+
+#include "stage_grant.inc"
 
 namespace
 {
@@ -308,13 +370,29 @@ struct NativeSession
     bool AttachGrant(InventoryWriterTransaction const&, std::uint64_t, std::size_t, uint32) noexcept
     {
         assert(retained && retained->GetGUID().GetCounter() == guid);
+        owner.staged = retained.get();
+        owner.stagedPosition = 0x1307;
         ++attachments;
         return true;
     }
-    bool StageGrantSave(InventoryWriterTransaction const&, std::uint64_t, std::size_t, uint32) noexcept
+    bool StageGrantSave(InventoryWriterTransaction const& transaction, std::uint64_t, std::size_t, uint32 item,
+        GrantSavePermit& permit) noexcept
     {
         ++saves;
-        return true;
+        MySqlGrantTransaction writer{transaction, false, {}};
+        auto const pos = owner.stagedPosition;
+        assert(!owner.StagePB59AttachedGrantSave(pos, retained.get(), 5, writer, transaction, permit));
+        writer.current = true;
+        assert(!owner.StagePB59AttachedGrantSave(pos, retained.get(), 9, writer, transaction, permit));
+        assert(!owner.StagePB59AttachedGrantSave(pos + 1, retained.get(), 5, writer, transaction, permit));
+        owner.session.loading = true;
+        assert(!owner.StagePB59AttachedGrantSave(pos, retained.get(), 5, writer, transaction, permit));
+        owner.session.loading = false;
+        assert(!writer.inserted);
+        bool const staged = owner.StagePB59AttachedGrantSave(pos, retained.get(), 5, writer, transaction, permit);
+        assert(staged && writer.inserted && writer.inserted->owner == 123 && writer.inserted->item == item);
+        assert(writer.inserted->bag == 34 && writer.inserted->slot == 7 && writer.inserted->randomProperty == 101);
+        return staged;
     }
     bool CommitDurably(InventoryWriterTransaction const&) noexcept
     {
@@ -390,6 +468,40 @@ void RunNativeChecks(unsigned& n)
         ++n;
     }
 }
+
+void CheckGrantStorage(unsigned& n)
+{
+    auto item = Item::CreatePB59Detached(3, -201);
+    assert(item);
+    item->m_text = "grant";
+    item->SetGuidValue(ITEM_FIELD_CREATOR, {734});
+    GrantStorageRow row;
+    row.owner = 123;
+    row.item = item->GetGUID().GetCounter();
+    assert(item->CapturePB59GrantInstance(row));
+    assert(row.entry == 3 && row.creator == 734 && row.randomProperty == -201 && row.durability == 50);
+    assert(row.charges == "-3 0 0 0 0 " && row.enchantments.starts_with("0 0 0 91 0 0 ") && row.text == "grant");
+    assert(row.owner == 123 && row.item == item->GetGUID().GetCounter());
+    n += 4;
+
+    for (auto const field : {ITEM_FIELD_STACK_COUNT, ITEM_FIELD_DURATION, ITEM_FIELD_DURABILITY})
+    {
+        auto const previous = item->GetUInt32Value(field);
+        item->SetUInt32Value(field, std::numeric_limits<uint32>::max());
+        assert(!item->CapturePB59GrantInstance(row));
+        item->SetUInt32Value(field, previous);
+        ++n;
+    }
+    item->property = std::numeric_limits<int32>::max();
+    assert(!item->CapturePB59GrantInstance(row));
+    item->property = -201;
+    item->m_text.resize(PB59::Recovery::MaximumTextBytes + 1);
+    assert(!item->CapturePB59GrantInstance(row));
+    item->m_text.clear();
+    item->world = true;
+    assert(!item->CapturePB59GrantInstance(row));
+    n += 3;
+}
 }
 
 int main(){unsigned n=0;
@@ -404,5 +516,5 @@ sidecar.cross=true;CHECK(!Item::CreatePB59Detached(1,0));sidecar.cross=false;suf
 sItemRandomPropertiesStore.ids.erase(101);CHECK(!Item::CreatePB59Detached(2,101));sItemRandomPropertiesStore.ids.insert(101);
 Item::wrongProperty=true;CHECK(!Item::CreatePB59Detached(2,101));Item::wrongProperty=false;Item::queueUnexpected=true;CHECK(!Item::CreatePB59Detached(1,0));Item::queueUnexpected=false;Item::worldUnexpected=true;CHECK(!Item::CreatePB59Detached(1,0));Item::worldUnexpected=false;CHECK(Item::alive==0);CHECK(scriptMgr.notifications==0);
 {Player p;Item i;CHECK(i.Create(999,1,&p));CHECK(scriptMgr.notifications==1&&scriptMgr.owner==&p);CHECK(i.GetOwnerGUID().id==123&&i.GetGuidValue(ITEM_FIELD_CONTAINED).id==123);}
-CHECK(Item::alive==0);RunNativeChecks(n);CHECK(Item::alive==0);std::cout<<n<<" checks PASS\n";
+CHECK(Item::alive==0);RunNativeChecks(n);CheckGrantStorage(n);CHECK(Item::alive==0);std::cout<<n<<" checks PASS\n";
 }

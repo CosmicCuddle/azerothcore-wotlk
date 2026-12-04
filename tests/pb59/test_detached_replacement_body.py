@@ -25,11 +25,18 @@ def main():
     item = (DIR / "Item.cpp").read_text()
     item_header = (DIR / "Item.h").read_text()
     enchant = (DIR / "ItemEnchantmentMgr.cpp").read_text()
+    storage = (PLAYER / "PlayerStorage.cpp").read_text()
     script = (ROOT / "src/server/game/Scripting/ScriptDefines/MiscScript.cpp").read_text()
     snippets = {
         "factory.inc": excerpt(item, "namespace\n{\nItemTemplate const* PB59GrantTemplate", "Item* Item::CloneItem"),
         "grant_api.inc": excerpt(item_header, "    class PB59Grant final", "    Item();"),
         "init.inc": excerpt(item, "bool Item::Create(ObjectGuid::LowType", "// Returns true if Item is a bag"),
+        "grant_storage.inc": excerpt(
+            item, "namespace\n{\nstd::string ItemSaveCharges", "bool Item::AppendItemInstanceSave"
+        ),
+        "stage_grant.inc": excerpt(
+            storage, "bool Player::StagePB59AttachedGrantSave", "bool Player::AppendPB59InventorySaveBatch"
+        ),
         "membership.inc": excerpt(enchant, "bool HasItemEnchantMod", "uint32 GetItemEnchantMod"),
         "checked.inc": excerpt(script, "bool ScriptMgr::OnPB59GrantItemCreate", "bool ScriptMgr::CanApplySoulboundFlag"),
     }
