@@ -1,0 +1,29 @@
+-- Manual additive grant ledger for the PB59 custody store. Provision the base store first.
+-- The normal updater and pending importer only load .sql files.
+CREATE TABLE `pb59_custody_grant_set` (
+  `installation_id` BIGINT UNSIGNED NOT NULL,
+  `realm_id` INT UNSIGNED NOT NULL,
+  `generation` BIGINT UNSIGNED NOT NULL,
+  `ordinal` BIGINT UNSIGNED NOT NULL,
+  `allocator_incarnation` BINARY(16) NOT NULL,
+  `item_count` SMALLINT UNSIGNED NOT NULL,
+  PRIMARY KEY (`installation_id`, `realm_id`, `generation`, `ordinal`),
+  CONSTRAINT `fk_pb59_grant_set_root` FOREIGN KEY (`installation_id`, `realm_id`, `generation`, `ordinal`)
+    REFERENCES `pb59_custody_attempt` (`installation_id`, `realm_id`, `generation`, `ordinal`),
+  CONSTRAINT `ck_pb59_grant_set_count` CHECK (`item_count` <= 1024),
+  CONSTRAINT `ck_pb59_grant_set_allocator` CHECK (`allocator_incarnation` <> X'00000000000000000000000000000000')
+) ENGINE=InnoDB;
+
+CREATE TABLE `pb59_custody_grant_candidate` (
+  `installation_id` BIGINT UNSIGNED NOT NULL,
+  `realm_id` INT UNSIGNED NOT NULL,
+  `generation` BIGINT UNSIGNED NOT NULL,
+  `ordinal` BIGINT UNSIGNED NOT NULL,
+  `position` SMALLINT UNSIGNED NOT NULL,
+  `item_guid` INT UNSIGNED NOT NULL,
+  PRIMARY KEY (`installation_id`, `realm_id`, `generation`, `ordinal`, `position`),
+  UNIQUE KEY `uq_pb59_grant_generation_guid` (`installation_id`, `realm_id`, `generation`, `item_guid`),
+  CONSTRAINT `fk_pb59_grant_candidate_set` FOREIGN KEY (`installation_id`, `realm_id`, `generation`, `ordinal`)
+    REFERENCES `pb59_custody_grant_set` (`installation_id`, `realm_id`, `generation`, `ordinal`),
+  CONSTRAINT `ck_pb59_grant_candidate_identity` CHECK (`position` < 1024 AND `item_guid` > 0)
+) ENGINE=InnoDB;

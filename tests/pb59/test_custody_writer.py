@@ -1,4 +1,4 @@
-"""Run prepared custody writes against a scripted session without opening a database."""
+"""Run prepared custody writes and sealed grant capture without opening a database."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -11,6 +11,7 @@ parser.add_argument("--mutants", action="store_true")
 args = parser.parse_args()
 
 fixture = Path(__file__).with_name("custody_writer_checks.cpp")
+grant_fixture = fixture.with_name("grant_capture_checks.cpp")
 root = fixture.resolve().parents[2]
 name = "PB59CustodyWriter.h"
 source = (root / "src/server/database/Database/Implementation" / name).read_text(encoding="utf-8")
@@ -26,6 +27,10 @@ with tempfile.TemporaryDirectory(prefix="pb59-custody-writer-") as temporary:
     header.write_text(source, encoding="utf-8")
     subprocess.run(command, check=True, timeout=90)
     subprocess.run([str(binary)], check=True, timeout=30)
+    grant_binary = work / "grant-capture.exe"
+    grant_command = args.compiler + flags + ["-I", str(work), str(grant_fixture), "-o", str(grant_binary)]
+    subprocess.run(grant_command, check=True, timeout=90)
+    subprocess.run([str(grant_binary)], check=True, timeout=30)
 
     if args.mutants:
         variants = [
@@ -38,7 +43,10 @@ with tempfile.TemporaryDirectory(prefix="pb59-custody-writer-") as temporary:
             ("                _writer._generation = 0;\n", ""),
             ("!= root.ordinal)\n", "== std::nullopt)\n"),
             ("root.generation, root.ordinal, item) != 1)", "root.generation, root.ordinal, item) == 2)"),
-            ("a.ordinal = m.ordinal AND a.item_guid", "a.item_guid"),
+            ("a.ordinal = m.ordinal AND a.item_guid = m.item_guid WHERE m.installation_id = ? AND m.realm_id = ? \"\n"
+             "        \"AND m.generation = ? AND m.ordinal = ? AND m.item_guid = ? FOR SHARE",
+             "a.item_guid = m.item_guid WHERE m.installation_id = ? AND m.realm_id = ? \"\n"
+             "        \"AND m.generation = ? AND m.ordinal = ? AND m.item_guid = ? FOR SHARE"),
             ("!writes.items.empty() && writes.Valid()", "writes.Valid()"),
             ("_scope.realm, _scope.installation, _scope.realm) != 0)",
              "_scope.realm, _scope.installation, _scope.realm) == std::nullopt)"),

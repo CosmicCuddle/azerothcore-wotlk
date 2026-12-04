@@ -902,3 +902,15 @@ durable references including the custom `recovery_item.ItemGuid` from
 stable Core. Failed reads and stale transaction identity refuse the scan.
 The native operator session and disposable MySQL acceptance remain
 pending. Roll back by discarding the isolated draft.
+
+### PB59 durable sealed grant candidates (4 December 2026)
+
+Child of Core182 `dfbe994ea30f862ebd5ee3c3990be7312e6f6ed9`. Adds the
+optional manual grant ledger and a dormant writer which seals a closed
+candidate set under the exact forward root and allocator witness before
+issuing one-shot item claims. The clearance proof now locks and reads
+the persisted seal and candidate positions. It requires a real seal
+even when empty. Native producer routing, durable candidate admission
+for other writers and disposable MySQL acceptance remain pending.
+Roll back by discarding the isolated draft. Retain the ledger if it is
+later provisioned under approval.

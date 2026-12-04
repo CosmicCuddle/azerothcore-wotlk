@@ -2,23 +2,27 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <concepts>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 
 namespace PB59::Custody
 {
 using RestoreEpoch = std::array<std::uint8_t, 16>;
+using AllocatorIncarnation = std::array<std::uint8_t, 16>;
 using Parameter = std::variant<std::uint64_t, RestoreEpoch>;
 
 inline constexpr std::uint64_t Format = 1;
 inline constexpr std::uint64_t MaximumActiveOwners = 256;
 inline constexpr std::size_t MaximumMembers = 64;
+inline constexpr std::size_t MaximumGrantCandidates = 1024;
 
 struct StoreScope
 {
@@ -78,6 +82,57 @@ struct RecoveryEvidence
             !writes.items.empty() && writes.Valid();
     }
 };
+
+struct GrantCaptureRequest
+{
+    StoreScope scope;
+    Attempt root;
+    ItemWriteEvidence original;
+    AllocatorIncarnation allocator;
+    std::span<std::uint32_t const> candidates;
+};
+
+namespace GrantStatement
+{
+    static_assert(MaximumGrantCandidates == 1024 && MaximumMembers == 64);
+    inline constexpr std::string_view LockRoot =
+        "SELECT r.ordinal FROM pb59_custody_attempt AS r INNER JOIN pb59_custody_active_owner AS a "
+        "ON a.installation_id = r.installation_id AND a.realm_id = r.realm_id AND a.generation = r.generation "
+        "AND a.ordinal = r.ordinal AND a.owner_guid = r.owner_guid "
+        "WHERE r.installation_id = ? AND r.realm_id = ? AND r.generation = ? AND r.ordinal = ? "
+        "AND r.kind = 1 AND r.cleared_at IS NULL AND r.owner_guid = ? AND r.owner_incarnation = ? "
+        "AND r.session_incarnation = ? AND r.operation_ticket = ? AND r.stamp_session = ? AND r.stamp_revision = ? "
+        "AND r.item_count = ? FOR UPDATE";
+    inline constexpr std::string_view LockOriginalAt =
+        "SELECT m.item_guid FROM pb59_custody_member AS m INNER JOIN pb59_custody_active_item AS a "
+        "ON a.installation_id = m.installation_id AND a.realm_id = m.realm_id AND a.generation = m.generation "
+        "AND a.ordinal = m.ordinal AND a.item_guid = m.item_guid WHERE m.installation_id = ? AND m.realm_id = ? "
+        "AND m.generation = ? AND m.ordinal = ? AND m.`position` = ? FOR UPDATE";
+    inline constexpr std::string_view CountOriginals =
+        "SELECT COUNT(*) FROM (SELECT `position` FROM pb59_custody_member WHERE installation_id = ? "
+        "AND realm_id = ? AND generation = ? AND ordinal = ? LIMIT 65 FOR UPDATE) AS originals";
+    inline constexpr std::string_view CountActiveOriginals =
+        "SELECT COUNT(*) FROM (SELECT item_guid FROM pb59_custody_active_item WHERE installation_id = ? "
+        "AND realm_id = ? AND generation = ? AND ordinal = ? LIMIT 65 FOR UPDATE) AS active_originals";
+    inline constexpr std::string_view IsActiveOriginal =
+        "SELECT EXISTS (SELECT item_guid FROM pb59_custody_active_item WHERE installation_id = ? "
+        "AND realm_id = ? AND item_guid = ? LIMIT 1 FOR UPDATE)";
+    inline constexpr std::string_view InsertSet =
+        "INSERT INTO pb59_custody_grant_set "
+        "(installation_id, realm_id, generation, ordinal, allocator_incarnation, item_count) VALUES (?, ?, ?, ?, ?, ?)";
+    inline constexpr std::string_view InsertCandidate =
+        "INSERT INTO pb59_custody_grant_candidate "
+        "(installation_id, realm_id, generation, ordinal, `position`, item_guid) VALUES (?, ?, ?, ?, ?, ?)";
+    inline constexpr std::string_view LockSet =
+        "SELECT item_count FROM pb59_custody_grant_set WHERE installation_id = ? AND realm_id = ? "
+        "AND generation = ? AND ordinal = ? AND allocator_incarnation = ? FOR UPDATE";
+    inline constexpr std::string_view CountCandidates =
+        "SELECT COUNT(*) FROM (SELECT `position` FROM pb59_custody_grant_candidate WHERE installation_id = ? "
+        "AND realm_id = ? AND generation = ? AND ordinal = ? LIMIT 1025 FOR UPDATE) AS candidates";
+    inline constexpr std::string_view LockCandidateAt =
+        "SELECT item_guid FROM pb59_custody_grant_candidate WHERE installation_id = ? AND realm_id = ? "
+        "AND generation = ? AND ordinal = ? AND `position` = ? FOR UPDATE";
+}
 
 namespace Statement
 {
@@ -151,7 +206,101 @@ concept MarkerSession = requires(Session& session, std::string_view sql, std::sp
     { session.Abandon() } noexcept -> std::same_as<void>;
 };
 
+// The grant writer and GUID allocator share the same serialized owner
+// authority. BeginGrantCapture attests the base store and both InnoDB
+// grant tables, their keys and durable commit on the authoritative primary.
+// CurrentAllocator returns the native allocator incarnation while this
+// authority is held, including across the commit acknowledgement.
+template<class Session>
+concept GrantMarkerSession = MarkerSession<Session> && requires(Session& session)
+{
+    { session.BeginGrantCapture() } noexcept -> std::same_as<bool>;
+    { session.CurrentAllocator() } noexcept -> std::same_as<std::optional<AllocatorIncarnation>>;
+};
+
 enum class WriteStatus { Refused, Unconfirmed, InsertedDurably };
+
+// Valid only for allocations made without write-capable callbacks. A native
+// producer must claim its item under the same serialized owner admission
+// before exposing the allocation to callbacks, inventory or persistence.
+class GrantSealReceipt final
+{
+    [[nodiscard]] static auto Identity(ItemWriteEvidence const& evidence) noexcept
+    {
+        return std::tie(evidence.ownerGuid, evidence.ownerIncarnation, evidence.sessionIncarnation,
+            evidence.operationTicket, evidence.stampSession, evidence.stampRevision);
+    }
+
+public:
+    GrantSealReceipt(GrantSealReceipt const&) = delete;
+    GrantSealReceipt& operator=(GrantSealReceipt const&) = delete;
+    GrantSealReceipt& operator=(GrantSealReceipt&&) = delete;
+    GrantSealReceipt(GrantSealReceipt&& other) noexcept
+        : _scope(other._scope), _root(other._root), _allocator(other._allocator), _owner(other._owner),
+          _originals(other._originals), _candidates(other._candidates), _claimed(other._claimed),
+          _originalCount(other._originalCount), _candidateCount(other._candidateCount),
+          _live(std::exchange(other._live, false)) {}
+
+    [[nodiscard]] bool Claim(StoreScope const& scope, Attempt root, AllocatorIncarnation const& allocator,
+        ItemWriteEvidence const& original, std::uint32_t item) noexcept
+    {
+        if (!_live || _scope != scope || _root != root || _allocator != allocator ||
+            Identity(_owner) != Identity(original) || !std::ranges::equal(Original().items, original.items))
+            return false;
+
+        auto const candidates = Candidates();
+        auto const found = std::ranges::find(candidates, item);
+        if (found == candidates.end())
+            return false;
+        auto const index = static_cast<std::size_t>(found - candidates.begin());
+        if (_claimed[index])
+            return false;
+        _claimed[index] = true;
+        return true;
+    }
+
+private:
+    template<MarkerSession>
+    friend class Writer;
+
+    explicit GrantSealReceipt(GrantCaptureRequest request) noexcept
+        : _scope(request.scope), _root(request.root), _allocator(request.allocator), _owner(request.original),
+          _originalCount(request.original.items.size()), _candidateCount(request.candidates.size())
+    {
+        std::ranges::copy(request.original.items, _originals.begin());
+        _owner.items = {};
+        std::ranges::copy(request.candidates, _candidates.begin());
+        std::ranges::sort(std::span(_candidates).first(_candidateCount));
+    }
+
+    [[nodiscard]] ItemWriteEvidence Original() const noexcept
+    {
+        auto original = _owner;
+        original.items = std::span(_originals).first(_originalCount);
+        return original;
+    }
+
+    [[nodiscard]] std::span<std::uint32_t const> Candidates() const noexcept
+    {
+        return std::span(_candidates).first(_candidateCount);
+    }
+
+    StoreScope _scope;
+    Attempt _root;
+    AllocatorIncarnation _allocator;
+    ItemWriteEvidence _owner;
+    std::array<std::uint32_t, MaximumMembers> _originals{};
+    std::array<std::uint32_t, MaximumGrantCandidates> _candidates{};
+    std::bitset<MaximumGrantCandidates> _claimed;
+    std::size_t _originalCount, _candidateCount;
+    bool _live = true;
+};
+
+struct GrantSealResult
+{
+    WriteStatus status = WriteStatus::Refused;
+    std::optional<GrantSealReceipt> receipt;
+};
 
 // A receipt grants only the exact acknowledged attempt. The caller must
 // still hold serialized owner authority and revalidate the current action.
@@ -291,6 +440,63 @@ public:
     Writer(Writer const&) = delete;
     Writer& operator=(Writer const&) = delete;
 
+    [[nodiscard]] GrantSealResult SealGrants(GrantCaptureRequest const& request) noexcept
+        requires GrantMarkerSession<Session>
+    {
+        auto const root = request.root;
+        if (!_generation || request.scope != _scope || root.generation != _generation ||
+            !root.ordinal || root.ordinal > _ordinal || !request.original.Valid() ||
+            request.candidates.size() > MaximumGrantCandidates ||
+            std::ranges::none_of(request.allocator, [](auto byte) { return byte != 0; }) ||
+            _session.CurrentAllocator() != request.allocator)
+            return {};
+
+        GrantSealReceipt receipt(request);
+        auto const original = receipt.Original();
+        auto const candidates = receipt.Candidates();
+        if ((!candidates.empty() && candidates.front() == 0) ||
+            std::ranges::adjacent_find(candidates) != candidates.end() ||
+            std::ranges::any_of(candidates, [&](auto item)
+            {
+                return std::ranges::find(original.items, item) != original.items.end();
+            }))
+            return {};
+
+        GrantSealResult unconfirmed{WriteStatus::Unconfirmed, {}};
+        Transaction transaction(*this);
+        if (!_session.BeginGrantCapture() || LockGeneration() != root.generation)
+            return unconfirmed;
+
+        if (!LockGrantOriginal(root, original))
+            return unconfirmed;
+
+        for (auto item : candidates)
+            if (ReadInteger(GrantStatement::IsActiveOriginal, _scope.installation, _scope.realm, item) != 0)
+                return unconfirmed;
+
+        if (!ExecuteOne(GrantStatement::InsertSet, _scope.installation, _scope.realm, root.generation, root.ordinal,
+                receipt._allocator, candidates.size()))
+            return unconfirmed;
+
+        for (std::size_t position = 0; position < candidates.size(); ++position)
+            if (!ExecuteOne(GrantStatement::InsertCandidate, _scope.installation, _scope.realm, root.generation,
+                    root.ordinal, position, candidates[position]))
+                return unconfirmed;
+
+        if (_session.CurrentAllocator() != receipt._allocator)
+            return unconfirmed;
+        if (!transaction.Commit())
+            return unconfirmed;
+
+        if (_session.CurrentAllocator() != receipt._allocator)
+        {
+            _generation = 0;
+            _session.Abandon();
+            return unconfirmed;
+        }
+        return {WriteStatus::InsertedDurably, std::move(receipt)};
+    }
+
     [[nodiscard]] std::optional<std::uint64_t> AllocateGeneration() noexcept
     {
         if (_allocationAttempted || !_scope.Valid())
@@ -388,6 +594,23 @@ public:
     }
 
 private:
+    [[nodiscard]] bool LockGrantOriginal(Attempt root, ItemWriteEvidence const& original) noexcept
+    {
+        if (ReadInteger(GrantStatement::LockRoot, _scope.installation, _scope.realm, root.generation, root.ordinal,
+                original.ownerGuid, original.ownerIncarnation, original.sessionIncarnation, original.operationTicket,
+                original.stampSession, original.stampRevision, original.items.size()) != root.ordinal ||
+            ReadInteger(GrantStatement::CountOriginals, _scope.installation, _scope.realm, root.generation,
+                root.ordinal) != original.items.size() ||
+            ReadInteger(GrantStatement::CountActiveOriginals, _scope.installation, _scope.realm, root.generation,
+                root.ordinal) != original.items.size())
+            return false;
+        for (std::size_t index = 0; index < original.items.size(); ++index)
+            if (ReadInteger(GrantStatement::LockOriginalAt, _scope.installation, _scope.realm, root.generation,
+                    root.ordinal, index) != original.items[index])
+                return false;
+        return true;
+    }
+
     template<ReservationKind Kind>
     [[nodiscard]] bool Spend(MarkerReservation<Kind>& reservation) noexcept
     {

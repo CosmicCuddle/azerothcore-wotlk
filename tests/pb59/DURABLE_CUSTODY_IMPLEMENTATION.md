@@ -555,6 +555,44 @@ The scripted fixture invokes the production proof with decoded row
 values. The authenticated review source, complete sealed grant capture
 and verified writer exclusion still require native integration.
 
+### Sealed grant candidates
+
+`Writer::SealGrants` accepts the closed set of preallocated GUIDs for an
+existing forward root. The objects must still be detached, with no
+inventory, callback or save access. The grant session attests the base
+store and additive grant tables on the authoritative primary. Under the
+same store lock used for the forward marker and clearance, it validates
+the current epoch and generation, exact owner and action identity,
+ordered originals and their active keys. Candidates must be unique and
+cannot use an active original GUID. The draft allows up to 1,024
+candidates per root.
+
+The seal header and all canonical candidate positions commit together.
+An acknowledged commit returns a receipt with one claim per exact
+candidate. Native materialization must claim the GUID under the same
+current owner admission and allocator before exposing the item. Missing
+or uncertain acknowledgement, absent schema, and a changed allocator
+produce no receipt. A failure after starting the transaction retires that
+writer's generation. A committed seal is immutable history.
+
+Review uses `LockSet`, `CountCandidates` and `LockCandidateAt` on the
+existing operator transaction. It requires an exact match to the
+allocator incarnation, and checks the stored count, positions and
+unique ascending GUIDs before comparing inventory. A zero-count seal
+and an absent or damaged ledger have distinct outcomes. The ledger
+survives audit clearance. The original active-item keys retain their
+existing meaning. Native ItemRecovery and other writers must also
+honor candidates of unresolved roots under their own serialized
+admission before a grant producer is connected.
+
+The additive `pb59_custody_grants_v1.sql.in` draft depends on the original
+store and is outside the automatic updater. Before provisioning,
+validate the exact constraints, durability and grants on a disposable
+database. Preserve existing history for rollback. The writer/reader
+fixtures cover affected row faults, candidate overlaps, stale allocator,
+lost commit acknowledgement and explicit empty seals. Native startup,
+the grants producer and writer admission still require integration.
+
 ### Locked MySQL inventory collector
 
 `PB59MySqlWholeInventoryCollector.h` implements the inventory read on a
@@ -587,7 +625,8 @@ The collector fixture uses MySQL client headers with simulated calls.
 Disposable MySQL acceptance must exercise the prepared locking reads
 and verify contention, stable ordering, complete reference coverage,
 and runtime cost on the composed schema. The native exclusive
-session, authenticated audit and grant evidence remain prerequisites.
+session, authenticated audit and native capture from the grant producer
+remain prerequisites.
 
 ## Writers at the proposed integration tuple
 
