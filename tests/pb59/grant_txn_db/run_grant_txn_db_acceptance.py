@@ -72,8 +72,10 @@ CASES = {
 class Proxy:
     """Relays one MySQL client over a Unix socket and can lose the COMMIT acknowledgement."""
 
-    def __init__(self, path, target, mode):
+    def __init__(self, path, target, mode, skip=0):
+        # skip: how many matching COMMITs (across all relayed connections) pass through before the fault.
         self.path, self.target, self.mode, self.events = str(path), str(target), mode, []
+        self.skip, self.lock = skip, threading.Lock()
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(self.path)
         self.listener.listen(8)
@@ -120,6 +122,13 @@ class Proxy:
                         # COM_QUERY "commit"; with CLIENT_QUERY_ATTRIBUTES the text follows two attribute bytes.
                         if self.mode and payload[:1] == b"\x03" and len(payload) <= 9 and \
                                 payload.lower().endswith(b"commit"):
+                            with self.lock:
+                                passing = self.skip > 0
+                                self.skip -= passing
+                            if passing:
+                                self.events.append("commit_passed")
+                                server.sendall(packet)
+                                continue
                             self.events.append("commit_seen")
                             if self.mode == "not_applied":
                                 self.events.append("commit_dropped_before_server")

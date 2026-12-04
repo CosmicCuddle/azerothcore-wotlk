@@ -97,7 +97,7 @@ constexpr std::uint64_t PlanSerial = 28;
 ItemWriteEvidence Original() { return {500, 11, 12, 13, 14, 15, Originals}; }
 
 // Writes the forward root (and, if asked, a recovery marker) and seals the candidates, all with the exact Writer.
-std::optional<GrantSealReceipt> Seal(std::optional<ClearanceRecovery>* recovery = nullptr)
+[[maybe_unused]] std::optional<GrantSealReceipt> Seal(std::optional<ClearanceRecovery>* recovery = nullptr)
 {
     GrantSession session(socketPath, Custody, Expected(), account, password);
     Writer<GrantSession> writer(session, Scope());
