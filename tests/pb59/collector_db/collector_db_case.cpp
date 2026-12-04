@@ -87,6 +87,15 @@ int main(int argc, char** argv)
         std::chrono::steady_clock::now() - started).count();
     unsigned int const error = mysql_errno(connection);
 
+    // "hold": keep the operator transaction open after the scan, so the runner can try concurrent writes against the
+    // locks the collector took. The runner sends one line to release.
+    if (mode == "hold")
+    {
+        std::cout << "HOLD " << (observation ? "ok" : "refused") << std::endl;
+        std::string line;
+        std::getline(std::cin, line);
+    }
+
     // Lock footprint of this transaction, while it is still open.
     std::map<std::string, unsigned long> locks, modes;
     {

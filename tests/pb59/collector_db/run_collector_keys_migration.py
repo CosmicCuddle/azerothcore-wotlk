@@ -93,7 +93,8 @@ def main():
         return results
 
     expected = ["character_aura\tidx_pb59_item_guid\titemGuid", "character_inventory\tidx_pb59_bag_guid\tbag,guid",
-                "item_loot_storage\tidx_pb59_container_guid\tcontainerGUID", "recovery_item\tidx_pb59_item_guid\tItemGuid"]
+                "item_loot_storage\tidx_pb59_container_guid\tcontainerGUID",
+                "recovery_item\tidx_pb59_item_guid\tItemGuid"]
     try:
         server.start()
         db = "pb59m"

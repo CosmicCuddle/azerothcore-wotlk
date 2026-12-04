@@ -238,3 +238,41 @@ on the composed tuple.
   still refuses;
 - collector suite (legacy, unindexed): 50 checks, 0 failed;
 - end-to-end sealed clearance: 119 checks, 0 failed **without** the keys and 119 checks, 0 failed **with** the keys.
+
+# D5 invariants: non-cooperating writer against the collector (CS01 #80 7423123607)
+
+`run_collector_invariants.py` covers 76 observations and 30 checks, on 20k-row tables with and without the exact
+keys, at REPEATABLE READ and READ COMMITTED. The operator transaction stays open after the scan (`collector_db_case`
+`hold` mode).
+
+The writer is non-cooperating: it takes no store lock, uses a 1 s lock wait, and rolls back each change. It tries 13
+changes after the scan:
+- references created on a missed key or the owner's own item: `recovery_item` (insert, or an unrelated row updated
+  into the key), a bag used by another character, an aura, loot and mail;
+- a new owner link;
+- an owner link moved to another slot;
+- an owner instance payload change;
+- an unrelated payload update.
+
+Before the scan, it leaves three changes uncommitted.
+
+**Scenario design.** In the **miss** scenario (requested 7002, plus owner link 7001, no references), the scan proves
+absence. That is the verdict that can lead to clearance, so every change that creates a reference or alters a
+consumed value is proof-relevant. In the **hit** scenario (7003 has references), the verdict is already "refuse",
+and later changes are recorded only.
+
+A first draft mixed hit and miss keys. The `LIMIT 1` reference lookups stopped at the hit, so phantoms on the missed
+key looked "allowed" even at REPEATABLE READ. They weren't proof-relevant, because that verdict was already "refuse".
+
+| Isolation | Keys | Proof-relevant changes after the scan | Proof-relevant changes in flight before the scan | Unrelated payload update |
+|---|---|---|---|---|
+| REPEATABLE READ | none | **all blocked** (12 of 12) | **refused** | blocked, because the whole table is locked |
+| REPEATABLE READ | proposed | **all blocked** (12 of 12) | **refused** | **allowed** |
+| READ COMMITTED | none or proposed | **every phantom allowed** (new references, new owner link, a row updated into the key). Only changes to rows already read (link slot, instance payload) are blocked. | refused | allowed |
+
+**Requirement.**
+- The operator transaction must run at **REPEATABLE READ**, and the session must attest it, or the proof relies
+  entirely on enforced writer exclusion.
+- At this pin, `PB59CustodyClearance.h`, `PB59WholeInventoryClearance.h` and the collector neither set nor check
+  the isolation level, so this is for Codex's native session provider.
+- With REPEATABLE READ, the keys keep every invariant D5 requires, and they remove the realm-wide footprint.
