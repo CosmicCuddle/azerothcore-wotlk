@@ -181,14 +181,19 @@ There are two separate verdicts:
   - The operator (resolver) and readback accounts may hold nothing there beyond `SELECT` and schema-level
     `LOCK TABLES`. Their reads are justified separately (U6, clearance), and any write is REFUSED. These additions
     are never for the operator, world or observer.
-  - World and updater write character data by design and are not judged on that schema.
+  - World and updater write character data by design and are not judged on that schema. **Not judged does not
+    mean attested safe** (CS01 #68 7426481252): their character permissions are outside this narrow rule. What
+    the policy requires of them is binding uniqueness and no protected-custody right. Their ordinary schema
+    mutations remain subject to the enforced writer exclusion.
   - **Residual trust boundary.** `INSERT` can still mint arbitrary rows outside the application. These grants do
     not authenticate a grant, and the database will not reject such a row. The dedicated principal and session,
     inaccessible credentials, the bound sealed ledger, the native write owner, admission and drain, and the
     duplicate-key refusal remain mandatory.
-  - **Open (for CS01):** the policy assumes the custody `writer` is the dedicated protected-grant writer, as
-    #190 and W4 use it, and that it is never the world's connection (binding uniqueness refuses that). If the
-    provider shares an account with an ordinary server writer, this rule does not hold.
+  - **Separation (confirmed by CS01, #68 7426481252, for the initial isolated design):** the custody `writer` is
+    the one dedicated principal, and it also performs the two protected-grant `INSERT`s, on the exact physical
+    lease that holds custody. It is distinct from the world, updater, operator and readback accounts. No ordinary
+    server connection or shared credential may hold grant authority. If the provider can't keep this separation,
+    activation is refused and the design goes back for review.
 - **Stored objects.** Every trigger and event, and every `SQL SECURITY DEFINER` routine or view, runs with its
   definer's rights. If the definer holds custody rights (writer, resolver, dba or a role), or is not a bound
   account, the object is a bridge and is REFUSED. INVOKER objects are judged by their caller's grants.
