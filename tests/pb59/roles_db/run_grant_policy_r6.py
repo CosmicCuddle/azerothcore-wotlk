@@ -17,12 +17,17 @@ The runner does the following:
 - runs the exact Core writer flow and operator clearance (roles_db_case.cpp) under the baseline grants, and the
   writer flow without LOCK TABLES, so READY and NOT_READY are tied to what the accounts can actually do;
 - checks the writer's own session can read the context the startup observer reads (VERSION() and the rest) without
-  any extra privilege, cannot read the grant tables, and that its grants are unchanged by observation.
+  any extra privilege, cannot read the grant tables, and that its grants are unchanged by observation;
+- CS01 #68 7425977446 §1/§4: attests the bound character schema and every object's definition digest; gives the
+  protected-grant writer exactly INSERT on item_instance and character_inventory (an isolated proposal) and proves
+  live what that does and does not allow; and judges real changes to the built-ins (an extra or revoked grant, a
+  redefined trigger, extra objects, an unlocked account).
 
 Passwords are random, live only in this process and the child's environment, and are never written anywhere. The
 instance is deleted afterwards. The report sets release_acceptance false.
 """
 import argparse
+import base64
 import hashlib
 import importlib.util
 import json
@@ -45,6 +50,7 @@ POLICY_PATH = "tests/pb59/grant_isolation_policy.py"
 WRITER, OPERATOR, WORLD, UPDATER, READBACK = ("pb59_writer", "pb59_operator", "acore_world", "acore_updater",
                                               "pb59_readback")
 ACCOUNTS = [WRITER, OPERATOR, WORLD, UPDATER, READBACK]
+CHARACTER_INSERTS = ("item_instance", "character_inventory")
 SYSTEM = ["'mysql.infoschema'@'localhost'", "'mysql.session'@'localhost'", "'mysql.sys'@'localhost'"]
 
 
@@ -73,6 +79,7 @@ def baseline_grants():
     g += [f"GRANT DELETE ON {c}.{t} TO {o}" for t in ("pb59_custody_active_owner", "pb59_custody_active_item")]
     g += [f"GRANT SELECT ON {CHAR_DB}.{t} TO {o}" for t in TABLES]
     g += [f"GRANT LOCK TABLES ON {c}.* TO {w}", f"GRANT LOCK TABLES ON {c}.* TO {o}"]          # R8 / D1-A
+    g += [f"GRANT INSERT ON {CHAR_DB}.{t} TO {w}" for t in CHARACTER_INSERTS]                  # CS01 §4 proposal
     g += [f"GRANT SELECT, INSERT, UPDATE, DELETE ON {CHAR_DB}.* TO {acct(WORLD)}",
           f"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX ON {CHAR_DB}.* TO {acct(UPDATER)}",
           f"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX ON acore_world.* TO {acct(UPDATER)}"]
@@ -169,28 +176,38 @@ class Observer:
         def definer(text):
             user, host = text.rsplit("@", 1)
             return acct(user, host)
-        for schema, name, kind, who, security in self.rows(
-                "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DEFINER, SECURITY_TYPE FROM "
-                "information_schema.ROUTINES", "information_schema"):
+
+        def digest(encoded):
+            # sha256 of the definition fields joined by newlines (policy definition_digest). The values arrive as
+            # base64, because the batch client escapes newlines and tabs; TO_BASE64 wraps at 76 characters.
+            return hashlib.sha256(base64.b64decode(encoded.replace("\\n", ""))).hexdigest()
+        for schema, name, kind, who, security, body in self.rows(
+                "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, DEFINER, SECURITY_TYPE, "
+                "TO_BASE64(COALESCE(ROUTINE_DEFINITION, '')) FROM information_schema.ROUTINES", "information_schema"):
             objects.append({"type": kind.lower(), "schema": schema, "name": name, "definer": definer(who),
-                            "sql_security": security})
-        for schema, name, who, security in self.rows("SELECT TABLE_SCHEMA, TABLE_NAME, DEFINER, SECURITY_TYPE FROM "
-                                                     "information_schema.VIEWS", "information_schema"):
+                            "sql_security": security, "definition_sha256": digest(body)})
+        for schema, name, who, security, body in self.rows(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, DEFINER, SECURITY_TYPE, TO_BASE64(COALESCE(VIEW_DEFINITION, '')) "
+                "FROM information_schema.VIEWS", "information_schema"):
             objects.append({"type": "view", "schema": schema, "name": name, "definer": definer(who),
-                            "sql_security": security})
-        for schema, name, who in self.rows("SELECT TRIGGER_SCHEMA, TRIGGER_NAME, DEFINER FROM "
-                                           "information_schema.TRIGGERS", "information_schema"):
+                            "sql_security": security, "definition_sha256": digest(body)})
+        for schema, name, who, body in self.rows(
+                "SELECT TRIGGER_SCHEMA, TRIGGER_NAME, DEFINER, TO_BASE64(CONCAT_WS('\\n', ACTION_TIMING, "
+                "EVENT_MANIPULATION, EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE, ACTION_ORIENTATION, ACTION_STATEMENT)) "
+                "FROM information_schema.TRIGGERS", "information_schema"):
             objects.append({"type": "trigger", "schema": schema, "name": name, "definer": definer(who),
-                            "sql_security": "DEFINER"})
-        for schema, name, who in self.rows("SELECT EVENT_SCHEMA, EVENT_NAME, DEFINER FROM information_schema.EVENTS",
-                                           "information_schema"):
+                            "sql_security": "DEFINER", "definition_sha256": digest(body)})
+        for schema, name, who, body in self.rows(
+                "SELECT EVENT_SCHEMA, EVENT_NAME, DEFINER, TO_BASE64(COALESCE(EVENT_DEFINITION, '')) FROM "
+                "information_schema.EVENTS", "information_schema"):
             objects.append({"type": "event", "schema": schema, "name": name, "definer": definer(who),
-                            "sql_security": "DEFINER"})
+                            "sql_security": "DEFINER", "definition_sha256": digest(body)})
         grants.sort(key=lambda g: tuple(str(g[k]) for k in ("account", "schema", "table", "column", "privilege")))
         objects.sort(key=lambda o: (o["type"], o["schema"], o["name"]))
         edges.sort(key=lambda e: (e["grantee"], e["role"]))
         defaults.sort(key=lambda d: (d["account"], d["role"]))
-        return {"profile": {"flavor": "mysql", "version": version, "partial_revokes": partial == "1",
+        return {"character_schema": CHAR_DB,                    # the startup binding's, not observed
+                "profile": {"flavor": "mysql", "version": version, "partial_revokes": partial == "1",
                             "lower_case_table_names": int(lctn)},
                 "accounts": accounts, "grants": grants, "stored_objects": objects,
                 "role_graph": {"edges": edges, "default_roles": defaults, "mandatory_roles": mandatory,
@@ -217,6 +234,21 @@ def load_policy(ref, root):
 
 # --- scenarios ---------------------------------------------------------------------------------------------------
 C = CUSTODY_DB
+MYSQL_SYS = "'mysql.sys'@'localhost'"
+ITEM = f"INSERT INTO {CHAR_DB}.item_instance (guid, itemEntry, owner_guid, enchantments) VALUES ({{}}, 1, 900, '')"
+LINK = f"INSERT INTO {CHAR_DB}.character_inventory (guid, bag, slot, item) VALUES (900, 0, 23, {{}})"
+MAIL = f"INSERT INTO {CHAR_DB}.mail_items (mail_id, item_guid, receiver) VALUES (1, {{}}, 900)"
+# The built-in trigger exactly as 8.0.46 creates it (its digest is the policy's reviewed one; the restore check
+# compares the re-observed digest with the baseline). Run over stdin, because the body contains semicolons.
+SYS_CONFIG_UPDATE_TRIGGER = (
+    "DELIMITER //\n"
+    "CREATE DEFINER = 'mysql.sys'@'localhost' TRIGGER sys.sys_config_update_set_user BEFORE UPDATE ON sys.sys_config "
+    "FOR EACH ROW BEGIN\n"
+    "    IF @sys.ignore_sys_config_triggers != true AND NEW.set_by IS NULL THEN\n"
+    "        SET NEW.set_by = USER();\n"
+    "    END IF;\n"
+    "END//\n"
+    "DELIMITER ;\n")
 ALL_ROLE, INNER, OUTER, PLAIN = "pb59_custody_all", "pb59_inner", "pb59_outer", "pb59_plain"
 DEL_ACTIVE = f"DELETE FROM {C}.pb59_custody_active_owner WHERE 1 = 0"
 # name: (setup, teardown, extra role bindings, security, [reason substrings], readiness or None, live proof)
@@ -310,6 +342,91 @@ SCENARIOS = [
      [f"procedure {CHAR_DB}.pb59_bridge: definer-context object as {acct(WRITER)} bridges custody rights"], None,
      (WORLD, [f"SELECT COUNT(*) FROM {C}.pb59_custody_attempt", f"CALL {CHAR_DB}.pb59_bridge()"],
       {1: "denied", 2: "ok"}, {})),
+    # CS01 #68 7425977446 §4: the protected-grant writer's character grants (isolated proposal).
+    ("writer_without_character_inserts",
+     [f"REVOKE INSERT ON {CHAR_DB}.{t} FROM {acct(WRITER)}" for t in CHARACTER_INSERTS],
+     [f"GRANT INSERT ON {CHAR_DB}.{t} TO {acct(WRITER)}" for t in CHARACTER_INSERTS], [], "ACCEPTED", [],
+     "NOT_READY", (WRITER, [ITEM.format(990003)], {1: "denied"}, {})),
+    ("writer_update_on_item_instance",
+     [f"GRANT UPDATE ON {CHAR_DB}.item_instance TO {acct(WRITER)}"],
+     [f"REVOKE UPDATE ON {CHAR_DB}.item_instance FROM {acct(WRITER)}"], [], "REFUSED",
+     [f"{acct(WRITER)} (writer): character-schema privilege not allowed for the protected-grant writer"], None,
+     # A blind UPDATE needs only UPDATE; one whose WHERE or SET reads a column also needs SELECT on it.
+     (WRITER, [f"UPDATE {CHAR_DB}.item_instance SET count = 7", f"UPDATE {CHAR_DB}.item_instance SET count = 7 "
+               "WHERE guid = 1"], {1: "ok", 2: "denied"}, {})),
+    ("writer_delete_enables_replace",
+     [f"GRANT DELETE ON {CHAR_DB}.character_inventory TO {acct(WRITER)}"],
+     [f"REVOKE DELETE ON {CHAR_DB}.character_inventory FROM {acct(WRITER)}",
+      f"DELETE FROM {CHAR_DB}.character_inventory WHERE item = 990004"], [], "REFUSED",
+     [f"{acct(WRITER)} (writer): character-schema privilege not allowed for the protected-grant writer"], None,
+     (WRITER, [LINK.format(990004).replace("INSERT", "REPLACE", 1)] * 2, {1: "ok", 2: "ok"}, {})),
+    ("writer_schema_level_insert_on_characters",
+     [f"GRANT INSERT ON {CHAR_DB}.* TO {acct(WRITER)}"],
+     [f"REVOKE INSERT ON {CHAR_DB}.* FROM {acct(WRITER)}",
+      f"DELETE FROM {CHAR_DB}.mail_items WHERE item_guid = 990005"],
+     [], "REFUSED", [f"{acct(WRITER)} (writer): schema-level grant on {CHAR_DB} reaches the character tables"], None,
+     (WRITER, [MAIL.format(990005)], {1: "ok"}, {})),
+    ("operator_insert_on_item_instance",
+     [f"GRANT INSERT ON {CHAR_DB}.item_instance TO {acct(OPERATOR)}"],
+     [f"REVOKE INSERT ON {CHAR_DB}.item_instance FROM {acct(OPERATOR)}",
+      f"DELETE FROM {CHAR_DB}.item_instance WHERE guid = 990006"], [], "REFUSED",
+     [f"{acct(OPERATOR)} (resolver): character-schema write not allowed for this role"], None,
+     (OPERATOR, [ITEM.format(990006)], {1: "ok"}, {})),
+    ("readback_update_on_character_inventory",
+     [f"GRANT UPDATE ON {CHAR_DB}.character_inventory TO {acct(READBACK)}"],
+     [f"REVOKE UPDATE ON {CHAR_DB}.character_inventory FROM {acct(READBACK)}"], [], "REFUSED",
+     [f"{acct(READBACK)} (readback): character-schema write not allowed for this role"], None, None),
+    # CS01 #68 7425977446 §1: the built-in exception holds only for the exact build's facts.
+    ("builtin_extra_grant",
+     [f"GRANT SELECT ON sys.version TO {MYSQL_SYS}"], [f"REVOKE SELECT ON sys.version FROM {MYSQL_SYS}"], [],
+     "REFUSED", [f"{MYSQL_SYS} (system): grant is not a built-in of the supported build"], None, None),
+    ("builtin_grant_revoked",
+     [f"REVOKE SELECT ON sys.sys_config FROM {MYSQL_SYS}"], [f"GRANT SELECT ON sys.sys_config TO {MYSQL_SYS}"], [],
+     "UNKNOWN", ["built-in grants differ from the supported build (missing)"], None, None),
+    ("builtin_trigger_redefined",
+     ["DROP TRIGGER sys.sys_config_update_set_user",
+      f"CREATE DEFINER = {MYSQL_SYS} TRIGGER sys.sys_config_update_set_user BEFORE UPDATE ON sys.sys_config "
+      "FOR EACH ROW SET NEW.set_by = CURRENT_USER()"],
+     ["DROP TRIGGER sys.sys_config_update_set_user", SYS_CONFIG_UPDATE_TRIGGER], [], "REFUSED",
+     ["trigger sys.sys_config_update_set_user: built-in definition differs from the supported build"], None, None),
+    ("builtin_extra_invoker_view",
+     [f"CREATE DEFINER = {MYSQL_SYS} SQL SECURITY INVOKER VIEW sys.pb59_extra AS SELECT 1 AS n"],
+     ["DROP VIEW sys.pb59_extra"], [], "UNKNOWN",
+     ["objects defined by built-in accounts differ from the supported build's inventory"], None, None),
+    ("builtin_definer_view_bridges_custody",
+     [f"CREATE DEFINER = 'mysql.infoschema'@'localhost' SQL SECURITY DEFINER VIEW {CHAR_DB}.pb59_peek AS "
+      f"SELECT COUNT(*) AS n FROM {C}.pb59_custody_attempt"],
+     [f"DROP VIEW {CHAR_DB}.pb59_peek"], [], "REFUSED",
+     [f"view {CHAR_DB}.pb59_peek: definer-context object as 'mysql.infoschema'@'localhost' is not a built-in of "
+      "the supported build"], None,
+     (WORLD, [f"SELECT COUNT(*) FROM {C}.pb59_custody_attempt", f"SELECT n FROM {CHAR_DB}.pb59_peek"],
+      {1: "denied", 2: "ok"}, {})),
+    ("builtin_account_unlocked",
+     [f"ALTER USER {MYSQL_SYS} ACCOUNT UNLOCK"], [f"ALTER USER {MYSQL_SYS} ACCOUNT LOCK"], [], "REFUSED",
+     [f"{MYSQL_SYS}: system account not locked"], None, None),
+]
+
+# CS01 §4 live least-privilege proof of the writer's exact baseline grants: (statement, expected outcome).
+# "ok" and "denied" as for scenarios; "error N" for another server error.
+LEAST_PRIVILEGE = [
+    (ITEM.format(990001), "ok"),                                       # residual: arbitrary INSERT is allowed
+    (LINK.format(990001), "ok"),
+    (ITEM.format(990001), "error 1062"),                               # the duplicate-key backstop
+    (f"UPDATE {CHAR_DB}.item_instance SET count = 2", "denied"),            # blind: only UPDATE could allow it
+    (f"DELETE FROM {CHAR_DB}.item_instance", "denied"),
+    (LINK.format(990001).replace("INSERT", "REPLACE", 1), "denied"),
+    (ITEM.format(990001) + " ON DUPLICATE KEY UPDATE count = 5", "denied"),
+    (f"SELECT COUNT(*) FROM {CHAR_DB}.item_instance", "denied"),
+    (f"INSERT INTO {CHAR_DB}.item_instance (guid, itemEntry, owner_guid, enchantments) SELECT 990002, itemEntry, "
+     f"owner_guid, enchantments FROM {CHAR_DB}.item_instance WHERE guid = 990001", "denied"),
+    (MAIL.format(990001), "denied"),
+    (f"INSERT INTO {CHAR_DB}.character_gifts (guid, item_guid, entry, flags) VALUES (900, 990001, 1, 0)", "denied"),
+    (f"LOCK TABLES {CHAR_DB}.item_instance WRITE", "denied"),
+    ("SET ROLE ALL", "ok"),                                            # no role to activate
+    (f"UPDATE {CHAR_DB}.item_instance SET count = 2", "denied"),            # blind: only UPDATE could allow it
+    ("CREATE ROLE pb59_escalate", "denied"),
+    (f"GRANT INSERT ON {CHAR_DB}.item_instance TO {acct(WORLD)}", "denied"),
+    (f"GRANT UPDATE ON {CHAR_DB}.item_instance TO {acct(WRITER)}", "denied"),
 ]
 
 
@@ -349,7 +466,8 @@ def main():
 
     def root_sql(statements, db="mysql"):
         for statement in statements:
-            if server.sql(statement, db) is None:
+            stdin = statement.startswith("DELIMITER")
+            if server.sql("" if stdin else statement, db, stdin=statement if stdin else None) is None:
                 die(f"root statement failed: {statement[:100]}")
 
     def as_account(name, statements):
@@ -373,6 +491,11 @@ def main():
                 n, value = line[1:].split("=", 1)
                 scalars[int(n)] = value
         return errors, scalars
+
+    def outcome(errors, line):
+        if line not in errors:
+            return "ok"
+        return "denied" if errors[line] in (1142, 1143, 1044, 1227, 1370) else f"error {errors[line]}"
 
     def observed():
         att = observer.attest()
@@ -464,6 +587,22 @@ def main():
         errors, _ = as_account(WRITER, ["SHOW GRANTS"])
         check("observer", "writer_show_own_grants_needs_nothing", errors == {}, errors)
 
+        # CS01 §4: what exactly INSERT on the two character tables does and does not let the writer do. Loss of the
+        # grant lease (reconnect, foreign or killed connection) is W4's (#193 run_grant_txn_db_acceptance.py).
+        case = "writer_character_least_privilege"
+        errors, values = as_account(WRITER, [statement for statement, _ in LEAST_PRIVILEGE])
+        for line, (statement, want) in enumerate(LEAST_PRIVILEGE, 1):
+            got = outcome(errors, line)
+            check(case, f"line {line}: {statement[:70]} -> {want}", got == want, got)
+        rows = server.sql(f"SELECT CONCAT(COUNT(*), '|', COALESCE(MAX(count), 0)) FROM {CHAR_DB}.item_instance "
+                          "WHERE guid IN (990001, 990002)", "mysql")
+        check(case, "exactly_the_one_inserted_row_unchanged", rows == "1|1", rows)
+        check(case, "no_role_created", server.sql("SELECT COUNT(*) FROM mysql.user WHERE User = 'pb59_escalate'",
+                                                  "mysql") == "0")
+        root_sql([f"DELETE FROM {CHAR_DB}.character_inventory WHERE item = 990001",
+                  f"DELETE FROM {CHAR_DB}.item_instance WHERE guid = 990001"])
+        check(case, "restored_to_baseline", observed() == base)
+
         reset_custody()
         root_sql([f"REVOKE LOCK TABLES ON {C}.* FROM {acct(WRITER)}"])
         verdict = judge(observed())
@@ -497,8 +636,7 @@ def main():
                 errors, values = as_account(account, statements)
                 row["live"] = {"account": account, "statements": statements, "errors": errors, "values": values}
                 for line, want in expect.items():
-                    got = "ok" if line not in errors else ("denied" if errors[line] in (1142, 1143, 1044, 1370)
-                                                           else f"error {errors[line]}")
+                    got = outcome(errors, line)
                     check(name, f"live {account} line {line}: {statements[line - 1][:60]} -> {want}", got == want,
                           got)
                 for line, want in scalars.items():

@@ -102,5 +102,44 @@ because the real built-in accounts hold data-reaching globals (`mysql.infoschema
 `3b18fbe2` accepts exactly those pairs for exactly those accounts, refuses anything else, and allows only the
 build's two `sys.sys_config` DEFINER triggers to run as a system account. This needs CS01's confirmation.
 
+**CS01 decision applied: exact built-ins, character tables (#68 7425977446 §1 and §4).** The baseline now
+includes the writer's proposed `INSERT` on `item_instance` and `character_inventory`, an isolated proposal and not a
+live grant. The observer also attests the bound `character_schema` and a `definition_sha256` for every object; it
+reads the definitions as the dba, in base64.
+
+**Result (policy `4f733af5`, blob `1d4b4676`): 169 checks, 0 failed** (evidence `r6d`, report sha256
+`a8441fb2…`). All 17 earlier scenarios give the same verdicts. New scenarios:
+
+| Scenario | Policy | Live proof |
+|---|---|---|
+| Writer without the two character `INSERT`s | ACCEPTED, NOT_READY | the writer's item `INSERT` is denied |
+| Writer `UPDATE` on `item_instance` | REFUSED | a blind `UPDATE` of every row succeeds; one with a `WHERE` is still denied without `SELECT` |
+| Writer `DELETE` on `character_inventory` | REFUSED | `REPLACE` now succeeds, twice on the same key |
+| Writer schema-level `INSERT` on `acore_characters` | REFUSED | the writer inserts a `mail_items` row |
+| Operator `INSERT` on `item_instance` | REFUSED | the operator creates an item |
+| Readback `UPDATE` on `character_inventory` | REFUSED | - |
+| Extra grant on `mysql.sys` (`SELECT` on `sys.version`) | REFUSED | - |
+| `mysql.sys` grant revoked (`SELECT` on `sys.sys_config`) | UNKNOWN (missing) | - |
+| `sys.sys_config_update_set_user` redefined, same name and definer | REFUSED (definition differs) | - |
+| Extra INVOKER view defined by `mysql.sys` | UNKNOWN (inventory differs) | - |
+| DEFINER view as `mysql.infoschema` over custody | REFUSED | world is denied custody directly but reads its row count through the view |
+| `mysql.sys` unlocked | REFUSED | - |
+
+Each scenario is undone. The re-observed attestation, including the restored trigger's digest, must equal the
+baseline.
+
+**Writer least privilege under the exact grants (live, as the writer):**
+- **Allowed:** `INSERT` of an arbitrary `item_instance` row and its `character_inventory` link. **This is the
+  residual trust boundary:** the database does not stop a holder of these credentials from minting a row. A
+  second `INSERT` of the same GUID fails with 1062, the duplicate-key backstop.
+- **Denied:** blind `UPDATE`, blind `DELETE`, `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE`, `SELECT`,
+  `INSERT ... SELECT`, `INSERT` into `mail_items` and `character_gifts`, and `LOCK TABLES` on the character
+  schema. After `SET ROLE ALL`, which has no role to activate, the blind `UPDATE` is still denied. `CREATE ROLE`,
+  granting `INSERT` to world, and granting itself `UPDATE` are all denied.
+- **Afterwards:** exactly the one inserted row, unchanged.
+
+Loss of the grant lease (reconnect enabled, a foreign connection id, a killed connection) is covered by W4
+(Core #193).
+
 **Also observed (D1-A risk).** With `LOCK TABLES` and SELECT, the writer can take `LOCK TABLES
 pb59_custody_store WRITE`. The contention and admission controls are tested separately.
