@@ -60,3 +60,23 @@ lock.
 - Native callers.
 - Account and role cases.
 - Writer exclusion beyond the store-row lock.
+
+# End-to-end clearance with the real sealed ledger
+
+This uses `tests/pb59/collector_db/run_clearance_e2e_acceptance.py`, carried over from #183 and ported to #184's
+ledger.
+
+#184 removed `ReadSealedGrantSet` from the transport. `WholeInventoryClearance` now reads
+`pb59_custody_grant_set` and `pb59_custody_grant_candidate` itself, on the locked clearance transaction. The ported
+test therefore seals every root with the exact `Writer::SealGrants` before clearing it, and no fixture grant set is
+used.
+
+**Result: 15 cases, 119 checks, 0 failed.** That is the 13 earlier cases plus two new ones:
+- `unsealed_root`: clearance is refused before any collector I/O, even with an empty review.
+- `seal_from_another_allocator`: the seal is durable, but the clearance transaction's allocator differs, so it is
+  refused before any collector I/O.
+
+The cleared paths (unchanged, recovered with grant, grant absent) now use a real empty or real one-item seal.
+
+**Mutation control:** dropping the `allocator_incarnation` predicate from `GrantStatement::LockSet` makes
+`seal_from_another_allocator` clear. It is caught.
