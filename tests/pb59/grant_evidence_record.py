@@ -98,6 +98,8 @@ def emit(attestation, checker, *, installation, realm, restore_epoch, server_uui
     if not (type(character_schema) is str and SCHEMA.fullmatch(character_schema) and
             character_schema != custody_schema):
         return None
+    if attestation.get("character_schema") != character_schema:
+        return None                       # the policy must judge exactly the bound character schema (CS01 §4)
     if not (type(principal) is str and PRINCIPAL.fullmatch(principal) and bindings.get("writer") == [principal]):
         return None
     if not (type(startup_nonce) is str and NONCE.fullmatch(startup_nonce) and startup_nonce != "0" * 32):

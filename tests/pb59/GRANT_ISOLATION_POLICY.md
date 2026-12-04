@@ -155,15 +155,40 @@ There are two separate verdicts:
   - roles held only by the dba, and roles nobody holds, are accepted.
 - **Global grants.** A service may hold no global privilege except USAGE. Dynamic privileges count:
   `SET_USER_ID` and `SYSTEM_USER` are refused.
-- **The `system` role.** It covers the locked built-in `mysql.sys`, `mysql.session` and `mysql.infoschema`.
-  These must be attested locked, may hold administrative globals, and may hold no custody right. **R6 finding:** on
-  a real 8.0.46 the built-ins hold data-reaching globals out of the box (`mysql.infoschema`: SELECT and SYSTEM_USER;
-  `mysql.session`: SUPER and SYSTEM_USER; `mysql.sys`: SYSTEM_USER), so the earlier rule refused every real server.
-  The supported profile now lists exactly those (account, privilege) pairs, and only they are accepted, for exactly
-  those accounts. Any other data-reaching global on a system account is REFUSED; under an unsupported build a
-  system global is UNKNOWN, not guessed. Because these accounts can read everything, a definer-context object may
-  run as a system account only if it is one of the build's own (the two `sys.sys_config` triggers); any other is
-  REFUSED.
+- **The `system` role: an exact built-in exception (CS01 #68 7425977446 §1).** It covers the built-in
+  `mysql.sys`, `mysql.session` and `mysql.infoschema` of exactly the supported build, and only exact facts:
+  - each must be attested locked and unproxied, and must hold no role (the role graph refuses any edge to it);
+  - **grants:** exactly the build's 24 grant facts, global and object-level, as the R6 observer read them on a
+    fresh 8.0.46 (for example `mysql.infoschema` global SELECT, `mysql.session` SUPER and SELECT on `mysql.user`,
+    `mysql.sys` TRIGGER on `sys`). Any extra fact is REFUSED, even an administrative global or a narrower column
+    grant. A GRANT OPTION is REFUSED. A missing fact is UNKNOWN: it is no longer the reviewed build;
+  - **objects:** the objects whose definer is a built-in must be exactly the build's inventory of 150 (100 views,
+    26 procedures, 22 functions, all INVOKER, plus two DEFINER triggers), compared as a digest of their (type,
+    schema, name, definer, SQL SECURITY). A difference is UNKNOWN. Definer-context objects may run as a built-in
+    only if they are the build's own: any other, including an INVOKER object turned DEFINER, is REFUSED. Those two
+    triggers must also match their reviewed definition digests (timing, event, table, orientation and statement);
+    a changed definition is REFUSED;
+  - under an unsupported build, no built-in grant or object is judged: UNKNOWN. The exception is never extended by
+    account name or version alone.
+  Every stored-object fact now carries `definition_sha256`, so the observer must read definitions as the dba.
+- **Character tables (CS01 #68 7425977446 §4: an isolated least-privilege proposal, not a live grant).** The
+  attestation names the bound `character_schema`: a literal name, distinct from the custody schema. The format-2
+  record refuses to emit unless it is exactly the startup binding's character schema.
+  - The protected-grant writer must hold exactly table-level `INSERT` on `item_instance` and `character_inventory`
+    there, which readiness requires. Any other right in that schema is REFUSED: another table, `SELECT`, `UPDATE`,
+    `DELETE`, `TRIGGER`, a column-level `INSERT`, a schema-level grant matching it, or `GRANT OPTION`. Without
+    `UPDATE` and `DELETE`, `REPLACE` and upserts are impossible (disposable W4).
+  - The operator (resolver) and readback accounts may hold nothing there beyond `SELECT` and schema-level
+    `LOCK TABLES`. Their reads are justified separately (U6, clearance), and any write is REFUSED. These additions
+    are never for the operator, world or observer.
+  - World and updater write character data by design and are not judged on that schema.
+  - **Residual trust boundary.** `INSERT` can still mint arbitrary rows outside the application. These grants do
+    not authenticate a grant, and the database will not reject such a row. The dedicated principal and session,
+    inaccessible credentials, the bound sealed ledger, the native write owner, admission and drain, and the
+    duplicate-key refusal remain mandatory.
+  - **Open (for CS01):** the policy assumes the custody `writer` is the dedicated protected-grant writer, as
+    #190 and W4 use it, and that it is never the world's connection (binding uniqueness refuses that). If the
+    provider shares an account with an ordinary server writer, this rule does not hold.
 - **Stored objects.** Every trigger and event, and every `SQL SECURITY DEFINER` routine or view, runs with its
   definer's rights. If the definer holds custody rights (writer, resolver, dba or a role), or is not a bound
   account, the object is a bridge and is REFUSED. INVOKER objects are judged by their caller's grants.
@@ -186,6 +211,11 @@ for readiness; it is equivalent today, because any role on a service account is 
 
 The R6 built-in correction adds 4 tests (41 in total) and makes the fixture's system accounts exactly the observed
 built-ins. 7 targeted mutants: 6 killed; the seventh found a redundant GRANT OPTION guard, which was removed.
+
+The CS01 §1/§4 extension (format change: `character_schema`, `definition_sha256`) adds 14 tests, for 55 in total.
+The fixture's built-in objects are the 150 observed (`builtin_objects_mysql_8.0.46.json`). 12 targeted mutants on
+the new rules: all killed. The format-2 vectors were regenerated with the new checker blob, and the handoff gained
+a test that the attested character schema must be the bound one.
 
 **Still needs an operator.** The checker judges only what it is given. Completeness of the grant and stored-object
 inventories, including dynamic and routine grants (`mysql.procs_priv`, `mysql.global_grants`), and the

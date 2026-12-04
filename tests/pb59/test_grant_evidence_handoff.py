@@ -186,6 +186,17 @@ class ContextTest(unittest.TestCase):
             with self.subTest(user=user), self.assertRaisesRegex(Rejected, "record fields invalid"):
                 run(challenge=issue(current_user=user))
 
+    def test_attested_character_schema_must_be_the_bound_one(self):
+        """CS01 #68 7425977446 §4: the policy judges the writer's INSERTs against exactly the bound schema."""
+        for value in ("acore_chars2", None):
+            att = good()
+            if value is None:
+                att.pop("character_schema")
+            else:
+                att["character_schema"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(Rejected, "record fields invalid"):
+                run(att)
+
     def test_active_role_is_rejected(self):
         with self.assertRaisesRegex(Rejected, "active role"):
             run(challenge=issue(current_role="r_custody"))

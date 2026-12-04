@@ -23,6 +23,14 @@ Supported profiles, which are attested, not detected (SUPPORTED_PROFILES):
 - `lower_case_table_names` 0 (names compared exactly) or 1 or 2 (names compared case-insensitively);
 - the built-in system accounts bound are exactly that build's (mysql.infoschema, mysql.session, mysql.sys).
 
+Built-in exception (CS01 #68 7425977446 §1): only for that exact build, and only for exact facts. Each built-in
+account must be locked, unproxied and hold no role. Its grants must be exactly the build's list. An extra grant, or
+a GRANT OPTION, is REFUSED; a missing one is UNKNOWN, because a changed build is no longer the reviewed one. The
+objects defined by a built-in account must be exactly the build's inventory (type, schema, name, definer, SQL
+SECURITY). Its definer-context objects must also match the reviewed definition digests: an extra one, or a changed
+definition, is REFUSED. Without a supported build, no built-in fact is judged: UNKNOWN. The exception is never
+extended by account name or version alone.
+
 Under that profile, a schema-level grant's database name is a LIKE pattern: `%` and `_` are wildcards and `\\`
 escapes. A pattern that matches the custody schema reaches it. A schema-level grant on the custody schema, by
 pattern or exactly, is refused for every non-dba role; custody rights are table- or column-level only. Table and
@@ -50,12 +58,24 @@ SET ROLE ALL). A GRANTED role is part of the holder's privileges whether or not 
   granted to an unbound account is refused, like a grant. A role account that can log in (not locked) is refused;
 - the per-account `any_role` fact must agree with the graph, otherwise UNKNOWN.
 
+Character tables (CS01 #68 7425977446 §4, isolated proposal; disposable W4 on Core #190). The attestation names the
+bound character schema, a literal name distinct from the custody schema. The protected-grant writer may hold exactly
+table-level `INSERT` on `item_instance` and `character_inventory` there, and needs both for readiness. It may hold
+nothing else in that schema: no other table, privilege or column, and no schema-level grant that matches it. So no
+UPDATE, DELETE or REPLACE, and no upsert. The operator (resolver) and readback accounts may hold no
+character-schema privilege beyond SELECT (and schema-level LOCK TABLES); their reads are justified separately. The
+world and updater accounts write character data by design and are not judged here. Residual trust boundary: INSERT
+can still mint arbitrary rows outside the application, so these grants do not authenticate a grant. The dedicated
+session, inaccessible credentials, the sealed ledger, the native write owner, admission and drain, and the
+duplicate-key refusal remain mandatory.
+
 Locking-read exception (CS01 D1 option A; disposable R1/R3/R8): on 8.0.46 a `SELECT ... FOR UPDATE` needs more than
 SELECT, and the smallest addition found is `LOCK TABLES` on the custody schema. So exactly `LOCK TABLES`, at schema
 level, on the literal custody schema name (`acore_pb59_custody` or `acore\\_pb59\\_custody`), without GRANT OPTION,
 is allowed for the writer and the resolver only, and required for their readiness. Every other schema-level grant
 that reaches custody stays refused.
 """
+import hashlib
 import re
 
 ACCEPTED, REFUSED, UNKNOWN = "ACCEPTED", "REFUSED", "UNKNOWN"
@@ -63,21 +83,40 @@ READY, NOT_READY = "READY", "NOT_READY"
 # Reviewed support profiles: (flavour, exact VERSION() string) -> that build's built-in system accounts, the
 # data-reaching global privileges they hold out of the box, and their definer-context objects. Only the build of the
 # disposable runs is listed. Anything else is UNKNOWN, never guessed.
-# The built-ins were observed by the R6 observer on a fresh 8.0.46 instance (--initialize-insecure, #186 child): the
-# locked mysql.infoschema holds global SELECT and SYSTEM_USER, mysql.session SUPER and SYSTEM_USER, mysql.sys
-# SYSTEM_USER, and mysql.sys defines two DEFINER triggers on sys.sys_config. These exact facts are accepted for
-# exactly those accounts; any other data-reaching global, any GRANT OPTION, and any other definer-context object
-# with a system definer is still refused.
+# The built-ins were observed by the R6 observer on a fresh 8.0.46 instance (--initialize-insecure, #186 child, report
+# r6b): every grant row of the three locked accounts, and the 150 objects mysql.sys defines (100 views, 26 procedures
+# and 22 functions, all SQL SECURITY INVOKER, plus two DEFINER triggers on sys.sys_config). The trigger digests were
+# observed the same way (definition_digest() below); `builtin_object_inventory` is object_inventory_digest() of the
+# 150 objects. Only these exact facts are accepted for exactly those accounts.
 _INFOSCHEMA, _SESSION, _SYS = "'mysql.infoschema'@'localhost'", "'mysql.session'@'localhost'", "'mysql.sys'@'localhost'"
+
+
+def _globals(account, *privileges):
+    return {(account, p, "", "", "") for p in privileges}
+
+
 SUPPORTED_PROFILES = {
     ("mysql", "8.0.46-0ubuntu0.24.04.5"): {
         "system": frozenset({_INFOSCHEMA, _SESSION, _SYS}),
-        "builtin_globals": frozenset({(_INFOSCHEMA, "SELECT"), (_INFOSCHEMA, "SYSTEM_USER"), (_SESSION, "SUPER"),
-                                      (_SESSION, "SYSTEM_USER"), (_SYS, "SYSTEM_USER")}),
-        "builtin_definer_objects": frozenset({("trigger", "sys", "sys_config_insert_set_user", _SYS),
-                                              ("trigger", "sys", "sys_config_update_set_user", _SYS)}),
+        "builtin_grants": frozenset(
+            _globals(_INFOSCHEMA, "AUDIT_ABORT_EXEMPT", "FIREWALL_EXEMPT", "SELECT", "SYSTEM_USER") |
+            _globals(_SESSION, "AUDIT_ABORT_EXEMPT", "AUTHENTICATION_POLICY_ADMIN", "BACKUP_ADMIN", "CLONE_ADMIN",
+                     "CONNECTION_ADMIN", "FIREWALL_EXEMPT", "PERSIST_RO_VARIABLES_ADMIN", "SESSION_VARIABLES_ADMIN",
+                     "SHUTDOWN", "SUPER", "SYSTEM_USER", "SYSTEM_VARIABLES_ADMIN") |
+            {(_SESSION, "SELECT", "mysql", "user", ""), (_SESSION, "SELECT", "performance_schema", "", "")} |
+            _globals(_SYS, "AUDIT_ABORT_EXEMPT", "FIREWALL_EXEMPT", "SYSTEM_USER", "USAGE") |
+            {(_SYS, "TRIGGER", "sys", "", ""), (_SYS, "SELECT", "sys", "sys_config", "")}),
+        "builtin_definer_objects": {
+            ("trigger", "sys", "sys_config_insert_set_user", _SYS):
+                "52e56cd63c3a46d90aa5c4a7e64aca5387659df1cd2e3af82d960abfbb738286",
+            ("trigger", "sys", "sys_config_update_set_user", _SYS):
+                "2471b60fdfac158b6ae69dde9505f0bd5aa9b8878a3205d41c63b7db7f330789",
+        },
+        "builtin_object_inventory": "fefddb30a1905430a70512a98383b13321f90ef93b3f3d4eef0d02129ee2824b",
     },
 }
+CHARACTER_TABLES = ("item_instance", "character_inventory")
+CHARACTER_READS = ("SELECT", "LOCK TABLES")     # what resolver and readback may hold there; justified elsewhere
 CUSTODY_SCHEMA = "acore_pb59_custody"
 CUSTODY_SCHEMA_ESCAPED = "acore\\_pb59\\_custody"
 TABLES = ("pb59_custody_store", "pb59_custody_attempt", "pb59_custody_member", "pb59_custody_active_owner",
@@ -103,11 +142,13 @@ ROLE_ACCOUNT = re.compile(r"'[A-Za-z0-9_-]{1,32}'@'(%|[a-z0-9.:-]{1,255})'")
 NAME = re.compile(r"[A-Za-z0-9_$%\\-]{1,64}")
 OBJECT_NAME = re.compile(r"[A-Za-z0-9_$-]{1,64}")
 OBJECT_TYPES = ("procedure", "function", "view", "trigger", "event")
+DIGEST = re.compile(r"[0-9a-f]{64}")
 
 # The store row is provisioned by the dba; the writer only advances last_generation (disposable R1).
 REQUIRED = {
     "writer": {("SELECT", t, "") for t in TABLES} | {("INSERT", t, "") for t in TABLES[1:]} |
-              {("UPDATE", "pb59_custody_store", "last_generation"), SCHEMA_LOCK},
+              {("UPDATE", "pb59_custody_store", "last_generation"), SCHEMA_LOCK} |
+              {("INSERT", "character:" + t, "") for t in CHARACTER_TABLES},
     "resolver": {("SELECT", t, "") for t in TABLES} | {("DELETE", t, "") for t in ACTIVE} |
                 {("UPDATE", "pb59_custody_attempt", c) for c in CLEARANCE_COLUMNS} | {SCHEMA_LOCK},
 }
@@ -115,6 +156,19 @@ ALLOWED = {
     "writer": REQUIRED["writer"],
     "resolver": REQUIRED["resolver"],
 }
+
+
+def definition_digest(definition_fields):
+    """sha256 of an object's definition, as the observer attests it: the fields joined by newlines. For a trigger
+    they are ACTION_TIMING, EVENT_MANIPULATION, EVENT_OBJECT_SCHEMA, EVENT_OBJECT_TABLE, ACTION_ORIENTATION and
+    ACTION_STATEMENT; for a routine ROUTINE_DEFINITION, a view VIEW_DEFINITION and an event EVENT_DEFINITION."""
+    return hashlib.sha256("\n".join(definition_fields).encode()).hexdigest()
+
+
+def object_inventory_digest(objects):
+    """sha256 over the sorted "type schema name definer sql_security" lines of the given object facts."""
+    lines = sorted(" ".join((o["type"], o["schema"], o["name"], o["definer"], o["sql_security"])) for o in objects)
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 
 
 def schema_pattern_matches(pattern, schema, case_insensitive):
@@ -231,6 +285,13 @@ def _analyse(att):
     else:
         ci, build = profile
     expected_system = build["system"] if build else None
+    characters = att.get("character_schema")
+    if type(characters) is not str or not OBJECT_NAME.fullmatch(characters):
+        unknown.append("character schema not attested as a literal name")
+        characters = None
+    elif _same_name(characters, CUSTODY_SCHEMA, ci):
+        refused.append("character schema is the custody schema")
+        characters = None
     bindings, facts = att.get("bindings"), att.get("accounts")
     grants, objects = att.get("grants"), att.get("stored_objects")
     if not isinstance(bindings, dict) or set(bindings) != set(ROLES) or \
@@ -308,22 +369,30 @@ def _analyse(att):
         who = f"{account} ({role})" + (f" via role {via}" if via else "")
         if g["grantable"]:
             refused.append(f"{who}: GRANT OPTION")
+        if role == "system" and not via:
+            # A built-in holds exactly its build's grants (roles reaching it are refused by the graph).
+            if build is None:
+                unknown.append(f"{who}: built-in grant not judged without a supported build")
+            elif tuple(g[k] for k in ("account", "privilege", "schema", "table", "column")) not in \
+                    build["builtin_grants"]:
+                refused.append(f"{who}: grant is not a built-in of the supported build")
+            return
         if not g["schema"]:
             if g["table"] or g["column"]:
                 unknown.append("global fact with a table or column")
-            elif g["privilege"] != "USAGE" and (role != "system" or via or g["privilege"] in DATA_GLOBALS):
-                if role == "system" and not via:          # GRANT OPTION is refused above regardless
-                    if build is None:
-                        unknown.append(f"{who}: system global not judged without a supported build")
-                        return
-                    if (account, g["privilege"]) in build["builtin_globals"]:
-                        return                    # exactly the supported build's own locked built-in
+            elif g["privilege"] != "USAGE":
                 refused.append(f"{who}: global privilege reaches custody")
             return
         if not NAME.fullmatch(g["schema"]):
             unknown.append(f"{who}: unparseable schema name")
             return
         if not g["table"]:
+            if characters and role in ("writer", "resolver", "readback"):
+                reaches = schema_pattern_matches(g["schema"], characters, ci)
+                if reaches is None:
+                    unknown.append(f"{who}: ambiguous schema pattern")
+                elif reaches and (role == "writer" or g["privilege"] not in CHARACTER_READS):
+                    refused.append(f"{who}: schema-level grant on {g['schema']} reaches the character tables")
             matches = schema_pattern_matches(g["schema"], CUSTODY_SCHEMA, ci)
             if matches is None:
                 unknown.append(f"{who}: ambiguous schema pattern")
@@ -334,6 +403,16 @@ def _analyse(att):
                         have.setdefault(account, set()).add(SCHEMA_LOCK)
                     return                        # D1-A: the only schema-level custody right a service may hold
                 refused.append(f"{who}: schema-level grant on {g['schema']} reaches custody")
+            return
+        if characters and _same_name(g["schema"], characters, ci):
+            if role == "writer":
+                table = next((t for t in CHARACTER_TABLES if _same_name(g["table"], t, ci)), None)
+                if table is None or g["privilege"] != "INSERT" or g["column"]:
+                    refused.append(f"{who}: character-schema privilege not allowed for the protected-grant writer")
+                elif not via:
+                    have.setdefault(account, set()).add(("INSERT", "character:" + table, ""))
+            elif role in ("resolver", "readback") and g["privilege"] not in CHARACTER_READS:
+                refused.append(f"{who}: character-schema write not allowed for this role")
             return
         if not _same_name(g["schema"], CUSTODY_SCHEMA, ci):
             return                                # table grants name a literal schema; elsewhere is not judged
@@ -354,19 +433,29 @@ def _analyse(att):
             for g in by_account.get(via, ()):
                 judge(account, role, g, via)
 
+    if build is not None and bound["system"]:
+        observed = {tuple(g[k] for k in ("account", "privilege", "schema", "table", "column"))
+                    for account in bound["system"] for g in by_account.get(account, ())}
+        if not build["builtin_grants"] <= observed:
+            unknown.append("built-in grants differ from the supported build (missing)")
+
     # A role account as definer runs with the role's rights, which may reach custody; refuse it conservatively.
     custody_holders = {a for a, r in role_of.items() if r in ("writer", "resolver", "dba", "role")}
+    system_objects = []
     if not isinstance(objects, list):
         unknown.append("stored-object inventory not attested")
     else:
         for o in objects:
-            if not (isinstance(o, dict) and set(o) == {"type", "schema", "name", "definer", "sql_security"} and
+            if not (isinstance(o, dict) and
+                    set(o) == {"type", "schema", "name", "definer", "sql_security", "definition_sha256"} and
                     all(type(o[k]) is str for k in o) and o["type"] in OBJECT_TYPES and
                     o["sql_security"] in ("DEFINER", "INVOKER") and OBJECT_NAME.fullmatch(o["schema"]) and
-                    OBJECT_NAME.fullmatch(o["name"]) and
+                    OBJECT_NAME.fullmatch(o["name"]) and DIGEST.fullmatch(o["definition_sha256"]) and
                     _any_account(o["definer"])):
                 unknown.append("malformed stored-object fact")
                 continue
+            if role_of.get(o["definer"]) == "system":
+                system_objects.append(o)
             definer_context = o["type"] in ("trigger", "event") or o["sql_security"] == "DEFINER"
             if definer_context and (o["definer"] in custody_holders or o["definer"] not in role_of):
                 # A definer that is unbound, or that holds custody rights, runs custody-capable code for its caller.
@@ -381,7 +470,13 @@ def _analyse(att):
                 elif key not in build["builtin_definer_objects"]:
                     refused.append(f"{o['type']} {o['schema']}.{o['name']}: definer-context object as "
                                    f"{o['definer']} is not a built-in of the supported build")
+                elif o["definition_sha256"] != build["builtin_definer_objects"][key]:
+                    refused.append(f"{o['type']} {o['schema']}.{o['name']}: built-in definition differs from the "
+                                   "supported build")
+        if build is not None and object_inventory_digest(system_objects) != build["builtin_object_inventory"]:
+            unknown.append("objects defined by built-in accounts differ from the supported build's inventory")
 
+    refused, unknown = list(dict.fromkeys(refused)), list(dict.fromkeys(unknown))   # one reason per fact kind
     if refused:
         return (REFUSED, refused + unknown), state
     if unknown:

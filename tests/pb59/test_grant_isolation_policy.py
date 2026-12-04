@@ -1,9 +1,12 @@
 """Adversarial cases for grant_isolation_policy.py (CS01 #80 7282155414, 7308591977). Pure; no database."""
 import copy
+import json
 import unittest
+from pathlib import Path
 
-from grant_isolation_policy import (ACCEPTED, ACTIVE, CLEARANCE_COLUMNS, CUSTODY_SCHEMA, NOT_READY, READY, REFUSED,
-                                    TABLES, UNKNOWN, evaluate_security, schema_pattern_matches)
+from grant_isolation_policy import (ACCEPTED, ACTIVE, CHARACTER_TABLES, CLEARANCE_COLUMNS, CUSTODY_SCHEMA, NOT_READY,
+                                    READY, REFUSED, SUPPORTED_PROFILES, TABLES, UNKNOWN, definition_digest,
+                                    evaluate_security, schema_pattern_matches)
 from grant_isolation_policy import evaluate as evaluate_both
 
 evaluate = evaluate_security
@@ -14,6 +17,9 @@ SYS = "'mysql.sys'@'localhost'"
 SYSTEM = (SYS, "'mysql.session'@'localhost'", "'mysql.infoschema'@'localhost'")
 VERSION = "8.0.46-0ubuntu0.24.04.5"
 S = CUSTODY_SCHEMA
+C = "acore_characters"
+BUILD = SUPPORTED_PROFILES[("mysql", VERSION)]
+D = definition_digest(["SELECT 1"])
 
 
 def g(account, privilege, schema="", table="", column="", grantable=False):
@@ -24,7 +30,24 @@ def g(account, privilege, schema="", table="", column="", grantable=False):
 def writer_grants(account):
     """The disposable R1 writer: no INSERT on the dba-provisioned store row, plus the D1-A schema LOCK TABLES."""
     return ([g(account, "SELECT", S, t) for t in TABLES] + [g(account, "INSERT", S, t) for t in TABLES[1:]] +
-            [g(account, "UPDATE", S, "pb59_custody_store", "last_generation"), g(account, "LOCK TABLES", S)])
+            [g(account, "UPDATE", S, "pb59_custody_store", "last_generation"), g(account, "LOCK TABLES", S)] +
+            [g(account, "INSERT", C, t) for t in CHARACTER_TABLES])
+
+
+def builtin_objects():
+    """The 150 objects mysql.sys defines on that build; the two DEFINER triggers carry their reviewed digests."""
+    data = json.loads(Path(__file__).with_name("builtin_objects_mysql_8.0.46.json").read_text())
+    out = []
+    for o in data["objects"]:
+        key = (o["type"], o["schema"], o["name"], SYS)
+        digest = BUILD["builtin_definer_objects"].get(key) or definition_digest([o["name"]])
+        out.append(dict(o, definer=SYS, definition_sha256=digest))
+    return out
+
+
+def obj_(type_, schema, name, definer, security, definition="SELECT 1"):
+    return {"type": type_, "schema": schema, "name": name, "definer": definer, "sql_security": security,
+            "definition_sha256": definition_digest([definition])}
 
 
 def builtin_system_grants():
@@ -60,14 +83,9 @@ def good():
                 "dba": [DBA], "system": list(SYSTEM), "role": []}
     accounts = {a: {"any_role": False, "any_proxy": False, "locked": a in SYSTEM}
                 for a in (WORLD, UPD, WRITER, RES, READ, DBA) + SYSTEM}
-    objects = [{"type": "view", "schema": "sys", "name": "version", "definer": SYS, "sql_security": "INVOKER"},
-               {"type": "procedure", "schema": "sys", "name": "ps_setup_show_enabled", "definer": SYS,
-                "sql_security": "INVOKER"}] + [
-        {"type": "trigger", "schema": "sys", "name": n, "definer": SYS, "sql_security": "DEFINER"}
-        for n in ("sys_config_insert_set_user", "sys_config_update_set_user")]
     return {"profile": {"flavor": "mysql", "version": VERSION, "partial_revokes": False, "lower_case_table_names": 0},
-            "bindings": bindings, "accounts": accounts, "grants": grants, "stored_objects": objects,
-            "role_graph": no_roles()}
+            "bindings": bindings, "accounts": accounts, "grants": grants, "stored_objects": builtin_objects(),
+            "role_graph": no_roles(), "character_schema": C}
 
 
 def changed(mutate):
@@ -216,7 +234,8 @@ class PolicyTest(unittest.TestCase):
                       g(SYS, "SELECT")):
             with self.subTest(grant=grant):
                 self.assertEqual(self.verdict(add(grant)), REFUSED)
-        self.assertEqual(self.verdict(add(g(SYS, "SYSTEM_VARIABLES_ADMIN"))), ACCEPTED)  # admin, locked
+        # CS01 §1: even an administrative global is refused unless it is exactly the build's own.
+        self.assertEqual(self.verdict(add(g(SYS, "SYSTEM_VARIABLES_ADMIN"))), REFUSED)
         self.assertEqual(self.verdict(add(g(DBA, "DELETE", S, TABLES[1]))), ACCEPTED)
 
     def test_role_proxy_lock_and_duplicates(self):
@@ -228,21 +247,21 @@ class PolicyTest(unittest.TestCase):
     # (3) definer-context stored objects
     def test_definer_objects_that_bridge_custody_are_refused(self):
         for obj in ({"type": "procedure", "schema": "acore_characters", "name": "p", "definer": WRITER,
-                     "sql_security": "DEFINER"},
+                     "sql_security": "DEFINER", "definition_sha256": D},
                     {"type": "view", "schema": "acore_characters", "name": "v", "definer": RES,
-                     "sql_security": "DEFINER"},
+                     "sql_security": "DEFINER", "definition_sha256": D},
                     {"type": "trigger", "schema": "acore_characters", "name": "t", "definer": RES,
-                     "sql_security": "INVOKER"},                                   # triggers always definer
+                     "sql_security": "INVOKER", "definition_sha256": D},       # triggers always definer
                     {"type": "event", "schema": "acore_characters", "name": "e", "definer": DBA,
-                     "sql_security": "INVOKER"},
+                     "sql_security": "INVOKER", "definition_sha256": D},
                     {"type": "function", "schema": "x", "name": "f", "definer": "'gone'@'localhost'",
-                     "sql_security": "DEFINER"}):
+                     "sql_security": "DEFINER", "definition_sha256": D}):
             with self.subTest(obj=obj):
                 self.assertEqual(self.verdict(lambda a, o=obj: a["stored_objects"].append(o)), REFUSED)
         harmless = [{"type": "procedure", "schema": "acore_characters", "name": "p", "definer": WRITER,
-                     "sql_security": "INVOKER"},
+                     "sql_security": "INVOKER", "definition_sha256": D},
                     {"type": "trigger", "schema": "acore_characters", "name": "t", "definer": WORLD,
-                     "sql_security": "DEFINER"}]
+                     "sql_security": "DEFINER", "definition_sha256": D}]
         self.assertEqual(self.verdict(lambda a: a["stored_objects"].extend(harmless)), ACCEPTED)
         self.assertEqual(self.verdict(lambda a: a["stored_objects"].append({"type": "macro"})), UNKNOWN)
 
@@ -258,7 +277,7 @@ class TypedFailureTest(unittest.TestCase):
     def malformed_cases(self):
         def obj(**over):
             o = {"type": "procedure", "schema": "acore_characters", "name": "p", "definer": WORLD,
-                 "sql_security": "DEFINER"}
+                 "sql_security": "DEFINER", "definition_sha256": D}
             o.update(over)
             return lambda a: a["stored_objects"].append(o)
         bad_values = ([SECRET], {SECRET: 1}, {SECRET}, 7, None, True, 1.5, b"x", (SECRET,), SECRET_TEXT)
@@ -299,7 +318,8 @@ class TypedFailureTest(unittest.TestCase):
                 self.assertNotIn(SECRET, repr(security) + repr(both))       # no raw evidence in reasons
 
     def test_cs01_reported_crashes(self):
-        bad_definer = {"type": "view", "schema": "s", "name": "v", "definer": [WRITER], "sql_security": "DEFINER"}
+        bad_definer = {"type": "view", "schema": "s", "name": "v", "definer": [WRITER], "sql_security": "DEFINER",
+                       "definition_sha256": D}
         for mutate in (lambda a: a["stored_objects"].append(bad_definer),
                        lambda a: a["bindings"]["writer"].append([WRITER])):
             att = copy.deepcopy(good())
@@ -344,7 +364,8 @@ class VersionBindingTest(unittest.TestCase):
             a["accounts"].pop(session)
             a["grants"] = [x for x in a["grants"] if x["account"] != session]
         self.assertEqual(changed(drop_session),
-                         (UNKNOWN, ["system account inventory differs from the supported build's built-in accounts"]))
+                         (UNKNOWN, ["system account inventory differs from the supported build's built-in accounts",
+                                    "built-in grants differ from the supported build (missing)"]))
 
 
 class ReadinessTest(unittest.TestCase):
@@ -512,7 +533,7 @@ class RoleGraphTest(unittest.TestCase):
             a["accounts"][ROLE]["any_proxy"] = True
         self.assertEqual(self.result(proxied), (REFUSED, [f"{ROLE}: proxy present"]))
         definer = {"type": "procedure", "schema": "acore_characters", "name": "p", "definer": ROLE,
-                   "sql_security": "DEFINER"}
+                   "sql_security": "DEFINER", "definition_sha256": D}
         self.assertEqual(self.result(lambda a: role_account(a, ROLE) or a["stored_objects"].append(definer))[0],
                          REFUSED)
 
@@ -597,25 +618,155 @@ class BuiltinSystemTest(unittest.TestCase):
     def test_builtin_globals_are_not_judged_without_the_build(self):
         verdict, reasons = changed(lambda a: a["profile"].update(version="8.0.47-0ubuntu0.24.04.5"))
         self.assertEqual(verdict, UNKNOWN)
-        self.assertIn(f"{self.INFO} (system): system global not judged without a supported build", reasons)
+        self.assertIn(f"{self.INFO} (system): built-in grant not judged without a supported build", reasons)
 
     def test_only_the_builtin_definer_objects_may_run_as_a_system_account(self):
-        for obj in ({"type": "trigger", "schema": "sys", "name": "extra", "definer": SYS, "sql_security": "DEFINER"},
+        for obj in (obj_("trigger", "sys", "extra", SYS, "DEFINER"),
                     {"type": "procedure", "schema": "acore_characters", "name": "p", "definer": self.INFO,
-                     "sql_security": "DEFINER"},
+                     "sql_security": "DEFINER", "definition_sha256": D},
                     {"type": "event", "schema": "sys", "name": "sys_config_insert_set_user", "definer": self.SESSION,
-                     "sql_security": "DEFINER"},
+                     "sql_security": "DEFINER", "definition_sha256": D},
                     {"type": "trigger", "schema": "acore_characters", "name": "sys_config_insert_set_user",
-                     "definer": SYS, "sql_security": "DEFINER"}):
+                     "definer": SYS, "sql_security": "DEFINER", "definition_sha256": D}):
             with self.subTest(obj=obj):
                 self.assertEqual(changed(lambda a, o=obj: a["stored_objects"].append(o))[0], REFUSED)
         invoker = {"type": "procedure", "schema": "acore_characters", "name": "p", "definer": self.INFO,
-                   "sql_security": "INVOKER"}
-        self.assertEqual(changed(lambda a: a["stored_objects"].append(invoker)), (ACCEPTED, []))
+                   "sql_security": "INVOKER", "definition_sha256": D}
+        # An INVOKER object bridges no rights, but it is not the build's: the built-in inventory no longer matches.
+        inventory = "objects defined by built-in accounts differ from the supported build's inventory"
+        self.assertEqual(changed(lambda a: a["stored_objects"].append(invoker)), (UNKNOWN, [inventory]))
         verdict, reasons = changed(lambda a: a["profile"].update(version="8.4.3"))
         self.assertEqual(verdict, UNKNOWN)
         self.assertIn("trigger sys.sys_config_insert_set_user: system definer not judged without a supported build",
                       reasons)
+
+class BuiltinExactnessTest(unittest.TestCase):
+    """CS01 #68 7425977446 §1: the built-in exception covers exactly the reviewed build's facts, nothing more."""
+
+    def test_the_observed_build_is_accepted_and_ready(self):
+        self.assertEqual(evaluate_both(good()), {"security": (ACCEPTED, []), "readiness": (READY, [])})
+
+    def test_a_missing_builtin_grant_is_unknown(self):
+        verdict, reasons = changed(drop(g(SYS, "TRIGGER", "sys")))
+        self.assertEqual((verdict, reasons), (UNKNOWN, ["built-in grants differ from the supported build (missing)"]))
+
+    def test_extra_or_changed_builtin_grants_are_refused(self):
+        for grant in (g(SYS, "SELECT", "sys", "sys_config", "variable"), g(SYS, "INSERT", "sys", "sys_config"),
+                      g(SYS, "TRIGGER", "%"), g(SYS, "BACKUP_ADMIN"), g(self.INFO, "SELECT", "mysql", "user")):
+            with self.subTest(grant=grant):
+                self.assertEqual(changed(add(grant)),
+                                 (REFUSED, [f"{grant['account']} (system): grant is not a built-in of the supported "
+                                            "build"]))
+        def moved(a):                     # same privilege, different object: one extra and one missing
+            a["grants"].remove(g(SYS, "SELECT", "sys", "sys_config"))
+            a["grants"].append(g(SYS, "SELECT", "sys", "version"))
+        self.assertEqual(changed(moved)[0], REFUSED)
+
+    def test_builtins_must_be_locked_unproxied_and_hold_no_role(self):
+        self.assertEqual(changed(lambda a: a["accounts"][SYS].update(locked=False))[0], REFUSED)
+        self.assertEqual(changed(lambda a: a["accounts"][SYS].update(any_proxy=True))[0], REFUSED)
+        def holds_role(a):
+            a["accounts"][SYS]["any_role"] = True
+            a["role_graph"]["edges"].append({"role": DBA, "grantee": SYS, "admin": False})
+        self.assertIn(f"{SYS} (system): holds role {DBA}", changed(holds_role)[1])
+
+    def test_a_changed_builtin_definition_is_refused(self):
+        def tamper(a):
+            for o in a["stored_objects"]:
+                if o["name"] == "sys_config_update_set_user":
+                    o["definition_sha256"] = definition_digest(["BEFORE", "UPDATE", "sys", "sys_config", "ROW",
+                                                                "BEGIN SET NEW.set_by = CURRENT_USER(); END"])
+        self.assertEqual(changed(tamper), (REFUSED, ["trigger sys.sys_config_update_set_user: built-in definition "
+                                                     "differs from the supported build"]))
+
+    def test_the_builtin_inventory_must_be_exact(self):
+        def remove(a):
+            a["stored_objects"] = [o for o in a["stored_objects"] if o["name"] != "x$session"]
+        def flip(a):
+            for o in a["stored_objects"]:
+                if o["name"] == "version":
+                    o["sql_security"] = "DEFINER"
+        reason = "objects defined by built-in accounts differ from the supported build's inventory"
+        self.assertEqual(changed(remove), (UNKNOWN, [reason]))
+        verdict, reasons = changed(flip)  # an INVOKER view turned DEFINER is a new bridge, not only a changed build
+        self.assertEqual(verdict, REFUSED)
+        self.assertIn("view sys.version: definer-context object as 'mysql.sys'@'localhost' is not a built-in of the "
+                      "supported build", reasons)
+
+    def test_digests_are_well_formed(self):
+        bad = obj_("view", "x", "v", WORLD, "INVOKER")
+        bad["definition_sha256"] = "ABC"
+        self.assertEqual(changed(lambda a: a["stored_objects"].append(bad)),
+                         (UNKNOWN, ["malformed stored-object fact"]))
+
+    INFO = "'mysql.infoschema'@'localhost'"
+
+
+class CharacterSchemaTest(unittest.TestCase):
+    """CS01 #68 7425977446 §4: the protected-grant writer's least-privilege character grants (isolated proposal)."""
+
+    def test_writer_needs_exactly_the_two_inserts(self):
+        for table in CHARACTER_TABLES:
+            with self.subTest(table=table):
+                result = evaluate_both(apply(drop(g(WRITER, "INSERT", C, table))))
+                self.assertEqual(result["security"], (ACCEPTED, []))
+                self.assertEqual(result["readiness"][0], NOT_READY)
+
+    def test_writer_holds_nothing_else_in_the_character_schema(self):
+        for grant in (g(WRITER, "UPDATE", C, "item_instance"), g(WRITER, "DELETE", C, "character_inventory"),
+                      g(WRITER, "SELECT", C, "item_instance"), g(WRITER, "INSERT", C, "mail_items"),
+                      g(WRITER, "INSERT", C, "characters"), g(WRITER, "INSERT", C, "item_instance", "guid"),
+                      g(WRITER, "INSERT", C), g(WRITER, "SELECT", "acore\\_characters"), g(WRITER, "INSERT", "acore%"),
+                      g(WRITER, "LOCK TABLES", C), g(WRITER, "TRIGGER", C, "item_instance")):
+            with self.subTest(grant=grant):
+                verdict, reasons = changed(add(grant))
+                self.assertEqual(verdict, REFUSED)
+                self.assertTrue(any("character" in r for r in reasons), reasons)
+
+    def test_grant_option_on_the_character_inserts_is_refused(self):
+        def grantable(a):
+            a["grants"].remove(g(WRITER, "INSERT", C, "item_instance"))
+            a["grants"].append(g(WRITER, "INSERT", C, "item_instance", grantable=True))
+        self.assertEqual(changed(grantable), (REFUSED, [f"{WRITER} (writer): GRANT OPTION"]))
+
+    def test_operator_and_readback_may_not_write_character_tables(self):
+        for account in (RES, READ):
+            for grant in (g(account, "INSERT", C, "item_instance"), g(account, "UPDATE", C, "character_inventory"),
+                          g(account, "DELETE", C, "item_instance"), g(account, "INSERT", "acore\\_characters")):
+                with self.subTest(grant=grant):
+                    self.assertEqual(changed(add(grant))[0], REFUSED)
+        # Reads are justified separately (U6, clearance), so they are not judged here.
+        for grant in (g(RES, "SELECT", C, "item_instance"), g(RES, "LOCK TABLES", C), g(READ, "SELECT", C)):
+            with self.subTest(grant=grant):
+                self.assertEqual(changed(add(grant)), (ACCEPTED, []))
+
+    def test_world_and_updater_are_not_judged_on_character_writes(self):
+        self.assertEqual(changed(add(g(WORLD, "INSERT", C, "mail_items"))), (ACCEPTED, []))
+
+    def test_the_character_schema_must_be_attested_and_distinct(self):
+        reason = "character schema not attested as a literal name"
+        for value in (None, "", "acore_%", 7, "a b"):
+            with self.subTest(value=value):
+                self.assertEqual(changed(lambda a, v=value: a.update(character_schema=v)), (UNKNOWN, [reason]))
+        self.assertEqual(changed(lambda a: a.pop("character_schema")), (UNKNOWN, [reason]))
+        verdict, reasons = changed(lambda a: a.update(character_schema=S))
+        self.assertEqual(verdict, REFUSED)
+        self.assertIn("character schema is the custody schema", reasons)
+
+    def test_case_rules_follow_lower_case_table_names(self):
+        upper = g(WRITER, "UPDATE", C.upper(), "item_instance")
+        self.assertEqual(changed(add(upper))[0], ACCEPTED)        # another schema when names are case-sensitive
+        def folded(a):
+            a["profile"]["lower_case_table_names"] = 1
+            a["grants"].append(upper)
+        self.assertEqual(changed(folded)[0], REFUSED)
+
+
+def apply(mutate):
+    att = copy.deepcopy(good())
+    mutate(att)
+    return att
+
 
 if __name__ == "__main__":
     unittest.main()
