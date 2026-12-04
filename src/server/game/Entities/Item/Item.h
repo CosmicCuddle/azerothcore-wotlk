@@ -33,7 +33,7 @@ class Bag;
 class Unit;
 
 namespace PB59::Recovery { struct InventoryWriteValues; }
-namespace PB59::Custody { class GrantCreationPermit; }
+namespace PB59::Custody { class GrantCreationPermit; struct GrantStorageRow; }
 
 struct ItemSetEffect
 {
@@ -452,6 +452,7 @@ private:
     // If building throws, discard the transaction before submission.
     [[nodiscard]] bool AppendItemInstanceSave(Transaction<CharacterDatabaseConnection>& transaction,
         PB59::Recovery::InventoryWriteValues* expected = nullptr) const;
+    [[nodiscard]] bool CapturePB59GrantInstance(PB59::Custody::GrantStorageRow& row) const;
     bool PB59InventoryMutationAllowed() const;
     void SetPB59State(ItemUpdateState state, Player* forplayer);
     void AddPB59ToUpdateQueueOf(Player* player);

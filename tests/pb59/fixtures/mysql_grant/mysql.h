@@ -1,0 +1,194 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifndef MYSQL_VERSION_ID
+#define MYSQL_VERSION_ID 80046
+#endif
+constexpr unsigned int SERVER_STATUS_IN_TRANS = 1, SERVER_STATUS_AUTOCOMMIT = 2;
+constexpr unsigned int SERVER_STATUS_IN_TRANS_READONLY = 8192;
+constexpr int MYSQL_NO_DATA = 100;
+enum { MYSQL_OPT_RECONNECT };
+enum { MYSQL_TYPE_TINY, MYSQL_TYPE_SHORT, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_STRING, MYSQL_TYPE_BLOB };
+struct MYSQL_BIND
+{
+    void* buffer = nullptr;
+    unsigned long buffer_length = 0;
+    int buffer_type = 0;
+    bool is_unsigned = false;
+    bool* is_null = nullptr;
+    bool* error = nullptr;
+};
+
+struct MYSQL
+{
+    enum class Fault { None, Begin, ConnectionId, ReadNull, ReadMultiple, ReadTruncated, DuplicateInstance,
+        DuplicateSlot, ReconnectAfterInstance, ImplicitCommit, InsertWarning, ZeroAffected, CommitLost };
+    Fault fault = Fault::None;
+    unsigned int server_status = SERVER_STATUS_AUTOCOMMIT;
+    unsigned long thread = 61;
+    bool reconnect = false;
+    std::uint64_t value = 0;
+    unsigned closes = 0, starts = 0, commits = 0, pendingRows = 0, durableRows = 0, identityReads = 0;
+    std::vector<std::string> inserts;
+    std::vector<std::vector<std::string>> parameters;
+};
+
+struct MYSQL_STMT
+{
+    MYSQL* connection;
+    std::string sql;
+    std::vector<std::string> parameters;
+    MYSQL_BIND result;
+    unsigned fetched = 0;
+};
+
+inline unsigned long mysql_thread_id(MYSQL* connection) { return connection->thread; }
+inline unsigned int mysql_errno(MYSQL*) { return 0; }
+inline unsigned int mysql_warning_count(MYSQL*) { return 0; }
+inline bool mysql_more_results(MYSQL*) { return false; }
+inline int mysql_get_option(MYSQL* connection, int, bool* value) { *value = connection->reconnect; return 0; }
+inline void mysql_close(MYSQL* connection)
+{
+    ++connection->closes;
+    connection->pendingRows = 0;
+}
+inline int mysql_query(MYSQL* connection, char const* sql)
+{
+    ++connection->starts;
+    if (std::string_view(sql) != "START TRANSACTION READ WRITE" || connection->fault == MYSQL::Fault::Begin)
+        return 1;
+    connection->server_status |= SERVER_STATUS_IN_TRANS;
+    return 0;
+}
+inline bool mysql_commit(MYSQL* connection)
+{
+    ++connection->commits;
+    connection->durableRows = connection->pendingRows;
+    connection->pendingRows = 0;
+    connection->server_status &= ~SERVER_STATUS_IN_TRANS;
+    return connection->fault == MYSQL::Fault::CommitLost;
+}
+
+inline MYSQL_STMT* mysql_stmt_init(MYSQL* connection) { return new MYSQL_STMT{connection, {}, {}, {}, 0}; }
+inline bool mysql_stmt_close(MYSQL_STMT* statement) { delete statement; return false; }
+inline int mysql_stmt_prepare(MYSQL_STMT* statement, char const* sql, unsigned long length)
+{
+    statement->sql.assign(sql, length);
+    return 0;
+}
+inline unsigned long mysql_stmt_param_count(MYSQL_STMT* statement)
+{
+    return static_cast<unsigned long>(std::ranges::count(statement->sql, '?'));
+}
+inline bool mysql_stmt_bind_param(MYSQL_STMT* statement, MYSQL_BIND* bindings)
+{
+    for (unsigned long i = 0; i < mysql_stmt_param_count(statement); ++i)
+    {
+        auto const& binding = bindings[i];
+        if (!binding.buffer)
+            return true;
+        switch (binding.buffer_type)
+        {
+            case MYSQL_TYPE_TINY:
+                if (!binding.is_unsigned)
+                    return true;
+                statement->parameters.push_back(std::to_string(*static_cast<std::uint8_t*>(binding.buffer)));
+                break;
+            case MYSQL_TYPE_SHORT:
+                if (binding.is_unsigned)
+                    statement->parameters.push_back(std::to_string(*static_cast<std::uint16_t*>(binding.buffer)));
+                else
+                    statement->parameters.push_back(std::to_string(*static_cast<std::int16_t*>(binding.buffer)));
+                break;
+            case MYSQL_TYPE_LONG:
+                if (binding.is_unsigned)
+                    statement->parameters.push_back(std::to_string(*static_cast<std::uint32_t*>(binding.buffer)));
+                else
+                    statement->parameters.push_back(std::to_string(*static_cast<std::int32_t*>(binding.buffer)));
+                break;
+            case MYSQL_TYPE_LONGLONG:
+                if (!binding.is_unsigned)
+                    return true;
+                statement->parameters.push_back(std::to_string(*static_cast<std::uint64_t*>(binding.buffer)));
+                break;
+            case MYSQL_TYPE_STRING:
+            case MYSQL_TYPE_BLOB:
+                statement->parameters.emplace_back(static_cast<char const*>(binding.buffer), binding.buffer_length);
+                break;
+            default:
+                return true;
+        }
+    }
+    return false;
+}
+inline bool mysql_stmt_bind_named_param(MYSQL_STMT* statement, MYSQL_BIND* bindings, unsigned int count,
+    char const**)
+{
+    return count != mysql_stmt_param_count(statement) || mysql_stmt_bind_param(statement, bindings);
+}
+inline int mysql_stmt_execute(MYSQL_STMT* statement)
+{
+    auto& connection = *statement->connection;
+    if (statement->sql == "SELECT CONNECTION_ID()")
+    {
+        ++connection.identityReads;
+        return 0;
+    }
+    if (!statement->sql.starts_with("INSERT"))
+        return 0;
+
+    bool instance = statement->sql.find(".item_instance") != std::string::npos;
+    connection.inserts.push_back(statement->sql);
+    connection.parameters.push_back(statement->parameters);
+    if (connection.fault == (instance ? MYSQL::Fault::DuplicateInstance : MYSQL::Fault::DuplicateSlot))
+        return 1;
+    ++connection.pendingRows;
+    if (connection.fault == MYSQL::Fault::ReconnectAfterInstance && instance)
+        ++connection.thread;
+    if (connection.fault == MYSQL::Fault::ImplicitCommit)
+        connection.server_status &= ~SERVER_STATUS_IN_TRANS;
+    return 0;
+}
+inline int mysql_stmt_warning_count(MYSQL_STMT* statement)
+{
+    return statement->sql.starts_with("INSERT") && statement->connection->fault == MYSQL::Fault::InsertWarning;
+}
+inline unsigned int mysql_stmt_field_count(MYSQL_STMT* statement) { return statement->sql.starts_with("SELECT"); }
+inline int mysql_stmt_store_result(MYSQL_STMT*) { return 0; }
+inline unsigned long long mysql_stmt_num_rows(MYSQL_STMT* statement)
+{
+    return statement->sql != "SELECT CONNECTION_ID()" && statement->connection->fault == MYSQL::Fault::ReadMultiple
+        ? 2 : 1;
+}
+inline unsigned long long mysql_stmt_affected_rows(MYSQL_STMT* statement)
+{
+    return statement->connection->fault == MYSQL::Fault::ZeroAffected ? 0 : 1;
+}
+inline bool mysql_stmt_bind_result(MYSQL_STMT* statement, MYSQL_BIND* result)
+{
+    statement->result = *result;
+    return result->buffer_type != MYSQL_TYPE_LONGLONG || !result->is_unsigned;
+}
+inline int mysql_stmt_fetch(MYSQL_STMT* statement)
+{
+    if (statement->fetched++)
+        return MYSQL_NO_DATA;
+    auto& connection = *statement->connection;
+    if (statement->sql == "SELECT CONNECTION_ID()")
+    {
+        auto const different = connection.fault == MYSQL::Fault::ConnectionId && connection.identityReads > 1;
+        *static_cast<std::uint64_t*>(statement->result.buffer) = connection.thread + different;
+    }
+    else
+    {
+        *statement->result.is_null = connection.fault == MYSQL::Fault::ReadNull;
+        *statement->result.error = connection.fault == MYSQL::Fault::ReadTruncated;
+        *static_cast<std::uint64_t*>(statement->result.buffer) = connection.value;
+    }
+    return 0;
+}

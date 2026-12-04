@@ -57,6 +57,7 @@
 #include "PB59RestartCustody.h"
 #include "PB59BoundSnapshotReadback.h"
 #include "PB59InventoryWriteFence.h"
+#include "PB59MySqlGrantTransaction.h"
 #include "PB59NativeRecoveryCollection.h"
 #include "PB59PendingInventoryWrites.h"
 #include "WorldSession.h"
@@ -689,6 +690,44 @@ bool Player::AppendPB59InventoryItemSave(uint16 pos, Item const* expected,
     transaction.Append(link.get());
     (void)link.release();
     return links->item->AppendItemInstanceSave(transaction, values);
+}
+
+bool Player::StagePB59AttachedGrantSave(uint16 pos, Item const* expected,
+    PB59::TransactionAdmission::Ticket ticket, PB59::Custody::MySqlGrantTransaction& writer,
+    PB59::Custody::InventoryWriterTransaction const& transaction, PB59::Custody::GrantSavePermit& permit) const noexcept
+{
+    try
+    {
+        auto const owner = GetGUID();
+        WorldSession const* session = GetSession();
+        if (writer.CurrentInventoryWrite() != transaction ||
+            !_pb59Transaction.CanAccess(ticket, PB59::TransactionAdmission::Access::Forward) ||
+            !_pb59Equipment.InventoryQuarantined() || !PB59::InventoryReservation::ActiveForState(&_pb59Equipment) ||
+            !session || session->GetPlayer() != this || session->PlayerLoading() || session->PlayerLogout() ||
+            !owner.GetCounter() || owner != ObjectGuid::Create<HighGuid::Player>(owner.GetCounter()))
+            return false;
+
+        auto const links = CheckPB59InventoryItemSave(pos, expected);
+        if (!links)
+            return false;
+
+        auto const item = links->fieldGuid;
+        auto const bag = links->containerGuid;
+        if (item != ObjectGuid::Create<HighGuid::Item>(item.GetCounter()) ||
+            (bag && bag != ObjectGuid::Create<HighGuid::Item>(bag.GetCounter())))
+            return false;
+
+        PB59::Custody::GrantStorageRow captured;
+        captured.owner = owner.GetCounter();
+        captured.bag = bag.GetCounter();
+        captured.slot = static_cast<uint8>(pos & 255);
+        captured.item = item.GetCounter();
+        return expected->CapturePB59GrantInstance(captured) && writer.InsertGrant(transaction, permit, captured);
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 bool Player::AppendPB59InventorySaveBatch(PB59::Stamp const& stamp,

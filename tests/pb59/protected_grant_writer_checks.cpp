@@ -1,4 +1,8 @@
+#ifdef PB59_TEST_MYSQL_GRANT
+#include "PB59MySqlGrantTransaction.h"
+#else
 #include "PB59ProtectedGrantWriter.h"
+#endif
 #include <iostream>
 #include <type_traits>
 
@@ -11,6 +15,18 @@ public:
         return permit.Consume(guid, actor.owner, actor.ownerIncarnation, actor.sessionIncarnation);
     }
 };
+
+#ifndef PB59_TEST_MYSQL_GRANT
+class PB59::Custody::MySqlGrantTransaction
+{
+public:
+    static bool Use(GrantSavePermit& permit, InventoryWriterTransaction const& transaction,
+        std::uint32_t owner, std::uint32_t item)
+    {
+        return permit.Consume(transaction, owner, item);
+    }
+};
+#endif
 
 namespace
 {
@@ -85,7 +101,7 @@ enum class Fault
 {
     None, Open, ScopeLock, MissingRoot, MissingOriginal, MissingSeal, Count, Member, Inspect, ReconnectDuringRead,
     OwnerChangesDuringCallback, ReplanAfterAttach, AllocatorChangesAfterSave, Callback, Attach, Save, Commit, AckLost,
-    UnspentPermit
+    UnspentPermit, UnspentSave
 };
 
 struct Session
@@ -225,17 +241,28 @@ struct Session
         return fault != Fault::Attach;
     }
 
+#ifndef PB59_TEST_MYSQL_GRANT
     bool StageGrantSave(InventoryWriterTransaction const& tx, std::uint64_t serial,
-        std::size_t position, std::uint32_t item) noexcept
+        std::size_t position, std::uint32_t item, GrantSavePermit& permit) noexcept
     {
         CheckAction(tx, serial, position, item);
         CHECK(callbacks == position + 1 && attachments == position + 1 && saves == position);
         ++saves;
         events.push_back("save");
+        if (fault == Fault::UnspentSave)
+            return true;
+        auto different = tx;
+        ++different.sequence;
+        CHECK(!MySqlGrantTransaction::Use(permit, different, authority.actor.owner, item));
+        CHECK(!MySqlGrantTransaction::Use(permit, tx, authority.actor.owner + 1, item));
+        CHECK(!MySqlGrantTransaction::Use(permit, tx, authority.actor.owner, item + 1));
+        CHECK(MySqlGrantTransaction::Use(permit, tx, authority.actor.owner, item));
+        CHECK(!MySqlGrantTransaction::Use(permit, tx, authority.actor.owner, item));
         if (fault == Fault::AllocatorChangesAfterSave)
             ++authority.allocator.front();
         return fault != Fault::Save;
     }
+#endif
 
     bool CommitDurably(InventoryWriterTransaction const& transaction) noexcept
     {
@@ -266,6 +293,7 @@ struct Session
     }
 };
 
+#ifndef PB59_TEST_MYSQL_GRANT
 static_assert(ProtectedGrantSession<Session>);
 
 GrantMaterializationStatus Run(Session& session)
@@ -345,6 +373,7 @@ void RequireRecovery()
             std::tuple{Fault::Callback, 1u, 0u, 0u, 0u},
             std::tuple{Fault::Attach, 1u, 1u, 0u, 0u},
             std::tuple{Fault::Save, 1u, 1u, 1u, 0u},
+            std::tuple{Fault::UnspentSave, 1u, 1u, 1u, 0u},
             std::tuple{Fault::Commit, 2u, 2u, 2u, 1u},
             std::tuple{Fault::AckLost, 2u, 2u, 2u, 1u}})
     {
@@ -357,13 +386,143 @@ void RequireRecovery()
         CHECK(session.events[session.events.size() - 2] == "retain" && session.events.back() == "abandon");
     }
 }
+
+#else
+struct NativeSession : Session
+{
+    MYSQL connection;
+    MySqlGrantTransaction writer{MySqlGrantTransaction::Connection(&connection)};
+    std::string_view characters = "test_characters";
+    bool changeOwner = false;
+
+    std::optional<InventoryWriterTransaction> OpenGrantMaterialization(StoreScope const& scope) noexcept
+    {
+        auto const opened = Session::OpenGrantMaterialization(scope);
+        if (!opened || !writer.Begin(*opened, characters))
+            return std::nullopt;
+        return opened;
+    }
+
+    auto CurrentInventoryWrite() noexcept { return writer.CurrentInventoryWrite(); }
+
+    Scalar ReadInteger(InventoryWriterTransaction const& tx, std::string_view sql,
+        std::span<Parameter const> params) noexcept
+    {
+        auto result = Session::ReadInteger(tx, sql, params);
+        CHECK(result.has_value());
+        connection.value = result.value_or(0);
+        return writer.ReadInteger(tx, sql, params);
+    }
+
+    bool StageGrantSave(InventoryWriterTransaction const& tx, std::uint64_t serial, std::size_t position,
+        std::uint32_t item, GrantSavePermit& permit) noexcept
+    {
+        CheckAction(tx, serial, position, item);
+        CHECK(callbacks == position + 1 && attachments == position + 1 && saves == position);
+        ++saves;
+        GrantStorageRow row;
+        row.owner = Actor.owner + changeOwner;
+        row.bag = 19;
+        row.slot = static_cast<std::uint8_t>(position + 5);
+        row.item = item;
+        row.entry = 93;
+        row.duration = 700;
+        row.flags = 17;
+        row.durability = 57;
+        row.randomProperty = -78;
+        row.charges = "-1 0 0 0 0 ";
+        row.enchantments = "0 0 0 ";
+        return writer.InsertGrant(tx, permit, row);
+    }
+
+    bool CommitDurably(InventoryWriterTransaction const& tx) noexcept
+    {
+        CHECK(saves == plan.items.size() && connection.pendingRows == 4);
+        return writer.CommitDurably(tx);
+    }
+
+    void Abandon() noexcept
+    {
+        Session::Abandon();
+        writer.Abandon();
+    }
+};
+
+void NativeTransactions()
+{
+    using NativeFault = MYSQL::Fault;
+    for (auto const fault : {NativeFault::None, NativeFault::Begin, NativeFault::ReadNull, NativeFault::ReadMultiple,
+        NativeFault::ReadTruncated, NativeFault::DuplicateInstance, NativeFault::DuplicateSlot,
+        NativeFault::ReconnectAfterInstance, NativeFault::ImplicitCommit, NativeFault::InsertWarning,
+        NativeFault::ZeroAffected, NativeFault::CommitLost, NativeFault::ConnectionId})
+    {
+        NativeSession session;
+        auto& db = session.connection;
+        db.fault = fault;
+        ProtectedGrantWriter writer(session);
+        auto const result = writer.Run({Scope, Root, Allocator, Original}, Seal());
+        bool const beforeEffects = fault == NativeFault::Begin || fault == NativeFault::ReadNull ||
+            fault == NativeFault::ReadMultiple || fault == NativeFault::ReadTruncated;
+        bool const committed = fault == NativeFault::None;
+        bool const ackLost = fault == NativeFault::CommitLost;
+        CHECK(result == (beforeEffects ? GrantMaterializationStatus::Refused :
+            (committed ? GrantMaterializationStatus::Committed : GrantMaterializationStatus::Unconfirmed)));
+        CHECK(db.starts == 1 && db.closes == 1 && db.pendingRows == 0 && !session.CurrentInventoryWrite());
+        CHECK(db.commits == unsigned(committed || ackLost));
+        CHECK(db.durableRows == ((committed || ackLost) ? 4 : 0));
+        CHECK(session.retains == unsigned(!beforeEffects && !committed));
+        CHECK(!session.writer.Begin(Transaction, session.characters));
+        if (beforeEffects)
+            CHECK(db.inserts.empty() && session.callbacks == 0);
+        else if (committed)
+        {
+            CHECK(db.inserts.size() == 4 && db.identityReads == 2 && session.callbacks == 2);
+            CHECK(db.inserts[0].starts_with("INSERT INTO `test_characters`.item_instance "));
+            CHECK(db.inserts[1].starts_with("INSERT INTO `test_characters`.character_inventory "));
+            CHECK((db.parameters[0] == std::vector<std::string>{
+                "93", "45", "0", "0", "1", "700", "-1 0 0 0 0 ", "17", "0 0 0 ", "-78", "57", "0", "", "207"}));
+            CHECK((db.parameters[1] == std::vector<std::string>{"45", "19", "5", "207"}));
+            CHECK((db.parameters[3] == std::vector<std::string>{"45", "19", "6", "201"}));
+        }
+        else if (fault == NativeFault::DuplicateSlot)
+            CHECK(db.inserts.size() == 2 && session.callbacks == 1);
+        else if (fault != NativeFault::ConnectionId && !ackLost)
+            CHECK(db.inserts.size() == 1 && session.callbacks == 1);
+    }
+
+    for (auto const state : {0u, 1u, 2u, 3u, 4u})
+    {
+        NativeSession session;
+        if (state == 0)
+            session.characters = "bad`schema";
+        else if (state == 1)
+            session.connection.reconnect = true;
+        else if (state == 2)
+            session.connection.server_status |= SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY;
+        else if (state == 3)
+            session.connection.server_status |= SERVER_STATUS_IN_TRANS;
+        else
+            session.changeOwner = true;
+        ProtectedGrantWriter writer(session);
+        auto const result = writer.Run({Scope, Root, Allocator, Original}, Seal());
+        CHECK(result == (session.changeOwner ? GrantMaterializationStatus::Unconfirmed :
+            GrantMaterializationStatus::Refused));
+        CHECK(session.connection.closes == 1 && session.connection.inserts.empty() && !session.connection.commits);
+        CHECK(session.connection.starts == unsigned(session.changeOwner));
+    }
+}
+#endif
 }
 
 int main()
 {
+#ifdef PB59_TEST_MYSQL_GRANT
+    NativeTransactions();
+#else
     Success();
     Preflight();
     RequireRecovery();
+#endif
     std::cout << "protected grants: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

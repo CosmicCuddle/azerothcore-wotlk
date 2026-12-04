@@ -947,3 +947,14 @@ the durable claim and checks authority between owner-aware hooks.
 Direct callback deletion clears the owning slot. Native attachment,
 CharacterDatabase transaction ownership and gameplay acceptance remain
 open. Roll back by discarding the isolated draft.
+
+### PB59 native grant save and physical transaction (4 December 2026)
+
+Child of Core188 `6a3ca4c59884574cf2076201ae13894da6408bb0`. The native
+Player verifies the exact new item at its staged destination and uses a
+one-shot permit to insert the item instance and inventory link on the
+dedicated transaction that locked the custody root and seal. Duplicate
+keys, connection changes and uncertain commit retain recovery custody.
+The protected destination owner, attested connection provider and
+disposable MySQL acceptance remain release dependencies. Discard the
+isolated draft to roll back.
