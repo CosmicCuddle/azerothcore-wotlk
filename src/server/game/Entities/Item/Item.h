@@ -25,12 +25,15 @@
 #include "Object.h"
 #include "PB59RecoveryUpdateObservation.h"
 #include <memory>
+#include <optional>
+#include <utility>
 
 class SpellInfo;
 class Bag;
 class Unit;
 
 namespace PB59::Recovery { struct InventoryWriteValues; }
+namespace PB59::Custody { class GrantCreationPermit; }
 
 struct ItemSetEffect
 {
@@ -226,10 +229,32 @@ public:
     static Item* CreateItem(uint32 item, uint32 count, Player const* player = nullptr, bool clone = false, uint32 randomPropertyId = 0);
     Item* CloneItem(uint32 count, Player const* player = nullptr) const;
 
-    // PB59 preparation only: ownerless, unlinked and unqueued. Does not
-    // publish creation hooks or authorize equip, save or old-item disposal.
+    // Older detached preparation. The base Object lifecycle hook still runs.
 #define COSMIC_PB59_DETACHED_ITEM_API 1
     [[nodiscard]] static std::unique_ptr<Item> CreatePB59Detached(uint32 entry, int32 randomProperty);
+
+    class PB59Grant final
+    {
+    public:
+        PB59Grant(PB59Grant&& other) noexcept
+            : _guid(std::exchange(other._guid, 0)), _entry(other._entry), _randomProperty(other._randomProperty) {}
+        PB59Grant(PB59Grant const&) = delete;
+        PB59Grant& operator=(PB59Grant const&) = delete;
+
+        [[nodiscard]] uint32 Guid() const noexcept { return _guid; }
+
+    private:
+        friend class Item;
+        PB59Grant(uint32 guid, uint32 entry, int32 randomProperty) noexcept
+            : _guid(guid), _entry(entry), _randomProperty(randomProperty) {}
+
+        uint32 _guid, _entry;
+        int32 _randomProperty;
+    };
+
+    [[nodiscard]] static std::optional<PB59Grant> ReservePB59Grant(uint32 entry, int32 randomProperty);
+    [[nodiscard]] static bool MaterializePB59Grant(PB59Grant& grant, Player const& owner,
+        PB59::Custody::GrantCreationPermit& permit, std::unique_ptr<Item>& retained) noexcept;
 
     Item();
     void AddToWorld() override;

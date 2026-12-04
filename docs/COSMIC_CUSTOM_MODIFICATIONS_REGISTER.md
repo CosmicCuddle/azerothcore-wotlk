@@ -937,3 +937,13 @@ unknown commits retain the native plan. The clearance reader shares
 the seal validation. Native Item and connection wiring and disposable
 MySQL acceptance remain open. Roll back by discarding the isolated
 draft.
+
+### PB59 native creation for a claimed grant (4 December 2026)
+
+Child of Core187 `ef489a69f345ae8a9cc614061093b91865a808ac`. Reserves
+only the validated GUID and item variant before capture. The protected
+writer issues a one-shot permit to construct the native Item after
+the durable claim and checks authority between owner-aware hooks.
+Direct callback deletion clears the owning slot. Native attachment,
+CharacterDatabase transaction ownership and gameplay acceptance remain
+open. Roll back by discarding the isolated draft.

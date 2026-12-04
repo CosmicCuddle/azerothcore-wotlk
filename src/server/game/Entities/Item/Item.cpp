@@ -22,6 +22,7 @@
 #include "ItemEnchantmentMgr.h"
 #include "ObjectMgr.h"
 #include "PB59ExpectedInventoryWrites.h"
+#include "PB59ProtectedGrantWriter.h"
 #include "PB59RecoveryEvidence.h"
 #include "Player.h"
 #include "ScriptMgr.h"
@@ -1251,13 +1252,10 @@ Item* Item::CreateItem(uint32 item, uint32 count, Player const* player, bool clo
     return pItem;
 }
 
-std::unique_ptr<Item> Item::CreatePB59Detached(uint32 entry, int32 randomProperty)
+namespace
 {
-    // This is only the bounded, private-to-the-transaction preparation step.
-    // Normal CreateItem rolls zero and calls the creation hook immediately;
-    // neither is acceptable while the original equipment must stay intact.
-    // A future commit adapter MUST run normal owner-aware creation hooks and
-    // revalidate the item before attachment. Do not equip/save these objects yet.
+ItemTemplate const* PB59GrantTemplate(uint32 entry, int32 randomProperty)
+{
     ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry);
     if (!proto || !entry || !proto->ItemLevel || proto->GetMaxStackSize() != 1 ||
         (proto->Class != ITEM_CLASS_ARMOR && proto->Class != ITEM_CLASS_WEAPON) ||
@@ -1292,8 +1290,42 @@ std::unique_ptr<Item> Item::CreatePB59Detached(uint32 entry, int32 randomPropert
     else if (proto->RandomProperty || proto->RandomSuffix)
         return {}; // Zero is an exact variant, never a request to reroll.
 
-    // No owner, live link, update queue or callback. RAII owns the new object
-    // from allocation through every validation; originals are not touched.
+    return proto;
+}
+
+// If a native hook deletes the item directly, invalidate the owning slot
+// before either the next hook or the caller can touch or destroy it again.
+class PB59MaterializingItem final : public Item
+{
+public:
+    ~PB59MaterializingItem() override
+    {
+        if (callbackOwner && callbackOwner->get() == this)
+            (void)callbackOwner->release();
+    }
+    std::unique_ptr<Item>* callbackOwner = nullptr;
+};
+
+struct PB59GrantCallbackLifetime
+{
+    std::unique_ptr<Item>& retained;
+    PB59MaterializingItem* item;
+
+    ~PB59GrantCallbackLifetime()
+    {
+        if (retained.get() == item)
+            item->callbackOwner = nullptr;
+    }
+};
+}
+
+std::unique_ptr<Item> Item::CreatePB59Detached(uint32 entry, int32 randomProperty)
+{
+    if (!PB59GrantTemplate(entry, randomProperty))
+        return {};
+
+    // The base constructor invokes Object lifecycle hooks. Protected grant
+    // preparation instead reserves only a GUID with ReservePB59Grant.
     auto item = std::make_unique<Item>();
     if (!item->CreateInternal(sObjectMgr->GetGenerator<HighGuid::Item>().Generate(
             DEFAULT_NON_CROSSREALM_REALM_ID), entry, nullptr, false))
@@ -1310,6 +1342,100 @@ std::unique_ptr<Item> Item::CreatePB59Detached(uint32 entry, int32 randomPropert
     if (randomProperty < 0 && item->GetItemSuffixFactor() != GenerateEnchSuffixFactor(entry))
         return {};
     return item;
+}
+
+std::optional<Item::PB59Grant> Item::ReservePB59Grant(uint32 entry, int32 randomProperty)
+{
+    if (!PB59GrantTemplate(entry, randomProperty))
+        return std::nullopt;
+
+    auto const guid = sObjectMgr->GetGenerator<HighGuid::Item>().Generate(DEFAULT_NON_CROSSREALM_REALM_ID);
+    if (!guid)
+        return std::nullopt;
+    return PB59Grant(guid, entry, randomProperty);
+}
+
+bool Item::MaterializePB59Grant(PB59Grant& grant, Player const& owner, PB59::Custody::GrantCreationPermit& permit,
+    std::unique_ptr<Item>& retained) noexcept
+{
+    if (retained || !grant._guid || !permit.Current())
+        return false;
+
+    try
+    {
+        auto const ownerGuid = owner.GetGUID();
+        auto const ownerLow = ownerGuid.GetCounter();
+        WorldSession const* const session = owner.GetSession();
+        auto const& equipment = owner.GetPB59EquipmentState();
+        auto const* proto = PB59GrantTemplate(grant._entry, grant._randomProperty);
+        if (!proto || !ownerLow || ownerGuid != ObjectGuid::Create<HighGuid::Player>(ownerLow) ||
+            !session || session->GetPlayer() != &owner || session->PlayerLoading() || session->PlayerLogout() ||
+            !equipment.InventoryQuarantined() || !PB59::InventoryReservation::ActiveForState(&equipment) ||
+            !PB59::InventoryQuarantine::Contains(nullptr, ownerGuid.GetRawValue()) ||
+            !permit.Consume(grant._guid, ownerLow, owner.GetPB59OwnerIncarnation(),
+                session->GetPB59SessionIncarnation()))
+            return false;
+
+        auto const low = std::exchange(grant._guid, 0);
+        auto const guid = ObjectGuid::Create<HighGuid::Item>(low);
+        // Object's native construct hook can run here. All GUID claims,
+        // including this object's one-shot permit, are already consumed.
+        retained = std::make_unique<PB59MaterializingItem>();
+        auto* const item = static_cast<PB59MaterializingItem*>(retained.get());
+        if (!permit.Current() || !item->CreateInternal(low, grant._entry, nullptr, false))
+            return false;
+
+        item->SetSlot(NULL_SLOT);
+        item->SetItemRandomProperties(grant._randomProperty);
+        if (!permit.Current() || item->GetGUID() != guid || item->GetEntry() != grant._entry ||
+            item->GetItemRandomPropertyId() != grant._randomProperty || item->GetTemplate() != proto ||
+            (grant._randomProperty < 0 && item->GetItemSuffixFactor() != GenerateEnchSuffixFactor(grant._entry)) ||
+            !item->GetOwnerGUID().IsEmpty() || !item->GetGuidValue(ITEM_FIELD_CONTAINED).IsEmpty())
+            return false;
+
+        item->SetGuidValue(ITEM_FIELD_OWNER, ownerGuid);
+        item->SetGuidValue(ITEM_FIELD_CONTAINED, ownerGuid);
+        struct Context
+        {
+            PB59::Custody::GrantCreationPermit const& permit;
+            std::unique_ptr<Item> const& retained;
+            Item const* item;
+            ItemTemplate const* proto;
+            PB59::Recovery::ItemFieldValues values;
+            PB59::Recovery::ItemUpdateMask mask;
+            std::string text;
+        };
+        Context context{permit, retained, item, proto, {}, {}, item->m_text};
+        if (!item->PB59CopyFieldValues(context.values) || !item->PB59CopyUpdateMask(context.mask))
+            return false;
+
+        auto const stillCurrent = [](void const* raw) noexcept
+        {
+            auto const& callback = *static_cast<Context const*>(raw);
+            if (!callback.permit.Current() || callback.retained.get() != callback.item)
+                return false;
+
+            auto const& created = *callback.item;
+            PB59::Recovery::ItemFieldValues values;
+            PB59::Recovery::ItemUpdateMask mask;
+            return created.GetTemplate() == callback.proto && created.GetCount() == 1 &&
+                created.GetSlot() == NULL_SLOT && !created.GetContainer() &&
+                !created.IsInWorld() && !created.IsInUpdateQueue() && !created.PB59HasObjectUpdatePending() &&
+                created.GetState() == ITEM_NEW && !created.m_lootGenerated && !created.mb_in_trade &&
+                !created.m_refundRecipient && !created.m_paidMoney && !created.m_paidExtendedCost &&
+                created.allowedGUIDs.empty() && created.m_text == callback.text &&
+                created.PB59CopyFieldValues(values) && values == callback.values &&
+                created.PB59CopyUpdateMask(mask) && mask == callback.mask;
+        };
+        PB59GrantCallbackLifetime lifetime{retained, item};
+        item->callbackOwner = &retained;
+        return sScriptMgr->OnPB59GrantItemCreate(item, proto, &owner, stillCurrent, &context) &&
+            stillCurrent(&context);
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 Item* Item::CloneItem(uint32 count, Player const* player) const
