@@ -552,10 +552,42 @@ operation without reconnecting. Lost acknowledgement remains Unconfirmed.
 No release of a live in-memory fence follows from this transaction.
 
 The scripted fixture invokes the production proof with decoded row
-values. Native code still needs the authenticated review source,
-complete sealed grant capture, locked collector and reference coverage,
-and verified writer exclusion. These are preconditions to native
-clearance and require disposable database and restart acceptance.
+values. The authenticated review source, complete sealed grant capture
+and verified writer exclusion still require native integration.
+
+### Locked MySQL inventory collector
+
+`PB59MySqlWholeInventoryCollector.h` implements the inventory read on a
+borrowed, dedicated primary connection. The operator session must
+revalidate the exact transaction, verified schema and writer exclusion
+in `BorrowLockedPrimary`. It keeps the handle alive until the scan
+returns and owns commit and rollback. The collector uses prepared
+statements with numeric parameters, `FOR SHARE NOWAIT`, bounded binary
+projections and a complete prepared result before decoding.
+
+The owner scan enumerates every inventory or bank link in 64-key pages
+and sorts on the underlying numeric column. Exact-key reads cover the
+union of those links and the requested original/grant keys. The second
+link read must agree with the owner enumeration. The 4,096-key
+transaction limit refuses oversized snapshots without truncation.
+Missing rows are available to the verifier as evidence, while query
+failure, incomplete fetch and stale authority refuse the entire scan.
+
+Mail, auction, guild-bank, foreign bag and ItemRecovery references
+prevent clearance. The ItemRecovery check uses `recovery_item.ItemGuid`
+from stable Core `c748fe789af005e0911134bfcc89e49ad9955d16` and its
+`2026_11_03_00.sql` migration. A legacy schema that lacks this column
+refuses even an empty snapshot. For an unlinked key, refund, allowed
+trade, loot, bag and aura references also block an absence claim.
+Existing auxiliary data for linked items can be legitimate and stays
+in place. Verify coverage against the installed modules before native
+activation.
+
+The collector fixture uses MySQL client headers with simulated calls.
+Disposable MySQL acceptance must exercise the prepared locking reads
+and verify contention, stable ordering, complete reference coverage,
+and runtime cost on the composed schema. The native exclusive
+session, authenticated audit and grant evidence remain prerequisites.
 
 ## Writers at the proposed integration tuple
 

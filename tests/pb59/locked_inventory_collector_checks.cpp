@@ -1,0 +1,433 @@
+#include "PB59MySqlWholeInventoryCollector.h"
+#include <cstring>
+#include <iostream>
+
+namespace
+{
+using namespace PB59::Custody;
+using namespace InventoryCollector;
+
+constexpr ClearanceTransaction Transaction{{17}, 61, 9};
+constexpr std::uint32_t Owner = 45;
+constexpr std::uint32_t ForeignItem = 200, OrphanItem = 201, MissingItem = 202;
+
+enum class Fault
+{
+    None, WrongThread, LostGuard, NewConnection, MissingRecoveryColumn, FailedRead, WrongField, WrongType,
+    Overflow, EarlyEnd, Truncation, BadLength, Warning, CloseError, ZeroOwnerItem, BadCursor, MissingOwnerLink,
+    ChangedOwnerLink, WrongKey, InvalidReference, MissingBinary, WrongParameterCount
+};
+
+using WireRow = std::vector<std::optional<std::string>>;
+struct FakeStatement
+{
+    std::string sql;
+    std::vector<std::uint64_t> parameters;
+    std::vector<WireRow> rows;
+    std::array<MYSQL_FIELD, 14> fields{};
+    std::array<std::string, 14> names;
+    std::array<MYSQL_BIND, 14> bindings{};
+    unsigned width = 0;
+    std::size_t cursor = 0;
+    bool affected = false;
+};
+
+MYSQL connection{}, replacement{};
+MYSQL_RES metadata{};
+FakeStatement* current = nullptr;
+Fault fault = Fault::None;
+unsigned checks = 0, failures = 0, prepared = 0, closed = 0, warning = 0;
+unsigned nOwnerLinks = 0, ownerPages = 0;
+unsigned affectedQuery;
+unsigned long threadId;
+bool held = true, switched = false;
+std::string referenceTable, referenceKey;
+std::uint64_t referenceValue;
+bool referenceScanned;
+std::vector<std::vector<std::uint64_t>> ownerParameters;
+std::set<std::uint64_t> probedItems;
+
+void Check(bool ok, char const* expression, int line)
+{
+    ++checks;
+    if (!ok)
+    {
+        ++failures;
+        std::cerr << "locked collector line " << line << " " << expression << '\n';
+    }
+}
+#define CHECK(...) Check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
+
+bool Has(std::string_view sql, std::string_view fragment)
+{
+    return sql.find(fragment) != std::string_view::npos;
+}
+
+struct Session
+{
+    MYSQL* BorrowLockedPrimary(ClearanceTransaction const& transaction) noexcept
+    {
+        if (transaction != Transaction || !held)
+            return nullptr;
+        return switched ? &replacement : &connection;
+    }
+};
+
+void Reset(Fault injected = Fault::None, unsigned links = 70)
+{
+    CHECK(!current);
+    fault = injected;
+    prepared = closed = warning = ownerPages = 0;
+    affectedQuery = 1;
+    held = true;
+    switched = false;
+    nOwnerLinks = links;
+    threadId = Transaction.connection;
+    if (fault == Fault::WrongThread)
+        ++threadId;
+    referenceTable.clear();
+    referenceKey.clear();
+    referenceValue = 0;
+    referenceScanned = false;
+    ownerParameters.clear();
+    probedItems.clear();
+}
+
+template<std::size_t N>
+void Project(FakeStatement& stmt, std::array<QueryColumn, N> const& columns)
+{
+    stmt.width = N;
+    for (std::size_t index = 0; index < columns.size(); ++index)
+    {
+        stmt.names[index] = columns[index].name;
+        auto& field = stmt.fields[index];
+        field.name = stmt.names[index].data();
+        field.name_length = static_cast<unsigned int>(stmt.names[index].size());
+        field.type = MYSQL_TYPE_BLOB;
+        field.charsetnr = 63;
+        CHECK(stmt.sql.find("AS `" + stmt.names[index] + "`") != std::string::npos);
+    }
+}
+
+WireRow Link(std::uint64_t key, unsigned owner)
+{
+    return {std::to_string(owner), "0", std::to_string(key % 128), std::to_string(key)};
+}
+
+bool HasOwnerItem(std::uint64_t key)
+{
+    return key >= 1 && key <= nOwnerLinks;
+}
+
+void PopulateOwnerPage(FakeStatement& stmt)
+{
+    CHECK(Has(stmt.sql, "ORDER BY character_inventory.item"));
+    Project(stmt, LinkProjection);
+    ++ownerPages;
+    ownerParameters.push_back(stmt.parameters);
+    bool const first = !Has(stmt.sql, "item > ?");
+    CHECK(stmt.parameters.size() == (first ? 2u : 3u));
+    CHECK(stmt.parameters.front() == Owner && stmt.parameters.back() == PageSize);
+    if (stmt.affected && fault == Fault::ZeroOwnerItem)
+        stmt.rows.push_back(Link(0, Owner));
+
+    auto const cursor = first ? 0 : stmt.parameters[1];
+    for (auto i = cursor + 1; i <= nOwnerLinks && stmt.rows.size() < PageSize; ++i)
+        stmt.rows.push_back(Link(i, Owner));
+    if (fault == Fault::BadCursor && !first)
+        stmt.rows.front() = Link(cursor, Owner);
+    if (stmt.affected && fault == Fault::Overflow)
+        stmt.rows.push_back(Link(nOwnerLinks + 1, Owner));
+}
+
+void PopulateByKey(FakeStatement& stmt, std::string_view table, std::span<std::uint64_t const> keys)
+{
+    CHECK(stmt.parameters.back() == keys.size() + 1);
+    CHECK(std::ranges::is_sorted(keys) && keys.size() <= PageSize);
+    if (table == "character_inventory")
+    {
+        CHECK(Has(stmt.sql, " WHERE item IN ("));
+        Project(stmt, LinkProjection);
+        for (auto key : keys)
+        {
+            probedItems.insert(key);
+            if (key == ForeignItem)
+                stmt.rows.push_back(Link(key, Owner + 1));
+            if (HasOwnerItem(key) && (fault != Fault::MissingOwnerLink || key != 1))
+                stmt.rows.push_back(Link(key, Owner));
+        }
+        if (fault == Fault::ChangedOwnerLink && !stmt.rows.empty())
+            stmt.rows.front()[2] = "254";
+        if (fault == Fault::WrongKey && !stmt.rows.empty())
+            stmt.rows.front()[3] = "32768";
+    }
+    else if (table == "item_instance")
+    {
+        CHECK(Has(stmt.sql, " WHERE guid IN ("));
+        Project(stmt, InstanceProjection);
+        for (auto key : keys)
+            if (HasOwnerItem(key) || key == OrphanItem || key == ForeignItem)
+                stmt.rows.push_back({std::to_string(key), "10", key == ForeignItem ? "46" : "45", "0", "0",
+                    "3", "-1", {}, {}, "0 0", "-2", "123", "7", std::string("text\0x", 6)});
+    }
+    else
+    {
+        CHECK(table == "character_gifts" && Has(stmt.sql, " WHERE item_guid IN ("));
+        Project(stmt, GiftProjection);
+        for (auto key : keys)
+            if (key == OrphanItem)
+                stmt.rows.push_back({std::to_string(key), "45", "14", "2"});
+    }
+}
+
+void PopulateReference(FakeStatement& stmt, std::string_view table, std::span<std::uint64_t const> keys)
+{
+    CHECK(stmt.parameters.back() == 1u);
+    auto begin = stmt.sql.find('`') + 1;
+    auto name = std::string_view(stmt.sql).substr(begin, stmt.sql.find('`', begin) - begin);
+    CHECK(name != "Guid");
+    Project(stmt, std::array{QueryColumn{name, 20}});
+    if (table == "recovery_item")
+        CHECK(name == "ItemGuid");
+    if (Has(stmt.sql, "guid <> ?"))
+    {
+        CHECK(table == "character_inventory" && name == "bag" && !keys.empty());
+        CHECK(keys.back() == Owner);
+        keys = keys.first(keys.size() - 1);
+    }
+    if (table == referenceTable && name == referenceKey)
+    {
+        referenceScanned = referenceScanned || std::ranges::binary_search(keys, referenceValue);
+        if (referenceScanned && std::ranges::binary_search(keys, referenceValue))
+            stmt.rows.push_back({std::to_string(referenceValue)});
+        if (fault == Fault::InvalidReference)
+            stmt.rows.push_back({"99999"});
+    }
+}
+
+std::optional<WholeInventoryObservation> Scan(std::span<std::uint32_t const> keys)
+{
+    Session session;
+    auto result = ReadLockedMySqlInventory(session, Transaction, Owner, keys);
+    CHECK(!current && prepared == closed);
+    return result;
+}
+}
+
+extern "C"
+{
+unsigned long STDCALL mysql_thread_id(MYSQL*) { return threadId; }
+unsigned int STDCALL mysql_errno(MYSQL*) { return 0; }
+unsigned int STDCALL mysql_warning_count(MYSQL*) { return warning; }
+auto STDCALL mysql_more_results(MYSQL*) -> decltype(mysql_more_results(nullptr)) { return false; }
+
+MYSQL_STMT* STDCALL mysql_stmt_init(MYSQL* db)
+{
+    CHECK(db == &connection && !current);
+    current = new FakeStatement;
+    ++prepared;
+    current->affected = prepared == affectedQuery;
+    return reinterpret_cast<MYSQL_STMT*>(current);
+}
+
+int STDCALL mysql_stmt_prepare(MYSQL_STMT* statement, char const* sql, unsigned long length)
+{
+    CHECK(reinterpret_cast<FakeStatement*>(statement) == current);
+    current->sql.assign(sql, length);
+    CHECK(current->sql.starts_with("SELECT ") && current->sql.ends_with("LIMIT ? FOR SHARE NOWAIT"));
+    CHECK(!Has(current->sql, "SKIP LOCKED"));
+    if (fault == Fault::MissingRecoveryColumn && Has(current->sql, " FROM recovery_item "))
+        return 1;
+    return 0;
+}
+
+unsigned long STDCALL mysql_stmt_param_count(MYSQL_STMT*)
+{
+    auto count = static_cast<unsigned long>(std::ranges::count(current->sql, '?'));
+    return fault == Fault::WrongParameterCount ? count + 1 : count;
+}
+
+auto STDCALL mysql_stmt_bind_param(MYSQL_STMT* statement, MYSQL_BIND* binds)
+    -> decltype(mysql_stmt_bind_param(nullptr, nullptr))
+{
+    auto const count = mysql_stmt_param_count(statement);
+    for (unsigned long i = 0; i < count; ++i)
+    {
+        CHECK(binds[i].buffer_type == MYSQL_TYPE_LONGLONG && binds[i].is_unsigned && binds[i].buffer);
+        current->parameters.push_back(*static_cast<std::uint64_t const*>(binds[i].buffer));
+    }
+    return false;
+}
+
+int STDCALL mysql_stmt_execute(MYSQL_STMT*)
+{
+    if (fault == Fault::FailedRead)
+        return 1;
+    if (fault == Fault::Warning)
+        warning = 1;
+
+    auto& stmt = *current;
+    if (Has(stmt.sql, " ORDER BY "))
+        PopulateOwnerPage(stmt);
+    else
+    {
+        auto const begin = stmt.sql.find(" FROM ") + 6;
+        auto const table = std::string_view(stmt.sql).substr(begin, stmt.sql.find(' ', begin) - begin);
+        auto const keys = std::span<std::uint64_t const>(stmt.parameters).first(stmt.parameters.size() - 1);
+        if (stmt.parameters.back() == 1)
+            PopulateReference(stmt, table, keys);
+        else
+            PopulateByKey(stmt, table, keys);
+    }
+
+    if (stmt.affected)
+    {
+        if (fault == Fault::WrongField)
+            stmt.fields.front().name_length = 0;
+        if (fault == Fault::WrongType)
+            stmt.fields.front().type = MYSQL_TYPE_LONG;
+        if (fault == Fault::MissingBinary)
+            stmt.fields.front().charsetnr = 33;
+    }
+    return 0;
+}
+
+unsigned int STDCALL mysql_stmt_field_count(MYSQL_STMT*) { return current->width; }
+int STDCALL mysql_stmt_store_result(MYSQL_STMT*) { return 0; }
+auto STDCALL mysql_stmt_num_rows(MYSQL_STMT*) -> decltype(mysql_stmt_num_rows(nullptr)) { return current->rows.size(); }
+MYSQL_RES* STDCALL mysql_stmt_result_metadata(MYSQL_STMT*) { return &metadata; }
+unsigned int STDCALL mysql_num_fields(MYSQL_RES*) { return current->width; }
+MYSQL_FIELD* STDCALL mysql_fetch_fields(MYSQL_RES*) { return current->fields.data(); }
+void STDCALL mysql_free_result(MYSQL_RES* result) { CHECK(result == &metadata && current); }
+unsigned int STDCALL mysql_stmt_errno(MYSQL_STMT*) { return 0; }
+
+auto STDCALL mysql_stmt_bind_result(MYSQL_STMT*, MYSQL_BIND* binds)
+    -> decltype(mysql_stmt_bind_result(nullptr, nullptr))
+{
+    std::copy_n(binds, current->width, current->bindings.begin());
+    return false;
+}
+
+int STDCALL mysql_stmt_fetch(MYSQL_STMT*)
+{
+    auto& stmt = *current;
+    if (stmt.affected)
+    {
+        switch (fault)
+        {
+            case Fault::LostGuard: held = false; break;
+            case Fault::NewConnection: switched = true; break;
+            case Fault::EarlyEnd: return MYSQL_NO_DATA;
+            case Fault::Truncation: return MYSQL_DATA_TRUNCATED;
+            default: break;
+        }
+    }
+    if (stmt.cursor == stmt.rows.size())
+        return MYSQL_NO_DATA;
+
+    auto const& row = stmt.rows[stmt.cursor++];
+    CHECK(row.size() == stmt.width && stmt.bindings.front().buffer);
+    for (std::size_t index = 0; index < row.size(); ++index)
+    {
+        auto& cell = stmt.bindings[index];
+        CHECK(cell.buffer_type == MYSQL_TYPE_BLOB);
+        *cell.error = false;
+        *cell.is_null = !row[index].has_value();
+        *cell.length = row[index] ? static_cast<unsigned long>(row[index]->size()) : 0;
+        if (*cell.length)
+            std::memcpy(cell.buffer, row[index]->data(), std::min(*cell.length, cell.buffer_length));
+    }
+    if (stmt.affected && fault == Fault::BadLength)
+        *stmt.bindings[0].length = stmt.bindings[0].buffer_length + 1;
+    return 0;
+}
+
+auto STDCALL mysql_stmt_close(MYSQL_STMT* statement) -> decltype(mysql_stmt_close(nullptr))
+{
+    CHECK(reinterpret_cast<FakeStatement*>(statement) == current);
+    delete current;
+    current = nullptr;
+    ++closed;
+    return fault == Fault::CloseError;
+}
+}
+
+int main()
+{
+    Reset();
+    auto result = Scan(std::array{ForeignItem, OrphanItem, MissingItem});
+    CHECK(ownerPages == 2 && ownerParameters[1] == std::vector<std::uint64_t>({Owner, 64, 64}));
+    CHECK(probedItems.size() == 73 && probedItems.contains(70) && probedItems.contains(MissingItem));
+    CHECK(result && result->rows.links.size() == 71 && result->rows.instances.size() == 72);
+    if (result)
+    {
+        CHECK(result->rows.links.back().owner == Owner + 1);
+        CHECK(result->rows.gifts.size() == 1 && result->rows.gifts.front().item == OrphanItem);
+        CHECK(!result->rows.instances.front().flags && !result->rows.instances.front().charges);
+        CHECK(result->rows.instances.front().text == std::string("text\0x", 6));
+        CHECK(result->externalReferences.empty());
+    }
+
+    Reset(Fault::None, 64);
+    CHECK(Scan({}) && ownerPages == 2);
+    Reset(Fault::None, 0);
+    CHECK(Scan({}) && prepared == 5 && ownerPages == 1);
+    Reset(Fault::MissingRecoveryColumn, 0);
+    CHECK(!Scan({}) && prepared == 5);
+    Reset();
+    CHECK(!Scan(std::array{0u}) && prepared == 0);
+    Reset();
+    CHECK(!Scan(std::vector<std::uint32_t>(MaximumKeys + 1, 1)) && prepared == 0);
+
+    for (auto injected : {Fault::WrongThread, Fault::LostGuard, Fault::NewConnection, Fault::MissingRecoveryColumn,
+            Fault::FailedRead, Fault::WrongField, Fault::WrongType, Fault::Overflow, Fault::EarlyEnd,
+            Fault::Truncation, Fault::BadLength, Fault::Warning, Fault::CloseError, Fault::ZeroOwnerItem,
+            Fault::BadCursor, Fault::MissingOwnerLink, Fault::ChangedOwnerLink, Fault::WrongKey, Fault::MissingBinary,
+            Fault::WrongParameterCount})
+    {
+        Reset(injected);
+        CHECK(!Scan(std::array{MissingItem}));
+    }
+
+    Reset(Fault::LostGuard);
+    affectedQuery = 11;
+    CHECK(!Scan(std::array{MissingItem}) && ownerPages == 2 && prepared == affectedQuery);
+
+    for (auto [table, column] : {ReferenceQuery{"mail_items", "item_guid"}, {"auctionhouse", "itemguid"},
+            {"guild_bank_item", "item_guid"}, {"recovery_item", "ItemGuid"}, {"character_inventory", "bag"},
+            {"item_refund_instance", "item_guid"}, {"item_soulbound_trade_data", "itemGuid"},
+            {"item_loot_storage", "containerGUID"}, {"character_aura", "itemGuid"}})
+    {
+        Reset();
+        referenceTable = table;
+        referenceKey = column;
+        referenceValue = MissingItem;
+        if (table == "character_aura")
+            referenceValue |= PB59::Recovery::InventoryComparisonDetail::ItemPrefix;
+        auto observation = Scan(std::array{MissingItem});
+        CHECK(referenceScanned && observation && std::ranges::find(observation->externalReferences, MissingItem) !=
+            observation->externalReferences.end());
+    }
+
+    Reset(Fault::InvalidReference);
+    referenceTable = "mail_items";
+    referenceKey = "item_guid";
+    CHECK(!Scan(std::array{MissingItem}));
+
+    Reset();
+    referenceTable = "item_refund_instance";
+    referenceKey = "item_guid";
+    referenceValue = 1;
+    auto carriedRefund = Scan({});
+    CHECK(carriedRefund && carriedRefund->externalReferences.empty() && !referenceScanned);
+
+    Reset();
+    referenceTable = "recovery_item";
+    referenceKey = "ItemGuid";
+    referenceValue = 1;
+    auto carriedWithRecovery = Scan({});
+    CHECK(carriedWithRecovery && carriedWithRecovery->externalReferences == std::vector<std::uint32_t>{1});
+
+    std::cout << "locked inventory collector: " << checks << " checks, " << failures << " failures\n";
+    return failures ? 1 : 0;
+}

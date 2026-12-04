@@ -1,4 +1,4 @@
-"""Exercise the bound snapshot with full recovery headers and simulated client calls.
+"""Exercise bound snapshots and the locked collector with simulated client calls.
 Requires installed MySQL/MariaDB client headers; no database connection.
 """
 import argparse
@@ -7,10 +7,12 @@ import shutil
 import subprocess
 import tempfile
 
+fixtures = ("real_gate_snapshot_checks.cpp", "locked_inventory_collector_checks.cpp")
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--compiler", nargs="+", required=True)
 parser.add_argument("--ndebug", action="store_true")
-parser.add_argument("--client-include", default="/usr/include/mysql")
+parser.add_argument("--client-include", action="append", help="Repeat to add multiple client header directories")
+parser.add_argument("--test", choices=fixtures, action="append", help="Run only the selected fixture")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 player = root / "src/server/game/Entities/Player"
@@ -38,17 +40,22 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59InventoryReadbackRequest.h", "PB59RetainedInventoryReadback.h", "PB59RecoveryEvidence.h",
                  "PB59InventoryBatchPlan.h", "PB59InventorySlotFacts.h",
                  "PB59CharacterSaveEvidence.h", "PB59BoundSnapshotReadback.h",
-                 "PB59SnapshotReadback.h", "PB59ReadbackTransactionControl.h", "PB59ExecuteDecodedReadback.h", "PB59ExecuteReadbackQueries.h",
+                 "PB59SnapshotReadback.h", "PB59ReadbackTransactionControl.h",
+                 "PB59ExecuteDecodedReadback.h", "PB59ExecuteReadbackQueries.h",
                  "PB59BufferedReadbackFetch.h", "PB59CompleteReadbackResult.h", "PB59ReadbackQueryPlan.h",
-                 "PB59ReadbackRowDecoder.h", "PB59ReadbackWireValues.h", "PB59DecodeCompleteReadback.h"):
+                 "PB59ReadbackRowDecoder.h", "PB59ReadbackWireValues.h", "PB59DecodeCompleteReadback.h",
+                 "PB59WholeInventoryClearance.h", "PB59WholeInventoryCollector.h",
+                 "PB59MySqlWholeInventoryCollector.h"):
         shutil.copyfile(player / name, work / name)
     shutil.copyfile(database / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
     if args.ndebug:
         flags += ["-DNDEBUG", "-O2"]
-    for test in ("real_gate_snapshot_checks.cpp",):
+    for directory in args.client_include or ["/usr/include/mysql"]:
+        flags.extend(["-I", directory])
+    for test in args.test or fixtures:
         binary = work / (Path(test).stem + ".exe")
-        subprocess.run(args.compiler + flags + ["-I", str(work), "-I", args.client_include,
+        subprocess.run(args.compiler + flags + ["-I", str(work), "-I", str(database / "Implementation"),
             str(Path(__file__).with_name(test)), "-o", str(binary)],
             check=True, timeout=90)
         subprocess.run([str(binary)], check=True, timeout=30)
