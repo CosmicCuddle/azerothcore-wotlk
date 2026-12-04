@@ -14,7 +14,7 @@ constexpr Attempt Root{7, 13}, Child{7, 16};
 constexpr ClearanceTransaction Transaction{{91}, 19, 26};
 constexpr std::array Originals{71u, 72u, 73u};
 constexpr std::array Recovered{72u, 71u};
-constexpr std::array Grants{202u, 201u};
+constexpr std::array Grants{201u, 202u};
 
 unsigned checks = 0, failures = 0;
 void Check(bool ok, char const* expression, int line)
@@ -48,7 +48,7 @@ void AddItem(InventoryReadbackRows& rows, std::uint32_t item, std::uint8_t slot)
 
 enum class Fault
 {
-    None, NoOpen, NoReview, NoCatalog, NoScan, ScopeChangesDuringReview, RestartDuringScan,
+    None, NoOpen, NoReview, NoCatalog, NoScan, ScopeChangesDuringReview, RestartDuringCatalog, RestartDuringScan,
     ReconnectDuringScan, NewTransactionDuringScan, ReconnectDuringWrite, RestartBeforeCommit,
     LostCommitAck, ThrowDuringScan
 };
@@ -59,7 +59,7 @@ struct Transport
         review{InventoryReviewBinding::Capture(request), Transaction.allocator, {},
             {{201, GrantDisposition::Absent}, {202, recovered ? GrantDisposition::InInventory :
                 GrantDisposition::Absent}}},
-        catalog{Transaction.allocator, {Grants.begin(), Grants.end()}}
+        catalog(Grants.begin(), Grants.end())
     {
         AddItem(review.expected, 71, 0);
         AddItem(review.expected, 72, 1);
@@ -75,7 +75,10 @@ struct Transport
 
     ClearanceRequest request;
     WholeInventoryReview review;
-    SealedGrantSet catalog;
+    std::vector<std::uint64_t> catalog;
+    AllocatorIncarnation catalogAllocator = Transaction.allocator;
+    std::optional<std::uint64_t> sealedCount;
+    std::optional<std::size_t> missingCandidate;
     WholeInventoryObservation observation;
     ClearanceTransaction current = Transaction;
     Fault fault = Fault::None;
@@ -108,6 +111,7 @@ struct Transport
     {
         CheckTransaction(transaction);
         CHECK(writes == 0);
+        CHECK(std::ranges::count(sql, '?') == static_cast<std::ptrdiff_t>(parameters.size()));
         ++reads;
         if (sql == Statement::LockStore)
             return Root.generation;
@@ -123,6 +127,29 @@ struct Transport
             return 0;
         if (sql == Sql::CountActiveItems)
             return std::get<std::uint64_t>(parameters[3]) == Child.ordinal ? 0 : Originals.size();
+        if (sql == GrantStatement::LockSet || sql == GrantStatement::CountCandidates ||
+            sql == GrantStatement::LockCandidateAt)
+        {
+            CHECK(std::get<std::uint64_t>(parameters[0]) == Scope.installation);
+            CHECK(std::get<std::uint64_t>(parameters[1]) == Scope.realm);
+            CHECK(std::get<std::uint64_t>(parameters[2]) == Root.generation);
+            CHECK(std::get<std::uint64_t>(parameters[3]) == Root.ordinal);
+            if (sql == GrantStatement::LockSet)
+            {
+                if (fault == Fault::NoCatalog ||
+                    std::get<AllocatorIncarnation>(parameters.back()) != catalogAllocator)
+                    return std::nullopt;
+                return sealedCount.value_or(catalog.size());
+            }
+            if (sql == GrantStatement::CountCandidates)
+                return catalog.size();
+            auto const position = std::get<std::uint64_t>(parameters[4]);
+            if (fault == Fault::RestartDuringCatalog)
+                ++current.allocator[0];
+            if (position == missingCandidate || position >= catalog.size())
+                return std::nullopt;
+            return catalog[position];
+        }
         auto const position = std::get<std::uint64_t>(parameters.back());
         if (sql == Sql::LockRootMember && position < Originals.size())
             return Originals[position];
@@ -143,16 +170,6 @@ struct Transport
         if (fault == Fault::ScopeChangesDuringReview)
             open = false;
         return review;
-    }
-
-    std::optional<SealedGrantSet> ReadSealedGrantSet(ClearanceTransaction const& transaction, StoreScope const& scope,
-        Attempt root)
-    {
-        CheckTransaction(transaction);
-        CHECK(scope == Scope && root == Root);
-        if (fault == Fault::NoCatalog)
-            return std::nullopt;
-        return catalog;
     }
 
     std::optional<WholeInventoryObservation> ReadInventory(ClearanceTransaction const& transaction,
@@ -253,10 +270,22 @@ void Success()
 
     Transport noGrants(false);
     noGrants.review.grants.clear();
-    noGrants.catalog.items.clear();
+    noGrants.catalog.clear();
     WholeInventoryClearance noGrantsClearance(noGrants, Scope);
     CHECK(noGrantsClearance.Clear(noGrants.request) == ClearanceStatus::ClearedDurably);
     CHECK(std::ranges::equal(noGrants.lookup, std::array{71u, 72u, 73u, 80u}));
+
+    Transport manyGrants(false);
+    manyGrants.review.grants.clear();
+    manyGrants.catalog.clear();
+    for (std::uint32_t guid = 200; guid < 265; ++guid)
+    {
+        manyGrants.review.grants.push_back({guid, GrantDisposition::Absent});
+        manyGrants.catalog.push_back(guid);
+    }
+    WholeInventoryClearance manyGrantsClearance(manyGrants, Scope);
+    CHECK(manyGrantsClearance.Clear(manyGrants.request) == ClearanceStatus::ClearedDurably);
+    CHECK(manyGrants.lookup.size() == 69 && manyGrants.lookup.back() == 264);
 }
 
 void RejectStaleOrIncompleteEvidence()
@@ -279,12 +308,18 @@ void RejectStaleOrIncompleteEvidence()
     Reject([](auto& t) { t.review.binding.resolution = Resolution::VerifiedUnchanged; });
     Reject([](auto& t) { ++t.review.binding.digest[0]; });
     Reject([](auto& t) { ++t.review.allocator[0]; });
-    Reject([](auto& t) { ++t.catalog.allocator[0]; });
+    Reject([](auto& t) { ++t.catalogAllocator[0]; });
     Reject([](auto& t) { t.review.grants.erase(t.review.grants.begin()); });
-    Reject([](auto& t) { t.catalog.items.push_back(209); });
-    Reject([](auto& t) { t.catalog.items.push_back(201); t.review.grants.push_back(t.review.grants.front()); });
-    Reject([](auto& t) { t.catalog.items.back() = 71; t.review.grants.front().item = 71; });
-    Reject([](auto& t) { t.catalog.items.back() = 0; t.review.grants.front().item = 0; });
+    Reject([](auto& t) { t.catalog.push_back(209); });
+    Reject([](auto& t) { t.catalog.front() = 202; t.review.grants.front().item = 202; });
+    Reject([](auto& t) { t.catalog.front() = 71; t.review.grants.front().item = 71; });
+    Reject([](auto& t) { t.catalog.front() = 0; t.review.grants.front().item = 0; });
+    Reject([](auto& t) { std::ranges::reverse(t.catalog); });
+    Reject([](auto& t) { t.catalog.back() = 0x100000000ULL; });
+    Reject([](auto& t) { t.sealedCount = 1; });
+    Reject([](auto& t) { t.sealedCount = 3; });
+    Reject([](auto& t) { t.sealedCount = MaximumGrantCandidates + 1; });
+    Reject([](auto& t) { t.missingCandidate = 0; });
     Reject([](auto& t) { t.review.grants.front().disposition = GrantDisposition::Unresolved; });
     Reject([](auto& t) { t.review.grants.back().disposition = GrantDisposition::Absent; });
     Reject([](auto& t) { t.review.grants.front().disposition = GrantDisposition::InInventory; });
@@ -294,6 +329,12 @@ void RejectStaleOrIncompleteEvidence()
     AddItem(unchanged.review.expected, 201, 5);
     unchanged.observation.rows = unchanged.review.expected;
     Refused(unchanged);
+
+    Transport unsealed(false);
+    unsealed.review.grants.clear();
+    unsealed.catalog.clear();
+    unsealed.fault = Fault::NoCatalog;
+    Refused(unsealed);
 }
 
 void RejectBadRows()
@@ -343,7 +384,8 @@ void RejectBadRows()
 void Transactions()
 {
     for (auto fault : {Fault::NoOpen, Fault::NoReview, Fault::NoCatalog, Fault::NoScan, Fault::ScopeChangesDuringReview,
-            Fault::RestartDuringScan, Fault::ReconnectDuringScan, Fault::NewTransactionDuringScan,
+            Fault::RestartDuringCatalog, Fault::RestartDuringScan, Fault::ReconnectDuringScan,
+            Fault::NewTransactionDuringScan,
             Fault::ThrowDuringScan})
         Reject([fault](auto& t) { t.fault = fault; });
 

@@ -5,8 +5,6 @@
 
 namespace PB59::Custody
 {
-using AllocatorIncarnation = std::array<std::uint8_t, 16>;
-
 struct ClearanceTransaction
 {
     AllocatorIncarnation allocator{};
@@ -91,12 +89,6 @@ struct WholeInventoryReview
     std::vector<ReviewedGrant> grants;
 };
 
-struct SealedGrantSet
-{
-    AllocatorIncarnation allocator;
-    std::vector<std::uint32_t> items;
-};
-
 struct WholeInventoryObservation
 {
     Recovery::InventoryReadbackRows rows;
@@ -111,9 +103,8 @@ struct WholeInventoryObservation
 //
 // ReadAuthenticatedReview loads independently approved evidence bound to the
 // actual operator, including the rows and dispositions covered by the digest.
-// ReadSealedGrantSet reads independently captured, complete allocation evidence
-// for the exact scope/root. An empty set is valid only when its completeness and
-// uninterrupted allocator namespace are established.
+// The comparison reads the sealed grant ledger through the same locked
+// transaction. A missing seal refuses clearance even when the review is empty.
 //
 // ReadInventory collects every owner inventory/bank link, then full link,
 // instance and gift rows by exact GUID for the union of owner links and lookup
@@ -122,14 +113,13 @@ struct WholeInventoryObservation
 // for any lookup key. Only a complete, losslessly decoded snapshot may return.
 template<class Transport>
 concept WholeInventoryTransport = requires(Transport& transport, StoreScope const& scope,
-    ClearanceTransaction const& transaction, InventoryReviewBinding const& binding, Attempt root,
+    ClearanceTransaction const& transaction, InventoryReviewBinding const& binding,
     std::uint32_t owner, std::span<std::uint32_t const> keys, std::string_view sql,
     std::span<ClearanceParameter const> parameters)
 {
     { transport.Open(scope) } noexcept -> std::same_as<std::optional<ClearanceTransaction>>;
     { transport.CurrentTransaction() } noexcept -> std::same_as<std::optional<ClearanceTransaction>>;
     { transport.ReadAuthenticatedReview(transaction, binding) } -> std::same_as<std::optional<WholeInventoryReview>>;
-    { transport.ReadSealedGrantSet(transaction, scope, root) } -> std::same_as<std::optional<SealedGrantSet>>;
     { transport.ReadInventory(transaction, owner, keys) } -> std::same_as<std::optional<WholeInventoryObservation>>;
     { transport.ReadInteger(transaction, sql, parameters) } noexcept -> std::same_as<std::optional<std::uint64_t>>;
     { transport.Execute(transaction, sql, parameters) } noexcept -> std::same_as<std::optional<std::uint64_t>>;
@@ -254,19 +244,17 @@ private:
                 if (!Current() || !review || review->binding != binding || review->allocator != _transaction->allocator)
                     return false;
 
-                auto grantSet = _transport.ReadSealedGrantSet(*_transaction, request.scope, request.root);
-                if (!Current() || !grantSet || grantSet->allocator != _transaction->allocator)
+                auto candidates = ReadCandidates(request.scope, request.root);
+                if (!Current() || !candidates)
                     return false;
 
-                std::ranges::sort(grantSet->items);
                 std::ranges::sort(review->grants, {}, &ReviewedGrant::item);
-                if (std::ranges::adjacent_find(grantSet->items) != grantSet->items.end() ||
-                    !std::ranges::equal(grantSet->items, review->grants, {}, {}, &ReviewedGrant::item))
+                if (!std::ranges::equal(*candidates, review->grants, {}, {}, &ReviewedGrant::item))
                     return false;
 
                 std::set<std::uint32_t> keys(request.original.items.begin(), request.original.items.end());
-                for (auto item : grantSet->items)
-                    if (!item || !keys.insert(item).second)
+                for (auto item : *candidates)
+                    if (!keys.insert(item).second)
                         return false;
 
                 for (auto const& row : review->expected.links)
@@ -307,6 +295,33 @@ private:
         }
 
     private:
+        [[nodiscard]] std::optional<std::vector<std::uint32_t>> ReadCandidates(StoreScope const& scope, Attempt root)
+        {
+            auto read = [&](std::string_view sql, auto const&... tail)
+            {
+                std::array const parameters{ClearanceParameter(scope.installation), ClearanceParameter(scope.realm),
+                    ClearanceParameter(root.generation), ClearanceParameter(root.ordinal), ClearanceParameter(tail)...};
+                return ReadInteger(sql, parameters);
+            };
+            auto const count = read(GrantStatement::LockSet, _transaction->allocator);
+            if (!count || *count > MaximumGrantCandidates || read(GrantStatement::CountCandidates) != *count)
+                return std::nullopt;
+
+            std::vector<std::uint32_t> candidates;
+            candidates.reserve(*count);
+            std::uint32_t previous = 0;
+            for (std::size_t position = 0; position < *count; ++position)
+            {
+                auto const item = read(GrantStatement::LockCandidateAt, position);
+                if (!item || *item <= previous || *item > std::numeric_limits<std::uint32_t>::max())
+                    return std::nullopt;
+
+                previous = static_cast<std::uint32_t>(*item);
+                candidates.push_back(previous);
+            }
+            return candidates;
+        }
+
         [[nodiscard]] bool Current() const noexcept
         {
             return _transaction && _transport.CurrentTransaction() == _transaction;
