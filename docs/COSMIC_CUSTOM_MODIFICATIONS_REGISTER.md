@@ -914,3 +914,14 @@ even when empty. Native producer routing, durable candidate admission
 for other writers and disposable MySQL acceptance remain pending.
 Roll back by discarding the isolated draft. Retain the ledger if it is
 later provisioned under approval.
+
+### PB59 durable admission for ordinary inventory writers (4 December 2026)
+
+Child of Core184 `d6f15491ebcc051822df0d89b2b3c5c0e1ee3530`. A dormant
+transaction adapter serializes ordinary inventory writes against
+custody marker, grant seal and operator clearance through the scoped
+store lock. It checks known owners, originals and candidate grants and
+keeps that admission on the same transaction through commit. It also
+refuses unreadable footprints and unknown acknowledgements. Native
+writers and disposable MySQL acceptance remain pending. Roll back by
+discarding the isolated draft.
