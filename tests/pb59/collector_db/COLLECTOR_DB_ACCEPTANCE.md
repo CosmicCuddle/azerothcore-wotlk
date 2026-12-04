@@ -110,3 +110,43 @@ Core #161.
 | R9 | `REVOKE` during an open operator transaction | Documents whether the transaction can still commit. The expected fail-closed behaviour is a re-check before COMMIT. |
 
 Teardown drops the whole instance. No account is ever created on any shared or owner server.
+
+# End-to-end whole-inventory clearance (#179 + #181 + #182) on a real MySQL
+
+`run_clearance_e2e_acceptance.py` runs these exact Core parts together:
+- the custody Writer and boot scan;
+- the #179 `OperatorClearance` statements;
+- the #181 `WholeInventoryClearance` adapter and row verdict;
+- the #182 locked collector.
+
+They run through a test-only transport (`clearance_e2e_case.cpp`). Each case gets a new database holding the exact
+base character schemas, the stable `recovery_item.ItemGuid` migration and the exact custody schema template.
+
+**Harness-only parts.**
+- The "authenticated review" and the "sealed grant set" are fixture inputs.
+- The transport authenticates no operator and proves no writer exclusion.
+- Custody and character tables share one database, so the unqualified statements of both run on one connection.
+
+**Result: 13 cases, 91 checks, 0 failed.** The owner holds originals 101–103 (the write set) and untouched original
+104.
+
+| Case | Result |
+|---|---|
+| `unchanged_whole_inventory` | Cleared: keys released, audit written, boot Ready. |
+| `recovered_with_grant_in_inventory` (grant 777 reviewed as in inventory, with a recovery child) | Cleared. |
+| `absent_grant_truly_absent` | Cleared. |
+| `missing_untouched_original` (104 gone) | Refused. Nothing cleared, boot Unresolved. |
+| `extra_item_in_inventory` | Refused. |
+| `original_in_another_slot` (only the link row differs) | Refused. |
+| `original_count_changed` (for example a stack merge) | Refused. |
+| `absent_grant_found_under_another_owner` | Refused. |
+| `absent_grant_found_in_mail` (a mail row only) | Refused, by the external reference. |
+| `original_referenced_by_recovery_item` | Refused, by the `ItemGuid` reference. |
+| `sealed_set_disagrees_with_review` | Refused **before any collector I/O**. |
+| `transaction_replaced_after_readback` | Refused. |
+| `connection_killed_after_readback` (real `KILL`) | Refused, and nothing is cleared. |
+
+**Mutation controls,** applied to a temporary copy of `PB59WholeInventoryClearance.h` and then restored:
+- ignoring `externalReferences` flips the mail and `recovery_item` cases to cleared, so they are caught;
+- dropping the link comparison flips only `original_in_another_slot`, so it is caught. Before that case existed,
+  this mutant survived, because every other negative case also differs in instance rows.

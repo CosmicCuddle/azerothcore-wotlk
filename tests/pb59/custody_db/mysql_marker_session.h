@@ -84,6 +84,8 @@ public:
     MySqlSession& operator=(MySqlSession const&) = delete;
 
     [[nodiscard]] bool Open() const noexcept { return _mysql != nullptr; }
+    // The raw handle, for test transports that lend this exact connection to a Core reader.
+    [[nodiscard]] MYSQL* Handle() const noexcept { return _mysql; }
     [[nodiscard]] unsigned long Thread() const noexcept { return _thread; }
     [[nodiscard]] std::vector<unsigned int> const& Errors() const noexcept { return _errors; }
     [[nodiscard]] std::size_t Statements() const noexcept { return _statements; }
@@ -325,7 +327,7 @@ protected:
 // ClearanceSession, as a separate type: Core's InspectBeforeUpdates calls ReadInteger(sql, {}), which becomes
 // ambiguous if one session type also offers the ClearanceParameter overload. HARNESS ONLY: this session neither
 // authenticates an operator principal nor proves writer exclusion; VerifyWholeInventory returns the fixture's verdict.
-class MySqlClearanceSession final : public MySqlSession
+class MySqlClearanceSession : public MySqlSession
 {
 public:
     using MySqlSession::MySqlSession;
