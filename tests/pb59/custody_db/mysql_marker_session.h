@@ -57,7 +57,8 @@ public:
     CommitFault commitFault = CommitFault::None;
     GrantIsolation grantIsolation = GrantIsolation::Accepted;
 
-    MySqlSession(std::string socket, std::string database, Durability durability)
+    MySqlSession(std::string socket, std::string database, Durability durability, std::string user = "root",
+        std::string password = {})
         : _socket(std::move(socket)), _database(std::move(database)), _durability(std::move(durability))
     {
         _mysql = mysql_init(nullptr);
@@ -69,7 +70,8 @@ public:
         mysql_options(_mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
         unsigned int const protocol = MYSQL_PROTOCOL_SOCKET;
         mysql_options(_mysql, MYSQL_OPT_PROTOCOL, &protocol);
-        if (!mysql_real_connect(_mysql, nullptr, "root", nullptr, _database.c_str(), 0, _socket.c_str(), 0))
+        if (!mysql_real_connect(_mysql, nullptr, user.c_str(), password.empty() ? nullptr : password.c_str(),
+                _database.c_str(), 0, _socket.c_str(), 0))
         {
             Record(mysql_errno(_mysql));
             mysql_close(_mysql);
