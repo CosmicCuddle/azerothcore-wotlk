@@ -520,9 +520,42 @@ fresh consistent scan. No native process fence is released by this adapter.
 
 The scripted tests exercise dispatch order, every failed step, exact
 affected counts and a durable commit with lost acknowledgement. The
-normal runtime marker writer has no clearance methods. Native provider
-and separate operator credentials, whole-inventory proof and disposable
-database acceptance are still required.
+normal runtime marker writer has no clearance methods.
+
+### Whole-inventory evidence
+
+`PB59WholeInventoryClearance.h` supplies the proof implementation for the
+operator transaction. The caller supplies the normal clearance request.
+The transport loads independently authenticated review evidence matching
+the exact operator, digest, resolution, store scope, root, ordered item
+memberships and linked receipt. A separate sealed source must account for
+every candidate grant under the root, including an attested empty set.
+Both evidence sources must match the current item allocator incarnation.
+An allocator restart or uncertain GUID provenance keeps custody held.
+
+Read the complete owner inventory, including the bank, and all link,
+instance and gift rows by key for the owner links, reviewed baseline,
+originals and grants. Exact key lookup exposes orphan rows and rows under
+another owner. Reject external durable references for those keys, such as
+mail and auction attachments. Compare all columns, including nullable
+values and gift metadata. Require every original, even if recovery never
+rewrote it. An explicitly absent grant must have no rows or references.
+A present grant requires an explicitly reviewed recovered outcome and
+matching inventory rows. Partial reads and unidentified dispositions fail
+before any custody update. The proof can include more than 64 rows.
+
+The authenticated primary session and its writer exclusion must span
+history locks, evidence reads, the full scan, audit and durable commit.
+The connection, transaction serial and allocator incarnation are checked
+before dispatch, and the transport must enforce that identity in each
+operation without reconnecting. Lost acknowledgement remains Unconfirmed.
+No release of a live in-memory fence follows from this transaction.
+
+The scripted fixture invokes the production proof with decoded row
+values. Native code still needs the authenticated review source,
+complete sealed grant capture, locked collector and reference coverage,
+and verified writer exclusion. These are preconditions to native
+clearance and require disposable database and restart acceptance.
 
 ## Writers at the proposed integration tuple
 
