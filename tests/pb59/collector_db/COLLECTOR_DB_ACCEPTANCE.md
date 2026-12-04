@@ -150,3 +150,43 @@ base character schemas, the stable `recovery_item.ItemGuid` migration and the ex
 - ignoring `externalReferences` flips the mail and `recovery_item` cases to cleared, so they are caught;
 - dropping the link comparison flips only `original_in_another_slot`, so it is caught. Before that case existed,
   this mutant survived, because every other negative case also differs in instance rows.
+
+# Index proposal comparison (Codex #80 7421926846; disposable only, no release migration)
+
+`run_collector_index_matrix.py` provisions four databases:
+- no keys, on the small fixture;
+- the proposed keys, on the small fixture;
+- no keys, with 20,000 extra unrelated rows in each of the four tables;
+- the proposed keys, with the same 20,000 rows.
+
+The proposed keys are `recovery_item(ItemGuid)`, `item_loot_storage(containerGUID)`, `character_aura(itemGuid)` and
+`character_inventory(bag, guid)`.
+
+Each database is run under both isolation levels, with key sets of 1 miss, 1 hit and 65 keys, and with these held
+locks: none, an unrelated row in each scanned table, and the relevant row (a locking read, a delete, and an update
+of an unindexed column). That is 144 runs. The runner also EXPLAINs the collector's exact reference statements
+(`print_reference_sql.cpp`).
+
+| Database | Chosen access (64-key reference statements) | REPEATABLE READ locks for 65 keys (`recovery_item` / `item_loot_storage` / `character_aura` / `character_inventory`) | Unrelated-row lock refuses? | Time for 65 keys |
+|---|---|---|---|---|
+| No keys, 20k rows | full scans (`ALL` / `index`) | 20125 / 20099 / 20196 / 20301 | yes: `recovery_item`, `item_loot_storage`, `character_aura` (both isolation levels) | 61 ms (RR), 110 ms (RC) |
+| Proposed keys, 20k rows | `range` on all four | 2 / 1 / 1 / 7 | **no** (both isolation levels) | 6 ms |
+| Proposed keys, tiny fixture | `index` (the optimizer prefers a full index scan on tiny tables) | 53 / 22 / 53 / 6 | yes, for `recovery_item` and `item_loot_storage` | — |
+
+**Relevant-row behaviour changes with the keys.** The reference read becomes a covering secondary-index read, which
+locks only the secondary record:
+- an uncommitted **delete** of the relevant `recovery_item` row still refuses immediately (`NOWAIT`);
+- a **locking read** of the same row through another index does not refuse;
+- an **update of an unindexed column** of the same row does not refuse either.
+
+The reference result stays correct, because the collector's shared lock on the `ItemGuid` entry makes any later
+change to that entry, or a delete, wait until the operator transaction ends. But "refuse on any lock of the relevant
+row" no longer holds. Only a conflicting change to the indexed reference refuses at once.
+
+**Conclusion for review.**
+- The proposed keys remove the realm-wide lock footprint and the unrelated-row refusals at realistic table sizes.
+- On a near-empty table the optimizer may still choose a full index scan, which is harmless at that size but should
+  be noted.
+- Writer exclusion remains required.
+
+The data is in the runner's `report.json`.

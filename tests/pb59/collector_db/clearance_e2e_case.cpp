@@ -289,8 +289,8 @@ void Run(Fixture f, bool expectCleared, std::size_t expectedReads = 1)
     auto const status = clearance.Clear(request);
     Check(expectCleared ? "cleared_durably" : "refused_unconfirmed",
         status == (expectCleared ? ClearanceStatus::ClearedDurably : ClearanceStatus::Unconfirmed), Name(status));
-    Check(expectedReads ? "collector_ran_once" : "refused_before_collector_io", transport.inventoryReads == expectedReads,
-        std::to_string(transport.inventoryReads));
+    Check(expectedReads ? "collector_ran_once" : "refused_before_collector_io",
+        transport.inventoryReads == expectedReads, std::to_string(transport.inventoryReads));
 
     MySqlSession after(f.socket, f.database, f.Expected());
     auto const rows = Rows(after);

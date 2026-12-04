@@ -88,15 +88,18 @@ int main(int argc, char** argv)
     unsigned int const error = mysql_errno(connection);
 
     // Lock footprint of this transaction, while it is still open.
-    std::map<std::string, unsigned long> locks;
+    std::map<std::string, unsigned long> locks, modes;
     {
-        std::string const sql = "SELECT OBJECT_NAME, COUNT(*) FROM performance_schema.data_locks WHERE "
-            "THREAD_ID = PS_CURRENT_THREAD_ID() AND LOCK_TYPE = 'RECORD' GROUP BY OBJECT_NAME";
+        std::string const sql = "SELECT OBJECT_NAME, LOCK_MODE, COUNT(*) FROM performance_schema.data_locks WHERE "
+            "THREAD_ID = PS_CURRENT_THREAD_ID() AND LOCK_TYPE = 'RECORD' GROUP BY OBJECT_NAME, LOCK_MODE";
         if (!mysql_real_query(connection, sql.data(), sql.size()))
             if (MYSQL_RES* result = mysql_store_result(connection))
             {
                 while (MYSQL_ROW row = mysql_fetch_row(result))
-                    locks[row[0]] = std::stoul(row[1]);
+                {
+                    locks[row[0]] += std::stoul(row[2]);
+                    modes[std::string(row[0]) + "/" + row[1]] = std::stoul(row[2]);
+                }
                 mysql_free_result(result);
             }
     }
@@ -108,6 +111,13 @@ int main(int argc, char** argv)
     for (auto const& [table, count] : locks)
     {
         std::cout << (first ? "" : ", ") << "\"" << Escape(table) << "\": " << count;
+        first = false;
+    }
+    std::cout << "}, \"lock_modes\": {";
+    first = true;
+    for (auto const& [mode, count] : modes)
+    {
+        std::cout << (first ? "" : ", ") << "\"" << Escape(mode) << "\": " << count;
         first = false;
     }
     std::cout << "}, ";

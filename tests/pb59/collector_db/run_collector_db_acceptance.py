@@ -40,7 +40,11 @@ TABLES = ["character_inventory", "item_instance", "character_gifts", "mail_items
           "item_refund_instance", "item_soulbound_trade_data", "item_loot_storage", "character_aura",
           "recovery_item"]
 ENCHANTS = " ".join(["0"] * 36) + " "
-OWNER, FOREIGN, UNRELATED, BIG = 9001, 9002, 9100, 9200
+OWNER, FOREIGN, UNRELATED, BIG, SMALL = 9001, 9002, 9100, 9200, 9003
+INDEXES = ["ALTER TABLE recovery_item ADD KEY idx_pb59_itemguid (ItemGuid)",
+           "ALTER TABLE item_loot_storage ADD KEY idx_pb59_container (containerGUID)",
+           "ALTER TABLE character_aura ADD KEY idx_pb59_itemguid (itemGuid)",
+           "ALTER TABLE character_inventory ADD KEY idx_pb59_bag_guid (bag, guid)"]
 
 
 def die(message):
@@ -57,7 +61,7 @@ def section(path, start, finish):
     return text[a:text.index(finish, a + len(start)) + len(finish)]
 
 
-def build(work):
+def build(work, source="collector_db_case.cpp"):
     aliases = "\n".join(f"using {s}{w} = std::{s}{w}_t;" for s in ("int", "uint") for w in (8, 16, 32, 64))
     preamble = "#pragma once\n#include <cstdint>\n#include <cstddef>\n" + aliases + "\n"
     enum = section(DATABASE / "Implementation/CharacterDatabase.h", "enum CharacterDatabaseStatements", "\n};")
@@ -70,10 +74,10 @@ def build(work):
     shutil.copyfile(DATABASE / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     cflags = subprocess.run(["mysql_config", "--cflags"], capture_output=True, text=True, check=True).stdout.split()
     libs = subprocess.run(["mysql_config", "--libs"], capture_output=True, text=True, check=True).stdout.split()
-    binary = work / "collector_db_case"
+    binary = work / Path(source).stem
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O1", "-I", str(work),
                     "-I", str(DATABASE / "Implementation"), *cflags,
-                    str(Path(__file__).with_name("collector_db_case.cpp")), "-o", str(binary), *libs], check=True)
+                    str(Path(__file__).with_name(source)), "-o", str(binary), *libs], check=True)
     return binary
 
 
@@ -150,7 +154,7 @@ def instance(guid, owner, entry=2589, count=1):
     return f"({guid}, {entry}, {owner}, 0, 0, {count}, 0, '0 0 0 0 0 ', 1, '{ENCHANTS}', 0, 100, 0, '')"
 
 
-def provision(server, db, migrate=True, big=0):
+def provision(server, db, migrate=True, big=0, indexes=False):
     if server.sql(f"CREATE DATABASE {db}", "mysql") is None:
         die(f"create {db}")
     for table in TABLES:
@@ -174,6 +178,12 @@ def provision(server, db, migrate=True, big=0):
     instances.append(instance(5002, FOREIGN))
     for guid in (6001, 6002, 6003, 6004):
         instances.append(instance(guid, OWNER))
+    # A one-item owner (7001) for single-key cases; 7003 is an unlinked key with a hit in every reference table.
+    links.append(f"({SMALL}, 0, 0, 7001)")
+    instances.append(instance(7001, SMALL))
+    instances.append(instance(7003, SMALL))
+    links.append(f"({FOREIGN}, 7003, 0, 5003)")
+    instances.append(instance(5003, FOREIGN))
     # An unrelated character with many rows in every scanned table.
     for slot in range(200):
         links.append(f"({UNRELATED}, 0, {slot}, {20000 + slot})")
@@ -191,13 +201,18 @@ def provision(server, db, migrate=True, big=0):
            f"amount0, amount1, amount2, base_amount0, base_amount1, base_amount2, maxDuration, remainTime, "
            f"remainCharges) VALUES ({OWNER}, {OWNER}, {(0x4000 << 48) | 6004}, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)"
            + "".join(f", ({UNRELATED}, {UNRELATED}, {(0x4000 << 48) | (30000 + n)}, {n + 2}, 1, 0, 1, 0, 0, 0, 0, "
-                     f"0, 0, 0, 0, 0)" for n in range(50)) + ";",
+                     f"0, 0, 0, 0, 0)" for n in range(50))
+           + f", ({SMALL}, {SMALL}, {(0x4000 << 48) | 7003}, 99, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
            "INSERT INTO item_loot_storage (containerGUID, itemid, count, randomPropertyId, randomSuffix, "
            "follow_loot_rules, freeforall, is_blocked, is_counted, is_underthreshold, needs_quest) VALUES "
-           + ", ".join(f"({40000 + n}, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0)" for n in range(20)) + ";"]
+           + ", ".join(f"({40000 + n}, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0)" for n in range(20))
+           + ", (7003, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);"]
     if migrate:
         sql.append(f"INSERT INTO recovery_item (Guid, ItemEntry, ItemGuid, Count) VALUES ({OWNER}, 2589, 6002, 1)"
-                   + "".join(f", ({UNRELATED}, 2589, {50000 + n}, 1)" for n in range(50)) + ";")
+                   + "".join(f", ({UNRELATED}, 2589, {50000 + n}, 1)" for n in range(50))
+                   + f", ({SMALL}, 2589, 7003, 1);")
+    if indexes:
+        sql += [statement + ";" for statement in INDEXES]
     if server.sql("", db, stdin="\n".join(sql)) is None:
         die(f"rows for {db}: " + subprocess.run(["mysql", "--no-defaults", f"--socket={server.sock}", "--user=root",
                                                   db], input="\n".join(sql), capture_output=True,
