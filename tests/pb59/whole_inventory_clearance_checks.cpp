@@ -350,6 +350,13 @@ void RejectBadRows()
     Reject([](auto& t) { t.observation.rows.links.front().owner = 504; });
     Reject([](auto& t)
     {
+        auto& links = t.observation.rows.links;
+        auto const original = std::ranges::find(links, 73u, &InventoryReadbackLink::item);
+        if (original != links.end())
+            original->slot = 31;
+    });
+    Reject([](auto& t)
+    {
         auto& rows = t.observation.rows.instances;
         std::ranges::find(rows, 73u, &InventoryReadbackInstance::guid)->count += 3;
     });

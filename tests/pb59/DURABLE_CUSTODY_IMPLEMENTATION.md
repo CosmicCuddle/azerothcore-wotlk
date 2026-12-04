@@ -628,6 +628,40 @@ and runtime cost on the composed schema. The native exclusive
 session, authenticated audit and native capture from the grant producer
 remain prerequisites.
 
+### Durable admission for ordinary inventory writers
+
+`PB59DurableInventoryWriter.h` is the one-shot transaction boundary for
+ordinary inventory mutations on a provisioned store. It requires the
+current restore epoch and generation, then takes a shared lock on the
+store row. The marker, grant seal and clearance take an exclusive lock
+on that row. Other ordinary writers can hold it in shared mode while
+their separately locked inventory rows permit concurrent writes.
+
+The dedicated primary session owns the write intent and derives the
+complete owner and item footprint while locked. This includes before
+and after owners, offline ItemRecovery owners, contained items, displaced
+slots and other implicit writes. Unreadable ownership or incomplete
+scope refuses admission. Owner-only operations require positive
+evidence that there is no instance GUID to check. The adapter checks
+active owners and originals and falls back to unresolved root history.
+It checks grant candidates against unresolved roots by exact GUID.
+Cleared history remains available without holding later ordinary
+writes. Any query or identity failure refuses before staging.
+
+The same transaction stages the exact mutation and acknowledges its
+durable commit. A staged or ambiguous outcome cannot authorize replay.
+The native caller must continue to hold the existing process
+quarantine, owner lifetime and writer exclusion and publish effects
+only after a confirmed commit. ItemRecovery still needs a native caller
+that derives the footprint and owns all cleanup and mail statements.
+The adapter remains outside the legacy, unprovisioned path.
+
+The scripted fixture checks the shared/exclusive lock contract, exact
+keys, held or archived history, partial reads, stale transactions and
+lost acknowledgement. Disposable MySQL still needs to verify real
+locking and contention, especially the original and candidate joins,
+before the dormant adapter is connected to a native entry point.
+
 ## Writers at the proposed integration tuple
 
 At PB86 `76243e964ce0ddb01a850169667b33b195786490`, acquire forward custody
