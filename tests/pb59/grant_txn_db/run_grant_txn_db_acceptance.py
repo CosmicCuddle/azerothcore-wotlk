@@ -134,7 +134,7 @@ class Proxy:
         self.listener.close()
 
 
-def build(work, override=None):
+def build(work, override=None, source="grant_txn_db_case.cpp"):
     aliases = "\n".join(f"using {s}{w} = std::{s}{w}_t;" for s in ("int", "uint") for w in (8, 16, 32, 64))
     preamble = "#pragma once\n#include <cstdint>\n#include <cstddef>\n" + aliases + "\n"
     enum = section(DATABASE / "Implementation/CharacterDatabase.h", "enum CharacterDatabaseStatements", "\n};")
@@ -154,10 +154,10 @@ def build(work, override=None):
                             work / "PB59MySqlGrantTransaction.h")
     cflags = subprocess.run(["mysql_config", "--cflags"], capture_output=True, text=True, check=True).stdout.split()
     libs = subprocess.run(["mysql_config", "--libs"], capture_output=True, text=True, check=True).stdout.split()
-    binary = work / "grant_txn_db_case"
+    binary = work / Path(source).stem
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O1", "-I", str(work),
                     "-I", str(DATABASE / "Implementation"), "-I", str(DATABASE),
-                    "-I", str(SOURCE / "tests/pb59/custody_db"), *cflags, str(HERE / "grant_txn_db_case.cpp"),
+                    "-I", str(SOURCE / "tests/pb59/custody_db"), *cflags, str(HERE / source),
                     "-o", str(binary), *libs], check=True)
     return binary
 
@@ -313,7 +313,7 @@ def main():
     finally:
         server.stop()
     failed = [c for c in checks if not c["ok"]]
-    inputs = ["tests/pb59/grant_txn_db/grant_txn_db_case.cpp",
+    inputs = ["tests/pb59/grant_txn_db/grant_txn_db_case.cpp", "tests/pb59/grant_txn_db/grant_txn_session.h",
               "tests/pb59/grant_txn_db/run_grant_txn_db_acceptance.py",
               "tests/pb59/custody_db/mysql_marker_session.h",
               "src/server/database/Database/Implementation/PB59MySqlGrantTransaction.h",
