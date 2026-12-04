@@ -43,10 +43,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-custody-writer-") as temporary:
             ("                _writer._generation = 0;\n", ""),
             ("!= root.ordinal)\n", "== std::nullopt)\n"),
             ("root.generation, root.ordinal, item) != 1)", "root.generation, root.ordinal, item) == 2)"),
-            ("a.ordinal = m.ordinal AND a.item_guid = m.item_guid WHERE m.installation_id = ? AND m.realm_id = ? \"\n"
-             "        \"AND m.generation = ? AND m.ordinal = ? AND m.item_guid = ? FOR SHARE",
-             "a.item_guid = m.item_guid WHERE m.installation_id = ? AND m.realm_id = ? \"\n"
-             "        \"AND m.generation = ? AND m.ordinal = ? AND m.item_guid = ? FOR SHARE"),
+            ('a.ordinal = m.ordinal AND a.item_guid = m.item_guid "', 'a.item_guid = m.item_guid "'),
             ("!writes.items.empty() && writes.Valid()", "writes.Valid()"),
             ("_scope.realm, _scope.installation, _scope.realm) != 0)",
              "_scope.realm, _scope.installation, _scope.realm) == std::nullopt)"),

@@ -13,6 +13,7 @@ constexpr AllocatorIncarnation Allocator{49, 51};
 constexpr std::array Originals{71u, 95u};
 constexpr ItemWriteEvidence Evidence{45, 17, 31, 14, 56, 26, Originals};
 constexpr std::array Candidates{207u, 201u};
+constexpr std::array SortedCandidates{201u, 207u};
 
 unsigned checks = 0, failures = 0;
 void Check(bool passed, char const* expression, int line)
@@ -39,7 +40,7 @@ Step Call(std::string_view sql, U64 result, Args const&... args)
     return {sql, {Parameter(args)...}, result};
 }
 
-std::vector<Step> Capture(bool empty)
+std::vector<Step> Capture(std::span<std::uint32_t const> candidates = SortedCandidates)
 {
     std::vector<Step> steps{
         Call("begin", 1), Call(Statement::LockStore, 1, 9u, 4u, Format, Scope.epoch),
@@ -48,17 +49,11 @@ std::vector<Step> Capture(bool empty)
         Call(GrantStatement::CountActiveOriginals, 2, 9u, 4u, 1u, 1u),
         Call(GrantStatement::LockOriginalAt, 71, 9u, 4u, 1u, 1u, 0u),
         Call(GrantStatement::LockOriginalAt, 95, 9u, 4u, 1u, 1u, 1u)};
-    if (!empty)
-    {
-        steps.push_back(Call(GrantStatement::IsActiveOriginal, 0, 9u, 4u, 201u));
-        steps.push_back(Call(GrantStatement::IsActiveOriginal, 0, 9u, 4u, 207u));
-    }
-    steps.push_back(Call(GrantStatement::InsertSet, 1, 9u, 4u, 1u, 1u, Allocator, empty ? 0u : 2u));
-    if (!empty)
-    {
-        steps.push_back(Call(GrantStatement::InsertCandidate, 1, 9u, 4u, 1u, 1u, 0u, 201u));
-        steps.push_back(Call(GrantStatement::InsertCandidate, 1, 9u, 4u, 1u, 1u, 1u, 207u));
-    }
+    for (auto item : candidates)
+        steps.push_back(Call(GrantStatement::IsActiveOriginal, 0, 9u, 4u, item));
+    steps.push_back(Call(GrantStatement::InsertSet, 1, 9u, 4u, 1u, 1u, Allocator, candidates.size()));
+    for (std::size_t position = 0; position < candidates.size(); ++position)
+        steps.push_back(Call(GrantStatement::InsertCandidate, 1, 9u, 4u, 1u, 1u, position, candidates[position]));
     steps.push_back(Call("commit", 1));
     return steps;
 }
@@ -172,7 +167,7 @@ struct Fixture
         if (reserved)
             CHECK(writer.InsertForward(std::move(*reserved), Evidence).status == WriteStatus::InsertedDurably);
         session.recording = true;
-        session.script = Capture(empty);
+        session.script = empty ? Capture({}) : Capture();
     }
 
     GrantCaptureRequest Request() const { return {Scope, Root, Evidence, Allocator, Candidates}; }
@@ -270,6 +265,22 @@ void EmptyAndInvalid()
     refuse(fixture.Request());
 }
 
+void FullSeal()
+{
+    Fixture fixture;
+    std::array<std::uint32_t, MaximumGrantCandidates> keys{};
+    for (std::size_t i = 0; i < keys.size(); ++i)
+        keys[i] = static_cast<std::uint32_t>(2000 + i);
+    fixture.session.script = Capture(keys);
+    auto request = fixture.Request();
+    request.candidates = keys;
+    auto result = fixture.writer.SealGrants(request);
+    CHECK(result.status == WriteStatus::InsertedDurably && result.receipt);
+    CHECK(std::ranges::equal(fixture.session.persisted, keys));
+    if (result.receipt)
+        CHECK(result.receipt->Claim(Scope, Root, Allocator, Evidence, keys.back()));
+}
+
 void Faults()
 {
     auto verifyFailure = [](Fixture& f, bool durable = false)
@@ -280,7 +291,7 @@ void Faults()
         CHECK(!f.writer.ReserveForwardAttempt());
     };
 
-    for (std::size_t fault = 1; fault <= Capture(false).size(); ++fault)
+    for (std::size_t fault = 1; fault <= Capture().size(); ++fault)
     {
         Fixture fixture;
         fixture.session.fault = fault;
@@ -319,6 +330,7 @@ int main()
 {
     SuccessfulSeal();
     EmptyAndInvalid();
+    FullSeal();
     Faults();
     std::cout << "grant capture: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;

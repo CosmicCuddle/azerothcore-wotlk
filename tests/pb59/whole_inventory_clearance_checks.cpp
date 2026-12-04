@@ -274,6 +274,18 @@ void Success()
     WholeInventoryClearance noGrantsClearance(noGrants, Scope);
     CHECK(noGrantsClearance.Clear(noGrants.request) == ClearanceStatus::ClearedDurably);
     CHECK(std::ranges::equal(noGrants.lookup, std::array{71u, 72u, 73u, 80u}));
+
+    Transport manyGrants(false);
+    manyGrants.review.grants.clear();
+    manyGrants.catalog.clear();
+    for (std::uint32_t guid = 200; guid < 265; ++guid)
+    {
+        manyGrants.review.grants.push_back({guid, GrantDisposition::Absent});
+        manyGrants.catalog.push_back(guid);
+    }
+    WholeInventoryClearance manyGrantsClearance(manyGrants, Scope);
+    CHECK(manyGrantsClearance.Clear(manyGrants.request) == ClearanceStatus::ClearedDurably);
+    CHECK(manyGrants.lookup.size() == 69 && manyGrants.lookup.back() == 264);
 }
 
 void RejectStaleOrIncompleteEvidence()
