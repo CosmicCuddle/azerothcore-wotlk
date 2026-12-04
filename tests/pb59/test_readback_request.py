@@ -8,9 +8,12 @@ import shutil
 import subprocess
 import tempfile
 
+fixtures = ("readback_request_checks.cpp", "receipt_store_checks.cpp", "retained_readback_checks.cpp",
+            "whole_inventory_clearance_checks.cpp")
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--compiler", nargs="+", required=True)
 parser.add_argument("--ndebug", action="store_true")
+parser.add_argument("--test", choices=fixtures, action="append", help="Run only the selected fixture")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 player = root / "src/server/game/Entities/Player"
@@ -36,16 +39,16 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                                               + binding + "\n", encoding="utf-8")
     for name in ("PB59ExpectedInventoryWrites.h", "PB59InventoryReadbackComparison.h",
                  "PB59InventoryReadbackRequest.h", "PB59RetainedInventoryReadback.h", "PB59RecoveryEvidence.h",
-                 "PB59InventoryBatchPlan.h", "PB59InventorySlotFacts.h",
+                 "PB59InventoryBatchPlan.h", "PB59InventorySlotFacts.h", "PB59WholeInventoryClearance.h",
                  "PB59CharacterSaveEvidence.h"):
         shutil.copyfile(player / name, work / name)
     shutil.copyfile(database / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
     if args.ndebug:
         flags += ["-DNDEBUG", "-O2"]
-    for test in ("readback_request_checks.cpp", "receipt_store_checks.cpp", "retained_readback_checks.cpp"):
+    for test in args.test or fixtures:
         binary = work / (Path(test).stem + ".exe")
-        subprocess.run(args.compiler + flags + ["-I", str(work),
+        subprocess.run(args.compiler + flags + ["-I", str(work), "-I", str(database / "Implementation"),
             str(Path(__file__).with_name(test)), "-o", str(binary)],
             check=True, timeout=90)
         subprocess.run([str(binary)], check=True, timeout=30)

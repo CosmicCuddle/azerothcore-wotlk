@@ -880,3 +880,14 @@ recording the audit and releasing only the root's active keys together.
 Ambiguity keeps the result unconfirmed. GCC passes 2,461 scripted checks
 per mode. Actual operator attestation and native acceptance remain open.
 Roll back by discarding the isolated draft.
+
+### PB59 whole-inventory evidence for operator clearance (4 December 2026)
+
+Child of Core179 `5afebfdd536fb4f833fbe717c2220ea0d08b1a2d`. The dormant
+operator adapter compares the entire reviewed owner inventory in the
+same transaction as custody clearance. It requires every original and
+proves an explicit disposition for all candidates in the independently
+sealed grant set. Stale bindings, missing or extra rows, external
+references and allocator changes hold custody. Native review
+authentication, grant capture, locked collection and writer exclusion
+remain pending. Roll back by discarding the isolated draft.
