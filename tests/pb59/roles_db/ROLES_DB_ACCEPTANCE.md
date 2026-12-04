@@ -35,7 +35,7 @@ runner after the plan-only attempt was denied.
 | R3 | With the plan grants only, the operator's #179 clearance was **denied (1142)**: `LockStore` is `FOR UPDATE` on a table where the operator has only `SELECT`. With `LOCK TABLES` added, the clearance is `ClearedDurably`. |
 | R4 | The operator is denied inserting attempts or active owners (1142), changing `last_generation` (1142), changing the attempt identity (1143) and `DROP` (1142). |
 | R5 | `acore_world` is denied every custody `SELECT`, `INSERT`, `UPDATE` and `DELETE` (1142), and `USE acore_pb59_custody` (1044). |
-| R6 (partial) | `SHOW GRANTS` is recorded for every account. `acore_world` has no custody grant, and `pb59_broad` has `ALL` on custody. The #151 grant-isolation policy was **not** run here. |
+| R6 (partial) | `SHOW GRANTS` is recorded for every account. `acore_world` has no custody grant, and `pb59_broad` has `ALL` on custody. The #151 grant-isolation policy was **not** run here; see the R6 section below for the completed run. |
 | R7 | **The writer sees `CURRENT_ROLE() = NONE` and is denied `DELETE` on active keys. It can then run `SET ROLE ALL` itself, after which the same `DELETE` succeeds.** A granted but inactive role is a latent escalation. |
 | R8 | On 8.0.46, `FOR SHARE` (including `NOWAIT`) needs only `SELECT`: the #182 collector completed as the operator with `SELECT` alone on the character tables. `FOR UPDATE` needs more than `SELECT`; `LOCK TABLES` on the schema is enough, and it grants no row changes. |
 | R9 | Revoking the operator's `DELETE` on both active-key tables just before COMMIT does **not** stop the commit. The clearance is `ClearedDurably`, because privileges are checked per statement. |
@@ -53,3 +53,54 @@ runner after the plan-only attempt was denied.
 3. **A revoke during the transaction doesn't undo it.** If an operator's rights are withdrawn during clearance, the
    transaction still commits. Any requirement that the operator still holds its rights at commit needs an explicit
    re-check, or a server-side guard, before COMMIT.
+
+## R6 completed: the actual policy on observed attestations (CS01 #80 7423123607 D2)
+
+`run_grant_policy_r6.py` loads `tests/pb59/grant_isolation_policy.py` byte-for-byte from a git ref
+(`--policy-ref`), records the commit and blob, and judges attestations read from a real disposable 8.0.46 server.
+The observer runs as the dba, read-only. It reads `mysql.user`, `db`, `tables_priv`, `columns_priv`, `procs_priv`,
+`global_grants`, `proxies_priv`, `role_edges`, `default_roles`, `@@mandatory_roles`,
+`@@activate_all_roles_on_login`, and every routine, view, trigger and event. The baseline grants are exactly the
+R1 plan plus the R8 `LOCK TABLES` (D1 option A).
+
+Every scenario is applied as root, observed and judged. Where an account gains something, the escalation is proved
+live under that account. The change is then undone, and the re-observed attestation must equal the baseline.
+
+**Result (policy `3b18fbe2`, blob `3782e384`): 104 checks, 0 failed.**
+
+| Scenario | Policy | Live proof under the affected account |
+|---|---|---|
+| Baseline, exact R1 grants | ACCEPTED, READY | the exact Core writer flow (allocate, two roots, `SealGrants`, boot scan) and operator clearance pass |
+| Writer without `LOCK TABLES` | ACCEPTED, NOT_READY | the Core `SealGrants` is denied, as readiness predicts |
+| R7: inactive, non-default role on the writer | REFUSED, naming the role and its custody reach | `CURRENT_ROLE()` = NONE; `DELETE` denied (1142); `SET ROLE ALL`; `DELETE` succeeds |
+| Nested roles reach the world account | REFUSED "via role `pb59_inner`" | denied, then `SET ROLE ALL`, then the custody `DELETE` succeeds |
+| An ordinary account (the operator) granted as a role | REFUSED "via role `pb59_operator`" | the world account gains clearance `UPDATE` and `DELETE` after `SET ROLE ALL` |
+| `mandatory_roles` set | REFUSED | the world account, with no edge in `role_edges`, escalates with `SET ROLE ALL` |
+| `activate_all_roles_on_login` ON | REFUSED | a new writer login has the role active and deletes, with no `SET ROLE` |
+| Default role on the writer | REFUSED | a new writer login has the role active and deletes |
+| Role `WITH ADMIN OPTION` on the operator | REFUSED | the operator grants the role on to the world account |
+| A role without privileges on the world account | REFUSED (no service account holds roles) | - |
+| A custody role held only by the dba | ACCEPTED, READY | - |
+| A role granted to an unbound account | REFUSED | - |
+| `LOCK TABLES` on `` `acore%` `` for the writer | REFUSED | - |
+| `LOCK TABLES` on custody for the world account | REFUSED | `LOCK TABLES ... READ` is still denied (it also needs SELECT) |
+| `GRANT OPTION` on a writer table | REFUSED | the writer grants custody `SELECT` to the world account |
+| Clearance column `UPDATE` on the writer | REFUSED | - |
+| `INSERT` on the store row for the writer | REFUSED | - |
+| `SQL SECURITY DEFINER` procedure defined as the writer, executable by world | REFUSED | world is denied the custody `SELECT` directly but reads it through `CALL` |
+
+**Metadata observer.** The writer reads its whole startup context (`VERSION()`, `@@server_uuid`,
+`@@partial_revokes`, `@@lower_case_table_names`, `CURRENT_USER()`, `CURRENT_ROLE()`) and `SHOW GRANTS` with no
+extra privilege. It is denied all nine grant tables (1142). Its `information_schema` view is not the inventory: it
+sees 48 of 48 routines but 0 of 100 views and 0 of 2 triggers. So the attestation needs the separate dba observer,
+and the writer must not be broadened to produce it. Observation changes no grant table (`CHECKSUM TABLE` before
+and after), is deterministic, and leaves the writer's `SHOW GRANTS` unchanged.
+
+**Finding: the policy refused every real server.** The first R6 run (policy `2de3d232`) refused the baseline,
+because the real built-in accounts hold data-reaching globals (`mysql.infoschema`: SELECT and SYSTEM_USER;
+`mysql.session`: SUPER and SYSTEM_USER; `mysql.sys`: SYSTEM_USER). The earlier fixture had invented them.
+`3b18fbe2` accepts exactly those pairs for exactly those accounts, refuses anything else, and allows only the
+build's two `sys.sys_config` DEFINER triggers to run as a system account. This needs CS01's confirmation.
+
+**Also observed (D1-A risk).** With `LOCK TABLES` and SELECT, the writer can take `LOCK TABLES
+pb59_custody_store WRITE`. The contention and admission controls are tested separately.
