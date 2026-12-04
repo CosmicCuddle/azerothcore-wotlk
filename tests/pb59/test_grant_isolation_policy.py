@@ -27,6 +27,19 @@ def writer_grants(account):
             [g(account, "UPDATE", S, "pb59_custody_store", "last_generation"), g(account, "LOCK TABLES", S)])
 
 
+def builtin_system_grants():
+    """Exactly what the R6 observer read from the built-in accounts of a fresh 8.0.46-0ubuntu0.24.04.5."""
+    infoschema, session = SYSTEM[2], SYSTEM[1]
+    out = [g(a, "AUDIT_ABORT_EXEMPT") for a in SYSTEM] + [g(a, "FIREWALL_EXEMPT") for a in SYSTEM]
+    out += [g(a, "SYSTEM_USER") for a in SYSTEM]
+    out += [g(infoschema, "SELECT"), g(SYS, "USAGE"), g(SYS, "TRIGGER", "sys"), g(SYS, "SELECT", "sys", "sys_config")]
+    out += [g(session, p) for p in ("AUTHENTICATION_POLICY_ADMIN", "BACKUP_ADMIN", "CLONE_ADMIN", "CONNECTION_ADMIN",
+                                    "PERSIST_RO_VARIABLES_ADMIN", "SESSION_VARIABLES_ADMIN", "SHUTDOWN", "SUPER",
+                                    "SYSTEM_VARIABLES_ADMIN")]
+    out += [g(session, "SELECT", "mysql", "user"), g(session, "SELECT", "performance_schema")]
+    return out
+
+
 def no_roles():
     return {"edges": [], "default_roles": [], "mandatory_roles": "", "activate_all_roles_on_login": False}
 
@@ -42,14 +55,16 @@ def good():
     grants += [g(RES, "DELETE", S, t) for t in ACTIVE]
     grants += [g(READ, "SELECT", "acore_characters", t) for t in ("character_inventory", "item_instance",
                                                                    "character_gifts")]
-    grants += [g(DBA, "ALL PRIVILEGES", grantable=True), g(SYS, "SELECT", "sys", "sys_config")]
+    grants += [g(DBA, "ALL PRIVILEGES", grantable=True)] + builtin_system_grants()
     bindings = {"world": [WORLD], "updater": [UPD], "writer": [WRITER], "resolver": [RES], "readback": [READ],
                 "dba": [DBA], "system": list(SYSTEM), "role": []}
     accounts = {a: {"any_role": False, "any_proxy": False, "locked": a in SYSTEM}
                 for a in (WORLD, UPD, WRITER, RES, READ, DBA) + SYSTEM}
     objects = [{"type": "view", "schema": "sys", "name": "version", "definer": SYS, "sql_security": "INVOKER"},
                {"type": "procedure", "schema": "sys", "name": "ps_setup_show_enabled", "definer": SYS,
-                "sql_security": "DEFINER"}]
+                "sql_security": "INVOKER"}] + [
+        {"type": "trigger", "schema": "sys", "name": n, "definer": SYS, "sql_security": "DEFINER"}
+        for n in ("sys_config_insert_set_user", "sys_config_update_set_user")]
     return {"profile": {"flavor": "mysql", "version": VERSION, "partial_revokes": False, "lower_case_table_names": 0},
             "bindings": bindings, "accounts": accounts, "grants": grants, "stored_objects": objects,
             "role_graph": no_roles()}
@@ -327,6 +342,7 @@ class VersionBindingTest(unittest.TestCase):
         def drop_session(a):
             a["bindings"]["system"].remove(session)
             a["accounts"].pop(session)
+            a["grants"] = [x for x in a["grants"] if x["account"] != session]
         self.assertEqual(changed(drop_session),
                          (UNKNOWN, ["system account inventory differs from the supported build's built-in accounts"]))
 
@@ -558,6 +574,48 @@ class LockTablesExceptionTest(unittest.TestCase):
                 att = copy.deepcopy(good())
                 att["grants"].remove(missing)
                 self.assertEqual(evaluate_both(att)["readiness"][0], NOT_READY)
+
+
+class BuiltinSystemTest(unittest.TestCase):
+    """R6 finding: the real 8.0.46 built-ins hold data-reaching globals; exactly those are accepted, nothing more."""
+    INFO, SESSION = SYSTEM[2], SYSTEM[1]
+
+    def test_real_builtins_are_accepted(self):
+        self.assertEqual(evaluate_both(good()), {"security": (ACCEPTED, []), "readiness": (READY, [])})
+
+    def test_anything_beyond_the_builtins_is_refused(self):
+        for grant in (g(SYS, "SELECT"), g(SYS, "SUPER"), g(self.SESSION, "SELECT"), g(self.INFO, "SUPER"),
+                      g(self.INFO, "INSERT"), g(self.SESSION, "SET_USER_ID"), g(self.INFO, "SELECT", S),
+                      g(self.SESSION, "SELECT", S, TABLES[1])):
+            with self.subTest(grant=grant):
+                self.assertEqual(changed(add(grant))[0], REFUSED)
+        def grantable(a):
+            a["grants"].remove(g(self.INFO, "SELECT"))
+            a["grants"].append(g(self.INFO, "SELECT", grantable=True))
+        self.assertEqual(changed(grantable)[0], REFUSED)
+
+    def test_builtin_globals_are_not_judged_without_the_build(self):
+        verdict, reasons = changed(lambda a: a["profile"].update(version="8.0.47-0ubuntu0.24.04.5"))
+        self.assertEqual(verdict, UNKNOWN)
+        self.assertIn(f"{self.INFO} (system): system global not judged without a supported build", reasons)
+
+    def test_only_the_builtin_definer_objects_may_run_as_a_system_account(self):
+        for obj in ({"type": "trigger", "schema": "sys", "name": "extra", "definer": SYS, "sql_security": "DEFINER"},
+                    {"type": "procedure", "schema": "acore_characters", "name": "p", "definer": self.INFO,
+                     "sql_security": "DEFINER"},
+                    {"type": "event", "schema": "sys", "name": "sys_config_insert_set_user", "definer": self.SESSION,
+                     "sql_security": "DEFINER"},
+                    {"type": "trigger", "schema": "acore_characters", "name": "sys_config_insert_set_user",
+                     "definer": SYS, "sql_security": "DEFINER"}):
+            with self.subTest(obj=obj):
+                self.assertEqual(changed(lambda a, o=obj: a["stored_objects"].append(o))[0], REFUSED)
+        invoker = {"type": "procedure", "schema": "acore_characters", "name": "p", "definer": self.INFO,
+                   "sql_security": "INVOKER"}
+        self.assertEqual(changed(lambda a: a["stored_objects"].append(invoker)), (ACCEPTED, []))
+        verdict, reasons = changed(lambda a: a["profile"].update(version="8.4.3"))
+        self.assertEqual(verdict, UNKNOWN)
+        self.assertIn("trigger sys.sys_config_insert_set_user: system definer not judged without a supported build",
+                      reasons)
 
 if __name__ == "__main__":
     unittest.main()

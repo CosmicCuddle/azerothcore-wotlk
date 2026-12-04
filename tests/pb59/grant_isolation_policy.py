@@ -60,11 +60,23 @@ import re
 
 ACCEPTED, REFUSED, UNKNOWN = "ACCEPTED", "REFUSED", "UNKNOWN"
 READY, NOT_READY = "READY", "NOT_READY"
-# Reviewed support profiles: (flavour, exact VERSION() string) -> the exact built-in definer accounts on that build.
-# Only the build exercised in the 30 Nov disposable run is listed. Anything else is UNKNOWN, never guessed.
+# Reviewed support profiles: (flavour, exact VERSION() string) -> that build's built-in system accounts, the
+# data-reaching global privileges they hold out of the box, and their definer-context objects. Only the build of the
+# disposable runs is listed. Anything else is UNKNOWN, never guessed.
+# The built-ins were observed by the R6 observer on a fresh 8.0.46 instance (--initialize-insecure, #186 child): the
+# locked mysql.infoschema holds global SELECT and SYSTEM_USER, mysql.session SUPER and SYSTEM_USER, mysql.sys
+# SYSTEM_USER, and mysql.sys defines two DEFINER triggers on sys.sys_config. These exact facts are accepted for
+# exactly those accounts; any other data-reaching global, any GRANT OPTION, and any other definer-context object
+# with a system definer is still refused.
+_INFOSCHEMA, _SESSION, _SYS = "'mysql.infoschema'@'localhost'", "'mysql.session'@'localhost'", "'mysql.sys'@'localhost'"
 SUPPORTED_PROFILES = {
-    ("mysql", "8.0.46-0ubuntu0.24.04.5"): frozenset({"'mysql.infoschema'@'localhost'", "'mysql.session'@'localhost'",
-                                                    "'mysql.sys'@'localhost'"}),
+    ("mysql", "8.0.46-0ubuntu0.24.04.5"): {
+        "system": frozenset({_INFOSCHEMA, _SESSION, _SYS}),
+        "builtin_globals": frozenset({(_INFOSCHEMA, "SELECT"), (_INFOSCHEMA, "SYSTEM_USER"), (_SESSION, "SUPER"),
+                                      (_SESSION, "SYSTEM_USER"), (_SYS, "SYSTEM_USER")}),
+        "builtin_definer_objects": frozenset({("trigger", "sys", "sys_config_insert_set_user", _SYS),
+                                              ("trigger", "sys", "sys_config_update_set_user", _SYS)}),
+    },
 }
 CUSTODY_SCHEMA = "acore_pb59_custody"
 CUSTODY_SCHEMA_ESCAPED = "acore\\_pb59\\_custody"
@@ -126,18 +138,18 @@ def _same_name(a, b, case_insensitive):
 
 
 def _profile(att):
-    """(case_insensitive, expected system accounts) for an exactly supported profile, else None."""
+    """(case_insensitive, the build's built-in facts) for an exactly supported profile, else None."""
     p = att.get("profile")
     if not isinstance(p, dict) or set(p) != {"flavor", "version", "partial_revokes", "lower_case_table_names"}:
         return None
     if type(p["flavor"]) is not str or type(p["version"]) is not str:
         return None
-    system = SUPPORTED_PROFILES.get((p["flavor"], p["version"]))
-    if system is None or p["partial_revokes"] is not False:
+    build = SUPPORTED_PROFILES.get((p["flavor"], p["version"]))
+    if build is None or p["partial_revokes"] is not False:
         return None
     if type(p["lower_case_table_names"]) is not int or p["lower_case_table_names"] not in (0, 1, 2):
         return None
-    return p["lower_case_table_names"] != 0, system
+    return p["lower_case_table_names"] != 0, build
 
 
 def _valid_account(role, account):
@@ -215,9 +227,10 @@ def _analyse(att):
     if profile is None:
         unknown.append("profile missing or not an exactly supported product/version "
                        "(mysql 8.0.46-0ubuntu0.24.04.5, partial_revokes OFF, lower_case_table_names 0/1/2)")
-        ci, expected_system = True, None          # judge conservatively: case-insensitive reaches more
+        ci, build = True, None                    # judge conservatively: case-insensitive reaches more
     else:
-        ci, expected_system = profile
+        ci, build = profile
+    expected_system = build["system"] if build else None
     bindings, facts = att.get("bindings"), att.get("accounts")
     grants, objects = att.get("grants"), att.get("stored_objects")
     if not isinstance(bindings, dict) or set(bindings) != set(ROLES) or \
@@ -299,6 +312,12 @@ def _analyse(att):
             if g["table"] or g["column"]:
                 unknown.append("global fact with a table or column")
             elif g["privilege"] != "USAGE" and (role != "system" or via or g["privilege"] in DATA_GLOBALS):
+                if role == "system" and not via:          # GRANT OPTION is refused above regardless
+                    if build is None:
+                        unknown.append(f"{who}: system global not judged without a supported build")
+                        return
+                    if (account, g["privilege"]) in build["builtin_globals"]:
+                        return                    # exactly the supported build's own locked built-in
                 refused.append(f"{who}: global privilege reaches custody")
             return
         if not NAME.fullmatch(g["schema"]):
@@ -353,6 +372,15 @@ def _analyse(att):
                 # A definer that is unbound, or that holds custody rights, runs custody-capable code for its caller.
                 refused.append(f"{o['type']} {o['schema']}.{o['name']}: definer-context object as "
                                f"{o['definer']} bridges custody rights")
+            elif definer_context and role_of[o["definer"]] == "system":
+                # Built-in system accounts may hold data-reaching globals, so only the build's own objects run as them.
+                key = (o["type"], o["schema"], o["name"], o["definer"])
+                if build is None:
+                    unknown.append(f"{o['type']} {o['schema']}.{o['name']}: system definer not judged without a "
+                                   "supported build")
+                elif key not in build["builtin_definer_objects"]:
+                    refused.append(f"{o['type']} {o['schema']}.{o['name']}: definer-context object as "
+                                   f"{o['definer']} is not a built-in of the supported build")
 
     if refused:
         return (REFUSED, refused + unknown), state

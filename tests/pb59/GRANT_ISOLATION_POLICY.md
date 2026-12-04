@@ -156,8 +156,14 @@ There are two separate verdicts:
 - **Global grants.** A service may hold no global privilege except USAGE. Dynamic privileges count:
   `SET_USER_ID` and `SYSTEM_USER` are refused.
 - **The `system` role.** It covers the locked built-in `mysql.sys`, `mysql.session` and `mysql.infoschema`.
-  These must be attested locked, may hold administrative globals, and may hold no data-reaching global and no
-  custody right.
+  These must be attested locked, may hold administrative globals, and may hold no custody right. **R6 finding:** on
+  a real 8.0.46 the built-ins hold data-reaching globals out of the box (`mysql.infoschema`: SELECT and SYSTEM_USER;
+  `mysql.session`: SUPER and SYSTEM_USER; `mysql.sys`: SYSTEM_USER), so the earlier rule refused every real server.
+  The supported profile now lists exactly those (account, privilege) pairs, and only they are accepted, for exactly
+  those accounts. Any other data-reaching global on a system account is REFUSED; under an unsupported build a
+  system global is UNKNOWN, not guessed. Because these accounts can read everything, a definer-context object may
+  run as a system account only if it is one of the build's own (the two `sys.sys_config` triggers); any other is
+  REFUSED.
 - **Stored objects.** Every trigger and event, and every `SQL SECURITY DEFINER` routine or view, runs with its
   definer's rights. If the definer holds custody rights (writer, resolver, dba or a role), or is not a bound
   account, the object is a bridge and is REFUSED. INVOKER objects are judged by their caller's grants.
@@ -177,6 +183,9 @@ roles, the two global settings, unknown and unbound edges, fact/graph agreement,
 definer, the exact lock exception and its boundaries, the store-row INSERT, and the grant ledger tables. Of 19
 targeted mutants, 18 are killed. The survivor stops a writer's `LOCK TABLES` reached through a role from counting
 for readiness; it is equivalent today, because any role on a service account is already refused.
+
+The R6 built-in correction adds 4 tests (41 in total) and makes the fixture's system accounts exactly the observed
+built-ins. 7 targeted mutants: 6 killed; the seventh found a redundant GRANT OPTION guard, which was removed.
 
 **Still needs an operator.** The checker judges only what it is given. Completeness of the grant and stored-object
 inventories, including dynamic and routine grants (`mysql.procs_priv`, `mysql.global_grants`), and the
