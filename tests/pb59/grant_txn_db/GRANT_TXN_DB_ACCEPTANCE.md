@@ -119,6 +119,83 @@ decided, the operator can't clear this state.
 Evidence: `/root/pb59-custody-db-evidence/gc2` (report sha256 `72c5f9d3…`). The W4 suite was re-run after the
 shared session moved to `grant_txn_session.h`: 106 checks, 0 failed (`w4c`, sha256 `3eea3f9d…`).
 
+## Recovery-marker procedure (CS01 §5): 16 cases, 279 checks, 0 failed; mutant caught
+
+CS01 accepted option (a) only as a verified procedure: the marker must be its own authenticated durable action,
+bound to the same unresolved attempt and evidence, and never a hand-written SQL bypass.
+`recovery_marker_case.cpp` and `run_recovery_marker_acceptance.py` test what the exact Core marker writer
+(`Writer::ReserveRecoveryAttempt` and `InsertRecovery`) and the exact clearance guarantee.
+
+Each case runs as two processes on one new database:
+- **setup** writes the root, seals 777 and 778, has #190 materialize them, writes markers with the same Writer,
+  applies the case's fault, then exits. Exiting models a crash before clearance.
+- **clear** is the restarted operator. It:
+  1. checks boot is `Unresolved`;
+  2. checks a restarted Writer can't reserve a marker before or after trying `AllocateGeneration`;
+  3. rebuilds any marker from `pb59_custody_attempt` and `pb59_custody_member` alone;
+  4. runs `WholeInventoryClearance`.
+
+Faults come from the shared proxy, which can now pass a number of COMMITs before the fault.
+
+| Case | Database truth | Marker | Resolution / review | Result |
+|---|---|---|---|---|
+| applied, marker | grants durable | written by the same Writer after the lost grant ack | Recovered / InInventory | **cleared** |
+| applied, no marker | grants durable | none; the restarted Writer can't write one | Recovered / InInventory | not cleared (Refused) |
+| not applied, marker | nothing durable | written | Recovered / Absent | **cleared** |
+| not applied, marker, review claims items | nothing durable | written | Recovered / InInventory | not cleared |
+| not applied, no marker | nothing durable | none | Unchanged / Absent | **cleared** |
+| partial, review claims both | 778 deleted | written | Recovered / InInventory ×2 | not cleared |
+| partial, review describes it | 778 deleted | written | Recovered / InInventory + Absent | **cleared** |
+| attribute changed | 777 durability 1 | written | Recovered / InInventory | not cleared |
+| wrong owner | grants moved to 600 | written | Recovered / InInventory | not cleared |
+| duplicate marker | grants durable | second refused by `uq_pb59_recovery_root` | Recovered / InInventory | **cleared** with the one marker |
+| forged marker | grants durable | invented `{1,99}` | Recovered / InInventory | not cleared |
+| replayed marker | grants durable | owner 501's real marker | Recovered / InInventory | not cleared |
+| mismatched evidence | grants durable | real marker, `receipt_serial` + 1 | Recovered / InInventory | not cleared |
+| marker present, Unchanged claimed | grants durable | written, not supplied | Unchanged / InInventory | not cleared |
+| marker ack lost, applied | grants durable | durable, writer saw Unconfirmed | Recovered / InInventory | **cleared** |
+| marker ack lost, not applied | grants durable | never durable; the writer has dropped its generation | Recovered / InInventory | not cleared |
+
+Every case checks:
+- the grant and marker statuses, and how many markers are durable;
+- the restarted Writer, and boot before clearance;
+- that the root is still held, or released and audited;
+- that clearance left the inventory unchanged.
+
+A mutant that skips `LockRecovery` is caught: the root clears with the altered marker.
+
+### Findings for CS01 and Codex
+
+6. **No marker can be written after a restart.** `ReserveRecoveryAttempt` needs the Writer's own generation.
+   `AllocateGeneration` sets that generation, and it refuses while any custody is unresolved. So only the process
+   that allocated the root can mark it. Once that process crashes or loses a marker acknowledgement, a root with
+   durable grants stays unresolved: nothing is lost or duplicated, but nothing clears it either. This is the
+   `applied, no marker` and `marker ack lost, not applied` rows.
+7. **The marker attests nothing about grants.** Its evidence is the root, the original items, a receipt slot and
+   serial, and a save sequence. The same marker clears both the applied and the not-applied state. Only the review
+   and the locked collector separate the two. The marker records that a recovery was attempted, not what it found.
+8. **Duplicates are refused by the key.** `uq_pb59_recovery_root` refuses a second marker for a root (`Unconfirmed`,
+   nothing durable). `CountChildren` then sees exactly one child, so a duplicate attempt doesn't make the root
+   unclearable.
+9. **A partial state clears when the review describes it exactly.** With 778 gone, a review of `InInventory` plus
+   `Absent` clears the root. The review is the only evidence about which items exist. This is safe only if the
+   review comes from an authenticated read of the same locked rows.
+
+### Proposed runbook (for CS01's decision; nothing here is implemented)
+
+- If the grants were not applied (the locked collector finds neither 777 nor 778): clear with `VerifiedUnchanged`
+  and `Absent`. No marker is needed. This works today after a restart.
+- If the grants are durable: there is no supported path after a restart. Leave the root unresolved, and do not write
+  the marker by hand. A reviewed path needs a Core change, which is Codex's to make if CS01 approves. For example: a
+  marker writer that locks the unresolved root and its sealed grant set in its own transaction, without owning the
+  generation, and binds the sealed receipt into the marker evidence.
+- A partial or mismatched state: leave it unresolved and escalate. Don't clear it with a review written to match.
+
+Evidence (all at `9db220b9`):
+- recovery-marker suite: `/root/pb59-custody-db-evidence/rm3`, report sha256 `ffc309bd…`;
+- mutant: `rmm2`, sha256 `9dcb68bf…`;
+- re-runs after the proxy change: W4 106/0 (`w4d`, `c3aaac98…`) and clearance 72/0 (`gc3`, `277d125c…`).
+
 ## Running
 
 ```bash
@@ -131,4 +208,8 @@ python3 tests/pb59/grant_txn_db/grant_txn_db_mutants.py --root <new dir> --appro
 
 ```bash
 python3 tests/pb59/grant_txn_db/run_grant_clearance_acceptance.py --root <new dir> --approval "owner-approved:<ref>" --allow-root-daemon
+```
+
+```bash
+python3 tests/pb59/grant_txn_db/run_recovery_marker_acceptance.py --root <new dir> --approval "owner-approved:<ref>" --allow-root-daemon
 ```
