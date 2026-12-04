@@ -160,8 +160,9 @@ bool MapUpdater::activated()
 
 void MapUpdater::update_finished()
 {
-    // Atomic decrement for pending_requests
-    if (pending_requests.fetch_sub(1, std::memory_order_acquire) == 1)
+    // Publish each completed request's writes before the zero-pending acquire wait.
+    // Acquire also carries publication through the counter's RMW sequence.
+    if (pending_requests.fetch_sub(1, std::memory_order_acq_rel) == 1)
     {
         // Only notify when pending_requests becomes 0 (i.e., all tasks are finished)
         std::lock_guard<std::mutex> lock(_lock);  // Lock only for condition variable notification
