@@ -44,6 +44,9 @@ struct MYSQL
     std::uint64_t physicalThread = 0;
     std::string serverUuid = "e2450afe-08dc-4e40-80e8-e5ac8e731ba9";
     bool performanceSchema = true;
+    bool startupReader = false, missingReadOnlyFlag = false, rollbackFails = false;
+    unsigned rollbacks = 0, startupReads = 0;
+    std::uint64_t startupEngines = 4, startupStores = 1, startupGeneration = 0, startupUnresolved = 0;
     struct VisibleThread { std::uint64_t thread, connection; bool foreground = true; };
     std::vector<VisibleThread> visibleThreads;
     unsigned journalHeaderReads = 0, journalCountReads = 0, journalMemberReads = 0;
@@ -66,6 +69,8 @@ inline unsigned long mysql_thread_id(MYSQL* connection) { return connection->thr
 inline unsigned int mysql_errno(MYSQL*) { return 0; }
 inline unsigned int mysql_warning_count(MYSQL* connection) { return connection->warnings; }
 inline bool mysql_more_results(MYSQL*) { return false; }
+inline unsigned int mysql_field_count(MYSQL*) { return 0; }
+inline unsigned long long mysql_affected_rows(MYSQL*) { return 0; }
 inline int mysql_get_option(MYSQL* connection, int, bool* value) { *value = connection->reconnect; return 0; }
 inline void mysql_close(MYSQL* connection)
 {
@@ -75,6 +80,28 @@ inline void mysql_close(MYSQL* connection)
 inline int mysql_query(MYSQL* connection, char const* sql)
 {
     ++connection->starts;
+    if (connection->startupReader)
+    {
+        std::string_view const command(sql);
+        if (command == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            return 0;
+        if (command == "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+        {
+            connection->server_status |= SERVER_STATUS_IN_TRANS;
+            if (!connection->missingReadOnlyFlag)
+                connection->server_status |= SERVER_STATUS_IN_TRANS_READONLY;
+            return 0;
+        }
+        if (command == "ROLLBACK")
+        {
+            ++connection->rollbacks;
+            if (connection->rollbackFails)
+                return 1;
+            connection->server_status &= ~(SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY);
+            return 0;
+        }
+        return 1;
+    }
     if (std::string_view(sql) != "START TRANSACTION READ WRITE" || connection->fault == MYSQL::Fault::Begin)
         return 1;
     connection->server_status |= SERVER_STATUS_IN_TRANS;
@@ -228,6 +255,28 @@ inline int mysql_stmt_fetch(MYSQL_STMT* statement)
     {
         *statement->result.is_null = !connection.performanceSchema || !connection.physicalThread;
         *static_cast<std::uint64_t*>(statement->result.buffer) = connection.physicalThread;
+    }
+    else if (statement->sql.starts_with("SELECT CASE WHEN CAST(DATABASE() AS BINARY)"))
+    {
+        bool const matches = statement->parameters == std::vector<std::string>{connection.defaultSchema,
+            connection.serverUuid, connection.account, connection.role, std::to_string(connection.thread)};
+        *statement->result.is_null = !matches || !connection.performanceSchema || !connection.physicalThread;
+        *static_cast<std::uint64_t*>(statement->result.buffer) = connection.physicalThread;
+    }
+    else if (statement->sql.starts_with("SELECT COUNT(*) FROM information_schema.tables"))
+        *static_cast<std::uint64_t*>(statement->result.buffer) = connection.startupEngines;
+    else if (connection.startupReader && statement->sql.find("pb59_custody_") != std::string::npos)
+    {
+        ++connection.startupReads;
+        *statement->result.is_null = connection.fault == MYSQL::Fault::ReadNull;
+        *statement->result.error = connection.fault == MYSQL::Fault::ReadTruncated;
+        auto& value = *static_cast<std::uint64_t*>(statement->result.buffer);
+        if (statement->sql.starts_with("SELECT COUNT(*) FROM (SELECT installation_id"))
+            value = connection.startupStores;
+        else if (statement->sql.starts_with("SELECT last_generation"))
+            value = connection.startupGeneration;
+        else
+            value = connection.startupUnresolved;
     }
     else if (statement->sql.starts_with("SELECT CASE WHEN CAST(@@global.server_uuid AS BINARY)"))
     {
