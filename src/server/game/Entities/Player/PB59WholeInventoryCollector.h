@@ -15,9 +15,11 @@ inline constexpr std::size_t PageSize = MaximumReadbackItems;
 // without consuming unbounded memory. This bounds the union, not a single page.
 inline constexpr std::size_t MaximumKeys = 4096;
 
+enum class ReadMode { SharedLock, ConsistentSnapshot };
+
 template<std::size_t N>
 std::string Select(std::array<QueryColumn, N> const& columns, std::string_view table, std::string_view predicate,
-    std::string_view schemaPrefix)
+    std::string_view schemaPrefix, ReadMode mode = ReadMode::SharedLock)
 {
     std::string sql = "SELECT ";
     char const* separator = "";
@@ -38,7 +40,9 @@ std::string Select(std::array<QueryColumn, N> const& columns, std::string_view t
     sql += table;
     sql += " WHERE ";
     sql += predicate;
-    sql += " LIMIT ? FOR SHARE NOWAIT";
+    sql += " LIMIT ?";
+    if (mode == ReadMode::SharedLock)
+        sql += " FOR SHARE NOWAIT";
     return sql;
 }
 
