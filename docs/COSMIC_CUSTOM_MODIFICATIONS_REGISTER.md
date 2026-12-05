@@ -958,3 +958,14 @@ keys, connection changes and uncertain commit retain recovery custody.
 The protected destination owner, attested connection provider and
 disposable MySQL acceptance remain release dependencies. Discard the
 isolated draft to roll back.
+
+### PB59 committed grant handoff (5 December 2026)
+
+Based on Core190 `57a091e9a457a9fd4b4088822d62cad5830e0c07` and its MySQL
+warning API correction. Each grant stays in a stable detached ownership
+slot while its rows are staged. Core rechecks the staged values after
+all creation callbacks. A one-shot permit after confirmed commit
+transfers the exact item to its verified empty slot. A partial handoff
+retains recovery custody and the existing native owner. The integrated
+effects and session provider are still pending. Discard the isolated
+draft to roll back.

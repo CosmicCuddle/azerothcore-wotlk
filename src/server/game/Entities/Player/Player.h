@@ -665,6 +665,7 @@ namespace PB59::Recovery
 }
 namespace PB59::Custody
 {
+    class GrantPublishPermit;
     class GrantSavePermit;
     class MySqlGrantTransaction;
     struct InventoryWriterTransaction;
@@ -1140,11 +1141,20 @@ public:
     [[nodiscard]] bool CheckPB59InventoryBatchPlan(uint64 owner, uint64 ownerIncarnation,
         uint64 sessionIncarnation, PB59::Stamp const& stamp,
         std::span<PB59::InventoryBatchMove const> moves) const;
-    // Stage the exact new object on the protected, already locked connection.
-    [[nodiscard]] bool StagePB59AttachedGrantSave(uint16 pos, Item const* expected,
-        PB59::TransactionAdmission::Ticket ticket, PB59::Custody::MySqlGrantTransaction& writer,
+    // The serialized caller keeps the grant detached until its row pair commits.
+    [[nodiscard]] bool StagePB59DetachedGrantSave(PB59::InventorySlotFacts const& destination,
+        Item::PB59DetachedGrant const& retained, PB59::TransactionAdmission::Ticket ticket,
+        PB59::Custody::MySqlGrantTransaction& writer,
         PB59::Custody::InventoryWriterTransaction const& transaction,
         PB59::Custody::GrantSavePermit& permit) const noexcept;
+    [[nodiscard]] bool CheckPB59StagedGrant(PB59::InventorySlotFacts const& destination,
+        Item::PB59DetachedGrant const& retained, PB59::TransactionAdmission::Ticket ticket,
+        PB59::Custody::GrantStorageRow const& staged) const noexcept;
+    // Transfers only the committed object and its links. The caller owns
+    // reconciled equipment effects and a retained plan on any failure.
+    [[nodiscard]] bool PublishPB59CommittedGrant(PB59::InventorySlotFacts const& destination,
+        Item::PB59DetachedGrant& retained, PB59::TransactionAdmission::Ticket ticket,
+        PB59::Custody::GrantPublishPermit& permit) noexcept;
     // Synchronous serialized owner/world-context only. Owns policy callbacks,
     // reservation protection, native moves and reverse restoration. No DB commit.
     [[nodiscard]] PB59::InventoryBatchResult ExecutePB59InventoryBatchPlan(uint64 owner,
@@ -3129,6 +3139,8 @@ private:
         bool includeForwardSlots = false) const;
     [[nodiscard]] std::optional<PB59InventorySlotLinks> CheckPB59InventoryItemSave(
         uint16 pos, Item const* expected) const;
+    [[nodiscard]] bool CapturePB59DetachedGrantSave(PB59::InventorySlotFacts const& destination,
+        Item const& item, PB59::TransactionAdmission::Ticket ticket, PB59::Custody::GrantStorageRow& row) const;
     // Stages one live cell. Discard the entire prepared transaction on refusal or exception.
     [[nodiscard]] bool AppendPB59InventoryItemSave(uint16 pos, Item const* expected,
         Transaction<CharacterDatabaseConnection>& transaction,

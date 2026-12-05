@@ -2,6 +2,7 @@
 #include "EquipmentCaptureState.h"
 #include "PB59RecoveryUpdateObservation.h"
 #include "PB59RecoveryEvidence.h"
+#include "PB59InventorySlotFacts.h"
 #include <cassert>
 #include <iostream>
 #include <map>
@@ -19,7 +20,9 @@ constexpr unsigned ITEM_CLASS_ARMOR=4, ITEM_CLASS_WEAPON=2, INVTYPE_NON_EQUIP=0,
     INVTYPE_BODY=4, INVTYPE_TABARD=19, INVTYPE_BAG=18, INVTYPE_QUIVER=27,
     INVTYPE_AMMO=24, INVTYPE_RELIC=28, ITEM_QUALITY_HEIRLOOM=7,
     NULL_SLOT=255, PROP_ENCHANTMENT_SLOT_0=7, MAX_INSPECTED_ENCHANTMENT_SLOT=7,
-    DEFAULT_NON_CROSSREALM_REALM_ID=0, MAX_ITEM_PROTO_SPELLS=5, MAX_ENCHANTMENT_SLOT=12;
+    DEFAULT_NON_CROSSREALM_REALM_ID=0, MAX_ITEM_PROTO_SPELLS=5, MAX_ENCHANTMENT_SLOT=12,
+    INVENTORY_SLOT_BAG_0=255, EQUIPMENT_SLOT_END=19, PLAYER_FIELD_INV_SLOT_HEAD=0, CONTAINER_FIELD_SLOT_1=0,
+    BIND_WHEN_EQUIPPED=2, BIND_WHEN_PICKED_UP=1, BIND_QUEST_ITEM=4, ITEM_FIELD_FLAG_SOULBOUND=1;
 
 enum Field { ITEM_FIELD_OWNER, ITEM_FIELD_CONTAINED, ITEM_FIELD_STACK_COUNT, ITEM_FIELD_MAXDURABILITY,
     ITEM_FIELD_DURABILITY, ITEM_FIELD_DURATION, ITEM_FIELD_CREATE_PLAYED_TIME, ITEM_FIELD_CREATOR,
@@ -36,13 +39,14 @@ struct ObjectGuid
     uint32 GetCounter() const { return id; }
     std::uint64_t GetRawValue() const { return id; }
     explicit operator bool() const { return id != 0; }
-    bool operator==(ObjectGuid const&) const = default;
+    auto operator<=>(ObjectGuid const&) const = default;
     template<HighGuid> static ObjectGuid Create(uint32 id) { return {id}; }
 };
 ObjectGuid const ObjectGuid::Empty{};
 
 class Item;
-struct Player;
+class Player;
+struct Bag;
 namespace PB59
 {
 struct TransactionAdmission
@@ -50,6 +54,9 @@ struct TransactionAdmission
     using Ticket = std::uint64_t;
     enum class Access { Forward };
     bool CanAccess(Ticket ticket, Access) const { return ticket == 5; }
+    bool recovery = false;
+    bool PendingLogout() const { return false; }
+    bool RequireRecovery(Ticket) { recovery = true; return true; }
 };
 }
 
@@ -63,29 +70,10 @@ struct WorldSession
     bool PlayerLogout() const { return false; }
     std::uint64_t GetPB59SessionIncarnation() const { return incarnation; }
 };
-struct Player
-{
-    struct Equipment { bool held = true; bool InventoryQuarantined() const { return held; } } equipment;
-    WorldSession session{this};
-    std::uint64_t incarnation = 7;
-    Equipment& _pb59Equipment = equipment;
-    PB59::TransactionAdmission _pb59Transaction;
-    Item const* staged = nullptr;
-    uint16 stagedPosition = 0;
-    struct SlotLinks { ObjectGuid fieldGuid, containerGuid; };
-    std::optional<SlotLinks> CheckPB59InventoryItemSave(uint16 pos, Item const* expected) const;
-    bool StagePB59AttachedGrantSave(uint16 pos, Item const* expected, PB59::TransactionAdmission::Ticket,
-        PB59::Custody::MySqlGrantTransaction&, PB59::Custody::InventoryWriterTransaction const&,
-        PB59::Custody::GrantSavePermit&) const noexcept;
-    ObjectGuid GetGUID() const { return {123}; }
-    WorldSession const* GetSession() const { return &session; }
-    Equipment const& GetPB59EquipmentState() const { return equipment; }
-    std::uint64_t GetPB59OwnerIncarnation() const { return incarnation; }
-};
 struct ItemTemplate
 {
     uint32 ItemLevel=60, Class=4, InventoryType=1, Duration=0, ScalingStatDistribution=0, ScalingStatValue=0,
-        Quality=3, MaxDurability=50, stack=1;
+        Quality=3, MaxDurability=50, stack=1, Bonding=BIND_WHEN_EQUIPPED;
     int32 RandomProperty=0, RandomSuffix=0;
     struct Spell { int32 SpellCharges=0; };
     std::array<Spell, 5> Spells{};
@@ -133,7 +121,7 @@ struct ScriptMgr
 } scriptMgr;
 ScriptMgr* sScriptMgr = &scriptMgr;
 
-enum State { ITEM_NEW, ITEM_CHANGED };
+enum State { ITEM_NEW, ITEM_CHANGED, ITEM_UNCHANGED };
 struct Object
 {
     ObjectGuid guid;
@@ -153,6 +141,7 @@ public:
     static inline unsigned alive = 0;
     static inline bool wrongProperty = false, queueUnexpected = false, worldUnexpected = false;
     uint32 entry = 0, slot = 0;
+    Bag* container = nullptr;
     int32 property = 0;
     std::array<uint32, ITEM_FIELD_END> fields{};
     std::array<int32, 5> charges{};
@@ -196,10 +185,18 @@ public:
     int32 GetItemRandomPropertyId() const { return property; }
     ObjectGuid GetOwnerGUID() const { return {fields[ITEM_FIELD_OWNER]}; }
     ObjectGuid GetGuidValue(Field f) const { return {fields[f]}; }
-    void* GetContainer() const { return nullptr; }
+    Bag* GetContainer() const { return container; }
     uint32 GetSlot() const { return slot; }
     bool IsInWorld() const { return world; }
+    bool IsInTrade() const { return mb_in_trade; }
+    bool IsBag() const { return false; }
+    bool IsRefundable() const { return false; }
+    bool IsBOPTradable() const { return false; }
+    bool IsWrapped() const { return false; }
     bool IsInUpdateQueue() const { return queued; }
+    void SetPB59Slot(uint8 value) { slot = value; }
+    void SetPB59Container(Bag* value) { container = value; }
+    void SetPB59State(State value, Player*) { state = value; }
     State GetState() const { return state; }
     uint32 GetItemSuffixFactor() const { return property < 0 ? suffixFactor : 0; }
     ItemTemplate const* GetTemplate() const { return sObjectMgr->GetItemTemplate(entry); }
@@ -210,6 +207,90 @@ public:
         return PB59::Recovery::CopyItemFieldValues(fields.size(), [&](uint32 index) { return fields[index]; }, values);
     }
     bool PB59CopyUpdateMask(PB59::Recovery::ItemUpdateMask&) const { return true; }
+};
+
+struct Bag
+{
+    Item* m_bagslot[36]{};
+    ObjectGuid id{34};
+    std::array<ObjectGuid, 72> fields{};
+    ~Bag()
+    {
+        for (Item* item : m_bagslot)
+            delete item;
+    }
+    ObjectGuid GetGUID() const { return id; }
+    ItemTemplate const* GetTemplate() const { return sObjectMgr->GetItemTemplate(1); }
+    void SetGuidValue(uint16 field, ObjectGuid guid) { fields[field] = guid; }
+};
+
+bool ItemCanGoIntoBag(ItemTemplate const*, ItemTemplate const*) { return true; }
+
+class Player
+{
+public:
+    WorldSession session{this};
+    std::uint64_t incarnation = 7;
+    PB59::EquipmentCaptureState _pb59Equipment;
+    PB59::TransactionAdmission _pb59Transaction;
+    mutable Bag carriedBag;
+    Item* m_items[256]{};
+    std::array<ObjectGuid, 512> fields{};
+    std::vector<Item*> m_itemUpdateQueue;
+    std::set<ObjectGuid> m_refundableItems;
+    bool m_itemUpdateQueueBlocked = false;
+    bool throwOnField = false;
+
+    struct SlotLinks { Item const* item; ObjectGuid fieldGuid, containerGuid; };
+    std::optional<SlotLinks> ReadPB59InventorySlotLinks(uint16 pos) const;
+    bool CapturePB59DetachedGrantSave(PB59::InventorySlotFacts const&, Item const&,
+        PB59::TransactionAdmission::Ticket, PB59::Custody::GrantStorageRow&) const;
+    bool StagePB59DetachedGrantSave(PB59::InventorySlotFacts const&, Item::PB59DetachedGrant const&,
+        PB59::TransactionAdmission::Ticket, PB59::Custody::MySqlGrantTransaction&,
+        PB59::Custody::InventoryWriterTransaction const&, PB59::Custody::GrantSavePermit&) const noexcept;
+    bool CheckPB59StagedGrant(PB59::InventorySlotFacts const&, Item::PB59DetachedGrant const&,
+        PB59::TransactionAdmission::Ticket, PB59::Custody::GrantStorageRow const&) const noexcept;
+    bool PublishPB59CommittedGrant(PB59::InventorySlotFacts const&, Item::PB59DetachedGrant&,
+        PB59::TransactionAdmission::Ticket, PB59::Custody::GrantPublishPermit&) noexcept;
+
+    ~Player()
+    {
+        for (Item* item : m_items)
+            delete item;
+    }
+
+    ObjectGuid GetGUID() const { return {123}; }
+    WorldSession const* GetSession() const { return &session; }
+    PB59::EquipmentCaptureState const& GetPB59EquipmentState() const { return _pb59Equipment; }
+    std::uint64_t GetPB59OwnerIncarnation() const { return incarnation; }
+    void Quarantine()
+    {
+        assert(_pb59Equipment.PrepareInventoryReservation(GetGUID().GetRawValue(), {}));
+        _pb59Equipment.SetInventoryQuarantined(true);
+    }
+    bool IsInWorld() const { return true; }
+    bool IsAlive() const { return true; }
+    bool IsInCombat() const { return false; }
+    bool IsBeingTeleportedFar() const { return false; }
+    bool IsBeingTeleportedNear() const { return false; }
+    ObjectGuid GetLootGUID() const { return {}; }
+    Bag* GetBagByPos(uint8 pos) const { return pos == 19 ? &carriedBag : nullptr; }
+    Item const* GetItemByGuid(ObjectGuid guid) const
+    {
+        for (Item const* item : m_items)
+            if (item && item->GetGUID() == guid)
+                return item;
+        for (Item const* item : carriedBag.m_bagslot)
+            if (item && item->GetGUID() == guid)
+                return item;
+        return nullptr;
+    }
+    void SetGuidValue(uint16 field, ObjectGuid guid)
+    {
+        if (throwOnField)
+            throw std::runtime_error("injected field update failure");
+        fields[field] = guid;
+    }
 };
 
 #include "init.inc"
@@ -257,21 +338,35 @@ public:
     {
         return current ? std::optional(witness) : std::nullopt;
     }
-    bool InsertGrant(InventoryWriterTransaction const& transaction, GrantSavePermit& permit,
-        GrantStorageRow const& row)
+    bool InsertGrant(InventoryWriterTransaction const& transaction, GrantSavePermit& permit, GrantStorageRow row)
     {
         if (CurrentInventoryWrite() != transaction || !permit.Consume(transaction, row.owner, row.item))
             return false;
         inserted = row;
+        permit._staged = std::move(row);
         return true;
     }
 };
 
-std::optional<Player::SlotLinks> Player::CheckPB59InventoryItemSave(uint16 pos, Item const* expected) const
+std::optional<Player::SlotLinks> Player::ReadPB59InventorySlotLinks(uint16 pos) const
 {
-    if (!expected || expected != staged || pos != stagedPosition)
+    uint8 const slot = pos & 255;
+    auto const* bag = GetBagByPos(pos >> 8);
+    if ((pos >> 8) == INVENTORY_SLOT_BAG_0)
+    {
+        auto const* item = m_items[slot];
+        auto const field = fields[slot * 2];
+        if ((item ? item->GetGUID() : ObjectGuid{}) != field)
+            return std::nullopt;
+        return SlotLinks{item, field, {}};
+    }
+    if (!bag || slot >= std::size(bag->m_bagslot))
         return std::nullopt;
-    return SlotLinks{expected->GetGUID(), {34}};
+    auto const* item = bag->m_bagslot[slot];
+    auto const field = bag->fields[slot * 2];
+    if ((item ? item->GetGUID() : ObjectGuid{}) != field)
+        return std::nullopt;
+    return SlotLinks{item, field, bag->GetGUID()};
 }
 
 #include "stage_grant.inc"
@@ -321,14 +416,19 @@ GrantSealReceipt Seal(uint32 guid)
     return std::move(*seal.receipt);
 }
 
+enum class HandoffFault { None, Backpack, ItemDeleted, ItemChanged, ItemChangedAfterCommit, ReplacedBag, SlotChanged,
+    OwnerChanged, UpdateThrows, AckLost };
+
 struct NativeSession
 {
     explicit NativeSession(Item::PB59Grant& value) : grant(value), guid(value.Guid()) {}
     Item::PB59Grant& grant;
     uint32 const guid;
     Player owner;
-    std::unique_ptr<Item> retained;
-    bool current = true, running = false;
+    Item::PB59DetachedGrant retained;
+    PB59::InventorySlotFacts destination{123, 34, 0x1307, std::nullopt};
+    HandoffFault fault = HandoffFault::None;
+    bool current = true, running = false, durable = false;
     unsigned attachments = 0, saves = 0, holds = 0;
 
     std::optional<InventoryWriterTransaction> OpenGrantMaterialization(StoreScope const&) noexcept
@@ -367,52 +467,91 @@ struct NativeSession
     {
         return Item::MaterializePB59Grant(grant, owner, permit, retained);
     }
-    bool AttachGrant(InventoryWriterTransaction const&, std::uint64_t, std::size_t, uint32) noexcept
-    {
-        assert(retained && retained->GetGUID().GetCounter() == guid);
-        owner.staged = retained.get();
-        owner.stagedPosition = 0x1307;
-        ++attachments;
-        return true;
-    }
     bool StageGrantSave(InventoryWriterTransaction const& transaction, std::uint64_t, std::size_t, uint32 item,
         GrantSavePermit& permit) noexcept
     {
         ++saves;
         MySqlGrantTransaction writer{transaction, false, {}};
-        auto const pos = owner.stagedPosition;
-        assert(!owner.StagePB59AttachedGrantSave(pos, retained.get(), 5, writer, transaction, permit));
+        assert(!owner.StagePB59DetachedGrantSave(destination, retained, 5, writer, transaction, permit));
         writer.current = true;
-        assert(!owner.StagePB59AttachedGrantSave(pos, retained.get(), 9, writer, transaction, permit));
-        assert(!owner.StagePB59AttachedGrantSave(pos + 1, retained.get(), 5, writer, transaction, permit));
+        assert(!owner.StagePB59DetachedGrantSave(destination, retained, 9, writer, transaction, permit));
+        auto wrong = destination;
+        ++wrong.bag;
+        assert(!owner.StagePB59DetachedGrantSave(wrong, retained, 5, writer, transaction, permit));
         owner.session.loading = true;
-        assert(!owner.StagePB59AttachedGrantSave(pos, retained.get(), 5, writer, transaction, permit));
+        assert(!owner.StagePB59DetachedGrantSave(destination, retained, 5, writer, transaction, permit));
         owner.session.loading = false;
         assert(!writer.inserted);
-        bool const staged = owner.StagePB59AttachedGrantSave(pos, retained.get(), 5, writer, transaction, permit);
+        bool const staged = owner.StagePB59DetachedGrantSave(destination, retained, 5, writer, transaction, permit);
         assert(staged && writer.inserted && writer.inserted->owner == 123 && writer.inserted->item == item);
-        assert(writer.inserted->bag == 34 && writer.inserted->slot == 7 && writer.inserted->randomProperty == 101);
+        assert(writer.inserted->bag == destination.bag && writer.inserted->position == destination.position);
+        assert(writer.inserted->randomProperty == 101 && !owner.GetItemByGuid({guid}));
+        assert(retained.Get() && retained.Get()->GetSlot() == NULL_SLOT);
         return staged;
     }
+
+    bool CheckStagedGrant(InventoryWriterTransaction const&, std::uint64_t, std::size_t,
+        GrantStorageRow const& staged) noexcept
+    {
+        if (fault == HandoffFault::ItemDeleted)
+            delete retained.Get();
+        if (fault == HandoffFault::ItemChanged)
+            const_cast<Item*>(retained.Get())->m_text = "later callback";
+        return owner.CheckPB59StagedGrant(destination, retained, 5, staged);
+    }
+
     bool CommitDurably(InventoryWriterTransaction const&) noexcept
     {
+        assert(retained.Get() && !owner.GetItemByGuid({guid}));
+        durable = true;
         running = false;
-        return true;
+        if (fault == HandoffFault::ItemChangedAfterCommit)
+            const_cast<Item*>(retained.Get())->m_text = "changed after commit";
+        if (fault == HandoffFault::ReplacedBag)
+            ++owner.carriedBag.id.id;
+        if (fault == HandoffFault::SlotChanged)
+        {
+            auto& original = owner.carriedBag.m_bagslot[destination.position & 255];
+            original = new Item();
+            original->guid = {701};
+            owner.carriedBag.fields[(destination.position & 255) * 2] = original->guid;
+        }
+        if (fault == HandoffFault::OwnerChanged)
+            ++owner.incarnation;
+        owner.throwOnField = fault == HandoffFault::UpdateThrows;
+        return fault != HandoffFault::AckLost;
     }
+
+    std::optional<GrantMaterializationAuthority> CurrentGrantOwner(std::uint64_t) noexcept
+    {
+        if (!durable || owner.incarnation != Original.ownerIncarnation)
+            return std::nullopt;
+        return CurrentGrantAuthority(Witness);
+    }
+
+    bool PublishGrant(std::uint64_t, std::size_t, uint32, GrantPublishPermit& permit) noexcept
+    {
+        assert(durable && !running);
+        auto wrong = destination;
+        ++wrong.position;
+        assert(!owner.PublishPB59CommittedGrant(wrong, retained, 5, permit));
+        auto const published = owner.PublishPB59CommittedGrant(destination, retained, 5, permit);
+        if (published)
+        {
+            ++attachments;
+            assert(!owner.PublishPB59CommittedGrant(destination, retained, 5, permit));
+            auto const* item = owner.GetItemByGuid({guid});
+            assert(item && item->GetState() == ITEM_UNCHANGED && !retained.Get());
+            assert(item->GetGuidValue(ITEM_FIELD_CONTAINED).GetCounter() == (destination.bag ? destination.bag : 123));
+            bool const equipped = (destination.position >> 8) == INVENTORY_SLOT_BAG_0 &&
+                (destination.position & 255) < EQUIPMENT_SLOT_END;
+            assert(bool(item->GetUInt32Value(ITEM_FIELD_FLAGS) & ITEM_FIELD_FLAG_SOULBOUND) == equipped);
+        }
+        return published;
+    }
+
     void RetainGrantCustody(std::uint64_t) noexcept { ++holds; }
     void Abandon() noexcept { running = false; }
-};
-
-struct Quarantine
-{
-    explicit Quarantine(Player const& owner) : key(&owner.equipment)
-    {
-        assert(PB59::InventoryQuarantine::Prepare(key, owner.GetGUID().GetRawValue(), {}));
-        PB59::InventoryQuarantine::Set(key, true);
-    }
-
-    ~Quarantine() { PB59::InventoryQuarantine::Forget(key); }
-    void const* const key;
 };
 
 void RunNativeChecks(unsigned& n)
@@ -426,8 +565,8 @@ void RunNativeChecks(unsigned& n)
         auto grant = Item::ReservePB59Grant(2, 101);
         assert(grant && grant->Guid() && scriptMgr.constructed == oldConstructed);
         NativeSession session(*grant);
-        PB59::InventoryReservation guard(&session.owner.equipment, 123, {});
-        Quarantine quarantine(session.owner);
+        PB59::InventoryReservation guard(&session.owner._pb59Equipment, 123, {});
+        session.owner.Quarantine();
         scriptMgr.current = &session.current;
         scriptMgr.fault = fault;
         ProtectedGrantWriter writer(session);
@@ -436,12 +575,12 @@ void RunNativeChecks(unsigned& n)
         if (fault == HookFault::None)
         {
             assert(result == GrantMaterializationStatus::Committed && session.attachments == 1 && session.saves == 1);
-            assert(scriptMgr.notifications == oldNotifications + 2 && session.retained && !session.holds);
+            assert(scriptMgr.notifications == oldNotifications + 2 && !session.retained.Get() && !session.holds);
         }
         else
         {
             assert(result == GrantMaterializationStatus::Unconfirmed && !session.attachments && !session.saves);
-            assert(session.holds == 1 && bool(session.retained) == (fault != HookFault::DeleteItem));
+            assert(session.holds == 1 && (session.retained.Get() != nullptr) == (fault != HookFault::DeleteItem));
             assert(scriptMgr.notifications == oldNotifications + (fault == HookFault::ConstructorOwnerLost ? 0 : 1));
         }
         scriptMgr.fault = HookFault::None;
@@ -453,20 +592,55 @@ void RunNativeChecks(unsigned& n)
     {
         auto grant = Item::ReservePB59Grant(2, 101);
         NativeSession wrong(*grant);
-        PB59::InventoryReservation guard(&wrong.owner.equipment, 123, {});
-        std::optional<Quarantine> quarantine;
+        PB59::InventoryReservation guard(&wrong.owner._pb59Equipment, 123, {});
         if (!missingQuarantine)
         {
-            quarantine.emplace(wrong.owner);
+            wrong.owner.Quarantine();
             ++wrong.owner.session.incarnation;
         }
         auto const constructed = scriptMgr.constructed;
         ProtectedGrantWriter writer(wrong);
         auto result = writer.Run({Scope, Root, Allocator, Original}, Seal(wrong.guid));
         assert(result == GrantMaterializationStatus::Unconfirmed && wrong.holds == 1);
-        assert(scriptMgr.constructed == constructed && !wrong.retained && grant->Guid() == wrong.guid);
+        assert(scriptMgr.constructed == constructed && !wrong.retained.Get() && grant->Guid() == wrong.guid);
         ++n;
     }
+}
+
+void RunHandoffChecks(unsigned& n)
+{
+    for (auto const fault : {HandoffFault::None, HandoffFault::Backpack, HandoffFault::ItemDeleted,
+        HandoffFault::ItemChanged,
+        HandoffFault::ItemChangedAfterCommit, HandoffFault::ReplacedBag, HandoffFault::SlotChanged,
+        HandoffFault::OwnerChanged, HandoffFault::UpdateThrows, HandoffFault::AckLost})
+    {
+        auto grant = Item::ReservePB59Grant(2, 101);
+        assert(grant);
+        NativeSession session(*grant);
+        session.fault = fault;
+        if (fault == HandoffFault::None || fault == HandoffFault::UpdateThrows)
+            session.destination = {123, 0, 0xff03, std::nullopt};
+        if (fault == HandoffFault::Backpack)
+            session.destination = {123, 0, 0xff23, std::nullopt};
+        PB59::InventoryReservation guard(&session.owner._pb59Equipment, 123, {});
+        session.owner.Quarantine();
+        scriptMgr.current = &session.current;
+        ProtectedGrantWriter writer(session);
+        auto const result = writer.Run({Scope, Root, Allocator, Original}, Seal(session.guid));
+        bool const succeeded = fault == HandoffFault::None || fault == HandoffFault::Backpack;
+        bool const touched = succeeded || fault == HandoffFault::UpdateThrows;
+        assert(result == (succeeded ? GrantMaterializationStatus::Committed : GrantMaterializationStatus::Unconfirmed));
+        assert(session.durable == (fault != HandoffFault::ItemChanged && fault != HandoffFault::ItemDeleted));
+        assert(session.saves == 1 && session.attachments == unsigned(succeeded) &&
+            session.holds == unsigned(!succeeded));
+        assert((session.retained.Get() != nullptr) == (!touched && fault != HandoffFault::ItemDeleted));
+        assert(bool(session.owner.GetItemByGuid({session.guid})) == touched);
+        assert(session.owner._pb59Transaction.recovery == (fault == HandoffFault::UpdateThrows));
+        if (fault == HandoffFault::SlotChanged)
+            assert(session.owner.carriedBag.m_bagslot[7]->GetGUID().GetCounter() == 701);
+        ++n;
+    }
+    scriptMgr.current = nullptr;
 }
 
 void CheckGrantStorage(unsigned& n)
@@ -516,5 +690,10 @@ sidecar.cross=true;CHECK(!Item::CreatePB59Detached(1,0));sidecar.cross=false;suf
 sItemRandomPropertiesStore.ids.erase(101);CHECK(!Item::CreatePB59Detached(2,101));sItemRandomPropertiesStore.ids.insert(101);
 Item::wrongProperty=true;CHECK(!Item::CreatePB59Detached(2,101));Item::wrongProperty=false;Item::queueUnexpected=true;CHECK(!Item::CreatePB59Detached(1,0));Item::queueUnexpected=false;Item::worldUnexpected=true;CHECK(!Item::CreatePB59Detached(1,0));Item::worldUnexpected=false;CHECK(Item::alive==0);CHECK(scriptMgr.notifications==0);
 {Player p;Item i;CHECK(i.Create(999,1,&p));CHECK(scriptMgr.notifications==1&&scriptMgr.owner==&p);CHECK(i.GetOwnerGUID().id==123&&i.GetGuidValue(ITEM_FIELD_CONTAINED).id==123);}
-CHECK(Item::alive==0);RunNativeChecks(n);CheckGrantStorage(n);CHECK(Item::alive==0);std::cout<<n<<" checks PASS\n";
+CHECK(Item::alive==0);
+RunNativeChecks(n);
+RunHandoffChecks(n);
+CheckGrantStorage(n);
+CHECK(Item::alive==0);
+std::cout << n << " checks PASS\n";
 }

@@ -694,19 +694,31 @@ transaction or enabled reconnect, checks the client thread and server
 `CONNECTION_ID()` at open and before commit, and checks transaction
 continuity through the fixed custody reads and inventory inserts.
 
-`Player::StagePB59AttachedGrantSave` reads the exact live links and new
-item fields while the forward ticket and owner reservation are current.
-It reuses the normal item serializer for charges and enchantments. The
-driver issues a one-shot save permit after attachment, bound to the
-locked transaction, owner and candidate GUID. Duplicate item or slot
-keys refuse the insert pair. Failure invalidates the connection for
-further writes. Close discards uncommitted rows, and an uncertain commit
-is never replayed.
+`Player::StagePB59DetachedGrantSave` reads the exact empty destination
+and the detached item's values while the forward ticket and reservation
+are current. It reuses the normal serializer for charges and enchantments
+and derives the bonding flags for the selected slot. The save permit is
+bound to the locked transaction, owner and candidate GUID. Duplicate
+item or slot keys refuse the insert pair. Warnings are checked on the
+same connection immediately after execution. Close discards uncommitted
+rows, and an uncertain commit is never replayed.
+
+`Item::PB59DetachedGrant` holds the item in a stable owning slot. If a
+later hook deletes an earlier grant, the slot clears. After all creation
+callbacks, the driver checks every staged row against the item and
+destination again. Only confirmed commit lets the driver issue a
+publication permit for the exact persisted row and live owner. The
+Player rechecks the empty slot, applies the persisted binding flags,
+and transfers the pointer before writing the inventory GUID. If that
+write fails, inventory still owns the pointer and recovery keeps the
+complete plan. Ambiguous commit leaves all items detached.
 
 The C API fixture exercises the exact adapter with synthetic MySQL
-responses. Acceptance needs the native destination and item owner,
-the role-bound provider and real InnoDB cases for duplicate keys,
-disconnect, rollback and lost acknowledgement on the pinned schema.
+responses. The extracted native fixture covers bag, backpack and
+equipment links, unsafe slot changes and a partial field update.
+Acceptance needs the integrated postcommit effects owner, the role-bound
+provider and real InnoDB cases for duplicate keys, disconnect, rollback
+and lost acknowledgement on the pinned schema.
 
 ### Durable admission for ordinary inventory writers
 

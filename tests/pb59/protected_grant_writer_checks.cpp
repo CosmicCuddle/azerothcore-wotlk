@@ -16,14 +16,28 @@ public:
     }
 };
 
+class Player
+{
+public:
+    static bool Use(PB59::Custody::GrantPublishPermit& permit, PB59::Custody::GrantStorageRow const& row,
+        PB59::Custody::GrantActorIdentity const& actor)
+    {
+        return permit.Consume(row, actor.ownerIncarnation, actor.sessionIncarnation, actor.ticket);
+    }
+};
+
 #ifndef PB59_TEST_MYSQL_GRANT
 class PB59::Custody::MySqlGrantTransaction
 {
 public:
     static bool Use(GrantSavePermit& permit, InventoryWriterTransaction const& transaction,
-        std::uint32_t owner, std::uint32_t item)
+        GrantStorageRow const& row, bool record = true)
     {
-        return permit.Consume(transaction, owner, item);
+        if (!permit.Consume(transaction, row.owner, row.item))
+            return false;
+        if (record)
+            permit._staged = row;
+        return true;
     }
 };
 #endif
@@ -100,9 +114,28 @@ GrantSealReceipt Seal()
 enum class Fault
 {
     None, Open, ScopeLock, MissingRoot, MissingOriginal, MissingSeal, Count, Member, Inspect, ReconnectDuringRead,
-    OwnerChangesDuringCallback, ReplanAfterAttach, AllocatorChangesAfterSave, Callback, Attach, Save, Commit, AckLost,
-    UnspentPermit, UnspentSave
+    OwnerChangesDuringCallback, AllocatorChangesAfterSave, Callback, Save, Commit, AckLost, OwnerGoneAfterCommit,
+    ChangedBeforePublish, ChangedDuringPublish, SecondPublishFailed, UnspentPermit, UnspentSave, UnspentPublish,
+    UnrecordedSave, StagedItemChanged
 };
+
+GrantStorageRow Row(std::size_t position, std::uint32_t item)
+{
+    GrantStorageRow row;
+    row.owner = Actor.owner;
+    row.bag = 19;
+    row.slot = static_cast<std::uint8_t>(position + 5);
+    row.position = (19 << 8) | row.slot;
+    row.item = item;
+    row.entry = 93;
+    row.duration = 700;
+    row.flags = 17;
+    row.durability = 57;
+    row.randomProperty = -78;
+    row.charges = "-1 0 0 0 0 ";
+    row.enchantments = "0 0 0 ";
+    return row;
+}
 
 struct Session
 {
@@ -114,6 +147,7 @@ struct Session
     std::optional<std::uint32_t> blockedOriginal;
     std::vector<std::string_view> events;
     unsigned inspected = 0, callbacks = 0, attachments = 0, saves = 0, commits = 0, retains = 0, abandons = 0;
+    unsigned checked = 0, publishCalls = 0;
     bool running = false, locked = false, durable = false;
     std::uint32_t* mutateOriginal = nullptr;
 
@@ -214,7 +248,7 @@ struct Session
         std::size_t position, std::uint32_t item, GrantCreationPermit& permit) noexcept
     {
         CheckAction(tx, serial, position, item);
-        CHECK(callbacks == position && attachments == position && saves == position);
+        CHECK(callbacks == position && !attachments && saves == position);
         CHECK(std::ranges::count(events, GrantStatement::IsActiveOriginal) ==
             static_cast<std::ptrdiff_t>(plan.items.size()));
         ++callbacks;
@@ -229,51 +263,93 @@ struct Session
         return fault != Fault::Callback;
     }
 
-    bool AttachGrant(InventoryWriterTransaction const& tx, std::uint64_t serial,
-        std::size_t position, std::uint32_t item) noexcept
-    {
-        CheckAction(tx, serial, position, item);
-        CHECK(callbacks == position + 1 && attachments == position && saves == position);
-        ++attachments;
-        events.push_back("attach");
-        if (fault == Fault::ReplanAfterAttach)
-            ++authority.planSerial;
-        return fault != Fault::Attach;
-    }
-
 #ifndef PB59_TEST_MYSQL_GRANT
     bool StageGrantSave(InventoryWriterTransaction const& tx, std::uint64_t serial,
         std::size_t position, std::uint32_t item, GrantSavePermit& permit) noexcept
     {
         CheckAction(tx, serial, position, item);
-        CHECK(callbacks == position + 1 && attachments == position + 1 && saves == position);
+        CHECK(callbacks == position + 1 && !attachments && saves == position);
         ++saves;
         events.push_back("save");
         if (fault == Fault::UnspentSave)
             return true;
         auto different = tx;
         ++different.sequence;
-        CHECK(!MySqlGrantTransaction::Use(permit, different, authority.actor.owner, item));
-        CHECK(!MySqlGrantTransaction::Use(permit, tx, authority.actor.owner + 1, item));
-        CHECK(!MySqlGrantTransaction::Use(permit, tx, authority.actor.owner, item + 1));
-        CHECK(MySqlGrantTransaction::Use(permit, tx, authority.actor.owner, item));
-        CHECK(!MySqlGrantTransaction::Use(permit, tx, authority.actor.owner, item));
+        auto const row = Row(position, item);
+        CHECK(!MySqlGrantTransaction::Use(permit, different, row));
+        auto wrong = row;
+        ++wrong.owner;
+        CHECK(!MySqlGrantTransaction::Use(permit, tx, wrong));
+        wrong = row;
+        ++wrong.item;
+        CHECK(!MySqlGrantTransaction::Use(permit, tx, wrong));
+        CHECK(MySqlGrantTransaction::Use(permit, tx, row, fault != Fault::UnrecordedSave));
+        CHECK(!MySqlGrantTransaction::Use(permit, tx, row));
         if (fault == Fault::AllocatorChangesAfterSave)
             ++authority.allocator.front();
         return fault != Fault::Save;
     }
 #endif
 
+    bool CheckStagedGrant(InventoryWriterTransaction const& tx, std::uint64_t serial, std::size_t position,
+        GrantStorageRow const& row) noexcept
+    {
+        CheckAction(tx, serial, position, row.item);
+        CHECK(!attachments && callbacks == saves && saves == plan.items.size() && checked++ == position);
+        CHECK(row == Row(position, row.item));
+        return fault != Fault::StagedItemChanged;
+    }
+
     bool CommitDurably(InventoryWriterTransaction const& transaction) noexcept
     {
-        CHECK(locked && transaction == current && saves == plan.items.size());
+        CHECK(locked && transaction == current && saves == plan.items.size() && checked == saves);
         ++commits;
         events.push_back("commit");
         if (fault == Fault::Commit)
             return false;
         durable = true;
         running = locked = false;
+        if (fault == Fault::ChangedBeforePublish)
+            ++authority.actor.ownerIncarnation;
         return fault != Fault::AckLost;
+    }
+
+    std::optional<GrantMaterializationAuthority> CurrentGrantOwner(std::uint64_t serial) noexcept
+    {
+        CHECK(serial == plan.serial);
+        if (!durable || fault == Fault::OwnerGoneAfterCommit)
+            return std::nullopt;
+        return authority;
+    }
+
+    bool PublishGrant(std::uint64_t serial, std::size_t position, std::uint32_t item,
+        GrantPublishPermit& permit) noexcept
+    {
+        ++publishCalls;
+        CHECK(durable && !running && serial == plan.serial && item == plan.items[position]);
+        CHECK(callbacks == saves && position == attachments);
+        if (fault == Fault::UnspentPublish)
+            return true;
+        auto const row = Row(position, item);
+        auto wrong = row;
+        ++wrong.position;
+        CHECK(!Player::Use(permit, wrong, Actor));
+        wrong = row;
+        ++wrong.flags;
+        CHECK(!Player::Use(permit, wrong, Actor));
+        auto newborn = Actor;
+        ++newborn.sessionIncarnation;
+        CHECK(!Player::Use(permit, row, newborn));
+        if (fault == Fault::SecondPublishFailed && position == 1)
+            return false;
+        if (!Player::Use(permit, row, Actor))
+            return false;
+        CHECK(!Player::Use(permit, row, Actor));
+        ++attachments;
+        events.push_back("publish");
+        if (fault == Fault::ChangedDuringPublish)
+            ++authority.actor.sessionIncarnation;
+        return true;
     }
 
     void RetainGrantCustody(std::uint64_t serial) noexcept
@@ -315,7 +391,8 @@ void Success()
     Session session;
     CHECK(Run(session) == GrantMaterializationStatus::Committed);
     CHECK(session.callbacks == 2 && session.attachments == 2 && session.saves == 2 && session.commits == 1);
-    CHECK(!session.retains && !session.abandons && session.durable && session.events.back() == "commit");
+    CHECK(!session.retains && !session.abandons && session.durable && session.events.back() == "publish");
+    CHECK((session.events.end() - std::ranges::find(session.events, std::string_view("commit"))) == 3);
 
     Session subset;
     subset.plan.items.pop_back();
@@ -365,26 +442,39 @@ void Preflight()
 
 void RequireRecovery()
 {
-    for (auto [fault, callbacks, attaches, saves, commits] : {
-            std::tuple{Fault::OwnerChangesDuringCallback, 1u, 0u, 0u, 0u},
-            std::tuple{Fault::ReplanAfterAttach, 1u, 1u, 0u, 0u},
-            std::tuple{Fault::AllocatorChangesAfterSave, 1u, 1u, 1u, 0u},
-            std::tuple{Fault::UnspentPermit, 1u, 0u, 0u, 0u},
-            std::tuple{Fault::Callback, 1u, 0u, 0u, 0u},
-            std::tuple{Fault::Attach, 1u, 1u, 0u, 0u},
-            std::tuple{Fault::Save, 1u, 1u, 1u, 0u},
-            std::tuple{Fault::UnspentSave, 1u, 1u, 1u, 0u},
-            std::tuple{Fault::Commit, 2u, 2u, 2u, 1u},
-            std::tuple{Fault::AckLost, 2u, 2u, 2u, 1u}})
+    for (auto [fault, callbacks, attaches, saves, commits, durable] : {
+            std::tuple{Fault::OwnerChangesDuringCallback, 1u, 0u, 0u, 0u, false},
+            std::tuple{Fault::AllocatorChangesAfterSave, 1u, 0u, 1u, 0u, false},
+            std::tuple{Fault::UnspentPermit, 1u, 0u, 0u, 0u, false},
+            std::tuple{Fault::Callback, 1u, 0u, 0u, 0u, false},
+            std::tuple{Fault::Save, 1u, 0u, 1u, 0u, false},
+            std::tuple{Fault::UnspentSave, 1u, 0u, 1u, 0u, false},
+            std::tuple{Fault::UnrecordedSave, 1u, 0u, 1u, 0u, false},
+            std::tuple{Fault::StagedItemChanged, 2u, 0u, 2u, 0u, false},
+            std::tuple{Fault::Commit, 2u, 0u, 2u, 1u, false},
+            std::tuple{Fault::AckLost, 2u, 0u, 2u, 1u, true},
+            std::tuple{Fault::OwnerGoneAfterCommit, 2u, 0u, 2u, 1u, true},
+            std::tuple{Fault::ChangedBeforePublish, 2u, 0u, 2u, 1u, true},
+            std::tuple{Fault::ChangedDuringPublish, 2u, 1u, 2u, 1u, true},
+            std::tuple{Fault::SecondPublishFailed, 2u, 1u, 2u, 1u, true},
+            std::tuple{Fault::UnspentPublish, 2u, 0u, 2u, 1u, true}})
     {
         Session session;
         session.fault = fault;
         CHECK(Run(session) == GrantMaterializationStatus::Unconfirmed);
         CHECK(session.callbacks == callbacks && session.attachments == attaches && session.saves == saves);
         CHECK(session.commits == commits && session.retains == 1 && session.abandons == 1);
-        CHECK(session.durable == (fault == Fault::AckLost));
+        CHECK(session.durable == durable);
+        if (fault == Fault::OwnerGoneAfterCommit || fault == Fault::ChangedBeforePublish || fault == Fault::AckLost)
+            CHECK(session.publishCalls == 0);
         CHECK(session.events[session.events.size() - 2] == "retain" && session.events.back() == "abandon");
     }
+
+    Session lostOnLastPublish;
+    lostOnLastPublish.plan.items.pop_back();
+    lostOnLastPublish.fault = Fault::ChangedDuringPublish;
+    CHECK(Run(lostOnLastPublish) == GrantMaterializationStatus::Unconfirmed);
+    CHECK(lostOnLastPublish.durable && lostOnLastPublish.attachments == 1 && lostOnLastPublish.retains == 1);
 }
 
 #else
@@ -418,27 +508,19 @@ struct NativeSession : Session
         std::uint32_t item, GrantSavePermit& permit) noexcept
     {
         CheckAction(tx, serial, position, item);
-        CHECK(callbacks == position + 1 && attachments == position + 1 && saves == position);
+        CHECK(callbacks == position + 1 && !attachments && saves == position);
         ++saves;
-        GrantStorageRow row;
-        row.owner = Actor.owner + changeOwner;
-        row.bag = 19;
-        row.slot = static_cast<std::uint8_t>(position + 5);
-        row.item = item;
-        row.entry = 93;
-        row.duration = 700;
-        row.flags = 17;
-        row.durability = 57;
-        row.randomProperty = -78;
-        row.charges = "-1 0 0 0 0 ";
-        row.enchantments = "0 0 0 ";
-        return writer.InsertGrant(tx, permit, row);
+        auto row = Row(position, item);
+        row.owner += changeOwner;
+        return writer.InsertGrant(tx, permit, std::move(row));
     }
 
     bool CommitDurably(InventoryWriterTransaction const& tx) noexcept
     {
-        CHECK(saves == plan.items.size() && connection.pendingRows == 4);
-        return writer.CommitDurably(tx);
+        CHECK(saves == plan.items.size() && checked == saves && connection.pendingRows == 4);
+        durable = writer.CommitDurably(tx);
+        running = locked = false;
+        return durable;
     }
 
     void Abandon() noexcept
@@ -470,6 +552,7 @@ void NativeTransactions()
         CHECK(db.starts == 1 && db.closes == 1 && db.pendingRows == 0 && !session.CurrentInventoryWrite());
         CHECK(db.commits == unsigned(committed || ackLost));
         CHECK(db.durableRows == ((committed || ackLost) ? 4 : 0));
+        CHECK(session.attachments == (committed ? 2u : 0u));
         CHECK(session.retains == unsigned(!beforeEffects && !committed));
         CHECK(!session.writer.Begin(Transaction, session.characters));
         if (beforeEffects)

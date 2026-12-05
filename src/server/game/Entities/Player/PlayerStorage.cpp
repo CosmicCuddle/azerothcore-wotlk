@@ -692,42 +692,135 @@ bool Player::AppendPB59InventoryItemSave(uint16 pos, Item const* expected,
     return links->item->AppendItemInstanceSave(transaction, values);
 }
 
-bool Player::StagePB59AttachedGrantSave(uint16 pos, Item const* expected,
-    PB59::TransactionAdmission::Ticket ticket, PB59::Custody::MySqlGrantTransaction& writer,
+bool Player::CapturePB59DetachedGrantSave(PB59::InventorySlotFacts const& destination,
+    Item const& item, PB59::TransactionAdmission::Ticket ticket, PB59::Custody::GrantStorageRow& row) const
+{
+    auto const owner = GetGUID();
+    WorldSession const* session = GetSession();
+    if (!_pb59Transaction.CanAccess(ticket, PB59::TransactionAdmission::Access::Forward) ||
+        _pb59Transaction.PendingLogout() || !_pb59Equipment.InventoryQuarantined() ||
+        !PB59::InventoryReservation::ActiveForState(&_pb59Equipment) ||
+        !PB59::InventoryQuarantine::Contains(nullptr, owner.GetRawValue()) ||
+        !session || session->GetPlayer() != this || session->PlayerLoading() || session->PlayerLogout() ||
+        !IsInWorld() || !IsAlive() || IsInCombat() || IsBeingTeleportedFar() || IsBeingTeleportedNear() ||
+        m_itemUpdateQueueBlocked || destination.item || destination.owner != owner.GetRawValue() ||
+        !owner.GetCounter() || owner != ObjectGuid::Create<HighGuid::Player>(owner.GetCounter()))
+        return false;
+
+    auto const links = ReadPB59InventorySlotLinks(destination.position);
+    auto const guid = item.GetGUID();
+    auto const* proto = item.GetTemplate();
+    if (!links || links->item || links->containerGuid.GetRawValue() != destination.bag ||
+        !guid.GetCounter() || guid != ObjectGuid::Create<HighGuid::Item>(guid.GetCounter()) ||
+        !proto || item.IsBag() || item.GetOwnerGUID() != owner ||
+        item.GetGuidValue(ITEM_FIELD_CONTAINED) != owner || item.GetContainer() || item.GetSlot() != NULL_SLOT ||
+        item.IsInTrade() || item.m_lootGenerated || guid == GetLootGUID() || item.IsRefundable() ||
+        item.IsBOPTradable() || item.IsWrapped() || m_refundableItems.contains(guid) || GetItemByGuid(guid) ||
+        item.IsInUpdateQueue() || std::ranges::find(m_itemUpdateQueue, &item) != m_itemUpdateQueue.end())
+        return false;
+
+    auto const bag = links->containerGuid;
+    auto const pos = destination.position;
+    if (bag)
+    {
+        auto const* container = GetBagByPos(pos >> 8);
+        if (bag != ObjectGuid::Create<HighGuid::Item>(bag.GetCounter()) || !container ||
+            !container->GetTemplate() || !ItemCanGoIntoBag(proto, container->GetTemplate()))
+            return false;
+    }
+
+    if (!item.CapturePB59GrantInstance(row))
+        return false;
+    row.owner = owner.GetCounter();
+    row.bag = bag.GetCounter();
+    row.position = pos;
+    row.slot = static_cast<uint8>(pos & 255);
+    row.item = guid.GetCounter();
+    if (proto->Bonding == BIND_WHEN_PICKED_UP || proto->Bonding == BIND_QUEST_ITEM ||
+        (proto->Bonding == BIND_WHEN_EQUIPPED && (pos >> 8) == INVENTORY_SLOT_BAG_0 && row.slot < EQUIPMENT_SLOT_END))
+        row.flags |= ITEM_FIELD_FLAG_SOULBOUND;
+    return true;
+}
+
+bool Player::StagePB59DetachedGrantSave(PB59::InventorySlotFacts const& destination,
+    Item::PB59DetachedGrant const& retained, PB59::TransactionAdmission::Ticket ticket,
+    PB59::Custody::MySqlGrantTransaction& writer,
     PB59::Custody::InventoryWriterTransaction const& transaction, PB59::Custody::GrantSavePermit& permit) const noexcept
 {
     try
     {
-        auto const owner = GetGUID();
-        WorldSession const* session = GetSession();
-        if (writer.CurrentInventoryWrite() != transaction ||
-            !_pb59Transaction.CanAccess(ticket, PB59::TransactionAdmission::Access::Forward) ||
-            !_pb59Equipment.InventoryQuarantined() || !PB59::InventoryReservation::ActiveForState(&_pb59Equipment) ||
-            !session || session->GetPlayer() != this || session->PlayerLoading() || session->PlayerLogout() ||
-            !owner.GetCounter() || owner != ObjectGuid::Create<HighGuid::Player>(owner.GetCounter()))
-            return false;
-
-        auto const links = CheckPB59InventoryItemSave(pos, expected);
-        if (!links)
-            return false;
-
-        auto const item = links->fieldGuid;
-        auto const bag = links->containerGuid;
-        if (item != ObjectGuid::Create<HighGuid::Item>(item.GetCounter()) ||
-            (bag && bag != ObjectGuid::Create<HighGuid::Item>(bag.GetCounter())))
-            return false;
-
-        PB59::Custody::GrantStorageRow captured;
-        captured.owner = owner.GetCounter();
-        captured.bag = bag.GetCounter();
-        captured.slot = static_cast<uint8>(pos & 255);
-        captured.item = item.GetCounter();
-        return expected->CapturePB59GrantInstance(captured) && writer.InsertGrant(transaction, permit, captured);
+        PB59::Custody::GrantStorageRow row;
+        auto const* item = retained.Get();
+        return item && writer.CurrentInventoryWrite() == transaction &&
+            CapturePB59DetachedGrantSave(destination, *item, ticket, row) &&
+            writer.InsertGrant(transaction, permit, std::move(row));
     }
     catch (...)
     {
         return false;
     }
+}
+
+bool Player::CheckPB59StagedGrant(PB59::InventorySlotFacts const& destination,
+    Item::PB59DetachedGrant const& retained, PB59::TransactionAdmission::Ticket ticket,
+    PB59::Custody::GrantStorageRow const& staged) const noexcept
+{
+    try
+    {
+        PB59::Custody::GrantStorageRow row;
+        auto const* item = retained.Get();
+        return item && CapturePB59DetachedGrantSave(destination, *item, ticket, row) && row == staged;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool Player::PublishPB59CommittedGrant(PB59::InventorySlotFacts const& destination, Item::PB59DetachedGrant& retained,
+    PB59::TransactionAdmission::Ticket ticket, PB59::Custody::GrantPublishPermit& permit) noexcept
+{
+    bool transferring = false;
+    try
+    {
+        PB59::Custody::GrantStorageRow row;
+        auto* const item = retained._item.get();
+        if (!item || !CapturePB59DetachedGrantSave(destination, *item, ticket, row) ||
+            !permit.Consume(row, GetPB59OwnerIncarnation(), GetSession()->GetPB59SessionIncarnation(), ticket))
+            return false;
+
+        auto* const bag = row.bag ? GetBagByPos(destination.position >> 8) : nullptr;
+        if (row.bag && !bag)
+            return false;
+        Item*& slot = bag ? bag->m_bagslot[row.slot] : m_items[row.slot];
+        if (slot)
+            return false;
+
+        PB59::EquipmentCaptureState::Mutation mutation(_pb59Equipment);
+        transferring = true;
+        item->SetUInt32Value(ITEM_FIELD_FLAGS, row.flags);
+        item->SetGuidValue(ITEM_FIELD_CONTAINED, bag ? bag->GetGUID() : GetGUID());
+        item->SetPB59Slot(row.slot);
+        item->SetPB59Container(bag);
+        item->SetPB59State(ITEM_UNCHANGED, nullptr);
+        slot = retained.Release();
+
+        // After pointer transfer, inventory owns the item even if a field
+        // update fails. The retained plan reconciles the links in quarantine.
+        if (bag)
+            bag->SetGuidValue(CONTAINER_FIELD_SLOT_1 + row.slot * 2, item->GetGUID());
+        else
+            SetGuidValue(PLAYER_FIELD_INV_SLOT_HEAD + row.slot * 2, item->GetGUID());
+        auto const links = ReadPB59InventorySlotLinks(destination.position);
+        if (links && links->item == item && links->containerGuid.GetRawValue() == destination.bag)
+            return true;
+    }
+    catch (...)
+    {
+    }
+    if (transferring)
+        (void)_pb59Transaction.RequireRecovery(ticket);
+    return false;
 }
 
 bool Player::AppendPB59InventorySaveBatch(PB59::Stamp const& stamp,
