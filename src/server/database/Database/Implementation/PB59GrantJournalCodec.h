@@ -7,7 +7,8 @@
 
 namespace PB59::Custody
 {
-inline constexpr std::uint32_t GrantJournalFormat = 1;
+inline constexpr std::uint32_t LegacyGrantJournalFormat = 1;
+inline constexpr std::uint32_t GrantJournalFormat = 2;
 inline constexpr std::size_t GrantJournalMaximumPayload = 8192;
 using GrantJournalDigest = std::array<std::uint8_t, 32>;
 
@@ -23,14 +24,16 @@ struct LockedGrantJournal
     AllocatorIncarnation sealAllocator{};
     GrantJournalDigest digest{};
     std::vector<Member> members;
+    std::uint32_t format = 0;
+    std::uint64_t planSerial = 0;
 };
 
 namespace GrantJournalStatement
 {
     inline constexpr std::string_view InsertSet =
         "INSERT INTO pb59_custody_grant_write_set (installation_id, realm_id, generation, ordinal, "
-        "restore_epoch, allocator_incarnation, selection_digest, format_version, selected_count) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        "restore_epoch, allocator_incarnation, selection_digest, format_version, selected_count, plan_serial) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     inline constexpr std::string_view InsertMember =
         "INSERT INTO pb59_custody_grant_write_member (installation_id, realm_id, generation, ordinal, "
         "`position`, item_guid, payload) VALUES (?, ?, ?, ?, ?, ?, ?)";
@@ -38,8 +41,8 @@ namespace GrantJournalStatement
 
 namespace GrantJournalCodec
 {
-// Format 1 uses little-endian fixed-width integers and 16-bit byte lengths
-// for each non-null string. The durable grant path writes all three strings.
+// Both formats use the same item payload: little-endian fixed-width integers
+// and 16-bit byte lengths for the three non-null strings.
 template<std::integral T>
 void Append(std::string& bytes, T value)
 {
@@ -127,20 +130,25 @@ inline bool Valid(GrantStorageRow const& row) noexcept
 }
 
 [[nodiscard]] inline std::optional<GrantJournalDigest> Digest(StoreScope const& scope, Attempt root,
-    AllocatorIncarnation const& allocator, std::span<LockedGrantJournal::Member const> members)
+    AllocatorIncarnation const& allocator, std::span<LockedGrantJournal::Member const> members,
+    std::uint32_t format, std::uint64_t planSerial)
 {
     if (!scope.Valid() || !root.generation || !root.ordinal || members.empty() ||
-        members.size() > MaximumGrantCandidates || std::ranges::none_of(allocator, [](auto byte) { return byte != 0; }))
+        members.size() > MaximumGrantCandidates || std::ranges::none_of(allocator, [](auto byte) { return byte != 0; }) ||
+        (format != LegacyGrantJournalFormat && format != GrantJournalFormat) ||
+        (format == GrantJournalFormat) != (planSerial != 0))
         return std::nullopt;
 
     std::string bytes = "PB59 selected grant journal";
-    Append(bytes, GrantJournalFormat);
+    Append(bytes, format);
     Append(bytes, scope.installation);
     Append(bytes, scope.realm);
     bytes.append(reinterpret_cast<char const*>(scope.epoch.data()), scope.epoch.size());
     Append(bytes, root.generation);
     Append(bytes, root.ordinal);
     bytes.append(reinterpret_cast<char const*>(allocator.data()), allocator.size());
+    if (format == GrantJournalFormat)
+        Append(bytes, planSerial);
     Append(bytes, static_cast<std::uint32_t>(members.size()));
     std::uint32_t previous = 0;
     for (auto const& member : members)

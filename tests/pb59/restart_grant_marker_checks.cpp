@@ -17,6 +17,7 @@ constexpr std::array Originals{17u, 18u};
 constexpr std::array Candidates{101u, 102u, 103u};
 constexpr ClearanceDigest Approval{1, 2, 3}, NewApproval{6, 7, 8}, SelectionDigest{4, 5, 6};
 constexpr RestartGrantMarkerRequest Request{Scope, Root, Approval};
+constexpr std::uint64_t PlanSerial = 77;
 
 unsigned checks = 0, failures = 0;
 void Check(bool passed, char const* expression, int line)
@@ -61,8 +62,8 @@ struct Transport
 
     ReviewedRestartGrant review{{Scope, Root, {45, 20, 21, 22, 23, 24, {17, 18}}, {},
         "approved-operator", Resolution::VerifiedRecovered, Approval}, OldAllocator,
-        {101, 102, 103}, SelectionDigest, {}};
-    CommittedGrantSelection selection{Scope, Root, OldAllocator, SelectionDigest, {}};
+        {101, 102, 103}, SelectionDigest, {}, PlanSerial};
+    CommittedGrantSelection selection{Scope, Root, OldAllocator, SelectionDigest, {}, PlanSerial};
     WholeInventoryObservation observation;
     ClearanceTransaction current = Transaction;
     Fault fault = Fault::None;
@@ -242,6 +243,9 @@ void ProofAndRejection()
     Reject([](auto& t) { ++t.selection.root.ordinal; });
     Reject([](auto& t) { ++t.selection.sealAllocator[0]; });
     Reject([](auto& t) { ++t.selection.digest[0]; });
+    Reject([](auto& t) { t.selection.planSerial = 0; });
+    Reject([](auto& t) { ++t.selection.planSerial; });
+    Reject([](auto& t) { t.review.planSerial = 0; });
     Reject([](auto& t) { t.selection.rows = {}; });
     Reject([](auto& t) { t.selection.rows.links[0].item = t.selection.rows.instances[0].guid = 104; });
     Reject([](auto& t) { AddItem(t.selection.rows, 101, 4); });
@@ -338,19 +342,16 @@ void InvalidRequestAndCompleteSelection()
 }
 
 constexpr RestartGrantClearanceRequest ClearRequest{Scope, Root, NewApproval};
-constexpr std::uint64_t PlanSerial = 77;
 
 struct ClearanceTransport : Transport
 {
     ClearanceTransport(bool& marker, bool& custody) : Transport(marker), custodyHeld(custody)
     {
         review.binding.digest = NewApproval;
-        selection.planSerial = PlanSerial;
     }
 
     RecordedRestartGrantMarker approvedMarker{Scope, Root, OldAllocator, SelectionDigest, Approval, "marker operator"};
     RecordedRestartGrantMarker lockedMarker = approvedMarker;
-    std::uint64_t approvedPlan = PlanSerial;
     bool& custodyHeld;
     bool approved = true, approvalUsed = false;
     unsigned markerReads = 0;
@@ -368,7 +369,7 @@ struct ClearanceTransport : Transport
         if (!approved || request.scope != Scope || request.root != Root || request.approval != NewApproval ||
             std::exchange(approvalUsed, true))
             return std::nullopt;
-        return ReviewedRestartGrantClearance{review, approvedMarker, approvedPlan};
+        return ReviewedRestartGrantClearance{review, approvedMarker};
     }
 
     std::optional<RecordedRestartGrantMarker> ReadLockedRestartMarker(ClearanceTransaction const& tx,
@@ -455,7 +456,7 @@ void FreshClearanceProof()
     RejectClearance([](auto& t) { t.lockedMarker.operatorId = "another marker operator"; });
     RejectClearance([](auto& t) { t.selection.planSerial = 0; });
     RejectClearance([](auto& t) { ++t.selection.planSerial; });
-    RejectClearance([](auto& t) { t.approvedPlan = 0; });
+    RejectClearance([](auto& t) { t.review.planSerial = 0; });
     RejectClearance([](auto& t) { t.children = 1; });
     RejectClearance([](auto& t) { t.foreignOriginal = 101; });
     RejectClearance([](auto& t) { t.principal = "another clearance operator"; });

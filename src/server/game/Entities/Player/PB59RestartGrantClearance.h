@@ -26,7 +26,6 @@ struct ReviewedRestartGrantClearance
 {
     ReviewedRestartGrant inventory;
     RecordedRestartGrantMarker marker;
-    std::uint64_t planSerial;
 };
 
 // This is a fresh clearance lease with its own purpose-bound, durable
@@ -105,8 +104,7 @@ public:
             auto const marker = _transport.ReadLockedRestartMarker(*_transaction, request.scope, request.root);
             if (!Current() || !marker || *marker != review->marker ||
                 !RestartGrantDetail::VerifyLockedContents(_transport, *_transaction, evidence, review->inventory,
-                    readRoot, [&] { return Current(); },
-                    [&](CommittedGrantSelection const& selection) { return selection.planSerial == review->planSerial; }))
+                    readRoot, [&] { return Current(); }))
                 return Status::Unconfirmed;
 
             ClearanceRequest const apply{request.scope, request.root, writes, {},
@@ -142,8 +140,7 @@ private:
         ReviewedRestartGrantClearance const& review) noexcept
     {
         auto const& marker = review.marker;
-        return RestartGrantDetail::ValidReview(request, review.inventory) && review.planSerial &&
-            marker.scope == request.scope &&
+        return RestartGrantDetail::ValidReview(request, review.inventory) && marker.scope == request.scope &&
             marker.root == request.root && marker.sealAllocator == review.inventory.sealAllocator &&
             marker.selectionDigest == review.inventory.selectionDigest &&
             RestartGrantDetail::Nonzero(marker.markerApproval) &&

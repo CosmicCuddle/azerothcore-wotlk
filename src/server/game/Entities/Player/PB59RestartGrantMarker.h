@@ -18,6 +18,7 @@ struct ReviewedRestartGrant
     std::vector<std::uint32_t> sealedCandidates;
     ClearanceDigest selectionDigest;
     Recovery::InventoryReadbackRows expectedInventory;
+    std::uint64_t planSerial = 0;
 };
 
 struct CommittedGrantSelection
@@ -46,7 +47,9 @@ namespace RestartGrantMarkerStatement
 // approval from an authenticated source and consumes its one-use authority
 // independently of marker commit. The approval is bound to this lease.
 // The selection read locks and decodes the complete committed journal,
-// checks its canonical digest, and pins the same scope and receipt.
+// checks its canonical digest, and pins the same scope, receipt and plan.
+// The source attests the dedicated INSERT-only materialization principal
+// and its exclusive journal write authority through the physical lease.
 // The existing whole-inventory collector contract applies to ReadInventory.
 // CurrentTransaction and CurrentRecoveryOperator reflect continuity of the
 // physical lease, principal and authority. Calls consume bindings in place.
@@ -90,7 +93,7 @@ template<class Bytes>
         !binding.operatorId.empty() && binding.operatorId.size() <= 128 &&
         binding.operatorId.find('\0') == std::string::npos && Nonzero(review.sealAllocator) &&
         !review.sealedCandidates.empty() && review.sealedCandidates.size() <= MaximumGrantCandidates &&
-        Nonzero(review.selectionDigest);
+        Nonzero(review.selectionDigest) && review.planSerial;
 }
 
 [[nodiscard]] inline bool VerifySelection(RestartGrantMarkerRequest const& request,
@@ -101,6 +104,7 @@ template<class Bytes>
     auto& rows = selection.rows;
     if (selection.scope != request.scope || selection.root != request.root ||
         selection.sealAllocator != review.sealAllocator || selection.digest != review.selectionDigest ||
+        selection.planSerial != review.planSerial ||
         rows.links.empty() || rows.links.size() > candidates.size() || rows.instances.size() != rows.links.size() ||
         !rows.gifts.empty())
         return false;
@@ -161,18 +165,17 @@ template<class ReadInventory>
     return true;
 }
 
-template<class Transport, class ReadRoot, class Current, class SelectionCheck>
+template<class Transport, class ReadRoot, class Current>
 [[nodiscard]] bool VerifyLockedContents(Transport& transport, ClearanceTransaction const& transaction,
     RestartGrantMarkerRequest const& request, ReviewedRestartGrant& review, ReadRoot const& readRoot,
-    Current const& current, SelectionCheck const& checkSelection)
+    Current const& current)
 {
     auto const seal = ReadSealedGrantItems(readRoot, review.sealAllocator);
     if (!seal || !std::ranges::equal(seal->Items(), review.sealedCandidates) || !current())
         return false;
 
     auto selection = transport.ReadLockedGrantSelection(transaction, request.scope, request.root);
-    if (!current() || !selection || !checkSelection(*selection) ||
-        !VerifySelection(request, review, *selection, seal->Items()))
+    if (!current() || !selection || !VerifySelection(request, review, *selection, seal->Items()))
         return false;
 
     for (auto const& item : selection->rows.links)
@@ -241,7 +244,7 @@ public:
                 return Status::Unconfirmed;
 
             if (!RestartGrantDetail::VerifyLockedContents(_transport, *_transaction, request, *review, readRoot,
-                    [&] { return Current(); }, [](CommittedGrantSelection const&) { return true; }) ||
+                    [&] { return Current(); }) ||
                 !InsertMarker(request, *review) || !_transport.CommitDurably(*_transaction))
                 return Status::Unconfirmed;
             completion.recorded = true;
