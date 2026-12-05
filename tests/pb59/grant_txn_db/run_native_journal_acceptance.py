@@ -66,6 +66,7 @@ INPUTS = ["tests/pb59/grant_txn_db/native_journal_case.cpp", "tests/pb59/grant_t
           "src/server/game/Entities/Player/PB59RecoveryProofPolicy.h",
           "src/server/game/Entities/Player/PB59RestartReviewEncoding.h",
           "src/server/game/Entities/Player/PB59RestartRecoveryGateway.h",
+          "src/server/game/Entities/Player/PB59GatewayReconciliation.h",
           "src/server/game/Entities/Player/PB59WholeInventoryClearance.h",
           "src/server/game/Entities/Player/PB59WholeInventoryCollector.h",
           "src/server/game/Entities/Player/PB59MySqlWholeInventoryCollector.h",
@@ -142,7 +143,7 @@ def main():
     work.mkdir(mode=0o700)
     for name in ("PB59RestartGrantMarker.h", "PB59MySqlRestartGrantMarker.h", "PB59RestartGrantClearance.h",
                  "PB59MySqlRestartGrantClearance.h", "PB59RecoveryProofPolicy.h", "PB59RestartReviewEncoding.h",
-                 "PB59RestartRecoveryGateway.h"):
+                 "PB59RestartRecoveryGateway.h", "PB59GatewayReconciliation.h"):
         shutil.copyfile(PLAYER / name, work / name)
     binary = build(work, args.override, "native_journal_case.cpp")   # an override replaces the copies above
     listed = subprocess.run([str(binary), "--list"], capture_output=True, text=True, check=True).stdout.splitlines()
