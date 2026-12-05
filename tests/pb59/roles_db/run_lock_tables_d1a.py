@@ -50,7 +50,7 @@ NOWAIT_READ = (f"SELECT last_generation FROM {STORE} WHERE installation_id = 7 A
                "AND restore_epoch = 0x0102030405060708090A0B0C0D0E0F10 FOR SHARE NOWAIT")
 
 
-def build(work):
+def build(work, source="lock_tables_case.cpp"):
     aliases = "\n".join(f"using {s}{w} = std::{s}{w}_t;" for s in ("int", "uint") for w in (8, 16, 32, 64))
     preamble = "#pragma once\n#include <cstdint>\n#include <cstddef>\n" + aliases + "\n"
     enum = section(DATABASE / "Implementation/CharacterDatabase.h", "enum CharacterDatabaseStatements", "\n};")
@@ -63,11 +63,62 @@ def build(work):
     shutil.copyfile(DATABASE / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     cflags = subprocess.run(["mysql_config", "--cflags"], capture_output=True, text=True, check=True).stdout.split()
     libs = subprocess.run(["mysql_config", "--libs"], capture_output=True, text=True, check=True).stdout.split()
-    binary = work / "lock_tables_case"
+    binary = work / Path(source).stem
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O1", "-I", str(work),
                     "-I", str(DATABASE / "Implementation"), "-I", str(SOURCE / "tests/pb59/custody_db"), *cflags,
-                    str(HERE / "lock_tables_case.cpp"), "-o", str(binary), *libs], check=True)
+                    str(HERE / source), "-o", str(binary), *libs], check=True)
     return binary
+
+
+def provision(server, passwords, grants):
+    """The custody and character schemas, the store row, the plan accounts and `grants`, as root over the socket."""
+    def root_sql(statement, db="mysql"):
+        if server.sql(statement, db) is None:
+            die(f"root statement failed: {statement[:80]}")
+
+    root_sql(f"CREATE DATABASE {CUSTODY_DB}")
+    root_sql(f"CREATE DATABASE {CHAR_DB}")
+    for path in TEMPLATES:
+        text = "\n".join(line for line in (SOURCE / path).read_text().splitlines() if not line.startswith("--"))
+        if server.sql("", CUSTODY_DB, stdin=text) is None:
+            die(path)
+    for table in TABLES:
+        if server.sql("", CHAR_DB, stdin=(SOURCE / f"data/sql/base/db_characters/{table}.sql").read_text()) is None:
+            die(table)
+    migration = subprocess.run(["git", "-C", str(SOURCE), "show", f"{STABLE_CORE}:{MIGRATION}"],
+                               capture_output=True, text=True, check=True).stdout
+    if server.sql("", CHAR_DB, stdin=migration) is None:
+        die("migration")
+    root_sql(f"INSERT INTO {CUSTODY_DB}.{STORE} (installation_id, realm_id, format_version, restore_epoch, "
+             "last_generation) VALUES (7, 1, 1, 0x0102030405060708090A0B0C0D0E0F10, 0)")
+    for name in ACCOUNTS:  # over stdin, so no password appears on a command line
+        if server.sql("", "mysql", stdin=f"CREATE USER '{name}'@'localhost' IDENTIFIED BY "
+                                         f"'{passwords[name]}';") is None:
+            die(f"create user {name}")
+    for sql in grants:
+        root_sql(sql)
+
+
+def preflight(args):
+    """The shared isolation and approval checks; returns the new evidence directory and the daemon user."""
+    if not args.approval.startswith("owner-approved:") or len(args.approval) <= len("owner-approved:"):
+        die("--approval must be owner-approved:<reference>")
+    if EXPECTED_VERSION not in subprocess.run([MYSQLD, "--no-defaults", "--version"], capture_output=True,
+                                              text=True).stdout:
+        die(f"mysqld is not {EXPECTED_VERSION}")
+    if subprocess.run(["pgrep", "-x", "mysqld"], capture_output=True).returncode == 0:
+        die("another mysqld is running on this host")
+    user = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
+    if user == "root" and not args.allow_root_daemon:
+        die("mysqld would run as root; pass --allow-root-daemon")
+    root = args.root.resolve()
+    if root.exists():
+        die(f"{root} exists")
+    if len(str(root / "run/mysqld.sock").encode()) > 107:
+        die("socket path too long")
+    root.mkdir(mode=0o700)
+    (root / "build").mkdir(mode=0o700)
+    return root, user
 
 
 def client(server, account, password, extra=()):
@@ -123,23 +174,7 @@ def main():
     p.add_argument("--approval", required=True)
     p.add_argument("--allow-root-daemon", action="store_true")
     args = p.parse_args()
-    if not args.approval.startswith("owner-approved:") or len(args.approval) <= len("owner-approved:"):
-        die("--approval must be owner-approved:<reference>")
-    if EXPECTED_VERSION not in subprocess.run([MYSQLD, "--no-defaults", "--version"], capture_output=True,
-                                              text=True).stdout:
-        die(f"mysqld is not {EXPECTED_VERSION}")
-    if subprocess.run(["pgrep", "-x", "mysqld"], capture_output=True).returncode == 0:
-        die("another mysqld is running on this host")
-    user = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
-    if user == "root" and not args.allow_root_daemon:
-        die("mysqld would run as root; pass --allow-root-daemon")
-    root = args.root.resolve()
-    if root.exists():
-        die(f"{root} exists")
-    if len(str(root / "run/mysqld.sock").encode()) > 107:
-        die("socket path too long")
-    root.mkdir(mode=0o700)
-    (root / "build").mkdir(mode=0o700)
+    root, user = preflight(args)
     binary = build(root / "build")
     server = Server(root, user)
     passwords = {name: secrets.token_urlsafe(24) for name in ACCOUNTS}
@@ -212,27 +247,7 @@ def main():
 
     try:
         server.start()
-        root_sql(f"CREATE DATABASE {CUSTODY_DB}")
-        root_sql(f"CREATE DATABASE {CHAR_DB}")
-        for path in TEMPLATES:
-            text = "\n".join(line for line in (SOURCE / path).read_text().splitlines() if not line.startswith("--"))
-            if server.sql("", CUSTODY_DB, stdin=text) is None:
-                die(path)
-        for table in TABLES:
-            if server.sql("", CHAR_DB, stdin=(SOURCE / f"data/sql/base/db_characters/{table}.sql").read_text()) is None:
-                die(table)
-        migration = subprocess.run(["git", "-C", str(SOURCE), "show", f"{STABLE_CORE}:{MIGRATION}"],
-                                   capture_output=True, text=True, check=True).stdout
-        if server.sql("", CHAR_DB, stdin=migration) is None:
-            die("migration")
-        root_sql(f"INSERT INTO {CUSTODY_DB}.{STORE} (installation_id, realm_id, format_version, restore_epoch, "
-                 "last_generation) VALUES (7, 1, 1, 0x0102030405060708090A0B0C0D0E0F10, 0)")
-        for name in ACCOUNTS:  # over stdin, so no password appears on a command line
-            if server.sql("", "mysql", stdin=f"CREATE USER '{name}'@'localhost' IDENTIFIED BY "
-                                             f"'{passwords[name]}';") is None:
-                die(f"create user {name}")
-        for sql in grants:
-            root_sql(sql)
+        provision(server, passwords, grants)
         default_wait = root_sql("SELECT @@GLOBAL.lock_wait_timeout")
         check("setup", "default_lock_wait_timeout", default_wait == DEFAULT_LOCK_WAIT, default_wait)
 
