@@ -1,8 +1,8 @@
 # One isolated compile/link candidate. Never merge this CI-only branch into stable.
 name: CS01 combined six-component release candidate - NO DEPLOY
 on:
-  push:
-    branches: [ci/cs01-combined-release-20261205]
+  pull_request:
+    branches: [feature/cs01-aqual-cast-item-20261205]
     paths: [.github/workflows/cs01-combined-release-20261205.yml]
 permissions:
   contents: read
