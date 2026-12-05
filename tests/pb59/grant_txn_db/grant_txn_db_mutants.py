@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TEST-ONLY: each mutant of the exact #190 headers must make run_grant_txn_db_acceptance.py fail.
+"""TEST-ONLY: each mutant of the exact #190/#195 headers must make run_grant_txn_db_acceptance.py fail.
 
 Same isolation and approval rules as the runner. Each mutant gets its own new disposable instance under --root.
 """
@@ -24,6 +24,9 @@ MUTANTS = {
     "connection_identity_unchecked": (TXN, ("ReadOne(\"SELECT CONNECTION_ID()\", {}) != transaction.connection ||",
                                             "_transaction.connection == mysql_thread_id(connection) &&"),
                                       ("", "")),
+    # #195: warnings are now refused by the connection-level check in Healthy().
+    "warning_refusal_bypassed": (TXN, "!mysql_errno(connection) && !mysql_warning_count(connection) &&",
+                                 "!mysql_errno(connection) &&"),
 }
 
 

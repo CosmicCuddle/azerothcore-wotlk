@@ -338,7 +338,7 @@ def main():
     report = {"approval": args.approval, "release_acceptance": False, "override": args.override,
               "scope": "test-only W4 acceptance of Core #190 on a disposable MySQL; passwords not recorded",
               "head": head, "sources": blobs, "r1_grants": r1, "added_character_grants": CHARACTER_GRANTS,
-              "shim": "mysql_stmt_warning_count -> mysql_warning_count (absent from libmysqlclient 8.0.46)",
+              "shim": None,  # #195 removed the mysql_stmt_warning_count call; the exact header compiles as is
               "runs": runs, "checks": checks, "total_checks": len(checks), "failed_checks": len(failed)}
     (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     shutil.rmtree(server.data)

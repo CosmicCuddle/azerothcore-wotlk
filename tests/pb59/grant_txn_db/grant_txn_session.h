@@ -1,20 +1,7 @@
-// TEST-ONLY: the #190 grant session shared by grant_txn_db_case.cpp and grant_clearance_case.cpp. Each driver
+// TEST-ONLY: the #190/#195 grant session shared by grant_txn_db_case.cpp and grant_clearance_case.cpp. Each driver
 // includes it once (it defines functions and globals in an unnamed namespace).
 #pragma once
 #include <mysql.h>
-
-// TEST-ONLY SHIM. #190 calls mysql_stmt_warning_count(), which libmysqlclient 8.0.46 does not declare (it exists only
-// in the #190 fake fixture), so the exact header can't compile against a real client. To exercise the database
-// behaviour anyway, this shim reports the connection's warning count for the last statement, which is what
-// mysql_warning_count() returns after mysql_stmt_execute(). Every statement #190 runs is on its one connection.
-namespace
-{
-MYSQL* grantConnection = nullptr;
-}
-inline unsigned int mysql_stmt_warning_count(MYSQL_STMT*) noexcept
-{
-    return grantConnection ? mysql_warning_count(grantConnection) : 1u;
-}
 
 #include "PB59CustodyBoot.h"
 #include "PB59MySqlGrantTransaction.h"
@@ -140,7 +127,6 @@ MySqlGrantTransaction::Connection Connect(bool reconnect)
         return MySqlGrantTransaction::Connection(nullptr);
     }
     grantThread = mysql_thread_id(mysql);
-    grantConnection = mysql;
     // Set after connecting: mysql_real_connect resets MYSQL_OPT_RECONNECT on some client versions.
     bool const flag = reconnect;
     mysql_options(mysql, MYSQL_OPT_RECONNECT, &flag);
