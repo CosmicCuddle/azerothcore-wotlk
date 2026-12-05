@@ -713,6 +713,66 @@ responses. Acceptance needs the native destination and item owner,
 the role-bound provider and real InnoDB cases for duplicate keys,
 disconnect, rollback and lost acknowledgement on the pinned schema.
 
+### Reviewed restart recovery marker
+
+The restart marker is separate from the in-uptime recovery child. It
+belongs to one existing unresolved forward root and does not allocate a
+generation or a child ordinal. The previous durable candidate seal
+remains the immutable grant receipt.
+
+The proposed additive schema has three InnoDB tables in the custody
+schema. All root keys are the installation, realm, generation and
+ordinal columns used by the existing seal. The existing schema and
+active ownership tables keep their current formats.
+
+| Table | Proposed durable contents |
+| --- | --- |
+| `pb59_custody_grant_write_set` | One row per root, with a foreign key to the candidate seal. Store the restore epoch, seal allocator, format, selected count and SHA-256 digest of the canonical selected rows. The protected grant writer inserts this row on the same transaction as the two inventory inserts. |
+| `pb59_custody_grant_write_member` | Ordered typed link and instance payloads for the selected GUIDs. Key by root and position, with a unique root and item key. Use a bounded, versioned encoding preserving every column, including SQL NULL and exact string bytes. The grant writer inserts all members in the same materialization commit. |
+| `pb59_custody_restart_marker` | One insert per root, with a foreign key to the write set. Store the restore epoch, seal allocator, selection digest, approved evidence digest, authenticated operator identity and database timestamp. Require a unique approved evidence digest per installation, realm and epoch. |
+
+The reviewed approval binds the existing root and original owner stamp,
+the old seal allocator and exact candidate list, the durable selection
+digest, the complete reviewed inventory and the authenticated operator.
+The loader resolves that approval from a trusted review source and
+consumes its one-use authority independently of the marker transaction.
+The request supplies only the scope, root and approval digest. A repeat
+attempt needs a fresh approval after reconciling the prior outcome.
+The live operator lease has its own identity, separate from the old
+allocator.
+
+`PB59::Custody::RestartGrantMarker<Transport>::Record` opens a dedicated,
+attested operator lease and takes the exclusive store lock. It checks
+the exact unresolved root, active owner, originals and seal, and refuses
+an existing recovery child or restart marker. It loads the exact
+committed selected rows and collects authoritative whole inventory on
+the same lease. All selected items must match the committed rows and
+unselected candidates must be absent from every checked location.
+An intentional selection subset can support a marker only with that
+durable proof. Partial results among selected items retain custody.
+The existing verified-absent clearance route remains independent.
+
+The operator needs scoped custody reads and reviewed lock privileges,
+the collector's exact inventory and reference reads, and INSERT on the
+restart-marker table only for this API. The grant writer needs INSERT
+on the two selected-set tables. Neither role gains schema-wide write
+access. The lease must enforce the session timeout, no reconnect,
+readback completeness and exclusive writer admission through commit.
+An uncertain acknowledgement produces an unconfirmed result and never
+retries or releases keys. A fresh session may inspect the existing
+marker only after independently establishing the transaction outcome.
+
+This adapter provides a disposable test entry point for the marker
+transaction. The provisioner, canonical digest and payload codec,
+selected-set writer, native role-bound transport and clearance consumer
+remain integration dependencies. Clearance must independently repeat
+the root, approval, durable selection and inventory proof under its own
+locked transaction. A marker is audit evidence and carries no release
+authority. The draft supplies no automatic migration or live wiring.
+Discard the branch to roll back the code. If a reviewed disposable
+schema is later provisioned, retain its rows while a protected root is
+unresolved and reconcile before removing any participating code.
+
 ### Durable admission for ordinary inventory writers
 
 `PB59DurableInventoryWriter.h` is the one-shot transaction boundary for
