@@ -128,6 +128,33 @@ recomputed, issuer and key mismatch, and replay between record types.
 Run it with `test_readback_request.py --test gateway_signature_checks.cpp`
 and `--crypto-library` to select the library when necessary.
 
-The signer service, durable spend implementation, provider integration,
-privileged backend and effective-grant manifest remain open. Actual
-MySQL grant isolation and connection fencing require separate evidence.
+## Disposable approval ledger
+
+`DurableApprovalLedger` is the prototype provider's independent SQLite
+storage. It opens an existing trusted local file, pins its instance
+and format, inserts one row keyed only by the opaque approval ID and
+reads back the exact canonical spent receipt before commit. A competing
+purpose, root, timeline or execution cannot spend the same ID. The
+durable result requires an acknowledged commit in DELETE journal mode
+with EXTRA synchronous writes. The provider can then sign the
+committed receipt and hand it to the custody gateway.
+
+An unavailable, unrecognized or busy ledger never authorizes custody
+work. An uncertain commit must be investigated with the exact read-only
+status. A matching row means pending even after process exit. An absent
+row does not authorize retry. This component has no issuance, reset,
+restore or terminal-disposition method. It depends on a trusted,
+dedicated file and filesystem. Choosing a safe restore boundary and
+preventing old or cloned copies from reviving spent IDs remain provider
+integration requirements.
+
+The `approval_ledger_fixture.cpp` target links real SQLite. A disposable
+Python driver initializes only test databases and exercises concurrent
+spending, custody rollback, committed process exit and failed commit.
+Select the fixture with `test_readback_request.py --test approval_ledger_fixture.cpp`
+and `--sqlite-library` when necessary.
+
+The signer service, provider integration, privileged backend and
+effective-grant manifest remain open. Actual MySQL grant isolation,
+physical connection fencing and Worldserver admission require separate
+evidence.
