@@ -21,6 +21,7 @@ CODEC = SRC / "database/Database/Implementation/PB59GrantJournalCodec.h"
 MARKER_CORE = SRC / "game/Entities/Player/PB59RestartGrantMarker.h"
 CLEAR = SRC / "game/Entities/Player/PB59RestartGrantClearance.h"
 CLEAR_MYSQL = SRC / "game/Entities/Player/PB59MySqlRestartGrantClearance.h"
+PROTECTED = SRC / "database/Database/Implementation/PB59ProtectedGrantWriter.h"
 POSITIVES = ["native_commit_records", "clear_after_marker"]
 VERIFY = ("SELECT CAST(DATABASE() AS BINARY) = ? AND CAST(CURRENT_USER() AS BINARY) = ? \"\n"
           "            \"AND CAST(CURRENT_ROLE() AS BINARY) = ? AND @@SESSION.lock_wait_timeout = ? \"\n"
@@ -35,6 +36,53 @@ def verify_without(old, new):
     return (CONNECTION, VERIFY, VERIFY.replace(old, new))
 
 
+# Single edits that the combinations below reuse.
+E_POSITION = (MARKER, "!Integer(fields[0], position) || position != journal.members.size() ||",
+              "!Integer(fields[0], position) ||")
+E_GUID_ORDER = (MARKER, "item <= previous || ", "(void(previous), false) || ")
+E_DIGEST = (MARKER, "        if (GrantJournalCodec::Digest(scope, root, journal->sealAllocator, journal->members,\n"
+            "                journal->format, journal->planSerial) != journal->digest)\n"
+            "            return std::nullopt;\n",
+            "")
+E_CONNECTION_ID = (CONNECTION, "ReadOne(\"SELECT CONNECTION_ID()\", {}) != connectionId ||", "")
+E_THREAD_ID = (CONNECTION, "_connectionId && _connectionId == mysql_thread_id(connection) &&", "_connectionId &&")
+E_JOURNAL_FLAG = (GRANT, "if (_journalStaged && CurrentInventoryWrite() == transaction && ",
+                  "if (CurrentInventoryWrite() == transaction && ")
+E_INVALIDATE = (GRANT, "    [[nodiscard]] bool FailWrite() noexcept\n    {\n        _connection.Invalidate();\n",
+                "    [[nodiscard]] bool FailWrite() noexcept\n    {\n")
+E_CALLER = (PROTECTED, "if (!_session.StageSelectedGrantJournal(*_transaction, *_authority, plan->items) || "
+            "!Current() ||",
+            "if (((void)_session.StageSelectedGrantJournal(*_transaction, *_authority, plan->items), false) || "
+            "!Current() ||")
+E_ERRNO = (CONNECTION, "\n            !mysql_errno(connection) && !mysql_warning_count",
+           "\n            !mysql_warning_count")
+# The connection itself invalidates the lease after any failed statement.
+E_STATEMENT_INVALIDATE = [(CONNECTION, "            return true;\n        Invalidate();\n        return false;",
+                           "            return true;\n        return false;"),
+                          (CONNECTION, "                return affected;\n        }\n        Invalidate();\n",
+                           "                return affected;\n        }\n")]
+JOURNAL_FAILURES = ["journal_member_insert_fails", "writer_without_journal_insert", "killed_after_items_before_journal"]
+# The drift fires on the first operator read after the INSERT, so both edits keep the read and drop the comparison.
+E_MARKER_OPERATOR = [(MARKER, "[&] { return CurrentRecoveryOperator(transaction) == _operator; }",
+                      "[&] { return (void)CurrentRecoveryOperator(transaction), true; }"),
+                     (MARKER_CORE, "_transport.CurrentRecoveryOperator(*_transaction) == std::string_view(_operator));",
+                      "((void)_transport.CurrentRecoveryOperator(*_transaction), true));")]
+# Every comparison of the clearance session's operator: the review, the marker read, both sides of Execute, the
+# commit, and the core's Current().
+E_CLEAR_OPERATOR = [(CLEAR_MYSQL, "if (!review || CurrentClearanceOperator(transaction) != "
+                     "review->inventory.binding.operatorId)", "if (!review)"),
+                    (CLEAR_MYSQL, "_operator.empty() ||\n            CurrentClearanceOperator(transaction) != "
+                     "_operator)\n",
+                     "_operator.empty())\n"),
+                    (CLEAR_MYSQL, "_operator.empty() ||\n            CurrentClearanceOperator(transaction) != "
+                     "_operator || "
+                     "_mutations", "_operator.empty() || _mutations"),
+                    (CLEAR_MYSQL, "if (!affected || CurrentClearanceOperator(transaction) != _operator ||",
+                     "if (!affected ||"),
+                    (CLEAR_MYSQL, "[&] { return CurrentClearanceOperator(transaction) == _operator; }",
+                     "[] { return true; }"),
+                    (CLEAR, "(_operator.empty() || _transport.CurrentClearanceOperator(*_transaction) == "
+                     "std::string_view(_operator))", "true")]
 # name: ([(header, old, new), ...], cases). Every edit must match exactly once.
 MUTANTS = {
     "marker_digest_not_recomputed": ([(MARKER, "        if (GrantJournalCodec::Digest(scope, root, "
@@ -154,50 +202,43 @@ MUTANTS = {
                                     ["journal_payload_altered_on_insert", "journal_member_moved_on_insert",
                                      "journal_member_guid_altered_on_insert", "journal_readback_payload_denied"]),
     # ---- the child (recovery) attempt negative controls ----
-    "marker_children_uncounted": ([(MARKER_CORE, "                readRoot(ClearanceStatement::CountChildren) != 0 ||\n",
+    "marker_children_uncounted": ([(MARKER_CORE, "                readRoot(ClearanceStatement::CountChildren) != 0 "
+                                    "||\n",
                                     "")], ["marker_child_attempt_by_writer"]),
     "clear_children_uncounted": ([(CLEAR, "                !LockGrantOriginals(readRoot, request.root, writes) ||\n"
                                    "                readRoot(ClearanceStatement::CountChildren) != 0)",
                                    "                !LockGrantOriginals(readRoot, request.root, writes))")],
                                  ["clear_child_attempt_present"]),
-    # ---- pairs: a surviving guard together with the guard that backs it up must be caught ----
-    "pair_position_and_guid_order": ([(MARKER, "!Integer(fields[0], position) || position != journal.members.size() ||",
-                                       "!Integer(fields[0], position) ||"),
-                                      (MARKER, "item <= previous || ", "")], ["members_reordered"]),
-    "pair_connection_id_and_thread_id": ([(CONNECTION, "ReadOne(\"SELECT CONNECTION_ID()\", {}) != connectionId ||",
-                                           ""),
-                                          (CONNECTION, "_connectionId && _connectionId == mysql_thread_id(connection) "
-                                           "&&", "_connectionId &&")], ["session_lease_id_mismatch"]),
-    "pair_journal_flag_and_invalidate": ([(GRANT, "if (_journalStaged && CurrentInventoryWrite() == transaction && ",
-                                           "if (CurrentInventoryWrite() == transaction && "),
-                                          (GRANT, "    [[nodiscard]] bool FailWrite() noexcept\n    {\n"
-                                           "        _connection.Invalidate();\n",
-                                           "    [[nodiscard]] bool FailWrite() noexcept\n    {\n")],
-                                         ["journal_member_insert_fails", "writer_without_journal_insert",
-                                          "killed_after_items_before_journal"]),
-    "pair_clear_operator_binding": ([(CLEAR_MYSQL, "if (!review || CurrentClearanceOperator(transaction) != "
-                                      "review->inventory.binding.operatorId)", "if (!review)"),
-                                     (CLEAR_MYSQL, "_operator.empty() ||\n            CurrentClearanceOperator("
-                                      "transaction) != _operator)\n", "_operator.empty())\n"),
-                                     (CLEAR_MYSQL, "_operator.empty() ||\n            CurrentClearanceOperator("
-                                      "transaction) != _operator || _mutations", "_operator.empty() || _mutations"),
-                                     (CLEAR_MYSQL, "if (!affected || CurrentClearanceOperator(transaction) != "
-                                      "_operator ||", "if (!affected ||"),
-                                     (CLEAR_MYSQL, "[&] { return CurrentClearanceOperator(transaction) == "
-                                      "_operator; }", "[] { return true; }"),
-                                     (CLEAR, "(_operator.empty() || _transport.CurrentClearanceOperator(*_transaction)"
-                                      " == std::string_view(_operator))", "true")],
-                                    ["clear_review_operator_mismatch"]),
+    # ---- combinations: a guard that survives alone, together with the guards that back it up ----
+    "pair_position_and_guid_order": ([E_POSITION, E_GUID_ORDER], ["members_reordered"]),
+    "triple_position_guid_order_and_digest": ([E_POSITION, E_GUID_ORDER, E_DIGEST], ["members_reordered"]),
+    "pair_connection_id_and_thread_id": ([E_CONNECTION_ID, E_THREAD_ID], ["session_lease_id_mismatch"]),
+    "pair_journal_flag_and_invalidate": ([E_JOURNAL_FLAG, E_INVALIDATE], JOURNAL_FAILURES),
+    "triple_journal_flag_invalidate_and_caller": ([E_JOURNAL_FLAG, E_INVALIDATE, E_CALLER], JOURNAL_FAILURES),
+    "quad_journal_flag_invalidate_caller_and_errno": ([E_JOURNAL_FLAG, E_INVALIDATE, E_CALLER, E_ERRNO],
+                                                      JOURNAL_FAILURES),
+    "all_journal_failure_guards": ([E_JOURNAL_FLAG, E_INVALIDATE, E_CALLER, E_ERRNO] + E_STATEMENT_INVALIDATE,
+                                   JOURNAL_FAILURES),
+    "pair_marker_operator_binding": (E_MARKER_OPERATOR, ["marker_operator_drift_before_commit"]),
+    "pair_clear_operator_binding": (E_CLEAR_OPERATOR, ["clear_review_operator_mismatch"]),
 }
-# Backed up elsewhere, so expected to survive alone (each has a pair above that removes its backup too):
-# - position: the decoder also requires strictly increasing GUIDs, and the member query orders by position;
+# Backed up elsewhere, so expected to survive alone. Each has a combination above that removes its backups too:
+# - position: the decoder also requires strictly increasing GUIDs, and SwapPositions also changes the order the
+#   digest is recomputed over;
 # - connection id: Healthy() compares the lease's id with the client's thread id on every call;
-# - commit without journal: a failed journal insert has already invalidated the lease;
-# - review operator: Execute, the commit and the core's Current() refuse whenever the session's operator differs.
+# - commit without journal: the connection invalidates the lease after any failed statement, and FailWrite does
+#   again; ProtectedGrantWriter never calls CommitDurably after StageSelectedGrantJournal fails; and Healthy()
+#   refuses while mysql_errno is set;
+# - marker commit operator: the core's Current() rereads the operator after the INSERT and refuses first;
+# - review operator: Execute, the commit and the core's Current() refuse whenever the session's operator differs;
+# - zero bounds: MySQL's minimum for both lock_wait_timeout and innodb_lock_wait_timeout is 1, so Verify can never
+#   match a zero bound (no combination: removing that comparison is session_row_wait_unattested).
 # (connection_open_transaction_allowed is caught by the grant case only: on the marker path, SET TRANSACTION ISOLATION
 # LEVEL inside an open transaction fails with 1568 and backs the guard up.)
 EXPECTED_SURVIVORS = {"marker_position_unchecked", "connection_id_unchecked", "writer_commits_without_journal",
-                      "clear_review_operator_unchecked"}
+                      "clear_review_operator_unchecked", "marker_commit_operator_unchecked",
+                      "session_zero_bounds_valid", "pair_position_and_guid_order", "pair_journal_flag_and_invalidate",
+                      "triple_journal_flag_invalidate_and_caller", "quad_journal_flag_invalidate_caller_and_errno"}
 
 
 def main():
@@ -205,11 +246,17 @@ def main():
     p.add_argument("--root", required=True, type=Path)
     p.add_argument("--approval", required=True)
     p.add_argument("--allow-root-daemon", action="store_true")
+    p.add_argument("--mutants", help="comma-separated mutant names (default: all)")
     args = p.parse_args()
+    chosen = set(args.mutants.split(",")) if args.mutants else set(MUTANTS)
+    if chosen - set(MUTANTS):
+        sys.exit(f"unknown mutants: {sorted(chosen - set(MUTANTS))}")
     root = args.root.resolve()
     root.mkdir(mode=0o700)
     ok = True
     for name, (edits, cases) in MUTANTS.items():
+        if name not in chosen:
+            continue
         texts = {}
         for header, old, new in edits:
             text = texts.get(header, header.read_text())

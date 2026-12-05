@@ -162,7 +162,8 @@ def build(work, override=None, source="grant_txn_db_case.cpp"):
     if overrides:
         # Quoted includes resolve beside the includer first, so the includer must sit in the build directory too
         # (an override of the includer itself replaces this copy below).
-        shutil.copyfile(DATABASE / "Implementation/PB59MySqlGrantTransaction.h", work / "PB59MySqlGrantTransaction.h")
+        for includer in ("PB59MySqlGrantTransaction.h", "PB59GrantJournalCodec.h"):
+            shutil.copyfile(DATABASE / "Implementation" / includer, work / includer)
     for entry in overrides:
         name, path = entry.split("=", 1)
         shutil.copyfile(path, work / name)
