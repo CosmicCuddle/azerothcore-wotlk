@@ -206,8 +206,8 @@ private:
 #endif
                 return {};
         }
-        if (!Healthy() || (_active && !InTransaction()) || mysql_stmt_execute(statement.get()) ||
-            mysql_stmt_warning_count(statement.get()) || !Healthy())
+        // Healthy checks warnings on this connection immediately after execution.
+        if (!Healthy() || (_active && !InTransaction()) || mysql_stmt_execute(statement.get()) || !Healthy())
             return {};
         return statement;
     }

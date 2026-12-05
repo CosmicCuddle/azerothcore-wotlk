@@ -29,7 +29,7 @@ struct MYSQL
     enum class Fault { None, Begin, ConnectionId, ReadNull, ReadMultiple, ReadTruncated, DuplicateInstance,
         DuplicateSlot, ReconnectAfterInstance, ImplicitCommit, InsertWarning, ZeroAffected, CommitLost };
     Fault fault = Fault::None;
-    unsigned int server_status = SERVER_STATUS_AUTOCOMMIT;
+    unsigned int server_status = SERVER_STATUS_AUTOCOMMIT, warnings = 0;
     unsigned long thread = 61;
     bool reconnect = false;
     std::uint64_t value = 0;
@@ -49,7 +49,7 @@ struct MYSQL_STMT
 
 inline unsigned long mysql_thread_id(MYSQL* connection) { return connection->thread; }
 inline unsigned int mysql_errno(MYSQL*) { return 0; }
-inline unsigned int mysql_warning_count(MYSQL*) { return 0; }
+inline unsigned int mysql_warning_count(MYSQL* connection) { return connection->warnings; }
 inline bool mysql_more_results(MYSQL*) { return false; }
 inline int mysql_get_option(MYSQL* connection, int, bool* value) { *value = connection->reconnect; return 0; }
 inline void mysql_close(MYSQL* connection)
@@ -134,6 +134,7 @@ inline bool mysql_stmt_bind_named_param(MYSQL_STMT* statement, MYSQL_BIND* bindi
 inline int mysql_stmt_execute(MYSQL_STMT* statement)
 {
     auto& connection = *statement->connection;
+    connection.warnings = 0;
     if (statement->sql == "SELECT CONNECTION_ID()")
     {
         ++connection.identityReads;
@@ -152,11 +153,9 @@ inline int mysql_stmt_execute(MYSQL_STMT* statement)
         ++connection.thread;
     if (connection.fault == MYSQL::Fault::ImplicitCommit)
         connection.server_status &= ~SERVER_STATUS_IN_TRANS;
+    if (connection.fault == MYSQL::Fault::InsertWarning)
+        ++connection.warnings;
     return 0;
-}
-inline int mysql_stmt_warning_count(MYSQL_STMT* statement)
-{
-    return statement->sql.starts_with("INSERT") && statement->connection->fault == MYSQL::Fault::InsertWarning;
 }
 inline unsigned int mysql_stmt_field_count(MYSQL_STMT* statement) { return statement->sql.starts_with("SELECT"); }
 inline int mysql_stmt_store_result(MYSQL_STMT*) { return 0; }
