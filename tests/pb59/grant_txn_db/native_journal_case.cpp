@@ -28,6 +28,7 @@
 //        native_journal_case --list
 #include "grant_txn_session.h"
 
+#include "PB59MySqlRecoveryFence.h"
 #include "PB59MySqlRestartGrantClearance.h"
 
 #include <chrono>
@@ -38,6 +39,7 @@
 #include <vector>
 
 namespace Recovery = PB59::Recovery;
+namespace RP = PB59::Custody::RecoveryProof;
 
 namespace
 {
@@ -216,6 +218,9 @@ enum class Drift { None, RowWait, MetadataWait, Role, Strict, Schema, PoolReset,
 // #213 negative controls: the record phase replaces Record with a direct use of a principal's own login.
 enum class Forge { None, OperatorMarker, WriterChildLegacy, LegacyChildAbsent, ClearerOtherRoot, Grants,
     GateMatrix };
+// #228 physical fence: the record phase exercises MySqlRecoveryFence on real sessions.
+enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAfterBind, ObserverLost, WrongPrimary,
+    IdentitySpoofed, SessionStates, UncertainCommit, ClientClosedServerRunning };
 
 struct Scenario
 {
@@ -260,6 +265,7 @@ struct Scenario
     Forge forge = Forge::None;
     bool gateProbe = false;             // probe the store gate while the source reads and spends the approval
     bool reviewFollowsDb = false;       // the clearance source serves the altered inventory under approval C
+    Fence fence = Fence::None;
 };
 
 // A clearance case: the marker records first (approval A), then a new process clears (approval C).
@@ -566,6 +572,20 @@ std::map<std::string, Scenario> const Cases{
         .clearExpect = CS::ClearedDurably, .released = true, .reviewFollowsDb = true})},
     // Control: the same change with the approved review refuses.
     {"clear_other_equipment_altered_refused", Cl({.beforeClear = Tamper::AlterOtherEquipment})},
+    // ---- #228 physical fence (CS01 #80 7446631156, Codex #81 7446611740) ----
+    // Real sessions and performance_schema answers; the primary attestation is a simulated claim (one server).
+    {"fence_pre_begin_bind_record_after_close_absent", {.markers = 1, .fence = Fence::BindRecordTerminated}},
+    {"fence_observer_without_threads_select", {.markers = 1, .fence = Fence::NoThreadsSelect}},
+    {"fence_lookup_revoked_after_bind", {.fence = Fence::LookupRevokedAfterBind}},
+    {"fence_observer_lost", {.fence = Fence::ObserverLost}},
+    {"fence_wrong_primary_timeline_same_connection_id", {.fence = Fence::WrongPrimary}},
+    {"fence_execution_identity_reused_or_spoofed", {.fence = Fence::IdentitySpoofed}},
+    {"fence_lookup_session_states", {.fence = Fence::SessionStates}},
+    // The COMMIT applies and its reply is lost, or it is dropped before the server: terminated either way.
+    {"fence_commit_applied_ack_lost_terminated", {.markers = 1, .recordMode = "applied",
+        .fence = Fence::UncertainCommit}},
+    {"fence_commit_not_applied_terminated", {.recordMode = "not_applied", .fence = Fence::UncertainCommit}},
+    {"fence_client_closed_server_still_running", {.fence = Fence::ClientClosedServerRunning}},
 };
 
 char const* Name(S status)
@@ -1542,12 +1562,18 @@ void ConcurrentRecord(Scenario const& s)
 }
 
 void ForgePhase(Scenario const& s);
+void FencePhase(Scenario const& s);
 
 void Record(Scenario const& s)
 {
     if (s.forge != Forge::None)
     {
         ForgePhase(s);
+        return;
+    }
+    if (s.fence != Fence::None)
+    {
+        FencePhase(s);
         return;
     }
     {
@@ -2360,6 +2386,445 @@ void ForgeGateMatrix()
     }
     Check("candidate_gate_dropped", Admin().Raw("DROP USER " + probe) &&
         Admin().Raw("ALTER TABLE " + C + "pb59_custody_store DROP COLUMN pb59_test_gate"));
+}
+
+// ---- #228 physical fence (CS01 #80 7446631156, Codex #81 7446611740) ---------------------------------------------
+//
+// Real: MySqlRecoveryFence and BindPhysicalFence on the exact native marker transport, the operator's dedicated login,
+// a dedicated observer login, performance_schema.threads, PROCESSLIST, the proxy faults, and every answer the server
+// gives. SIMULATED: the primary attestation (server UUID and timeline) the fence is handed. There is one server here,
+// so "another primary", "another incarnation" and "another timeline" are claims that the real server is asked to
+// match, not other servers.
+
+ClearanceDigest const FenceTimeline = Fill(0x7E), FenceExecutor = Fill(0x7D);
+std::string const ObserverAccount = "pb59_fence_observer", ObserverId = "'pb59_fence_observer'@'localhost'";
+std::string observerPassword;
+
+std::string ServerUuid()
+{
+    return Scalar("SELECT @@global.server_uuid");
+}
+
+std::string OtherUuid()
+{
+    auto uuid = ServerUuid();
+    uuid[0] = uuid[0] == 'a' ? 'b' : 'a';
+    return uuid;
+}
+
+RP::MySqlRecoveryPrimary Primary(ClearanceDigest const& timeline = FenceTimeline, std::string uuid = ServerUuid())
+{
+    return {timeline, std::move(uuid)};
+}
+
+bool CreateObserver(bool threadsSelect)
+{
+    observerPassword = ProbePassword();
+    return Admin().Raw("CREATE USER " + ObserverId + " IDENTIFIED BY '" + observerPassword + "'") &&
+        (!threadsSelect || Admin().Raw("GRANT SELECT ON performance_schema.threads TO " + ObserverId));
+}
+
+enum class Link { Exact, AutocommitOff, InTransaction, ReconnectOn };
+
+// A raw connection for the observer (its own login, no default schema) or for root.
+MySqlCustodyConnection::Connection RawConnection(bool observer, Link link = Link::Exact, unsigned long* thread = nullptr)
+{
+    MYSQL* mysql = mysql_init(nullptr);
+    if (!mysql)
+        return MySqlCustodyConnection::Connection(nullptr);
+    unsigned int const timeout = 10, protocol = MYSQL_PROTOCOL_SOCKET, ssl = SSL_MODE_DISABLED;
+    mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_PROTOCOL, &protocol);
+    mysql_options(mysql, MYSQL_OPT_SSL_MODE, &ssl);
+    std::string const user = observer ? ObserverAccount : "root";
+    if (!mysql_real_connect(mysql, nullptr, user.c_str(), observer ? observerPassword.c_str() : nullptr, nullptr, 0,
+            socketPath.c_str(), 0))
+    {
+        Check(user + "_connection", false, std::to_string(mysql_errno(mysql)));
+        mysql_close(mysql);
+        return MySqlCustodyConnection::Connection(nullptr);
+    }
+    bool const reconnect = link == Link::ReconnectOn;
+    mysql_options(mysql, MYSQL_OPT_RECONNECT, &reconnect);
+    if (link == Link::AutocommitOff)
+        Check("observer_autocommit_off", mysql_query(mysql, "SET autocommit = 0") == 0);
+    if (link == Link::InTransaction)
+        Check("observer_in_transaction", mysql_query(mysql, "START TRANSACTION") == 0);
+    if (thread)
+        *thread = mysql_thread_id(mysql);
+    return MySqlCustodyConnection::Connection(mysql);
+}
+
+// The operator's dedicated lease with the exact native marker transport, not yet opened.
+struct FencedWorker
+{
+    explicit FencedWorker(Scenario const& scenario, std::string const& socket = socketPath)
+        : s(scenario), connection(OperatorConnection(s, socket, thread)),
+          settings{Scope(), ClearanceTransaction{LeaseAllocator(), thread, 1},
+              MySqlCustodySessionSettings{Custody, Characters, OperatorId, RoleId, Bound, Bound}},
+          source(std::make_unique<Source>(Source{s, settings.lease})),
+          transport(std::move(connection), settings, *source),
+          execution{settings.lease, FenceExecutor, FenceTimeline}, raw(leaseHandle) {}
+
+    Scenario const& s;
+    unsigned long thread = 0;
+    MySqlCustodyConnection::Connection connection;
+    MySqlRestartGrantMarkerSettings settings;
+    std::unique_ptr<Source> source;
+    MySqlRestartGrantMarkerTransport<Source> transport;
+    RP::ExecutionLease execution;
+    MYSQL* raw;
+
+    bool Bind(RP::MySqlRecoveryFence& fence, RP::MySqlRecoveryPrimary const& primary)
+    {
+        return transport.BindPhysicalFence(fence, execution, primary);
+    }
+    S Record(ClearanceDigest const& approval)
+    {
+        RestartGrantMarker marker(transport);
+        return marker.Record({Scope(), Root, approval});
+    }
+    bool Close()
+    {
+        transport.Abandon();
+        return LeaseGone(thread);
+    }
+};
+
+bool ThreadGoneWithin(unsigned long thread, int milliseconds)
+{
+    for (int waited = 0; waited <= milliseconds; waited += 100)
+    {
+        if (Scalar("SELECT COUNT(*) FROM performance_schema.threads WHERE PROCESSLIST_ID = " +
+                std::to_string(thread)) == "0")
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return false;
+}
+
+void FenceBindRecordTerminated(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    Emit("observer_grants", true, Lines(Admin(), "SHOW GRANTS FOR " + ObserverId));
+    auto const primary = Primary();
+    Check("attested_primary_is_this_server", primary.Valid(), primary.serverUuid);
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s);
+    Check("unbound_fence_does_not_confirm", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("pre_begin_bind_positive", worker.Bind(fence, primary));
+    Check("bound_live_worker_not_terminated", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("second_bind_refused", !worker.Bind(fence, primary));
+    auto const status = worker.Record(ApprovalA);
+    Check("native_record_after_bind", status == S::RecordedDurably, Name(status));
+    Check("worker_thread_gone", LeaseGone(worker.thread));
+    Check("after_close_absent_confirms_terminated", fence.ConfirmTerminated(worker.execution, primary));
+    // Claims that differ from what was bound (simulated attestations) are refused without a lookup.
+    auto other = worker.execution;
+    other.executor = Fill(0x7C);
+    Check("other_execution_identity_not_confirmed", !fence.ConfirmTerminated(other, primary));
+    Check("other_primary_uuid_not_confirmed", !fence.ConfirmTerminated(worker.execution,
+        Primary(FenceTimeline, OtherUuid())));
+    Check("other_timeline_not_confirmed", !fence.ConfirmTerminated(worker.execution, Primary(Fill(0x7F))));
+    Check("bound_claim_still_confirms", fence.ConfirmTerminated(worker.execution, primary));
+}
+
+void FenceNoThreadsSelect(Scenario const& s)
+{
+    Check("observer_created_without_grants", CreateObserver(false));
+    {
+        auto probe = RawConnection(true);
+        unsigned const error = probe && mysql_query(probe.get(), "SELECT COUNT(*) FROM performance_schema.threads")
+            ? mysql_errno(probe.get()) : 0;
+        Check("observer_threads_read_denied", error == 1142, std::to_string(error));
+    }
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s);
+    Check("bind_refused_without_threads_select", !worker.Bind(fence, primary));
+    // Nothing is wired yet: a refused bind does not stop the native lease.
+    auto const status = worker.Record(ApprovalA);
+    Check("unwired_refused_bind_does_not_gate_native_record", status == S::RecordedDurably, Name(status));
+    Check("worker_thread_gone", LeaseGone(worker.thread));
+    Check("unbound_fence_never_confirms", !fence.ConfirmTerminated(worker.execution, primary));
+}
+
+std::string ObserverSessions()
+{
+    return Scalar("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '" + ObserverAccount + "'");
+}
+
+void FenceLookupRevokedAfterBind(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s);
+    Check("pre_begin_bind_positive", worker.Bind(fence, primary));
+    Check("threads_select_revoked", Admin().Raw("REVOKE SELECT ON performance_schema.threads FROM " + ObserverId));
+    Check("worker_closed", worker.Close());
+    Check("failed_lookup_not_terminated", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("failed_lookup_closes_observer", ObserverSessions() == "0", ObserverSessions());
+    Check("threads_select_regranted", Admin().Raw("GRANT SELECT ON performance_schema.threads TO " + ObserverId));
+    Check("lost_observer_never_confirms_after_regrant", !fence.ConfirmTerminated(worker.execution, primary));
+}
+
+void FenceObserverLost(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    unsigned long observer = 0;
+    RP::MySqlRecoveryFence fence(RawConnection(true, Link::Exact, &observer), primary);
+    FencedWorker worker(s);
+    Check("pre_begin_bind_positive", worker.Bind(fence, primary));
+    Check("observer_killed", Admin().Raw("KILL CONNECTION " + std::to_string(observer)) && LeaseGone(observer));
+    Check("worker_closed", worker.Close());
+    Check("lost_observer_not_terminated", !fence.ConfirmTerminated(worker.execution, primary));
+    RP::MySqlRecoveryFence replacement(RawConnection(true), primary);
+    Check("replacement_observer_cannot_confirm_unbound_execution",
+        !replacement.ConfirmTerminated(worker.execution, primary));
+}
+
+void FenceWrongPrimary(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    auto attempt = [&](char const* name, RP::MySqlRecoveryPrimary const& attested,
+                       RP::MySqlRecoveryPrimary const& claimed, std::optional<ClearanceDigest> timeline) {
+        RP::MySqlRecoveryFence fence(RawConnection(true), attested);
+        FencedWorker worker(s);
+        if (timeline)
+            worker.execution.timeline = *timeline;
+        bool const bound = worker.Bind(fence, claimed);
+        Check(name, !bound, "worker connection " + std::to_string(worker.thread));
+        Check("worker_closed", worker.Close());
+    };
+    // The worker's and observer's numeric connection IDs are this server's own; only the primary identity differs.
+    attempt("other_primary_same_connection_id_bind_refused", Primary(FenceTimeline, OtherUuid()),
+        Primary(FenceTimeline, OtherUuid()), std::nullopt);
+    attempt("bind_claim_differs_from_attested_primary_refused", primary, Primary(FenceTimeline, OtherUuid()),
+        std::nullopt);
+    attempt("execution_timeline_differs_from_primary_refused", primary, primary, Fill(0x7F));
+    auto shortUuid = primary;
+    shortUuid.serverUuid.pop_back();
+    attempt("malformed_primary_uuid_refused", shortUuid, shortUuid, std::nullopt);
+
+    // Bound under another (attested) timeline or incarnation: the original lineage cannot confirm it.
+    auto const other = Primary(Fill(0x7F));
+    RP::MySqlRecoveryFence fence(RawConnection(true), other);
+    FencedWorker worker(s);
+    worker.execution.timeline = other.timeline;
+    Check("bind_under_other_attested_timeline", worker.Bind(fence, other));
+    Check("worker_closed", worker.Close());
+    Check("other_lineage_not_confirmed_as_original", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("same_lineage_confirms", fence.ConfirmTerminated(worker.execution, other));
+}
+
+// A worker login held directly, so the fence's own Bind is exercised without the transport's lease-equality check.
+struct DirectWorker
+{
+    explicit DirectWorker(Scenario const& s) : connection(OperatorConnection(s, socketPath, thread)) {}
+    unsigned long thread = 0;
+    MySqlCustodyConnection connection;
+    RP::ExecutionLease Execution(std::uint64_t id) const
+    {
+        return {ClearanceTransaction{LeaseAllocator(), id, 1}, FenceExecutor, FenceTimeline};
+    }
+    bool Close()
+    {
+        connection.Close();
+        return LeaseGone(thread);
+    }
+};
+
+std::string ConnectionIdOf(MYSQL* raw)
+{
+    std::string reported;
+    if (mysql_query(raw, "SELECT CONNECTION_ID()") == 0)
+        if (MYSQL_RES* result = mysql_store_result(raw))
+        {
+            if (MYSQL_ROW row = mysql_fetch_row(result))
+                reported = row[0] ? row[0] : "";
+            mysql_free_result(result);
+        }
+    return reported;
+}
+
+void FenceIdentitySpoofed(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    {
+        // The execution names the observer's own connection.
+        unsigned long observer = 0;
+        RP::MySqlRecoveryFence fence(RawConnection(true, Link::Exact, &observer), primary);
+        DirectWorker worker(s);
+        Check("execution_naming_observer_refused", !fence.Bind(worker.connection, worker.Execution(observer),
+            primary));
+        Check("worker_closed", worker.Close());
+    }
+    {
+        // The execution names another live operator session; the positive control binds the worker's own.
+        DirectWorker other(s), worker(s);
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary), control(RawConnection(true), primary);
+        Check("execution_naming_other_live_session_refused", !fence.Bind(worker.connection,
+            worker.Execution(other.thread), primary));
+        DirectWorker own(s);
+        Check("direct_bind_positive_control", control.Bind(own.connection, own.Execution(own.thread), primary));
+        Check("workers_closed", other.Close() && worker.Close() && own.Close());
+    }
+
+    // pseudo_thread_id needs SESSION_VARIABLES_ADMIN (root here): CONNECTION_ID() then names the victim.
+    {
+        MySqlSession root(socketPath, Custody, Expected());
+        Emit("operator_roles_lack_session_variables_admin", true, Lines(root, "SELECT COUNT(*) FROM "
+            "information_schema.USER_PRIVILEGES WHERE GRANTEE LIKE '%pb59_restart%' AND PRIVILEGE_TYPE IN "
+            "('SESSION_VARIABLES_ADMIN', 'SYSTEM_VARIABLES_ADMIN', 'SUPER')"));
+    }
+    DirectWorker victim(s);
+    std::string const set = "SET SESSION pseudo_thread_id = " + std::to_string(victim.thread);
+    unsigned long impostorThread = 0;
+    auto handle = RawConnection(false, Link::Exact, &impostorThread);
+    MYSQL* raw = handle.get();
+    MySqlCustodyConnection impostor(std::move(handle));
+    bool const spoofed = raw && mysql_query(raw, set.c_str()) == 0;
+    std::string const reported = spoofed ? ConnectionIdOf(raw) : "";
+    Check("impostor_connection_id_reports_victim", reported == std::to_string(victim.thread),
+        reported + " real=" + std::to_string(impostorThread));
+    RP::MySqlRecoveryFence whileLive(RawConnection(true), primary);
+    Check("impostor_bind_refused_while_victim_live", !whileLive.Bind(impostor, victim.Execution(victim.thread),
+        primary));
+
+    // A genuine bind on the victim; the victim ends while another impostor claims its ID.
+    RP::MySqlRecoveryFence genuine(RawConnection(true), primary);
+    Check("genuine_victim_bind", genuine.Bind(victim.connection, victim.Execution(victim.thread), primary));
+    auto second = RawConnection(false);
+    MYSQL* secondRaw = second.get();
+    MySqlCustodyConnection late(std::move(second));
+    Check("victim_closed", victim.Close());
+    bool const respoofed = secondRaw && mysql_query(secondRaw, set.c_str()) == 0 &&
+        ConnectionIdOf(secondRaw) == std::to_string(victim.thread);
+    Check("impostor_claims_ended_victim_id", respoofed);
+    Check("impostor_claim_does_not_keep_ended_victim_live", genuine.ConfirmTerminated(victim.Execution(victim.thread),
+        primary));
+    RP::MySqlRecoveryFence afterVictim(RawConnection(true), primary);
+    Check("impostor_bind_refused_after_victim_ended", !afterVictim.Bind(late, victim.Execution(victim.thread),
+        primary));
+
+    // The ended execution's identifier presented again: to a fresh fence, to the fence on a new worker, and to the
+    // native transport of a new lease.
+    RP::MySqlRecoveryFence fresh(RawConnection(true), primary);
+    Check("ended_execution_not_confirmed_by_fresh_fence", !fresh.ConfirmTerminated(victim.Execution(victim.thread),
+        primary));
+    DirectWorker next(s);
+    RP::MySqlRecoveryFence nextFence(RawConnection(true), primary);
+    Check("ended_execution_id_on_new_worker_refused_by_fence", !nextFence.Bind(next.connection,
+        next.Execution(victim.thread), primary));
+    FencedWorker lease(s);
+    RP::MySqlRecoveryFence leaseFence(RawConnection(true), primary);
+    Check("ended_execution_refused_by_native_lease", !lease.transport.BindPhysicalFence(leaseFence,
+        victim.Execution(victim.thread), primary));
+    Emit("connection_ids_increase_no_reuse_observed", next.thread > victim.thread,
+        std::to_string(victim.thread) + " -> " + std::to_string(next.thread));
+    Check("workers_closed", next.Close() && lease.Close());
+}
+
+void FenceSessionStates(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    for (auto [name, link] : {std::pair{"observer_autocommit_off_bind_refused", Link::AutocommitOff},
+             std::pair{"observer_in_transaction_bind_refused", Link::InTransaction},
+             std::pair{"observer_reconnect_on_bind_refused", Link::ReconnectOn}})
+    {
+        RP::MySqlRecoveryFence fence(RawConnection(true, link), primary);
+        FencedWorker worker(s);
+        Check(name, !worker.Bind(fence, primary));
+        Check("worker_closed", worker.Close());
+    }
+    {
+        Scenario inTransaction = s;
+        inTransaction.session = Session::InTransaction;
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        FencedWorker worker(inTransaction);
+        Check("worker_in_transaction_bind_refused", !worker.Bind(fence, primary));
+        Check("worker_closed", worker.Close());
+    }
+    {
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        FencedWorker worker(s);
+        Check("worker_opened", worker.transport.Open(Scope()).has_value());
+        Check("bind_after_begin_refused", !worker.Bind(fence, primary));
+        Check("worker_closed", worker.Close());
+    }
+}
+
+// The COMMIT's outcome is uncertain to the client either way; the worker's server thread ends either way.
+void FenceUncertainCommit(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s, grantSocket);
+    Check("pre_begin_bind_positive_through_proxy", worker.Bind(fence, primary));
+    auto const status = worker.Record(ApprovalA);
+    Check("record_outcome_unconfirmed", status == S::Unconfirmed, Name(status));
+    Check("worker_thread_gone", LeaseGone(worker.thread));
+    Check("terminated_regardless_of_commit_outcome", fence.ConfirmTerminated(worker.execution, primary));
+    Emit("approval_a_spent", true, Scalar("SELECT consumed FROM pb59_test_restart_approval WHERE approval_digest = " +
+        Hex(ApprovalA)));
+}
+
+// The client closes its socket while the server thread is still executing.
+void FenceClientClosedServerRunning(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s);
+    Check("pre_begin_bind_positive", worker.Bind(fence, primary));
+    std::string const sleep = "SELECT SLEEP(3)";
+    Check("worker_statement_sent", mysql_send_query(worker.raw, sleep.data(), sleep.size()) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    worker.transport.Abandon();   // mysql_close: the client is gone
+    std::string const running = Scalar("SELECT CONCAT_WS('|', COMMAND, INFO) FROM information_schema.PROCESSLIST "
+        "WHERE ID = " + std::to_string(worker.thread));
+    Check("server_thread_still_running_after_client_close", running.find("SLEEP") != std::string::npos, running);
+    Check("client_closed_server_running_not_terminated", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("server_thread_ends", ThreadGoneWithin(worker.thread, 8000));
+    Check("terminated_after_server_thread_ends", fence.ConfirmTerminated(worker.execution, primary));
+}
+
+void FencePhase(Scenario const& s)
+{
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_unresolved_after_restart", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    std::string const before = InventoryFingerprint();
+    switch (s.fence)
+    {
+        case Fence::BindRecordTerminated: FenceBindRecordTerminated(s); break;
+        case Fence::NoThreadsSelect: FenceNoThreadsSelect(s); break;
+        case Fence::LookupRevokedAfterBind: FenceLookupRevokedAfterBind(s); break;
+        case Fence::ObserverLost: FenceObserverLost(s); break;
+        case Fence::WrongPrimary: FenceWrongPrimary(s); break;
+        case Fence::IdentitySpoofed: FenceIdentitySpoofed(s); break;
+        case Fence::SessionStates: FenceSessionStates(s); break;
+        case Fence::UncertainCommit: FenceUncertainCommit(s); break;
+        case Fence::ClientClosedServerRunning: FenceClientClosedServerRunning(s); break;
+        case Fence::None: break;
+    }
+    Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
+    std::string const markers = Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker WHERE generation = 1 AND "
+        "ordinal = 1");
+    Check("markers_for_root", markers == std::to_string(s.markers), markers);
+    std::string const held = HeldKeys() + "|" + RootState();
+    Check("root_owner_and_keys_still_held", held == "1|3|0|-|-|-", held);
+    std::string const after = InventoryFingerprint();
+    Check("inventory_unchanged", after == before, before + " -> " + after);
 }
 
 void ForgePhase(Scenario const& s)
