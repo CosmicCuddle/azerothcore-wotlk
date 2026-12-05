@@ -65,6 +65,13 @@ private:
     PrivateKey _key;
 };
 
+AuthorityEvidenceSignature SignRecord(FixtureSigner const& signer, std::optional<std::string> const& bytes)
+{
+    CHECK(bytes.has_value());
+    auto const payload = bytes.value_or("");
+    return {Issuer, signer.Sign(payload), EvidenceDigest(payload).value_or(ClearanceDigest{})};
+}
+
 void ReviewBytes()
 {
     FixtureSigner signer(1), unrelatedSigner(2);
@@ -173,6 +180,101 @@ void AuthorityRecords()
     CHECK(swapped && !VerifyEvidenceSignature(key, Issuer, *swapped, receiptSignature, *EvidenceDigest(*swapped)));
     receipt.spentAt = receipt.expiresAt;
     CHECK(!EncodeSpentApproval(receipt, Issuer));
+    receipt.spentAt = 32;
+    ++receipt.binding.marker->root.ordinal;
+    CHECK(!EncodeSpentApproval(receipt, Issuer));
+}
+
+void ProviderHandoffs()
+{
+    FixtureSigner spender(4), owner(5), observer(6), markerWriter(7), legacyObserver(8);
+    AuthorityEvidenceKeys const keys{
+        spender.Pinned(), owner.Pinned(), observer.Pinned(), markerWriter.Pinned(), legacyObserver.Pinned()};
+    Materialization const grant{Root, {43, 45, 47, 49, 51, 53, {71}}, {55}, {101, 102}, {101}, {57}, 59};
+    ClaimedIntent const intent{grant, IntentId, ExecutionId, Timeline, 10, 20, 30};
+    CommitWitness const witness{grant, IntentId, ExecutionId, Timeline, CommitOutcome::Acknowledged, 25};
+    RecordedRestartGrantMarker const marker{Root.scope, Root.root, grant.sealAllocator, grant.journalDigest,
+        {63}, "marker-operator"};
+    AcknowledgedMarker const prior{marker, {64}, Timeline};
+    ExecutionLease const lease{{{69}, 71, 73}, {75}, Timeline};
+    SpentApproval const spent{{Root, Purpose::ClearRestart, "clearance-operator", ApprovalId, {67}, marker},
+        lease, 31, 32, 40};
+    PreSpentRestartReview restart{spent, {}, Issuer, {}, intent, witness, prior};
+    RestartEvidenceSignatures signatures{
+        SignRecord(spender, EncodeSpentApproval(spent, Issuer)),
+        SignRecord(owner, EncodeClaimedIntent(intent, Issuer)),
+        SignRecord(observer, EncodeCommitWitness(witness, Issuer)),
+        SignRecord(markerWriter, EncodeMarkerWitness(prior, Issuer))};
+    CHECK(VerifyRestartEvidence(keys, restart, signatures));
+
+    auto changed = restart;
+    ++changed.spent.lease.transaction.connection;
+    CHECK(!VerifyRestartEvidence(keys, changed, signatures));
+    changed = restart;
+    changed.witness->outcome = CommitOutcome::Unknown;
+    CHECK(!VerifyRestartEvidence(keys, changed, signatures));
+    changed = restart;
+    changed.intent.reset();
+    CHECK(!VerifyRestartEvidence(keys, changed, signatures));
+    changed = restart;
+    changed.prior.reset();
+    CHECK(!VerifyRestartEvidence(keys, changed, signatures));
+    auto swapped = signatures;
+    swapped.markerWitness.reset();
+    CHECK(!VerifyRestartEvidence(keys, restart, swapped));
+    swapped = signatures;
+    swapped.markerWitness = SignRecord(observer, EncodeMarkerWitness(prior, Issuer));
+    CHECK(!VerifyRestartEvidence(keys, restart, swapped));
+    swapped = signatures;
+    swapped.materializationWitness = signatures.claimedIntent;
+    CHECK(!VerifyRestartEvidence(keys, restart, swapped));
+    changed = restart;
+    ++changed.intent->grant.target.root.ordinal;
+    changed.witness->grant = changed.intent->grant;
+    swapped = signatures;
+    swapped.claimedIntent = SignRecord(owner, EncodeClaimedIntent(*changed.intent, Issuer));
+    swapped.materializationWitness = SignRecord(observer, EncodeCommitWitness(*changed.witness, Issuer));
+    CHECK(!VerifyRestartEvidence(keys, changed, swapped));
+    changed = restart;
+    changed.witness->observedAt = spent.spentAt + 1;
+    swapped = signatures;
+    swapped.materializationWitness = SignRecord(observer, EncodeCommitWitness(*changed.witness, Issuer));
+    CHECK(!VerifyRestartEvidence(keys, changed, swapped));
+
+    restart.spent.binding.purpose = Purpose::RecordRestartMarker;
+    restart.spent.binding.marker.reset();
+    restart.prior.reset();
+    signatures.spentApproval = SignRecord(spender, EncodeSpentApproval(restart.spent, Issuer));
+    CHECK(!VerifyRestartEvidence(keys, restart, signatures));
+    signatures.markerWitness.reset();
+    CHECK(VerifyRestartEvidence(keys, restart, signatures));
+
+    auto legacySpent = restart.spent;
+    legacySpent.binding.purpose = Purpose::ClearRecovered;
+    AcknowledgedLegacyChild const child{Root,
+        {{7, 14}, Root.root, grant.original, 1, 85, 87}, Timeline, "canonical inventory"};
+    PreSpentLegacyReview legacy{legacySpent, {}, Issuer, {}, child};
+    LegacyEvidenceSignatures legacySignatures{
+        SignRecord(spender, EncodeSpentApproval(legacySpent, Issuer)),
+        SignRecord(legacyObserver, EncodeLegacyChildWitness(child, Issuer))};
+    CHECK(VerifyLegacyEvidence(keys, legacy, legacySignatures));
+    ++legacy.child->child.receiptSerial;
+    CHECK(!VerifyLegacyEvidence(keys, legacy, legacySignatures));
+    legacy.child = child;
+    auto const childFromWrongRole = SignRecord(markerWriter, EncodeLegacyChildWitness(child, Issuer));
+    CHECK(!VerifyLegacyEvidence(keys, legacy, {legacySignatures.spentApproval, childFromWrongRole}));
+    ++legacy.child->timeline[0];
+    auto const childOnWrongTimeline = SignRecord(legacyObserver, EncodeLegacyChildWitness(*legacy.child, Issuer));
+    CHECK(!VerifyLegacyEvidence(keys, legacy, {legacySignatures.spentApproval, childOnWrongTimeline}));
+    legacy.child.reset();
+    legacySignatures.childWitness.reset();
+    CHECK(!VerifyLegacyEvidence(keys, legacy, legacySignatures));
+
+    legacy.spent.binding.purpose = Purpose::ClearUnchanged;
+    CHECK(!VerifyLegacyEvidence(keys, legacy, legacySignatures));
+    legacySignatures.spentApproval = SignRecord(spender, EncodeSpentApproval(legacy.spent, Issuer));
+    CHECK(VerifyLegacyEvidence(keys, legacy, legacySignatures));
+    CHECK(!VerifyLegacyEvidence(keys, legacy, {signatures.spentApproval, std::nullopt}));
 }
 }
 
@@ -180,6 +282,7 @@ int main()
 {
     ReviewBytes();
     AuthorityRecords();
+    ProviderHandoffs();
     std::cout << "gateway signature verification: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

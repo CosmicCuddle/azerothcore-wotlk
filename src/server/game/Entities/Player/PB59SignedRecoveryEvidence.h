@@ -78,6 +78,14 @@ inline void AppendMarker(std::string& bytes, RecordedRestartGrantMarker const& m
     Append(bytes, marker.markerApproval);
     Append(bytes, marker.operatorId);
 }
+
+inline bool ValidMarker(RecordedRestartGrantMarker const& marker) noexcept
+{
+    return RootIdentity{marker.scope, marker.root}.Valid() && Nonzero(marker.markerApproval) &&
+        Nonzero(marker.selectionDigest) && Nonzero(marker.sealAllocator) &&
+        !marker.operatorId.empty() && marker.operatorId.size() <= 128 &&
+        marker.operatorId.find('\0') == std::string::npos;
+}
 }
 
 [[nodiscard]] inline std::optional<std::string> EncodeClaimedIntent(ClaimedIntent const& record,
@@ -132,9 +140,11 @@ inline void AppendMarker(std::string& bytes, RecordedRestartGrantMarker const& m
     Append(*bytes, approved.reviewDigest);
     if (approved.marker)
     {
-        if (approved.marker->operatorId.empty() || approved.marker->operatorId.size() > 128)
+        auto const& marker = *approved.marker;
+        if (!ValidMarker(marker) || RootIdentity{marker.scope, marker.root} != approved.target ||
+            marker.markerApproval == approved.approval)
             return std::nullopt;
-        AppendMarker(*bytes, *approved.marker);
+        AppendMarker(*bytes, marker);
     }
     Append(*bytes, record.lease.transaction.allocator);
     Append(*bytes, record.lease.transaction.connection);
@@ -153,11 +163,7 @@ inline void AppendMarker(std::string& bytes, RecordedRestartGrantMarker const& m
     using namespace EvidenceEncoding;
     auto bytes = Start("PB59 authority acknowledged restart marker", issuer);
     auto const& marker = record.marker;
-    RootIdentity const target{marker.scope, marker.root};
-    if (!bytes || !target.Valid() || !Nonzero(marker.markerApproval) || !Nonzero(marker.selectionDigest) ||
-        !Nonzero(marker.sealAllocator) || !Nonzero(record.approval) || !Nonzero(record.timeline) ||
-        marker.operatorId.empty() || marker.operatorId.size() > 128 ||
-        marker.operatorId.find('\0') != std::string::npos)
+    if (!bytes || !ValidMarker(marker) || !Nonzero(record.approval) || !Nonzero(record.timeline))
         return std::nullopt;
     AppendMarker(*bytes, marker);
     Append(*bytes, record.approval);
@@ -190,5 +196,94 @@ inline void AppendMarker(std::string& bytes, RecordedRestartGrantMarker const& m
     Append(*bytes, record.timeline);
     Append(*bytes, record.inventoryBytes);
     return bytes;
+}
+
+struct AuthorityEvidenceSignature
+{
+    ReviewIssuer issuer;
+    std::string bytes;
+    ClearanceDigest digest;
+};
+
+// These keys belong to the provider's trusted configuration. A received
+// issuer identifies the claimed signing key but cannot select its role.
+struct AuthorityEvidenceKeys
+{
+    PinnedEvidenceKey spentApproval;
+    PinnedEvidenceKey claimedIntent;
+    PinnedEvidenceKey materializationWitness;
+    PinnedEvidenceKey markerWitness;
+    PinnedEvidenceKey legacyChildWitness;
+};
+
+struct RestartEvidenceSignatures
+{
+    AuthorityEvidenceSignature spentApproval;
+    AuthorityEvidenceSignature claimedIntent;
+    AuthorityEvidenceSignature materializationWitness;
+    std::optional<AuthorityEvidenceSignature> markerWitness;
+};
+
+struct LegacyEvidenceSignatures
+{
+    AuthorityEvidenceSignature spentApproval;
+    std::optional<AuthorityEvidenceSignature> childWitness;
+};
+
+namespace EvidenceEncoding
+{
+template<class Record>
+bool VerifyRecord(PinnedEvidenceKey const& key, Record const& record, AuthorityEvidenceSignature const& signature,
+    std::optional<std::string> (*encode)(Record const&, ReviewIssuer const&))
+{
+    auto const bytes = encode(record, signature.issuer);
+    return bytes && VerifyEvidenceSignature(key, signature.issuer, *bytes, signature.bytes, signature.digest);
+}
+}
+
+// Providers authenticate a coherent bundle before returning it from Spend.
+// The gateway still checks the separate review, live lease and locked state.
+[[nodiscard]] inline bool VerifyRestartEvidence(AuthorityEvidenceKeys const& keys,
+    PreSpentRestartReview const& proof, RestartEvidenceSignatures const& signatures)
+{
+    using EvidenceEncoding::VerifyRecord;
+    auto const& binding = proof.spent.binding;
+    auto const purpose = binding.purpose;
+    if (purpose != Purpose::RecordRestartMarker && purpose != Purpose::ClearRestart)
+        return false;
+    bool const needsMarker = purpose == Purpose::ClearRestart;
+    if (!proof.intent || proof.intent->grant.target != binding.target ||
+        !MatchesMaterialization(proof.intent->grant, proof.spent.lease.timeline, proof.spent.spentAt,
+            proof.intent, proof.witness) ||
+        proof.prior.has_value() != needsMarker || signatures.markerWitness.has_value() != needsMarker)
+        return false;
+    if (proof.prior && (proof.prior->marker != binding.marker ||
+        proof.prior->timeline != proof.spent.lease.timeline || proof.prior->approval == binding.approval))
+        return false;
+    return VerifyRecord(keys.spentApproval, proof.spent, signatures.spentApproval, EncodeSpentApproval) &&
+        VerifyRecord(keys.claimedIntent, *proof.intent, signatures.claimedIntent, EncodeClaimedIntent) &&
+        VerifyRecord(keys.materializationWitness, *proof.witness, signatures.materializationWitness,
+            EncodeCommitWitness) &&
+        (!needsMarker ||
+            VerifyRecord(keys.markerWitness, *proof.prior, *signatures.markerWitness, EncodeMarkerWitness));
+}
+
+[[nodiscard]] inline bool VerifyLegacyEvidence(AuthorityEvidenceKeys const& keys,
+    PreSpentLegacyReview const& proof, LegacyEvidenceSignatures const& signatures)
+{
+    using EvidenceEncoding::VerifyRecord;
+    auto const& binding = proof.spent.binding;
+    auto const purpose = binding.purpose;
+    if (purpose != Purpose::ClearUnchanged && purpose != Purpose::ClearRecovered)
+        return false;
+    bool const needsChild = purpose == Purpose::ClearRecovered;
+    if (proof.child.has_value() != needsChild || signatures.childWitness.has_value() != needsChild)
+        return false;
+    if (proof.child &&
+        (proof.child->target != binding.target || proof.child->timeline != proof.spent.lease.timeline))
+        return false;
+    return VerifyRecord(keys.spentApproval, proof.spent, signatures.spentApproval, EncodeSpentApproval) &&
+        (!needsChild || VerifyRecord(keys.legacyChildWitness, *proof.child, *signatures.childWitness,
+            EncodeLegacyChildWitness));
 }
 }
