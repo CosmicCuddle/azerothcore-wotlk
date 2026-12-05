@@ -39,7 +39,8 @@ MUTANTS = {
                                         ["session_autocommit_off"]),
     "connection_open_transaction_allowed": (CONNECTION, "if (!Healthy() || (connection->server_status & "
                                             "SERVER_STATUS_IN_TRANS) ||", "if (!Healthy() ||",
-                                            ["session_handed_over_in_transaction"]),
+                                            ["session_handed_over_in_transaction",
+                                             "grant_lease_handed_over_in_transaction"]),
     "connection_id_unchecked": (CONNECTION, "ReadOne(\"SELECT CONNECTION_ID()\", {}) != connectionId ||", "",
                                 ["session_lease_id_mismatch"]),
     "writer_reread_skipped": (GRANT, "if (!row || !VerifyStoredGrant(schema, *row))", "if (!row)",
@@ -57,6 +58,8 @@ MUTANTS = {
 # - role and principal: without the role or as the world principal the lease has no custody privileges at all;
 # - position: the member query orders by position and the decoder requires strictly increasing GUIDs;
 # - connection id: Healthy() compares the lease's id with the client's thread id on every call;
+# (connection_open_transaction_allowed is caught by the grant case only: on the marker path, SET TRANSACTION ISOLATION
+# LEVEL inside an open transaction fails with 1568 and backs the guard up.)
 # - commit without journal: a failed journal insert has already invalidated the lease.
 EXPECTED_SURVIVORS = {"marker_role_unattested", "marker_principal_unattested", "marker_position_unchecked",
                       "connection_id_unchecked", "writer_commits_without_journal"}

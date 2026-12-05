@@ -167,7 +167,8 @@ using G = GrantMaterializationStatus;
 
 // Faults of the native grant transaction.
 enum class Grant { Exact, AckLostApplied, AckLostNotApplied, PlanFirstOnly, KillBeforeJournal, JournalPreseeded,
-    MemberInsertFails, ItemRowTrigger, PayloadTrigger, NoJournalInsert, JournalMetadataLock, JournalRowLock };
+    MemberInsertFails, ItemRowTrigger, PayloadTrigger, NoJournalInsert, JournalMetadataLock, JournalRowLock,
+    HandedInTransaction };
 // What happens to the committed state before the restart.
 enum class After { None, FlipPayloadByte, SwapPositions, TruncatePayload, DeleteMember, ChangeEpoch,
     ChangeAllocator, DigestOtherRoot, DigestOtherEpoch, WorldForgesSecond, WriterForgesSecond };
@@ -229,6 +230,10 @@ std::map<std::string, Scenario> const Cases{
         .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
     // An uncommitted header for the same root: the journal INSERT itself waits, after both item inserts.
     {"grant_row_lock_on_journal_insert_bounded", {.grant = Grant::JournalRowLock, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    // The grant lease is handed over inside a transaction holding unrelated pending work: START TRANSACTION would
+    // commit that work implicitly, so Begin must refuse and the close must roll it back.
+    {"grant_lease_handed_over_in_transaction", {.grant = Grant::HandedInTransaction, .grantStatus = G::Refused,
         .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
     // Malformed, reordered or replayed journals after commit (as a database administrator could leave them).
     {"payload_byte_flipped", {.after = After::FlipPayloadByte}},
@@ -448,6 +453,9 @@ void Setup(Scenario const& s)
         return;
     Check("grant_fault_prepared", PrepareGrantFault(s.grant));
 
+    if (s.grant == Grant::HandedInTransaction)
+        grantSessionSetup = {"START TRANSACTION", "INSERT INTO " + K + "item_instance (guid, itemEntry, owner_guid, "
+            "enchantments) VALUES (779, 1, 900, '')"};
     std::unique_ptr<MySqlSession> holder;
     bool const locked = s.grant == Grant::JournalMetadataLock || s.grant == Grant::JournalRowLock;
     if (locked)
@@ -497,6 +505,11 @@ void Setup(Scenario const& s)
     Check("grant_rows_durable", durable == s.durable, durable);
     std::string const links = Scalar("SELECT COUNT(*) FROM " + K + "character_inventory WHERE item IN (777, 778)");
     Check("grant_links_match_rows", links == durable, links);
+    if (s.grant == Grant::HandedInTransaction)
+    {
+        std::string const pending = Scalar("SELECT COUNT(*) FROM " + K + "item_instance WHERE guid = 779");
+        Check("pending_work_not_committed", pending == "0", pending);
+    }
     std::string const journal = JournalCounts();
     Check("journal_rows", journal == s.journal, journal);
     if (s.grantStatus == G::Committed || s.grant == Grant::AckLostApplied)
