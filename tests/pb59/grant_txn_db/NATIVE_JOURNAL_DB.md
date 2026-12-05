@@ -61,7 +61,7 @@ written out. Approval: `owner-approved:#80-7422774902`.
 
 ## Results: 45 cases, 2252 checks, 0 failed
 
-Run `nj1` at `66f86fe0`, report sha256 `0f8e75331b16b5424e246f6f5a288451c5c743f20f0b17beed1593d303b381a9`.
+Run `nj2` at `95dfae25`, report sha256 `730aec5cfae2ac0da36a11da54fbf4a0fea04fe22b839f322208667c4b1f60ab`. The mutant pass `njm2` ran at the same head.
 
 Every case also checks the following:
 
