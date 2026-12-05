@@ -32,7 +32,34 @@ To exercise the database behaviour anyway, `grant_txn_db_case.cpp` declares a **
 `mysql_warning_count()` for the one grant connection. After `mysql_stmt_execute`, that is the last statement's
 warning count. A fix belongs in #190, for example `mysql_warning_count(_connection.get())`.
 
-## Results: 106 checks, 0 failed; 6 of 6 header mutants caught
+## On #195 (`8d9f0622`): fixed, no shim; 114 checks, 0 failed; 7 of 7 mutants caught
+
+#195 drops `mysql_stmt_warning_count` and refuses warnings at the connection level in `Healthy()`:
+`!mysql_errno(connection) && !mysql_warning_count(connection) && !mysql_more_results(connection)`. This branch
+merges the #193 harness onto #195 and removes the shim, so the exact header builds against the real libmysqlclient
+8.0.46. The report records `"shim": null`.
+
+**New case, `server_warning_on_insert`.** The runner sets `GLOBAL sql_mode = ''` (restored after the case). The
+driver appends an invalid utf8mb4 sequence to the first candidate's `charges`. The value passes `InsertGrant`'s own
+checks (non-empty, at most 255 bytes), so it reaches the `INSERT`. MySQL then stores it truncated, with warning 1366,
+instead of failing. Result: Unconfirmed, custody retained, nothing durable.
+
+An over-long value would not test this: `InsertGrant` rejects `charges` over 255 bytes before any SQL. My first
+version of the case did that, and the warning mutant survived it.
+
+**New mutant, `warning_refusal_bypassed`** (drops `!mysql_warning_count(connection)`). Caught: the case reports
+Committed, and the truncated `charges` (`0 0 0 0 0 `) are durable.
+
+On 8.0.46, `mysql_warning_count` sees warnings from prepared statements (an `INSERT IGNORE` duplicate, non-strict
+truncation). A warning raised inside a trigger is **not** passed to the statement that fired it. Nothing in Core
+adds triggers to these tables, so this doesn't affect #195.
+
+Evidence at `6f9ed2d9` plus the driver change in this commit:
+- W4: `/root/pb59-custody-db-evidence/w195e`, 114/0, report sha256 `988dd479…`;
+- mutants: `w195m3`, 7/7 caught;
+- clearance: `gc195b`, 72/0; recovery markers: `rm195b`, 23 cases, 402 checks, 0 failed, the same 3 contract gaps.
+
+## Results on #190 with the shim: 106 checks, 0 failed; 6 of 6 header mutants caught
 
 | Case | Status | Database afterwards |
 |---|---|---|

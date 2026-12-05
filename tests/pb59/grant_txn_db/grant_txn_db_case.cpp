@@ -61,13 +61,14 @@ std::map<std::string, std::function<void()>> const Cases{
     {"lost_ack_not_applied", [] { Run({}); }},
     {"reconnect_enabled", [] { Run({.reconnect = true}); }},
     {"foreign_connection_id", [] { Run({.foreignConnectionId = true}); }},
-    // The runner sets a non-strict global sql_mode first, so an over-long tinytext is truncated with warning 1265
-    // instead of failing; #195's connection-level warning check must refuse it.
+    // The runner sets a non-strict global sql_mode first. Charges that pass InsertGrant's own checks (non-empty,
+    // at most 255 bytes) but hold an invalid utf8mb4 sequence are then stored truncated with warning 1366 instead
+    // of failing; #195's connection-level warning check must refuse them. (An over-long value never reaches SQL.)
     {"server_warning_on_insert", [] {
         Faults f;
         f.row = [](GrantStorageRow& row) {
             if (row.item == Candidates[0])
-                row.charges = std::string(300, '0');
+                row.charges += "\xff\xfe";
         };
         Run(std::move(f));
     }},
