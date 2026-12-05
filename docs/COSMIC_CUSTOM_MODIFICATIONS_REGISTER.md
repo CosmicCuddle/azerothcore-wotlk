@@ -967,3 +967,14 @@ when the authenticated report matches every row. Coherent empty, absent
 and recovered sets still require the existing full proof. The selected
 write set and restart recovery-marker path remain separate work. No
 schema change is required. Discard the isolated draft to roll back.
+
+### PB59 reviewed restart recovery marker (5 December 2026)
+
+The dormant operator adapter records a marker against the existing
+unresolved root under the same exclusive lease as its seal and whole
+inventory proof. It uses an independently approved review and the
+committed selected write set. Missing, changed or conflicting equipment
+or grant rows retain custody. A marker is audit evidence and releases
+no original ownership keys. The proposed tables, role-bound provider,
+grant write-set persistence and clearance revalidation require
+separate integration. Discard the draft to roll back the code.
