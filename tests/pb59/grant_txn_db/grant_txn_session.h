@@ -13,6 +13,7 @@
 #include <map>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 class Item
 {
@@ -35,6 +36,7 @@ std::string caseName, socketPath, grantSocket, serverVersion, account, password;
 std::string Custody = "acore_pb59_custody", Characters = "acore_characters";
 std::uint8_t slotBase = 23;        // backpack slot of the first granted item
 unsigned long grantThread = 0;     // the grant connection's server thread id, which the provider would attest
+std::vector<std::string> grantSessionSetup;   // statements run on the grant connection after connecting
 
 void Emit(std::string const& check, bool ok, std::string const& detail = {})
 {
@@ -127,6 +129,13 @@ MySqlGrantTransaction::Connection Connect(bool reconnect)
         return MySqlGrantTransaction::Connection(nullptr);
     }
     grantThread = mysql_thread_id(mysql);
+    for (auto const& statement : grantSessionSetup)
+        if (mysql_query(mysql, statement.c_str()))
+        {
+            Emit("grant_session_setup", false, std::to_string(mysql_errno(mysql)));
+            mysql_close(mysql);
+            return MySqlGrantTransaction::Connection(nullptr);
+        }
     // Set after connecting: mysql_real_connect resets MYSQL_OPT_RECONNECT on some client versions.
     bool const flag = reconnect;
     mysql_options(mysql, MYSQL_OPT_RECONNECT, &flag);
@@ -139,6 +148,7 @@ struct Faults
     bool foreignConnectionId = false;
     std::function<void(std::size_t position)> beforeStage = {};
     std::function<void()> beforeCommit = {};
+    std::function<void()> beforeJournal = {};         // after every item insert, before the selected-set journal
     std::function<void(GrantStorageRow&)> row = {};   // alters the staged row before its INSERT
 };
 
@@ -233,6 +243,14 @@ struct DbSession
         if (faults.row)
             faults.row(row);
         return writer.InsertGrant(tx, permit, row);
+    }
+
+    bool StageSelectedGrantJournal(InventoryWriterTransaction const& tx, GrantMaterializationAuthority const& granted,
+        std::span<std::uint32_t const> selected) noexcept
+    {
+        if (faults.beforeJournal)
+            faults.beforeJournal();
+        return writer.StageSelectedGrantJournal(tx, granted, selected);
     }
 
     bool CommitDurably(InventoryWriterTransaction const& tx) noexcept
