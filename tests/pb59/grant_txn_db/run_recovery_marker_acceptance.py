@@ -6,6 +6,9 @@ seals and materializes the grants with the exact Writer and #190 code, writes re
 and applies the case's fault, then exits as a crash would. "clear" is the restarted operator: it checks the restarted
 Writer, rebuilds any marker from the database alone and runs the exact #179/#181/#182 clearance.
 
+Checks named "contract:..." record what the protected-grant contract requires (CS01 #68 7429362201). They are
+reported apart from the characterization and are not counted as failures.
+
 Faults come from run_grant_txn_db_acceptance.py's proxy: a grant COMMIT whose acknowledgement is lost ("applied") or
 which never reaches the server ("not_applied"), or the same for the custody writer's first marker after its first
 three COMMITs pass. Provisioning, isolation, approval and teardown follow run_grant_clearance_acceptance.py. The
@@ -76,7 +79,7 @@ def main():
     listed = subprocess.run([str(binary), "--list"], capture_output=True, text=True, check=True).stdout.splitlines()
     cases = [line.split() for line in listed]
     server = Server(root, user)
-    checks, runs = [], []
+    checks, runs, contract = [], [], []
     try:
         server.start()
         for index, (case, mode, skip) in enumerate(cases):
@@ -93,7 +96,8 @@ def main():
                     r = subprocess.run([str(binary), str(server.sock), str(target), EXPECTED_VERSION, case, db,
                                         phase], capture_output=True, text=True, timeout=120)
                     lines = [json.loads(line) for line in r.stdout.splitlines() if line.startswith("{")]
-                    produced += [dict(c, phase=phase) for c in lines]
+                    produced += [dict(c, phase=phase) for c in lines if not c["check"].startswith("contract:")]
+                    contract += [dict(c, phase=phase) for c in lines if c["check"].startswith("contract:")]
                     codes.append(f"{phase}={r.returncode} {r.stderr.strip()[-200:]}".strip())
                     checks.append({"case": case, "check": f"{phase}_exit_status_0", "phase": phase,
                                    "ok": r.returncode == 0 and bool(lines), "detail": codes[-1]})
@@ -122,13 +126,19 @@ def main():
                        "for a root whose #190 grants may be durable, on a real disposable MySQL; harness review "
                        "evidence; synthetic rows; root over the socket only",
               "sources": {rel: blob(rel) for rel in INPUTS}, "migration": f"{STABLE_CORE}:{MIGRATION}",
-              "runs": runs, "checks": checks, "cases": len(cases), "total_checks": len(checks),
+              "runs": runs, "checks": checks,
+              # CS01 #68 7429362201: the protected-grant contract, reported apart from the characterization above.
+              "contract": contract, "contract_gaps": [c["case"] for c in contract if not c["ok"]],
+              "cases": len(cases), "total_checks": len(checks),
               "failed_checks": len(failed)}
     (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     shutil.rmtree(server.data)
     for c in failed:
         print(f"FAIL {c['case']}: {c['check']} {c['detail']}")
-    print(f"{len(cases)} cases, {len(checks)} checks, {len(failed)} failed; report {root / 'report.json'}")
+    for c in contract:
+        print(f"CONTRACT {'met ' if c['ok'] else 'GAP '} {c['case']}: {c['check']} actual {c['detail']}")
+    print(f"{len(cases)} cases, {len(checks)} checks, {len(failed)} failed; "
+          f"{len(contract)} contract checks, {sum(not c['ok'] for c in contract)} gaps; report {root / 'report.json'}")
     sys.exit(1 if failed else 0)
 
 

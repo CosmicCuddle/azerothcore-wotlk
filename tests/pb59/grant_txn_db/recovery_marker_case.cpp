@@ -176,7 +176,8 @@ char const* Name(WriteStatus status)
 }
 
 enum class Grants { Committed, LostAckApplied, LostAckNotApplied };
-enum class Tamper { None, DeleteSecond, MoveToOtherOwner, ChangeDurability };
+enum class Tamper { None, DeleteFirst, DeleteSecond, DeleteBoth, DeleteSecondLinkOnly, DeleteSecondInstanceOnly,
+    InsertSecond, MoveToOtherOwner, ChangeDurability };
 enum class Source { None, Database, Forged, OtherRoot, Mismatched };
 using D = GrantDisposition;
 using R = Resolution;
@@ -194,7 +195,10 @@ struct Scenario
     Source source = Source::None;
     R resolution = R::VerifiedUnchanged;
     std::array<D, 2> reviewed{D::Absent, D::Absent};
-    bool expectCleared = false;
+    bool expectCleared = false;      // characterization: what the exact code does today
+    // CS01 #68 7429362201: what the protected-grant contract requires, where it differs or must be pinned. Reported
+    // separately from the characterization and not counted as a harness failure.
+    std::optional<bool> contractCleared = std::nullopt;
     // runner
     char const* proxyMode = "none";  // "none", "applied" or "not_applied"
     int proxySkip = 0;               // matching COMMITs passed through before the fault
@@ -304,6 +308,29 @@ void Setup(Scenario const& s)
 
     switch (s.tamper)
     {
+        case Tamper::DeleteFirst:
+            Check("tamper", Admin().Raw("DELETE FROM character_inventory WHERE item = 777") &&
+                Admin().Raw("DELETE FROM item_instance WHERE guid = 777"));
+            break;
+        case Tamper::DeleteBoth:
+            Check("tamper", Admin().Raw("DELETE FROM character_inventory WHERE item IN (777, 778)") &&
+                Admin().Raw("DELETE FROM item_instance WHERE guid IN (777, 778)"));
+            break;
+        case Tamper::DeleteSecondLinkOnly:
+            Check("tamper", Admin().Raw("DELETE FROM character_inventory WHERE item = 778"));
+            break;
+        case Tamper::DeleteSecondInstanceOnly:
+            Check("tamper", Admin().Raw("DELETE FROM item_instance WHERE guid = 778"));
+            break;
+        case Tamper::InsertSecond:
+            // An intervening writer creates exactly the row #190 would have created for position 1.
+            Check("tamper", Admin().Raw("INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, "
+                    "giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, "
+                    "playedTime, text) VALUES (778, 2589, 500, 0, 0, 1, 0, '0 0 0 0 0 ', 1, '" + GrantEnchants +
+                    "', -7, 41, 3, '')") &&
+                Admin().Raw("INSERT INTO character_inventory (guid, bag, slot, item) VALUES (500, 0, " +
+                    std::to_string(slotBase + 1) + ", 778)"));
+            break;
         case Tamper::DeleteSecond:
             Check("tamper", Admin().Raw("DELETE FROM character_inventory WHERE item = 778") &&
                 Admin().Raw("DELETE FROM item_instance WHERE guid = 778"));
@@ -434,6 +461,9 @@ void Clear(Scenario const& s)
     // Refused: rejected before the clearance transaction opened. Unconfirmed: rolled back inside it.
     Check(s.expectCleared ? "cleared_durably" : "not_cleared",
         (status == ClearanceStatus::ClearedDurably) == s.expectCleared, Name(status));
+    if (s.contractCleared)
+        Emit(std::string("contract:") + (*s.contractCleared ? "cleared" : "custody_retained"),
+            (status == ClearanceStatus::ClearedDurably) == *s.contractCleared, Name(status));
     Check("collector_reads", true, std::to_string(transport.inventoryReads));
 
     std::string const root = Scalar("SELECT CONCAT_WS('|', (SELECT COUNT(*) FROM pb59_custody_active_owner WHERE "
@@ -462,11 +492,13 @@ std::map<std::string, Scenario> const Cases{
         .proxyMode = "not_applied"}},
     {"not_applied_no_marker_unchanged", {.grants = Grants::LostAckNotApplied, .source = Source::None,
         .resolution = R::VerifiedUnchanged, .reviewed = {D::Absent, D::Absent}, .expectCleared = true,
-        .proxyMode = "not_applied", .note = "nothing durable: clearable after restart without a marker"}},
+        .contractCleared = true, .proxyMode = "not_applied",
+        .note = "nothing durable: clearable after restart without a marker"}},
     {"partial_review_claims_both", {.markers = 1, .tamper = Tamper::DeleteSecond, .source = Source::Database,
         .resolution = R::VerifiedRecovered, .reviewed = {D::InInventory, D::InInventory}}},
     {"partial_review_describes_it", {.markers = 1, .tamper = Tamper::DeleteSecond, .source = Source::Database,
         .resolution = R::VerifiedRecovered, .reviewed = {D::InInventory, D::Absent}, .expectCleared = true,
+        .contractCleared = false,
         .note = "a partial state the review describes exactly is cleared"}},
     {"attribute_mismatch", {.markers = 1, .tamper = Tamper::ChangeDurability, .source = Source::Database,
         .resolution = R::VerifiedRecovered, .reviewed = {D::InInventory, D::InInventory}}},
@@ -482,6 +514,28 @@ std::map<std::string, Scenario> const Cases{
         .reviewed = {D::InInventory, D::InInventory}}},
     {"marker_present_but_unchanged_claimed", {.markers = 1, .source = Source::None,
         .resolution = R::VerifiedUnchanged, .reviewed = {D::InInventory, D::InInventory}}},
+    // CS01 #68 7429362201: negative controls for partial and mixed sealed-grant sets. After an atomic #190 attempt,
+    // a partial or mixed set means an intervening mutation, so custody must be retained even when the review
+    // describes the rows exactly. Characterization (expectCleared) and contract (contractCleared) are kept apart.
+    {"partial_first_missing_described", {.markers = 1, .tamper = Tamper::DeleteFirst, .source = Source::Database,
+        .resolution = R::VerifiedRecovered, .reviewed = {D::Absent, D::InInventory}, .expectCleared = true,
+        .contractCleared = false}},
+    {"partial_review_claims_both_absent", {.markers = 1, .tamper = Tamper::DeleteSecond, .source = Source::Database,
+        .resolution = R::VerifiedRecovered, .reviewed = {D::Absent, D::Absent}, .contractCleared = false}},
+    {"partial_unchanged_without_marker", {.tamper = Tamper::DeleteSecond, .source = Source::None,
+        .resolution = R::VerifiedUnchanged, .reviewed = {D::InInventory, D::Absent}, .contractCleared = false}},
+    {"partial_orphan_instance", {.markers = 1, .tamper = Tamper::DeleteSecondLinkOnly, .source = Source::Database,
+        .resolution = R::VerifiedRecovered, .reviewed = {D::InInventory, D::Absent}, .contractCleared = false}},
+    {"partial_dangling_link", {.markers = 1, .tamper = Tamper::DeleteSecondInstanceOnly, .source = Source::Database,
+        .resolution = R::VerifiedRecovered, .reviewed = {D::InInventory, D::Absent}, .contractCleared = false}},
+    {"mixed_after_not_applied", {.grants = Grants::LostAckNotApplied, .markers = 1, .tamper = Tamper::InsertSecond,
+        .source = Source::Database, .resolution = R::VerifiedRecovered, .reviewed = {D::Absent, D::InInventory},
+        .expectCleared = true, .contractCleared = false, .proxyMode = "not_applied"}},
+    // Both rows gone after an applied COMMIT looks exactly like "not applied" to the database. CS01 keeps the verified
+    // absent route intact, so the contract pins it as cleared.
+    {"applied_then_both_removed_absent", {.tamper = Tamper::DeleteBoth, .source = Source::None,
+        .resolution = R::VerifiedUnchanged, .reviewed = {D::Absent, D::Absent}, .expectCleared = true,
+        .contractCleared = true}},
     // Lost marker acknowledgement: the custody writer goes through the proxy, which passes its allocation, root
     // and seal COMMITs (3) and loses the marker's.
     {"marker_ack_lost_applied", {.markers = 2, .markerAckLost = true, .source = Source::Database,
