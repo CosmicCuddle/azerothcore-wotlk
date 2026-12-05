@@ -82,7 +82,8 @@ class MySqlGrantTransaction;
 template<class Session>
 concept ProtectedGrantSession = requires(Session& session, StoreScope const& scope,
     InventoryWriterTransaction const& transaction, std::string_view sql, std::span<Parameter const> parameters,
-    std::uint64_t plan, std::size_t position, std::uint32_t item, GrantCreationPermit& creation, GrantSavePermit& save)
+    std::uint64_t plan, std::size_t position, std::uint32_t item, GrantCreationPermit& creation, GrantSavePermit& save,
+    GrantMaterializationAuthority const& authority, std::span<std::uint32_t const> selected)
 {
     { session.OpenGrantMaterialization(scope) } noexcept -> std::same_as<std::optional<InventoryWriterTransaction>>;
     { session.CurrentInventoryWrite() } noexcept -> std::same_as<std::optional<InventoryWriterTransaction>>;
@@ -93,6 +94,7 @@ concept ProtectedGrantSession = requires(Session& session, StoreScope const& sco
     { session.NotifyGrantCreation(transaction, plan, position, item, creation) } noexcept -> std::same_as<bool>;
     { session.AttachGrant(transaction, plan, position, item) } noexcept -> std::same_as<bool>;
     { session.StageGrantSave(transaction, plan, position, item, save) } noexcept -> std::same_as<bool>;
+    { session.StageSelectedGrantJournal(transaction, authority, selected) } noexcept -> std::same_as<bool>;
     { session.CommitDurably(transaction) } noexcept -> std::same_as<bool>;
     { session.RetainGrantCustody(plan) } noexcept -> std::same_as<void>;
     { session.Abandon() } noexcept -> std::same_as<void>;
@@ -148,21 +150,23 @@ private:
     friend class ProtectedGrantWriter;
 
     using Verify = bool(*)(void const*) noexcept;
-    GrantSavePermit(InventoryWriterTransaction const& transaction, std::uint32_t owner, std::uint32_t item,
+    GrantSavePermit(InventoryWriterTransaction const& transaction, GrantMaterializationAuthority const& authority,
+        std::uint32_t item,
         void const* context, Verify verify) noexcept
-        : _transaction(transaction), _owner(owner), _item(item), _context(context), _verify(verify) {}
+        : _transaction(transaction), _authority(authority), _item(item), _context(context), _verify(verify) {}
 
     [[nodiscard]] bool Consume(InventoryWriterTransaction const& transaction, std::uint32_t owner,
         std::uint32_t item) noexcept
     {
-        if (_consumed || transaction != _transaction || owner != _owner || item != _item || !_verify(_context))
+        if (_consumed || transaction != _transaction || owner != _authority.actor.owner || item != _item ||
+            !_verify(_context))
             return false;
         _consumed = true;
         return true;
     }
 
     InventoryWriterTransaction const _transaction;
-    std::uint32_t const _owner;
+    GrantMaterializationAuthority const _authority;
     std::uint32_t const _item;
     void const* const _context;
     Verify const _verify;
@@ -244,12 +248,13 @@ public:
                 !_session.AttachGrant(*_transaction, serial, position, item) || !Current())
                 return GrantMaterializationStatus::Unconfirmed;
 
-            GrantSavePermit save(*_transaction, _authority->actor.owner, item, this, verify);
+            GrantSavePermit save(*_transaction, *_authority, item, this, verify);
             if (!_session.StageGrantSave(*_transaction, serial, position, item, save) || !save._consumed || !Current())
                 return GrantMaterializationStatus::Unconfirmed;
         }
 
-        if (!_session.CommitDurably(*_transaction))
+        if (!_session.StageSelectedGrantJournal(*_transaction, *_authority, plan->items) || !Current() ||
+            !_session.CommitDurably(*_transaction))
             return GrantMaterializationStatus::Unconfirmed;
 
         completion.committed = true;

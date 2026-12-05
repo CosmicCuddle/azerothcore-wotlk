@@ -1,6 +1,7 @@
 """Exercise the protected grant transaction through simulated native operations."""
 import argparse
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -10,11 +11,12 @@ parser.add_argument("--ndebug", action="store_true")
 parser.add_argument("--mutants", action="store_true")
 parser.add_argument("--mysql", action="store_true", help="Exercise the native adapter with C API fault injection")
 parser.add_argument("--mysql-version", choices=("80046", "80400"), default="80046")
+parser.add_argument("--crypto-library", default="-lcrypto", help="Link a real SHA-256 implementation")
 args = parser.parse_args()
 
 fixture = Path(__file__).with_name("protected_grant_writer_checks.cpp")
 headers = fixture.resolve().parents[2] / "src/server/database/Database/Implementation"
-name = "PB59MySqlGrantTransaction.h" if args.mysql else "PB59ProtectedGrantWriter.h"
+name = "PB59MySqlCustodyConnection.h" if args.mysql else "PB59ProtectedGrantWriter.h"
 source = (headers / name).read_text(encoding="utf-8")
 flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
 if args.ndebug:
@@ -26,11 +28,12 @@ with tempfile.TemporaryDirectory(prefix="pb59-protected-grant-") as temporary:
     binary = work / "protected-grants.exe"
     command = args.compiler + flags + ["-I", str(work), "-I", str(headers), str(fixture), "-o", str(binary)]
     if args.mysql:
+        shutil.copyfile(headers / "PB59MySqlGrantTransaction.h", work / "PB59MySqlGrantTransaction.h")
         command = args.compiler + [
             "-DPB59_TEST_MYSQL_GRANT", f"-DMYSQL_VERSION_ID={args.mysql_version}",
             "-I", str(fixture.parent / "fixtures/mysql_grant"),
             "-I", str(headers.parent),
-        ] + command[len(args.compiler):]
+        ] + command[len(args.compiler):] + [args.crypto_library]
     header.write_text(source, encoding="utf-8")
     subprocess.run(command, check=True, timeout=90)
     subprocess.run([str(binary)], check=True, timeout=30)
@@ -38,13 +41,13 @@ with tempfile.TemporaryDirectory(prefix="pb59-protected-grant-") as temporary:
     if args.mutants:
         variants = ([
             ("|| reconnect ||", "|| false ||"),
-            ("            (connection->server_status & SERVER_STATUS_IN_TRANS) ||\n", ""),
+            (" || (connection->server_status & SERVER_STATUS_IN_TRANS)", ""),
             ("|| null || error ||", "|| false || error ||"),
             ("|| null || error ||", "|| null || false ||"),
             ("mysql_stmt_num_rows(statement.get()) != 1 || ", ""),
             ("!mysql_warning_count(connection) && ", ""),
             ("mysql_stmt_affected_rows(statement.get()) == 1 &&", "true &&"),
-            ("ReadOne(\"SELECT CONNECTION_ID()\", {}) == transaction.connection &&",
+            ("ReadOne(\"SELECT CONNECTION_ID()\", {}) == _connectionId &&",
              "ReadOne(\"SELECT CONNECTION_ID()\", {}).has_value() &&"),
         ] if args.mysql else [
             ("|| !receipt.MatchesSealedItems(sealed->Items()) ", ""),
@@ -57,14 +60,19 @@ with tempfile.TemporaryDirectory(prefix="pb59-protected-grant-") as temporary:
             (" || !save._consumed", ""),
             ("!save._consumed || !Current()", "!save._consumed"),
             ("            if (startedPlan)\n                session.RetainGrantCustody(startedPlan);\n", ""),
-            ("if (!_session.CommitDurably(*_transaction))", "if (void(_session.CommitDurably(*_transaction)), false)"),
+            ("!_session.StageSelectedGrantJournal(*_transaction, *_authority, plan->items)",
+             "(void(_session.StageSelectedGrantJournal(*_transaction, *_authority, plan->items)), false)"),
+            ("!_session.CommitDurably(*_transaction)", "(void(_session.CommitDurably(*_transaction)), false)"),
         ])
-        for before, after in variants:
+        for index, (before, after) in enumerate(variants):
             if source.count(before) != 1:
                 raise RuntimeError(f"Expected one mutation site for {before}")
             header.write_text(source.replace(before, after), encoding="utf-8")
-            subprocess.run(command, check=True, timeout=90)
-            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            mutant = work / f"protected-grants-{index}.exe"
+            mutant_command = command.copy()
+            mutant_command[mutant_command.index("-o") + 1] = str(mutant)
+            subprocess.run(mutant_command, check=True, timeout=90)
+            result = subprocess.run([str(mutant)], capture_output=True, text=True, timeout=30)
             if result.returncode != 1 or not result.stderr.startswith("protected grant line "):
                 raise RuntimeError(f"Expected the grant fixture to reject {before}. Got {result!r}")
         print(f"{len(variants)}/{len(variants)} protected grant variants rejected")

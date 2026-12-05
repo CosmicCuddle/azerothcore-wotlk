@@ -394,6 +394,11 @@ struct NativeSession
         assert(writer.inserted->bag == 34 && writer.inserted->slot == 7 && writer.inserted->randomProperty == 101);
         return staged;
     }
+    bool StageSelectedGrantJournal(InventoryWriterTransaction const&, GrantMaterializationAuthority const&,
+        std::span<uint32 const> selected) noexcept
+    {
+        return selected.size() == 1 && selected.front() == guid && saves == 1;
+    }
     bool CommitDurably(InventoryWriterTransaction const&) noexcept
     {
         running = false;

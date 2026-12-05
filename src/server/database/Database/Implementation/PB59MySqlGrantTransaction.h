@@ -1,10 +1,8 @@
 #pragma once
 
-#include "MySQLWorkaround.h"
-#include "PB59ProtectedGrantWriter.h"
-#include <memory>
+#include "PB59MySqlCustodyConnection.h"
+#include "PB59GrantJournalCodec.h"
 #include <string>
-#include <type_traits>
 
 namespace PB59::Custody
 {
@@ -14,18 +12,8 @@ namespace PB59::Custody
 // of the endpoint, principal, schema/triggers, durability and writer exclusion.
 class MySqlGrantTransaction final
 {
-    struct CloseConnection
-    {
-        void operator()(MYSQL* connection) const noexcept { mysql_close(connection); }
-    };
-    struct CloseStatement
-    {
-        void operator()(MYSQL_STMT* statement) const noexcept { mysql_stmt_close(statement); }
-    };
-    using Statement = std::unique_ptr<MYSQL_STMT, CloseStatement>;
-
 public:
-    using Connection = std::unique_ptr<MYSQL, CloseConnection>;
+    using Connection = MySqlCustodyConnection::Connection;
 
     explicit MySqlGrantTransaction(Connection connection) noexcept : _connection(std::move(connection)) {}
     MySqlGrantTransaction(MySqlGrantTransaction const&) = delete;
@@ -33,33 +21,19 @@ public:
 
     [[nodiscard]] bool Begin(InventoryWriterTransaction const& transaction, std::string_view characters) noexcept
     {
-        if (std::exchange(_attempted, true))
+        if (!_connection.Begin(transaction.Valid() && MySqlCustodyConnection::ValidSchema(characters) ?
+                transaction.connection : 0))
             return false;
 
         _transaction = transaction;
-        auto* const connection = _connection.get();
-        using ClientBool = decltype(mysql_more_results(connection));
-        ClientBool reconnect = true;
-        if (!transaction.Valid() || !ValidSchema(characters) || !Healthy() ||
-            (connection->server_status & SERVER_STATUS_IN_TRANS) ||
-            !(connection->server_status & SERVER_STATUS_AUTOCOMMIT) ||
-            mysql_get_option(connection, MYSQL_OPT_RECONNECT, &reconnect) || reconnect ||
-            ReadOne("SELECT CONNECTION_ID()", {}) != transaction.connection ||
-            mysql_query(connection, "START TRANSACTION READ WRITE") || !InTransaction() || !Healthy())
-        {
-            Abandon();
-            return false;
-        }
-
         std::ranges::copy(characters, _characters.begin());
         _charactersSize = characters.size();
-        _active = true;
         return true;
     }
 
     [[nodiscard]] std::optional<InventoryWriterTransaction> CurrentInventoryWrite() const noexcept
     {
-        if (!_active || !Healthy() || !InTransaction())
+        if (!_connection.Current())
             return std::nullopt;
         return _transaction;
     }
@@ -74,10 +48,7 @@ public:
         if (CurrentInventoryWrite() != transaction || std::ranges::find(allowed, sql) == allowed.end())
             return FailRead();
 
-        auto const value = ReadOne(sql, parameters);
-        if (!value || CurrentInventoryWrite() != transaction)
-            return FailRead();
-        return value;
+        return _connection.Read(sql, parameters);
     }
 
     // No REPLACE and no upsert. A collision on the instance GUID or on the
@@ -85,28 +56,76 @@ public:
     [[nodiscard]] bool InsertGrant(InventoryWriterTransaction const& transaction, GrantSavePermit& permit,
         GrantStorageRow const& row) noexcept
     {
-        if (CurrentInventoryWrite() != transaction || !row.owner || !row.item || !row.entry ||
-            row.bag == row.item || row.duration < 0 || row.charges.empty() || row.charges.size() > 255 ||
-            row.enchantments.empty() || row.enchantments.size() > 65535 || row.text.size() > 65535 ||
+        if (CurrentInventoryWrite() != transaction || _journalStaged || _selected.size() == MaximumGrantCandidates ||
+            (_journalAuthority && *_journalAuthority != permit._authority) ||
             !permit.Consume(transaction, row.owner, row.item))
             return FailWrite();
 
         try
         {
+            auto payload = GrantJournalCodec::Encode(row);
+            if (!payload)
+                return FailWrite();
             std::string const prefix = "INSERT INTO `" + std::string(_characters.data(), _charactersSize) + "`.";
-            constexpr std::uint32_t singleItem = 1;
-            std::string_view const charges = row.charges, enchantments = row.enchantments, itemText = row.text;
-            auto instance = Bind(row.entry, row.owner, row.creator, row.giftCreator, singleItem,
-                row.duration, charges, row.flags, enchantments, row.randomProperty,
-                row.durability, row.playedTime, itemText, row.item);
-            auto link = Bind(row.owner, row.bag, row.slot, row.item);
-            if (!Insert(transaction, prefix + "item_instance "
+            auto instance = InstanceBindings(row);
+            auto link = MySqlCustodyConnection::Bind(row.owner, row.bag, row.slot, row.item);
+            if (!_connection.Insert(prefix + "item_instance "
                     "(itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, "
                     "enchantments, randomPropertyId, durability, playedTime, text, guid) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", instance) ||
-                !Insert(transaction, prefix + "character_inventory (guid, bag, slot, item) VALUES (?, ?, ?, ?)", link))
+                !_connection.Insert(prefix + "character_inventory (guid, bag, slot, item) VALUES (?, ?, ?, ?)", link))
                 return FailWrite();
-            _inserted = true;
+            _selected.push_back({row.item, std::move(*payload)});
+            _journalAuthority = permit._authority;
+            return true;
+        }
+        catch (...)
+        {
+            return FailWrite();
+        }
+    }
+
+    [[nodiscard]] bool StageSelectedGrantJournal(InventoryWriterTransaction const& transaction,
+        GrantMaterializationAuthority const& authority, std::span<std::uint32_t const> selected) noexcept
+    {
+        if (CurrentInventoryWrite() != transaction || _journalStaged || _journalAuthority != authority ||
+            authority.root.generation != transaction.generation ||
+            selected.size() != _selected.size() ||
+            !std::ranges::equal(selected, _selected, {}, {}, &LockedGrantJournal::Member::item))
+            return FailWrite();
+
+        try
+        {
+            std::ranges::sort(_selected, {}, &LockedGrantJournal::Member::item);
+            auto const& scope = authority.scope;
+            auto const& root = authority.root;
+            auto const digest = GrantJournalCodec::Digest(scope, root, authority.allocator, _selected);
+            if (!digest)
+                return FailWrite();
+            auto const count = static_cast<std::uint32_t>(_selected.size());
+            auto set = MySqlCustodyConnection::Bind(scope.installation, scope.realm, root.generation, root.ordinal,
+                scope.epoch, authority.allocator, *digest, GrantJournalFormat, count);
+            if (!_connection.Insert(GrantJournalStatement::InsertSet, set))
+                return FailWrite();
+            for (std::uint32_t index = 0; index < count; ++index)
+            {
+                auto const& item = _selected[index];
+                auto member = MySqlCustodyConnection::Bind(scope.installation, scope.realm,
+                    root.generation, root.ordinal, index, item.item);
+                std::array<MYSQL_BIND, 7> bindings{};
+                std::ranges::copy(member, bindings.begin());
+                bindings.back() = MySqlCustodyConnection::Bytes(item.payload.data(), item.payload.size());
+                if (!_connection.Insert(GrantJournalStatement::InsertMember, bindings))
+                    return FailWrite();
+            }
+            auto const schema = "`" + std::string(_characters.data(), _charactersSize) + "`.";
+            for (auto const& member : _selected)
+            {
+                auto const row = GrantJournalCodec::Decode(member.payload);
+                if (!row || !VerifyStoredGrant(schema, *row))
+                    return FailWrite();
+            }
+            _journalStaged = true;
             return true;
         }
         catch (...)
@@ -117,163 +136,61 @@ public:
 
     [[nodiscard]] bool CommitDurably(InventoryWriterTransaction const& transaction) noexcept
     {
-        bool const ready = _inserted && CurrentInventoryWrite() == transaction &&
-            ReadOne("SELECT CONNECTION_ID()", {}) == transaction.connection &&
-            CurrentInventoryWrite() == transaction;
-        // Close even after a failed acknowledgement. Neither the connection
-        // nor an unconfirmed commit is returned to a pool or retried.
-        bool const committed = ready && mysql_commit(_connection.get()) == 0 && Healthy() && !InTransaction();
+        if (_journalStaged && CurrentInventoryWrite() == transaction)
+            return _connection.Commit();
         Abandon();
-        return committed;
+        return false;
     }
 
-    void Abandon() noexcept
-    {
-        _active = false;
-        _connection.reset();
-    }
+    void Abandon() noexcept { _connection.Close(); }
 
 private:
-    [[nodiscard]] static bool ValidSchema(std::string_view schema) noexcept
+    [[nodiscard]] static auto InstanceBindings(GrantStorageRow const& row) noexcept
+        -> std::array<MYSQL_BIND, 14>
     {
-        return !schema.empty() && schema.size() <= 64 && std::ranges::all_of(schema, [](char c)
-        {
-            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-        });
+        static constexpr std::uint32_t singleItem = 1;
+        std::string_view const charges = row.charges, enchantments = row.enchantments, itemText = row.text;
+        return MySqlCustodyConnection::Bind(row.entry, row.owner, row.creator, row.giftCreator, singleItem,
+            row.duration, charges, row.flags, enchantments, row.randomProperty,
+            row.durability, row.playedTime, itemText, row.item);
     }
 
-    [[nodiscard]] bool Healthy() const noexcept
+    [[nodiscard]] bool VerifyStoredGrant(std::string const& schema, GrantStorageRow const& row)
     {
-        auto* const connection = _connection.get();
-        return connection && _transaction.connection == mysql_thread_id(connection) &&
-            !mysql_errno(connection) && !mysql_warning_count(connection) && !mysql_more_results(connection);
-    }
-
-    [[nodiscard]] bool InTransaction() const noexcept
-    {
-        return _connection && (_connection->server_status & SERVER_STATUS_IN_TRANS) &&
-            !(_connection->server_status & SERVER_STATUS_IN_TRANS_READONLY);
-    }
-
-    [[nodiscard]] static MYSQL_BIND Param(std::string_view const& value) noexcept
-    {
-        MYSQL_BIND bind{};
-        bind.buffer_type = MYSQL_TYPE_STRING;
-        bind.buffer = const_cast<char*>(value.empty() ? "" : value.data());
-        bind.buffer_length = static_cast<unsigned long>(value.size());
-        return bind;
-    }
-
-    template<std::integral T>
-    [[nodiscard]] static MYSQL_BIND Param(T const& value) noexcept
-    {
-        static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8);
-        MYSQL_BIND bind{};
-        if constexpr (sizeof(T) == 1)
-            bind.buffer_type = MYSQL_TYPE_TINY;
-        else if constexpr (sizeof(T) == 2)
-            bind.buffer_type = MYSQL_TYPE_SHORT;
-        else if constexpr (sizeof(T) == 4)
-            bind.buffer_type = MYSQL_TYPE_LONG;
-        else
-            bind.buffer_type = MYSQL_TYPE_LONGLONG;
-        // The C API uses a mutable pointer for parameters it reads.
-        bind.buffer = const_cast<T*>(&value);
-        bind.is_unsigned = std::is_unsigned_v<T>;
-        return bind;
-    }
-
-    template<class... T>
-    [[nodiscard]] static std::array<MYSQL_BIND, sizeof...(T)> Bind(T const&... values) noexcept
-    {
-        return std::array{Param(values)...};
-    }
-
-    [[nodiscard]] Statement Execute(std::string_view sql, std::span<MYSQL_BIND> inputs) noexcept
-    {
-        if (!Healthy())
-            return {};
-        Statement statement(mysql_stmt_init(_connection.get()));
-        if (!statement || mysql_stmt_prepare(statement.get(), sql.data(), static_cast<unsigned long>(sql.size())) ||
-            mysql_stmt_param_count(statement.get()) != inputs.size() || !Healthy())
-            return {};
-        if (!inputs.empty())
-        {
-#if MYSQL_VERSION_ID >= 80300
-            if (mysql_stmt_bind_named_param(statement.get(), inputs.data(), inputs.size(), nullptr))
-#else
-            if (mysql_stmt_bind_param(statement.get(), inputs.data()))
-#endif
-                return {};
-        }
-        // Healthy checks warnings on this connection immediately after execution.
-        if (!Healthy() || (_active && !InTransaction()) || mysql_stmt_execute(statement.get()) || !Healthy())
-            return {};
-        return statement;
-    }
-
-    [[nodiscard]] std::optional<std::uint64_t> ReadOne(std::string_view sql,
-        std::span<Parameter const> parameters) noexcept
-    {
-        std::array<MYSQL_BIND, 12> inputs{};
-        if (parameters.size() > inputs.size())
-            return std::nullopt;
-        for (std::size_t i = 0; i < parameters.size(); ++i)
-        {
-            if (auto number = std::get_if<std::uint64_t>(&parameters[i]))
-                inputs[i] = Param(*number);
-            else
-            {
-                auto const& bytes = std::get<RestoreEpoch>(parameters[i]);
-                inputs[i].buffer_type = MYSQL_TYPE_BLOB;
-                inputs[i].buffer = const_cast<std::uint8_t*>(bytes.data());
-                inputs[i].buffer_length = bytes.size();
-            }
-        }
-        auto statement = Execute(sql, std::span(inputs).first(parameters.size()));
-        if (!statement || mysql_stmt_field_count(statement.get()) != 1 || mysql_stmt_store_result(statement.get()) ||
-            mysql_stmt_num_rows(statement.get()) != 1 || !Healthy())
-            return std::nullopt;
-        std::uint64_t value = 0;
-        auto result = Param(value);
-        using BindFlag = std::remove_pointer_t<decltype(result.is_null)>;
-        BindFlag null = false, error = false;
-        result.is_null = &null;
-        result.error = &error;
-        if (mysql_stmt_bind_result(statement.get(), &result) || mysql_stmt_fetch(statement.get()) || null || error ||
-            mysql_stmt_fetch(statement.get()) != MYSQL_NO_DATA || mysql_stmt_close(statement.release()) || !Healthy())
-            return std::nullopt;
-        return value;
-    }
-
-    [[nodiscard]] bool Insert(InventoryWriterTransaction const& transaction, std::string_view sql,
-        std::span<MYSQL_BIND> inputs) noexcept
-    {
-        if (CurrentInventoryWrite() != transaction)
+        auto instance = InstanceBindings(row);
+        instance[6] = MySqlCustodyConnection::Bytes(row.charges.data(), row.charges.size());
+        instance[8] = MySqlCustodyConnection::Bytes(row.enchantments.data(), row.enchantments.size());
+        instance[12] = MySqlCustodyConnection::Bytes(row.text.data(), row.text.size());
+        if (_connection.ReadBound("SELECT EXISTS (SELECT 1 FROM " + schema + "item_instance "
+                "WHERE itemEntry = ? AND owner_guid = ? AND creatorGuid = ? AND giftCreatorGuid = ? AND count = ? "
+                "AND duration = ? AND CAST(charges AS BINARY) = ? AND flags = ? AND CAST(enchantments AS BINARY) = ? "
+                "AND randomPropertyId = ? AND durability = ? AND playedTime = ? AND CAST(text AS BINARY) = ? "
+                "AND guid = ?)", instance) != 1)
             return false;
-        auto statement = Execute(sql, inputs);
-        return statement && !mysql_stmt_field_count(statement.get()) && mysql_stmt_affected_rows(statement.get()) == 1 &&
-            mysql_stmt_close(statement.release()) == 0 && CurrentInventoryWrite() == transaction;
+
+        auto link = MySqlCustodyConnection::Bind(row.owner, row.bag, row.slot, row.item);
+        return _connection.ReadBound("SELECT EXISTS (SELECT 1 FROM " + schema + "character_inventory "
+            "WHERE guid = ? AND bag = ? AND slot = ? AND item = ?)", link) == 1;
     }
 
     [[nodiscard]] bool FailWrite() noexcept
     {
-        _active = false;
+        _connection.Invalidate();
         return false;
     }
 
     [[nodiscard]] std::nullopt_t FailRead() noexcept
     {
-        _active = false;
+        _connection.Invalidate();
         return std::nullopt;
     }
 
-    Connection _connection;
+    MySqlCustodyConnection _connection;
     InventoryWriterTransaction _transaction;
     std::array<char, 64> _characters{};
     std::size_t _charactersSize = 0;
-    bool _attempted = false;
-    bool _active = false;
-    bool _inserted = false;
+    std::vector<LockedGrantJournal::Member> _selected;
+    std::optional<GrantMaterializationAuthority> _journalAuthority;
+    bool _journalStaged = false;
 };
 }

@@ -731,6 +731,22 @@ active ownership tables keep their current formats.
 | `pb59_custody_grant_write_member` | Ordered typed link and instance payloads for the selected GUIDs. Key by root and position, with a unique root and item key. Use a bounded, versioned encoding preserving every column, including SQL NULL and exact string bytes. The grant writer inserts all members in the same materialization commit. |
 | `pb59_custody_restart_marker` | One insert per root, with a foreign key to the write set. Store the restore epoch, seal allocator, selection digest, approved evidence digest, authenticated operator identity and database timestamp. Require a unique approved evidence digest per installation, realm and epoch. |
 
+The native grant transaction builds the selected journal from the exact
+rows admitted by its save permits. The durable source uses
+`allocator_incarnation`, `format_version` and `selected_count` in the
+write-set header, and `position`, `item_guid` and `payload` in each member.
+The marker cannot be inferred by reconstructing old item rows. Format 1
+binds the scope and restore epoch, root, old allocator, selected count,
+sorted GUIDs and bounded payload bytes with SHA-256. The member payload
+contains the fixed-width typed columns and three non-null, length-prefixed
+strings written by the protected grant path. It refuses malformed or
+oversized payloads. A journal insert failure poisons the same lease that
+holds both inventory inserts. Commit requires the complete exact selected
+set. Before commit, the writer rereads each staged instance and link
+against its journal payload. Text fields compare as binary bytes. A
+missing or changed row closes the lease without committing any of the
+items or journal. An uncertain acknowledgement never triggers a retry.
+
 The reviewed approval binds the existing root and original owner stamp,
 the old seal allocator and exact candidate list, the durable selection
 digest, the complete reviewed inventory and the authenticated operator.

@@ -27,13 +27,15 @@ struct MYSQL_BIND
 struct MYSQL
 {
     enum class Fault { None, Begin, ConnectionId, ReadNull, ReadMultiple, ReadTruncated, DuplicateInstance,
-        DuplicateSlot, ReconnectAfterInstance, ImplicitCommit, InsertWarning, ZeroAffected, CommitLost };
+        DuplicateSlot, JournalMember, StoredGrantChanged, ReconnectAfterInstance, ImplicitCommit, InsertWarning,
+        ZeroAffected, CommitLost };
     Fault fault = Fault::None;
     unsigned int server_status = SERVER_STATUS_AUTOCOMMIT, warnings = 0;
     unsigned long thread = 61;
     bool reconnect = false;
     std::uint64_t value = 0;
     unsigned closes = 0, starts = 0, commits = 0, pendingRows = 0, durableRows = 0, identityReads = 0;
+    unsigned storedGrantChecks = 0;
     std::vector<std::string> inserts;
     std::vector<std::vector<std::string>> parameters;
 };
@@ -146,6 +148,9 @@ inline int mysql_stmt_execute(MYSQL_STMT* statement)
     bool instance = statement->sql.find(".item_instance") != std::string::npos;
     connection.inserts.push_back(statement->sql);
     connection.parameters.push_back(statement->parameters);
+    if (statement->sql.starts_with("INSERT INTO pb59_custody_grant_write_member") &&
+        connection.fault == MYSQL::Fault::JournalMember)
+        return 1;
     if (connection.fault == (instance ? MYSQL::Fault::DuplicateInstance : MYSQL::Fault::DuplicateSlot))
         return 1;
     ++connection.pendingRows;
@@ -182,6 +187,12 @@ inline int mysql_stmt_fetch(MYSQL_STMT* statement)
     {
         auto const different = connection.fault == MYSQL::Fault::ConnectionId && connection.identityReads > 1;
         *static_cast<std::uint64_t*>(statement->result.buffer) = connection.thread + different;
+    }
+    else if (statement->sql.starts_with("SELECT EXISTS (SELECT 1 FROM `"))
+    {
+        ++connection.storedGrantChecks;
+        *static_cast<std::uint64_t*>(statement->result.buffer) =
+            connection.fault != MYSQL::Fault::StoredGrantChanged;
     }
     else
     {

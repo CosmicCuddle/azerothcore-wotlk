@@ -978,3 +978,13 @@ or grant rows retain custody. A marker is audit evidence and releases
 no original ownership keys. The proposed tables, role-bound provider,
 grant write-set persistence and clearance revalidation require
 separate integration. Discard the draft to roll back the code.
+
+### PB59 durable selected grant journal (5 December 2026)
+
+The protected grant writer records the exact selected item rows with
+the same physical transaction as the instance and inventory inserts.
+The bounded canonical payload and SHA-256 digest bind the original
+scope, receipt, selected GUIDs and values. The writer compares the
+stored item and slot rows to that payload before committing. Missing or
+changed rows keep custody. The journal schema still requires review
+and provisioning before any activation.

@@ -101,7 +101,7 @@ enum class Fault
 {
     None, Open, ScopeLock, MissingRoot, MissingOriginal, MissingSeal, Count, Member, Inspect, ReconnectDuringRead,
     OwnerChangesDuringCallback, ReplanAfterAttach, AllocatorChangesAfterSave, Callback, Attach, Save, Commit, AckLost,
-    UnspentPermit, UnspentSave
+    UnspentPermit, UnspentSave, Journal
 };
 
 struct Session
@@ -276,6 +276,14 @@ struct Session
         return fault != Fault::AckLost;
     }
 
+    bool StageSelectedGrantJournal(InventoryWriterTransaction const& tx, GrantMaterializationAuthority const& bound,
+        std::span<std::uint32_t const> selected) noexcept
+    {
+        CHECK(tx == current && bound == authority && std::ranges::equal(selected, plan.items));
+        CHECK(saves == plan.items.size() && !commits);
+        return fault != Fault::Journal;
+    }
+
     void RetainGrantCustody(std::uint64_t serial) noexcept
     {
         CHECK(serial == plan.serial && callbacks && !abandons);
@@ -374,6 +382,7 @@ void RequireRecovery()
             std::tuple{Fault::Attach, 1u, 1u, 0u, 0u},
             std::tuple{Fault::Save, 1u, 1u, 1u, 0u},
             std::tuple{Fault::UnspentSave, 1u, 1u, 1u, 0u},
+            std::tuple{Fault::Journal, 2u, 2u, 2u, 0u},
             std::tuple{Fault::Commit, 2u, 2u, 2u, 1u},
             std::tuple{Fault::AckLost, 2u, 2u, 2u, 1u}})
     {
@@ -435,9 +444,16 @@ struct NativeSession : Session
         return writer.InsertGrant(tx, permit, row);
     }
 
+    bool StageSelectedGrantJournal(InventoryWriterTransaction const& tx, GrantMaterializationAuthority const& bound,
+        std::span<std::uint32_t const> selected) noexcept
+    {
+        return Session::StageSelectedGrantJournal(tx, bound, selected) &&
+            writer.StageSelectedGrantJournal(tx, bound, selected);
+    }
+
     bool CommitDurably(InventoryWriterTransaction const& tx) noexcept
     {
-        CHECK(saves == plan.items.size() && connection.pendingRows == 4);
+        CHECK(saves == plan.items.size() && connection.pendingRows == 7);
         return writer.CommitDurably(tx);
     }
 
@@ -454,7 +470,8 @@ void NativeTransactions()
     for (auto const fault : {NativeFault::None, NativeFault::Begin, NativeFault::ReadNull, NativeFault::ReadMultiple,
         NativeFault::ReadTruncated, NativeFault::DuplicateInstance, NativeFault::DuplicateSlot,
         NativeFault::ReconnectAfterInstance, NativeFault::ImplicitCommit, NativeFault::InsertWarning,
-        NativeFault::ZeroAffected, NativeFault::CommitLost, NativeFault::ConnectionId})
+        NativeFault::ZeroAffected, NativeFault::JournalMember, NativeFault::StoredGrantChanged,
+        NativeFault::CommitLost, NativeFault::ConnectionId})
     {
         NativeSession session;
         auto& db = session.connection;
@@ -469,23 +486,52 @@ void NativeTransactions()
             (committed ? GrantMaterializationStatus::Committed : GrantMaterializationStatus::Unconfirmed)));
         CHECK(db.starts == 1 && db.closes == 1 && db.pendingRows == 0 && !session.CurrentInventoryWrite());
         CHECK(db.commits == unsigned(committed || ackLost));
-        CHECK(db.durableRows == ((committed || ackLost) ? 4 : 0));
+        CHECK(db.durableRows == ((committed || ackLost) ? 7 : 0));
         CHECK(session.retains == unsigned(!beforeEffects && !committed));
         CHECK(!session.writer.Begin(Transaction, session.characters));
         if (beforeEffects)
             CHECK(db.inserts.empty() && session.callbacks == 0);
         else if (committed)
         {
-            CHECK(db.inserts.size() == 4 && db.identityReads == 2 && session.callbacks == 2);
+            CHECK(db.inserts.size() == 7 && db.identityReads == 2 && session.callbacks == 2);
+            CHECK(db.storedGrantChecks == 4);
             CHECK(db.inserts[0].starts_with("INSERT INTO `test_characters`.item_instance "));
             CHECK(db.inserts[1].starts_with("INSERT INTO `test_characters`.character_inventory "));
             CHECK((db.parameters[0] == std::vector<std::string>{
                 "93", "45", "0", "0", "1", "700", "-1 0 0 0 0 ", "17", "0 0 0 ", "-78", "57", "0", "", "207"}));
             CHECK((db.parameters[1] == std::vector<std::string>{"45", "19", "5", "207"}));
             CHECK((db.parameters[3] == std::vector<std::string>{"45", "19", "6", "201"}));
+            CHECK(db.inserts[4] == GrantJournalStatement::InsertSet && db.parameters[4][8] == "2");
+            CHECK(db.inserts[5] == GrantJournalStatement::InsertMember && db.parameters[5][5] == "201");
+            CHECK(db.inserts[6] == GrantJournalStatement::InsertMember && db.parameters[6][5] == "207");
+            auto first = GrantJournalCodec::Decode(db.parameters[5][6]);
+            auto second = GrantJournalCodec::Decode(db.parameters[6][6]);
+            CHECK(first && first->item == 201 && first->slot == 6 && first->randomProperty == -78);
+            CHECK(second && second->item == 207 && second->slot == 5 && second->charges == "-1 0 0 0 0 ");
+            std::array const entries{LockedGrantJournal::Member{201, db.parameters[5][6]},
+                LockedGrantJournal::Member{207, db.parameters[6][6]}};
+            auto const digest = GrantJournalCodec::Digest(Scope, Root, Allocator, entries);
+            constexpr GrantJournalDigest expected{0x46, 0xe7, 0x22, 0xa4, 0x6a, 0x40, 0x6a, 0x5c,
+                0xac, 0xac, 0xb9, 0x70, 0x19, 0x70, 0x58, 0xe3, 0xf7, 0x20, 0x38, 0x4f, 0x0a, 0x8d, 0x6b, 0xf8,
+                0x6a, 0xd2, 0xc8, 0x6f, 0x93, 0x90, 0x52, 0x5d};
+            CHECK(digest == expected);
+            CHECK(digest && db.parameters[4][6] ==
+                std::string(reinterpret_cast<char const*>(digest->data()), digest->size()));
+            auto const& payload = entries.front().payload;
+            CHECK(!GrantJournalCodec::Decode(std::string_view(payload).substr(0, payload.size() - 1)));
+            CHECK(!GrantJournalCodec::Decode(payload + "x"));
+            auto changed = entries;
+            changed.front().payload.back() ^= 1;
+            CHECK(GrantJournalCodec::Digest(Scope, Root, Allocator, changed) != digest);
+            std::ranges::reverse(changed);
+            CHECK(!GrantJournalCodec::Digest(Scope, Root, Allocator, changed));
         }
         else if (fault == NativeFault::DuplicateSlot)
             CHECK(db.inserts.size() == 2 && session.callbacks == 1);
+        else if (fault == NativeFault::JournalMember)
+            CHECK(db.inserts.size() == 6 && session.callbacks == 2);
+        else if (fault == NativeFault::StoredGrantChanged)
+            CHECK(db.inserts.size() == 7 && session.callbacks == 2 && db.storedGrantChecks == 1);
         else if (fault != NativeFault::ConnectionId && !ackLost)
             CHECK(db.inserts.size() == 1 && session.callbacks == 1);
     }
