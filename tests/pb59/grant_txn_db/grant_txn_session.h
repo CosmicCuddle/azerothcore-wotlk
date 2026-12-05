@@ -139,6 +139,7 @@ struct Faults
     bool foreignConnectionId = false;
     std::function<void(std::size_t position)> beforeStage = {};
     std::function<void()> beforeCommit = {};
+    std::function<void(GrantStorageRow&)> row = {};   // alters the staged row before its INSERT
 };
 
 // The native side of the contract, reduced to what the database sees. The plan is the sealed candidates in order.
@@ -229,6 +230,8 @@ struct DbSession
         row.playedTime = 3;
         row.charges = "0 0 0 0 0 ";
         row.enchantments = "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ";
+        if (faults.row)
+            faults.row(row);
         return writer.InsertGrant(tx, permit, row);
     }
 

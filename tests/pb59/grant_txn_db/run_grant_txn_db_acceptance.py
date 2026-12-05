@@ -66,6 +66,9 @@ CASES = {
     "concurrent_duplicate_waits": ([], None, "Committed", True),
     "lost_ack_applied": ([], "applied", "Unconfirmed", True),
     "lost_ack_not_applied": ([], "not_applied", "Unconfirmed", False),
+    # #195: on a server with a non-strict sql_mode, an over-long value is truncated with a warning instead of an
+    # error. The grant transaction doesn't pin sql_mode, so its warning check must refuse the INSERT.
+    "server_warning_on_insert": (["SET GLOBAL sql_mode = ''"], None, "Unconfirmed", False),
 }
 
 
@@ -293,6 +296,8 @@ def main():
                 grant_socket = root / "run" / "proxy.sock"
                 proxy = Proxy(grant_socket, server.sock, mode)
             result, emitted, code = run_case(name, grant_socket)
+            if name == "server_warning_on_insert":
+                sql("SET GLOBAL sql_mode = DEFAULT")
             if proxy:
                 proxy.close()
                 grant_socket.unlink()

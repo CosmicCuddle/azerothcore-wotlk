@@ -61,6 +61,16 @@ std::map<std::string, std::function<void()>> const Cases{
     {"lost_ack_not_applied", [] { Run({}); }},
     {"reconnect_enabled", [] { Run({.reconnect = true}); }},
     {"foreign_connection_id", [] { Run({.foreignConnectionId = true}); }},
+    // The runner sets a non-strict global sql_mode first, so an over-long tinytext is truncated with warning 1265
+    // instead of failing; #195's connection-level warning check must refuse it.
+    {"server_warning_on_insert", [] {
+        Faults f;
+        f.row = [](GrantStorageRow& row) {
+            if (row.item == Candidates[0])
+                row.charges = std::string(300, '0');
+        };
+        Run(std::move(f));
+    }},
     {"kill_between_items", [] {
         Faults f;
         f.beforeStage = [](std::size_t position) {
