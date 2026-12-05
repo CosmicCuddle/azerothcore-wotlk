@@ -56,9 +56,7 @@ enum class Fault
 struct Transport
 {
     explicit Transport(bool recovered = true) : request(Request(recovered)),
-        review{InventoryReviewBinding::Capture(request), Transaction.allocator, {},
-            {{201, GrantDisposition::Absent}, {202, recovered ? GrantDisposition::InInventory :
-                GrantDisposition::Absent}}},
+        review{InventoryReviewBinding::Capture(request), Transaction.allocator, {}, {}},
         catalog(Grants.begin(), Grants.end())
     {
         AddItem(review.expected, 71, 0);
@@ -66,8 +64,13 @@ struct Transport
         AddItem(review.expected, 73, 2); // Original omitted by the recovery child's write set.
         AddItem(review.expected, 80, 3); // Unrelated owner inventory is part of the reviewed baseline.
         review.expected.gifts.push_back({73, 45, 244, 8});
-        if (recovered)
-            AddItem(review.expected, 202, 4);
+        for (std::size_t index = 0; index < Grants.size(); ++index)
+        {
+            auto const item = Grants[index];
+            review.grants.push_back({item, recovered ? GrantDisposition::InInventory : GrantDisposition::Absent});
+            if (recovered)
+                AddItem(review.expected, item, static_cast<std::uint8_t>(4 + index));
+        }
         observation.rows = review.expected;
         std::ranges::reverse(observation.rows.links);
         std::ranges::reverse(observation.rows.instances);
@@ -261,7 +264,7 @@ void Success()
     }
 
     Transport large;
-    for (std::uint8_t i = 5; i < 80; ++i)
+    for (std::uint8_t i = 6; i < 81; ++i)
         AddItem(large.review.expected, 900u + i, i);
     large.observation.rows = large.review.expected;
     WholeInventoryClearance clearance(large, Scope);
@@ -322,11 +325,15 @@ void RejectStaleOrIncompleteEvidence()
     Reject([](auto& t) { t.missingCandidate = 0; });
     Reject([](auto& t) { t.review.grants.front().disposition = GrantDisposition::Unresolved; });
     Reject([](auto& t) { t.review.grants.back().disposition = GrantDisposition::Absent; });
-    Reject([](auto& t) { t.review.grants.front().disposition = GrantDisposition::InInventory; });
+    Reject([](auto& t) { t.review.grants.front().disposition = GrantDisposition::Absent; });
 
     Transport unchanged(false);
-    unchanged.review.grants.front().disposition = GrantDisposition::InInventory;
-    AddItem(unchanged.review.expected, 201, 5);
+    for (std::size_t index = 0; index < unchanged.review.grants.size(); ++index)
+    {
+        auto& grant = unchanged.review.grants[index];
+        grant.disposition = GrantDisposition::InInventory;
+        AddItem(unchanged.review.expected, grant.item, static_cast<std::uint8_t>(4 + index));
+    }
     unchanged.observation.rows = unchanged.review.expected;
     Refused(unchanged);
 
@@ -337,14 +344,43 @@ void RejectStaleOrIncompleteEvidence()
     Refused(unsealed);
 }
 
+void RejectMatchingMixedGrants()
+{
+    for (auto missing : Grants)
+    {
+        Transport transport;
+        for (auto& grant : transport.review.grants)
+            if (grant.item == missing)
+                grant.disposition = GrantDisposition::Absent;
+        auto& rows = transport.review.expected;
+        std::erase_if(rows.links, [&](auto const& row) { return row.item == missing; });
+        std::erase_if(rows.instances, [&](auto const& row) { return row.guid == missing; });
+        transport.observation.rows = rows;
+        std::ranges::reverse(transport.review.grants);
+
+        // The observed snapshot exactly matches the authenticated report.
+        // The operator must still retain the entire protected root.
+        Refused(transport);
+        CHECK(transport.scanned);
+        CHECK(std::ranges::equal(transport.lookup, std::array{71u, 72u, 73u, 80u, 201u, 202u}));
+    }
+}
+
 void RejectBadRows()
 {
     Reject([](auto& t) { t.observation.rows.links.pop_back(); });
     Reject([](auto& t) { t.observation.rows.instances.pop_back(); });
     Reject([](auto& t) { t.observation.rows.gifts.clear(); });
     Reject([](auto& t) { t.observation.rows.links.push_back(t.observation.rows.links.front()); });
-    Reject([](auto& t) { AddItem(t.observation.rows, 89, 5); });
-    Reject([](auto& t) { AddItem(t.observation.rows, 201, 5); t.observation.rows.links.back().owner = 504; });
+    Reject([](auto& t) { AddItem(t.observation.rows, 89, 6); });
+    Reject([](auto& t)
+    {
+        auto& links = t.observation.rows.links;
+        auto const grant = std::ranges::find(links, 201u, &InventoryReadbackLink::item);
+        CHECK(grant != links.end());
+        if (grant != links.end())
+            grant->owner = 504;
+    });
     Reject([](auto& t) { t.observation.rows.gifts.push_back({201, 504, 244, 8}); });
     Reject([](auto& t) { t.observation.externalReferences.push_back(201); });
     Reject([](auto& t) { t.observation.rows.links.front().owner = 504; });
@@ -418,6 +454,7 @@ int main()
 {
     Success();
     RejectStaleOrIncompleteEvidence();
+    RejectMatchingMixedGrants();
     RejectBadRows();
     Transactions();
     std::cout << "whole inventory clearance: " << checks << " checks, " << failures << " failures\n";

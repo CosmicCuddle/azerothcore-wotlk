@@ -958,3 +958,12 @@ keys, connection changes and uncertain commit retain recovery custody.
 The protected destination owner, attested connection provider and
 disposable MySQL acceptance remain release dependencies. Discard the
 isolated draft to roll back.
+
+### PB59 custody for mixed protected grants (5 December 2026)
+
+The whole-inventory operator proof holds the entire protected root when
+the sealed candidates resolve to both present and absent. It holds even
+when the authenticated report matches every row. Coherent empty, absent
+and recovered sets still require the existing full proof. The selected
+write set and restart recovery-marker path remain separate work. No
+schema change is required. Discard the isolated draft to roll back.
