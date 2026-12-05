@@ -102,7 +102,7 @@ jobs:
           for suffix in (
               "/src/server/game/Spells/Spell.cpp",
               "/mod-individual-progression/src/vanillaScripts/instance_molten_core.cpp",
-              "/mod-playerbots/src/Bot/PlayerbotFactory.cpp",
+              "/mod-playerbots/src/Bot/Factory/PlayerbotFactory.cpp",
               "/mod-naxxramas-core/src/Systems/BotRaidConsumables.cpp",
               "/mod-naxxramas-core/src/Systems/HunterAmmoProvision.cpp",
           ):
