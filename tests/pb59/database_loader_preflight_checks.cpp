@@ -1,5 +1,6 @@
 #include "DatabaseLoader.h"
 #include "PB59CustodyBoot.h"
+#include "PB59GatewayDatabaseAdmission.h"
 #include "database_loader_fixture_stubs.h"
 #include <initializer_list>
 #include <iostream>
@@ -277,6 +278,87 @@ namespace
             Events.clear();
         }
     }
+
+    namespace Recovery = Custody::RecoveryProof;
+    Custody::ClearanceDigest const StartupTimeline{95};
+
+    struct GatewayReader : BootSession
+    {
+        std::optional<Custody::ClearanceDigest> AttestedTimeline() noexcept { return StartupTimeline; }
+    };
+
+    struct GatewayAuthority
+    {
+        std::optional<Recovery::StartupFence> held = Recovery::StartupFence{StartupScope, StartupTimeline, 42};
+        Recovery::ExecutionDisposition disposition = Recovery::ExecutionDisposition::AllReconciled;
+        std::string_view loseAfter;
+
+        std::optional<Recovery::StartupFence> CurrentStartupFence() noexcept
+        {
+            if (!loseAfter.empty() && std::ranges::find(Events, loseAfter) != Events.end())
+                return std::nullopt;
+            return held;
+        }
+
+        std::optional<Recovery::ExecutionDisposition> ReadExecutionDisposition(Recovery::StartupFence const& fence)
+            noexcept
+        {
+            LOADER_CHECK(held == fence);
+            Events.emplace_back("read execution disposition");
+            return disposition;
+        }
+    };
+
+    void CheckGatewayAdmission()
+    {
+        std::vector<std::string> const afterPreflight{"open login", "open characters", "check grant isolation",
+            "snapshot", "count stores", "read store", "read custody", "finish snapshot", "read execution disposition"};
+        std::vector<std::string> const loading{"populate login", "populate characters", "update login",
+            "update characters", "prepare login", "prepare characters"};
+
+        // -1 represents an unresolved authority execution with empty
+        // custody rows. 0..5 lose the real fence after a loader operation.
+        for (int loss = -1; loss <= static_cast<int>(loading.size()); ++loss)
+        {
+            LoginPool login("login");
+            CharacterPool characters("characters");
+            GatewayReader db;
+            GatewayAuthority authority{};
+            if (loss < 0)
+                authority.disposition = Recovery::ExecutionDisposition::PendingOrUnknown;
+            else if (static_cast<std::size_t>(loss) < loading.size())
+                authority.loseAfter = loading[loss];
+
+            auto loader = Recovery::MakeGatewayDatabaseLoader("fixture", DatabaseLoader::DATABASE_MASK_ALL, {},
+                db, authority, StartupScope);
+            loader.AddDatabase(login, "Login").AddDatabase(characters, "Character");
+            bool const admitted = static_cast<int>(loading.size()) == loss;
+            LOADER_CHECK(loader.Load() == admitted);
+            LOADER_CHECK(login.connected == admitted && characters.connected == admitted);
+            auto expected = afterPreflight;
+            auto const steps = std::min<std::size_t>(loss + 1, loading.size());
+            expected.insert(expected.end(), loading.begin(), loading.begin() + steps);
+            if (!admitted)
+            {
+                expected.emplace_back("close characters");
+                expected.emplace_back("close login");
+            }
+            LOADER_CHECK(Events == expected);
+            Events.clear();
+            LOADER_CHECK(!loader.Load());
+            ExpectEvents({}, __LINE__);
+        }
+
+        CharacterPool characters("characters");
+        GatewayReader db;
+        GatewayAuthority authority{};
+        auto loader = Recovery::MakeGatewayDatabaseLoader("fixture", DatabaseLoader::DATABASE_MASK_ALL, {},
+            db, authority, StartupScope);
+        loader.AddDatabase(characters, "Character");
+        ++authority.held->token;
+        LOADER_CHECK(!loader.Load() && !characters.connected);
+        ExpectEvents({"open characters", "close characters"}, __LINE__);
+    }
 }
 
 int main()
@@ -287,6 +369,7 @@ int main()
     CheckInvalidAndInterruptedPreflight();
     CheckDisabledUpdatesAndLaterFailure();
     CheckCustodyBoot();
+    CheckGatewayAdmission();
     if (Failures)
         return 1;
     std::cout << Checks << " database loader preflight checks PASS\n";

@@ -41,6 +41,10 @@ public:
     DatabaseLoader(std::string const& logger, uint32 defaultUpdateMask, std::string_view modulesList,
         std::function<bool()> preUpdateCheck);
 
+    // The caller owns the admission fence until startup completes.
+    DatabaseLoader(std::string const& logger, uint32 defaultUpdateMask, std::string_view modulesList,
+        std::function<bool()> preUpdateCheck, std::function<bool()> admissionCheck);
+
     // Register a database to the loader (lazy implemented)
     template <class T>
     DatabaseLoader& AddDatabase(DatabaseWorkerPool<T>& pool, std::string const& name);
@@ -70,13 +74,14 @@ private:
     bool UpdateDatabases();
     bool PrepareStatements();
     void CloseDatabases();
+    bool CheckAdmission();
 
     using Predicate = std::function<bool()>;
     using Closer = std::function<void()>;
 
     // Invokes all functions in the given queue and closes the databases on errors.
     // Returns false when there was an error.
-    bool Process(std::queue<Predicate>& queue);
+    bool Process(std::queue<Predicate>& queue, bool checkAdmission = false);
 
     std::string const _logger;
     std::string_view _modulesList;
@@ -84,6 +89,7 @@ private:
     uint32 const _updateFlags;
 
     std::optional<Predicate> _preUpdateCheck;
+    std::optional<Predicate> _admissionCheck;
     std::queue<Predicate> _open, _populate, _update, _prepare;
     std::stack<Closer> _close;
 };

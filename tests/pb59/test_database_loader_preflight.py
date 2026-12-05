@@ -46,6 +46,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-loader-") as temporary:
     ]
     copied_loader.write_text(source, encoding="utf-8")
     copied_boot.write_text(boot_source, encoding="utf-8")
+    for name in ("PB59GatewayStartup.h", "PB59GatewayDatabaseAdmission.h"):
+        (work / name).write_bytes((database / "Implementation" / name).read_bytes())
     subprocess.run(compile_fixture, check=True, timeout=90)
     subprocess.run([str(binary)], check=True, timeout=30)
 
@@ -71,6 +73,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-loader-") as temporary:
             ("preUpdateCheck.swap(*_preUpdateCheck);", "preUpdateCheck = *_preUpdateCheck;"),
             ("                if (_preUpdateCheck)\n                    pool.Close();\n", ""),
             ("if (preUpdateCheck)\n    {", "if (preUpdateCheck && _updateFlags)\n    {"),
+            ("if (checkAdmission && !CheckAdmission())", "if (checkAdmission && false)"),
+            ("    return CheckAdmission();\n}", "    return true;\n}"),
         ])
     if args.boot_mutants:
         run_variants(copied_boot, boot_source, [

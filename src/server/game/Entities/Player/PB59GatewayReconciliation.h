@@ -1,6 +1,6 @@
 #pragma once
 
-#include "PB59CustodyBoot.h"
+#include "PB59GatewayStartup.h"
 #include "PB59RestartRecoveryGateway.h"
 
 namespace PB59::Custody::RecoveryProof
@@ -152,49 +152,4 @@ private:
     Source& _source;
 };
 
-struct StartupFence
-{
-    StoreScope scope;
-    ClearanceDigest timeline;
-    std::uint64_t token;
-
-    bool operator==(StartupFence const&) const = default;
-};
-
-enum class ExecutionDisposition { PendingOrUnknown, AllReconciled };
-
-template<class Reader>
-concept GatewayBootReader = StartupSession<Reader> && requires(Reader& reader)
-{
-    { reader.AttestedTimeline() } noexcept -> std::same_as<std::optional<ClearanceDigest>>;
-};
-
-template<class Authority>
-concept GatewayBootAuthority = requires(Authority& authority, StartupFence const& fence)
-{
-    { authority.CurrentStartupFence() } noexcept -> std::same_as<std::optional<StartupFence>>;
-    { authority.ReadExecutionDisposition(fence) } noexcept -> std::same_as<std::optional<ExecutionDisposition>>;
-};
-
-// The fence is owned by startup, excludes new work on both stores, and must
-// survive the loader's decision through updates and startup admission.
-// AllReconciled requires a complete attested view of independent spent
-// execution records, including attempts with zero active database keys.
-template<GatewayBootReader Reader, GatewayBootAuthority Authority>
-[[nodiscard]] BootStatus InspectGatewayStartup(Reader& reader, Authority& authority, StoreScope const& scope) noexcept
-{
-    auto const fence = authority.CurrentStartupFence();
-    if (!scope.Valid() || !fence || fence->scope != scope || !fence->token ||
-        !RestartGrantDetail::Nonzero(fence->timeline) || reader.AttestedTimeline() != fence->timeline)
-        return BootStatus::Unconfirmed;
-    auto const custody = InspectBeforeUpdates(reader, scope);
-    if (custody != BootStatus::Ready)
-        return custody;
-    auto const execution = authority.ReadExecutionDisposition(*fence);
-    if (authority.CurrentStartupFence() != fence || reader.AttestedTimeline() != fence->timeline)
-        return BootStatus::Unconfirmed;
-    if (execution == ExecutionDisposition::AllReconciled)
-        return BootStatus::Ready;
-    return execution == ExecutionDisposition::PendingOrUnknown ? BootStatus::Unresolved : BootStatus::Unconfirmed;
-}
 }
