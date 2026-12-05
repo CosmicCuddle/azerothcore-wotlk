@@ -62,6 +62,17 @@ inline void AppendItems(std::string& output, std::span<std::uint32_t const> item
         Append(output, item);
 }
 
+inline void AppendOriginal(std::string& output, ReviewedItemWrite const& original)
+{
+    Append(output, original.owner);
+    Append(output, original.ownerIncarnation);
+    Append(output, original.sessionIncarnation);
+    Append(output, original.ticket);
+    Append(output, original.stampSession);
+    Append(output, original.stampRevision);
+    AppendItems(output, original.items);
+}
+
 template<class Rows, class Key>
 bool AppendRows(std::string& output, Rows& rows, Key key)
 {
@@ -72,6 +83,22 @@ bool AppendRows(std::string& output, Rows& rows, Key key)
     for (auto const& row : rows)
         std::apply([&](auto const&... columns) { (Append(output, columns), ...); }, WholeInventoryDetail::Columns(row));
     return true;
+}
+
+inline bool AppendInventory(std::string& output, Recovery::InventoryReadbackRows const& expected)
+{
+    using namespace Recovery;
+    if (expected.links.size() > InventoryCollector::MaximumKeys ||
+        expected.instances.size() != expected.links.size() || expected.gifts.size() > expected.links.size())
+        return false;
+    for (auto const& item : expected.instances)
+        if ((item.charges && item.charges->size() > 255) || item.enchantments.size() > 65535 ||
+            (item.text && item.text->size() > 512))
+            return false;
+    auto canonical = expected;
+    return AppendRows(output, canonical.links, &InventoryReadbackLink::item) &&
+        AppendRows(output, canonical.instances, &InventoryReadbackInstance::guid) &&
+        AppendRows(output, canonical.gifts, &InventoryReadbackGift::item);
 }
 }
 
@@ -84,25 +111,16 @@ bool AppendRows(std::string& output, Rows& rows, Key key)
 {
     using namespace ReviewEncoding;
     using RestartGrantDetail::Nonzero;
-    using namespace Recovery;
     bool const marker = approval.purpose == Purpose::RecordRestartMarker;
     auto const& bound = review.binding;
     auto const& original = bound.original;
-    auto const& expected = review.expectedInventory;
     if (!approval.Valid() || (!marker && approval.purpose != Purpose::ClearRestart) ||
         marker == approval.marker.has_value() || !Nonzero(issuer.issuer) || !issuer.keyVersion ||
         bound.scope != approval.target.scope || bound.root != approval.target.root ||
         bound.operatorId != approval.operatorId || bound.digest != approval.reviewDigest ||
         bound.recovery || bound.resolution != Resolution::VerifiedRecovered ||
-        original.items.size() > MaximumMembers || review.sealedCandidates.size() > MaximumGrantCandidates ||
-        expected.links.size() > InventoryCollector::MaximumKeys || expected.instances.size() != expected.links.size() ||
-        expected.gifts.size() > expected.links.size())
+        original.items.size() > MaximumMembers || review.sealedCandidates.size() > MaximumGrantCandidates)
         return std::nullopt;
-
-    for (auto const& item : expected.instances)
-        if ((item.charges && item.charges->size() > 255) || item.enchantments.size() > 65535 ||
-            (item.text && item.text->size() > 512))
-            return std::nullopt;
 
     std::string bytes = "PB59 authenticated restart review";
     Append(bytes, std::uint32_t(1));
@@ -112,13 +130,7 @@ bool AppendRows(std::string& output, Rows& rows, Key key)
     Append(bytes, approval.approval);
     AppendScope(bytes, bound.scope, bound.root);
     Append(bytes, approval.operatorId);
-    Append(bytes, original.owner);
-    Append(bytes, original.ownerIncarnation);
-    Append(bytes, original.sessionIncarnation);
-    Append(bytes, original.ticket);
-    Append(bytes, original.stampSession);
-    Append(bytes, original.stampRevision);
-    AppendItems(bytes, original.items);
+    AppendOriginal(bytes, original);
     Append(bytes, review.sealAllocator);
     AppendItems(bytes, review.sealedCandidates);
     Append(bytes, review.planSerial);
@@ -133,10 +145,7 @@ bool AppendRows(std::string& output, Rows& rows, Key key)
         Append(bytes, prior->markerApproval);
         Append(bytes, prior->operatorId);
     }
-    auto canonical = expected;
-    if (!AppendRows(bytes, canonical.links, &InventoryReadbackLink::item) ||
-        !AppendRows(bytes, canonical.instances, &InventoryReadbackInstance::guid) ||
-        !AppendRows(bytes, canonical.gifts, &InventoryReadbackGift::item))
+    if (!AppendInventory(bytes, review.expectedInventory))
         return std::nullopt;
     return bytes;
 }
