@@ -176,7 +176,13 @@ On #217:
 
 ## Results
 
-Run `c213a` is in progress; results follow in the next commit.
+Run `c213a`: **149 cases, 10,602 checks, 0 failed** on MySQL 8.0.46. The report sha256 is `a79606e7…`, with
+`release_acceptance: false`.
+- The report records head `52e5ebb9`, the commit that adds this document. Its source hashes match `6ae8ebf4`: the
+  report's `native_journal_case.cpp` blob is `d88ca981`, and that is the file in that commit.
+- The 144 #212 cases still pass unchanged beside the five new ones, which add 206 checks.
+
+#212's evidence was not repeated. This run is the regression check that the new cases change nothing in the old ones.
 
 ## Not run (approval-gated)
 
