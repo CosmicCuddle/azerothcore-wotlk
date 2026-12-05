@@ -107,6 +107,34 @@ void ProofsNotCrossBound()
         Approved(Request(Purpose::ClearRestart, Marker()), Marker(), otherTimeline));   // GAP
 }
 
+// G4. Replay is entirely the provider's job (CS01 #68 7445324052 item 3): the same receipt matches on the same lease
+// as often as it is presented, and one approval ID matches under two different purposes or roots.
+void ReplayLeftToProvider()
+{
+    auto const request = Request(Purpose::ClearRestart, Marker());
+    auto const receipt = Spend(request);
+    CHECK(MatchesSpentApproval(request, Lease, Now, Marker(), receipt) &&
+        MatchesSpentApproval(request, Lease, Now, Marker(), receipt));   // GAP: same lease, same receipt, twice
+    auto const unchanged = Request(Purpose::ClearUnchanged, std::nullopt);
+    auto const recovered = Request(Purpose::ClearRecovered, std::nullopt);
+    auto const otherRoot = Request(Purpose::ClearUnchanged, std::nullopt, OtherRoot);
+    CHECK(unchanged.approval == recovered.approval && unchanged.approval == otherRoot.approval &&
+        Approved(unchanged, std::nullopt) && Approved(recovered, std::nullopt) &&
+        Approved(otherRoot, std::nullopt));   // GAP: one approval ID, three purposes or roots
+}
+
+// G5. reviewDigest is compared only to itself. No input binds it to the locked journal bytes, the selected rows or
+// the expected inventory, so one approval matches a different, equally witnessed materialization of the same root.
+// Disposable: DEFECT_approval_not_bound_to_expected_inventory (the inventory changes; approval C still clears).
+void ReviewDigestUnbound()
+{
+    auto other = Locked();
+    other.selected = {101};
+    other.journalDigest = ClearanceDigest{72};
+    auto const request = Request(Purpose::ClearRestart, Marker());
+    CHECK(Genuine(Locked()) && Genuine(other) && Approved(request, Marker()));   // GAP: reviewDigest binds neither
+}
+
 // Test-only illustration: the cross-checks G3 lacks, on inputs the policy already receives.
 bool Composed(Materialization const& locked, ClearanceDigest const& timeline, ApprovalBinding const& request,
     RecordedRestartGrantMarker const& marker, ExecutionLease const& lease)
@@ -139,6 +167,8 @@ int main()
     LegacyPurposesSeeNoGrantState();
     RestartMarkerProvenanceUnchecked();
     ProofsNotCrossBound();
+    ReplayLeftToProvider();
+    ReviewDigestUnbound();
     ComposedRefusesG3();
     std::cout << "recovery proof gaps: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
