@@ -16,8 +16,11 @@ parser.add_argument("--compiler", nargs="+", required=True)
 parser.add_argument("--ndebug", action="store_true")
 crypto_fixture = "gateway_signature_checks.cpp"
 ledger_fixture = "approval_ledger_fixture.cpp"
-parser.add_argument("--test", choices=(*fixtures, crypto_fixture, ledger_fixture), action="append",
+fence_fixture = "mysql_recovery_fence_checks.cpp"
+parser.add_argument("--test", choices=(*fixtures, crypto_fixture, ledger_fixture, fence_fixture), action="append",
                     help="Run only the selected fixture")
+parser.add_argument("--mysql-version", choices=("80046", "80400"), default="80046",
+                    help="Select the client API variant for the MySQL fence fixture")
 parser.add_argument("--crypto-library", default="-lcrypto", help="Link real OpenSSL for the signature fixture")
 parser.add_argument("--sqlite-library", default="-lsqlite3", help="Link real SQLite for the approval ledger fixture")
 args = parser.parse_args()
@@ -72,6 +75,11 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
             shutil.copyfile(player / name, work / name)
             command += ["-I", str(Path(__file__).with_name("fixtures") / "approval_ledger")]
             libraries.append(args.sqlite_library)
+        if test == fence_fixture:
+            name = "PB59MySqlRecoveryFence.h"
+            shutil.copyfile(player / name, work / name)
+            command += ["-I", str(database), "-I", str(Path(__file__).with_name("fixtures") / "mysql_grant"),
+                        f"-DMYSQL_VERSION_ID={args.mysql_version}"]
         command += [str(Path(__file__).with_name(test)), "-o", str(binary)] + libraries
         subprocess.run(command, check=True, timeout=90)
         if test == ledger_fixture:
