@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""TEST-ONLY: mutants of the exact native #202/#203 code against run_native_journal_acceptance.py.
+"""TEST-ONLY: mutants of the exact native journal, marker and #206 clearance code against
+run_native_journal_acceptance.py.
 
-Each mutant changes one guard in one exact header and runs only the cases aimed at it, plus the supported positive
-case, on its own new disposable instance under --root. A mutant is caught when a check fails and the positive case
-still passes. Same isolation and approval rules as the runner.
+Each mutant changes one guard in one exact header and runs only the cases aimed at it, plus the two supported positive
+cases (marker, and marker then clearance), on its own new disposable instance under --root. A mutant is caught when a
+check fails and both positive cases still pass. Same isolation and approval rules as the runner.
 """
 import argparse
 import subprocess
@@ -16,13 +17,16 @@ MARKER = SRC / "game/Entities/Player/PB59MySqlRestartGrantMarker.h"
 CONNECTION = SRC / "database/Database/Implementation/PB59MySqlCustodyConnection.h"
 GRANT = SRC / "database/Database/Implementation/PB59MySqlGrantTransaction.h"
 CODEC = SRC / "database/Database/Implementation/PB59GrantJournalCodec.h"
-POSITIVE = "native_commit_records"
+MARKER_CORE = SRC / "game/Entities/Player/PB59RestartGrantMarker.h"
+CLEAR = SRC / "game/Entities/Player/PB59RestartGrantClearance.h"
+CLEAR_MYSQL = SRC / "game/Entities/Player/PB59MySqlRestartGrantClearance.h"
+POSITIVES = ["native_commit_records", "clear_after_marker"]
 # name: (header, old, new, cases)
 MUTANTS = {
     "marker_digest_not_recomputed": (MARKER, "        if (GrantJournalCodec::Digest(scope, root, "
-                                     "journal->sealAllocator, journal->members) != journal->digest)\n"
-                                     "            return std::nullopt;\n", "",
-                                     ["digest_replayed_from_other_root", "digest_replayed_from_other_epoch"]),
+                                     "journal->sealAllocator, journal->members,\n                journal->format, "
+                                     "journal->planSerial) != journal->digest)\n            return std::nullopt;\n",
+                                     "", ["digest_replayed_from_other_root", "digest_replayed_from_other_epoch"]),
     "marker_lock_wait_unattested": (MARKER, "@@SESSION.lock_wait_timeout = ?", "? IS NOT NULL",
                                     ["session_lock_wait_mismatch", "session_pool_reset_before_handoff"]),
     "marker_strict_unattested": (MARKER, "FIND_IN_SET('STRICT_ALL_TABLES', @@SESSION.sql_mode)", "TRUE",
@@ -54,6 +58,35 @@ MUTANTS = {
                                   ["digest_replayed_from_other_root"]),
     "codec_digest_ignores_epoch": (CODEC, "    bytes.append(reinterpret_cast<char const*>(scope.epoch.data()), "
                                    "scope.epoch.size());\n", "", ["digest_replayed_from_other_epoch"]),
+    # #205/#206: the plan serial and the clearance.
+    "selection_plan_unchecked": (MARKER_CORE, "selection.planSerial != review.planSerial ||", "",
+                                 ["marker_plan_serial_redigested", "clear_plan_serial_redigested",
+                                  "clear_forged_plan_serial", "clear_journal_legacy_format"]),
+    "lease_row_wait_unattested": (MARKER, "return !_rowLockWaitSeconds || _connection.Read<ClearanceParameter>(",
+                                  "return true || _connection.Read<ClearanceParameter>(", ["clear_row_wait_mismatch"]),
+    "clear_zero_row_bound_allowed": (CLEAR_MYSQL, "        if (_boundedRowWait)\n"
+                                     "            return Lease::Open(scope);", "        return Lease::Open(scope);",
+                                     ["clear_zero_row_bound_refused"]),
+    "clear_review_operator_unchecked": (CLEAR_MYSQL, "if (!review || CurrentClearanceOperator(transaction) != "
+                                        "review->inventory.binding.operatorId)", "if (!review)",
+                                        ["clear_review_operator_mismatch"]),
+    "clear_marker_not_compared": (CLEAR, "*marker != review->marker ||", "",
+                                  ["clear_marker_operator_changed", "clear_marker_approval_changed",
+                                   "clear_marker_selection_changed", "clear_forged_marker_approval",
+                                   "clear_forged_marker_operator"]),
+    "clear_marker_approval_reusable": (CLEAR, "marker.markerApproval != request.approval && ", "",
+                                       ["clear_same_approval_as_marker"]),
+    "clear_children_uncounted": (CLEAR, "                !LockGrantOriginals(readRoot, request.root, writes) ||\n"
+                                 "                readRoot(ClearanceStatement::CountChildren) != 0)",
+                                 "                !LockGrantOriginals(readRoot, request.root, writes))",
+                                 ["clear_after_marker"]),
+    "clear_contents_unverified": (CLEAR, "*marker != review->marker ||\n                !RestartGrantDetail::"
+                                  "VerifyLockedContents(_transport, *_transaction, evidence, review->inventory,\n"
+                                  "                    readRoot, [&] { return Current(); }))",
+                                  "*marker != review->marker)",
+                                  ["clear_selected_item_missing", "clear_original_item_missing",
+                                   "clear_selected_item_in_mail", "clear_selected_item_gift_wrapped",
+                                   "clear_subset_unselected_present", "clear_plan_serial_redigested"]),
 }
 # Backed up elsewhere, so expected to survive:
 # - role and principal: without the role or as the world principal the lease has no custody privileges at all;
@@ -61,9 +94,12 @@ MUTANTS = {
 # - connection id: Healthy() compares the lease's id with the client's thread id on every call;
 # (connection_open_transaction_allowed is caught by the grant case only: on the marker path, SET TRANSACTION ISOLATION
 # LEVEL inside an open transaction fails with 1568 and backs the guard up.)
-# - commit without journal: a failed journal insert has already invalidated the lease.
+# - commit without journal: a failed journal insert has already invalidated the lease;
+# - review operator: Execute refuses every mutation whose operator differs from the lease's current operator;
+# - children: these fixtures create no child attempt (a control that the positive case survives the mutant).
 EXPECTED_SURVIVORS = {"marker_role_unattested", "marker_principal_unattested", "marker_position_unchecked",
-                      "connection_id_unchecked", "writer_commits_without_journal"}
+                      "connection_id_unchecked", "writer_commits_without_journal", "clear_review_operator_unchecked",
+                      "clear_children_uncounted"}
 
 
 def main():
@@ -83,14 +119,14 @@ def main():
         path.write_text(text.replace(old, new))
         cmd = [sys.executable, str(HERE / "run_native_journal_acceptance.py"), "--root", str(root / name),
                "--approval", args.approval, "--override", f"{header.name}={path}",
-               "--only", ",".join([POSITIVE] + cases)]
+               "--only", ",".join(POSITIVES + cases)]
         if args.allow_root_daemon:
             cmd.append("--allow-root-daemon")
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=1200)
         fails = [line for line in r.stdout.splitlines() if line.startswith("FAIL ")]
         built = "cases," in r.stdout
         caught = r.returncode != 0 and bool(fails) and built
-        positive_broken = any(f.startswith(f"FAIL {POSITIVE}:") for f in fails)
+        positive_broken = any(f.startswith(f"FAIL {case}:") for case in POSITIVES for f in fails)
         expected = name not in EXPECTED_SURVIVORS
         ok = ok and built and caught == expected and not positive_broken
         label = "caught  " if caught else "SURVIVED" if built else "NO BUILD"

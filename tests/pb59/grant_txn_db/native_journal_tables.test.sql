@@ -1,7 +1,8 @@
--- TEST-ONLY: disposable DDL for the native #202/#203 journal and the #200 marker. Not a migration and not loaded by
--- any updater. Columns follow tests/pb59/DURABLE_CUSTODY_IMPLEMENTATION.md as of #203: the header carries
--- allocator_incarnation, selection_digest, format_version and selected_count; each member carries position,
--- item_guid and the format-1 payload. Types are this harness's choice; #202/#203 supply no DDL.
+-- TEST-ONLY: disposable DDL for the native #202/#206 journal and the #200 marker. Not a migration and not loaded by
+-- any updater. Columns follow tests/pb59/DURABLE_CUSTODY_IMPLEMENTATION.md as of #206: the header carries
+-- allocator_incarnation, selection_digest, format_version, selected_count and the nullable plan_serial (nonzero for
+-- format 2); each member carries position, item_guid and the payload. Types other than plan_serial are this harness's
+-- choice; #202-#206 supply no DDL.
 CREATE TABLE `pb59_custody_grant_write_set` (
   `installation_id` BIGINT UNSIGNED NOT NULL,
   `realm_id` INT UNSIGNED NOT NULL,
@@ -12,6 +13,7 @@ CREATE TABLE `pb59_custody_grant_write_set` (
   `selection_digest` BINARY(32) NOT NULL,
   `format_version` SMALLINT UNSIGNED NOT NULL,
   `selected_count` SMALLINT UNSIGNED NOT NULL,
+  `plan_serial` BIGINT UNSIGNED NULL,
   PRIMARY KEY (`installation_id`, `realm_id`, `generation`, `ordinal`),
   CONSTRAINT `fk_pb59_write_set_seal` FOREIGN KEY (`installation_id`, `realm_id`, `generation`, `ordinal`)
     REFERENCES `pb59_custody_grant_set` (`installation_id`, `realm_id`, `generation`, `ordinal`)

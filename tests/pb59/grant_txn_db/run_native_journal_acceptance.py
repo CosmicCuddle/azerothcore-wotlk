@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""TEST-ONLY: the native #202 journal writer and the #203 RecordMySqlRestartGrantMarker on a disposable MySQL.
+"""TEST-ONLY: the native journal writer (format 2), RecordMySqlRestartGrantMarker and ClearMySqlRestartGrant (#206)
+on a disposable MySQL.
 
 native_journal_case.cpp runs each case as two processes on fresh databases:
 - "setup" writes the root, seal and grants. The exact grant transaction writes the selected-set journal in the same
@@ -7,12 +8,18 @@ native_journal_case.cpp runs each case as two processes on fresh databases:
   the grant COMMIT's acknowledgement.
 - "record" is the restarted operator. It hands a dedicated connection to the exact RecordMySqlRestartGrantMarker.
   Optionally that connection goes through the proxy too, which loses the marker COMMIT's acknowledgement.
+- "clear", for the cases that have it, is a third process: the restarted clearance operator hands a new connection to
+  the exact ClearMySqlRestartGrant with a fresh approval. Optionally through the proxy, which loses the clearance
+  COMMIT's acknowledgement.
 
 The custody and Characters schemas are separate, as #203 requires. Principals:
 - pb59_writer: the R1 custody grants, INSERT only on the two journal tables, and INSERT and SELECT on the two inventory
   tables (the writer rereads its rows before commit).
 - pb59_restart_operator: holds nothing itself. Its default role pb59_restart_role has the scoped custody and inventory
   reads, LOCK TABLES on the custody schema, and INSERT on the marker table only.
+- pb59_restart_clearer: holds nothing itself. Its default role pb59_restart_clearance_role has the same scoped reads
+  and LOCK TABLES, UPDATE on the four clearance columns of pb59_custody_attempt, and DELETE on the two active-key
+  tables. No journal, marker or inventory write.
 - acore_world: the Characters schema only.
 
 Each case recreates the databases, principals and role. Passwords are random, live only in this process and the
@@ -43,6 +50,7 @@ DDL = HERE / "native_journal_tables.test.sql"
 TEMPLATES = ["data/sql/updates/pending_db_characters/pb59_custody_v1.sql.in",
              "data/sql/updates/pending_db_characters/pb59_custody_grants_v1.sql.in"]
 WRITER, OPERATOR, WORLD, ROLE = "pb59_writer", "pb59_restart_operator", "acore_world", "pb59_restart_role"
+CLEARER, CLEAR_ROLE = "pb59_restart_clearer", "pb59_restart_clearance_role"
 JOURNAL = ["pb59_custody_grant_write_set", "pb59_custody_grant_write_member"]
 MARKER = "pb59_custody_restart_marker"
 INPUTS = ["tests/pb59/grant_txn_db/native_journal_case.cpp", "tests/pb59/grant_txn_db/native_journal_tables.test.sql",
@@ -51,6 +59,8 @@ INPUTS = ["tests/pb59/grant_txn_db/native_journal_case.cpp", "tests/pb59/grant_t
           "tests/pb59/custody_db/mysql_marker_session.h",
           "src/server/game/Entities/Player/PB59MySqlRestartGrantMarker.h",
           "src/server/game/Entities/Player/PB59RestartGrantMarker.h",
+          "src/server/game/Entities/Player/PB59MySqlRestartGrantClearance.h",
+          "src/server/game/Entities/Player/PB59RestartGrantClearance.h",
           "src/server/game/Entities/Player/PB59WholeInventoryClearance.h",
           "src/server/game/Entities/Player/PB59WholeInventoryCollector.h",
           "src/server/game/Entities/Player/PB59MySqlWholeInventoryCollector.h",
@@ -81,6 +91,14 @@ def grants():
     out += [f"GRANT LOCK TABLES ON {CUSTODY}.* TO {o}", f"GRANT INSERT ON {CUSTODY}.{MARKER} TO {o}"]
     out += [f"GRANT SELECT ON {CHARS}.{t} TO {o}" for t in TABLES]
     out += [f"GRANT {o} TO '{OPERATOR}'@'localhost'", f"SET DEFAULT ROLE {o} TO '{OPERATOR}'@'localhost'"]
+    c = CLEAR_ROLE
+    out += [f"GRANT SELECT ON {CUSTODY}.{t} TO {c}" for t in CUSTODY_TABLES + JOURNAL + [MARKER]]
+    out += [f"GRANT LOCK TABLES ON {CUSTODY}.* TO {c}",
+            f"GRANT UPDATE (cleared_at, resolved_by, resolution_code, evidence_digest) "
+            f"ON {CUSTODY}.pb59_custody_attempt TO {c}"]
+    out += [f"GRANT DELETE ON {CUSTODY}.{t} TO {c}" for t in ("pb59_custody_active_item", "pb59_custody_active_owner")]
+    out += [f"GRANT SELECT ON {CHARS}.{t} TO {c}" for t in TABLES]
+    out += [f"GRANT {c} TO '{CLEARER}'@'localhost'", f"SET DEFAULT ROLE {c} TO '{CLEARER}'@'localhost'"]
     out += [f"GRANT SELECT, INSERT, UPDATE, DELETE ON {CHARS}.* TO '{WORLD}'@'localhost'"]
     return out
 
@@ -111,7 +129,8 @@ def main():
     root.mkdir(mode=0o700)
     work = root / "build"
     work.mkdir(mode=0o700)
-    for name in ("PB59RestartGrantMarker.h", "PB59MySqlRestartGrantMarker.h"):
+    for name in ("PB59RestartGrantMarker.h", "PB59MySqlRestartGrantMarker.h", "PB59RestartGrantClearance.h",
+                 "PB59MySqlRestartGrantClearance.h"):
         shutil.copyfile(PLAYER / name, work / name)
     binary = build(work, args.override, "native_journal_case.cpp")   # an override replaces the copies above
     listed = subprocess.run([str(binary), "--list"], capture_output=True, text=True, check=True).stdout.splitlines()
@@ -119,9 +138,9 @@ def main():
     if args.only:
         wanted = set(args.only.split(","))
         cases = [c for c in cases if c[0] in wanted]
-    passwords = {name: secrets.token_urlsafe(24) for name in (WRITER, OPERATOR, WORLD)}
+    passwords = {name: secrets.token_urlsafe(24) for name in (WRITER, OPERATOR, WORLD, CLEARER)}
     env = dict(os.environ, PB59_PASSWORD=passwords[WRITER], PB59_OPERATOR_PASSWORD=passwords[OPERATOR],
-               PB59_WORLD_PASSWORD=passwords[WORLD])
+               PB59_WORLD_PASSWORD=passwords[WORLD], PB59_CLEARER_PASSWORD=passwords[CLEARER])
     migration = subprocess.run(["git", "-C", str(SOURCE), "show", f"{STABLE_CORE}:{MIGRATION}"],
                                capture_output=True, text=True, check=True).stdout
     server = Server(root, user)
@@ -134,9 +153,9 @@ def main():
         return out
 
     def fresh():
-        for name in (WRITER, OPERATOR, WORLD):
+        for name in (WRITER, OPERATOR, WORLD, CLEARER):
             sql(f"DROP USER IF EXISTS '{name}'@'localhost'")
-        sql(f"DROP ROLE IF EXISTS {ROLE}")
+        sql(f"DROP ROLE IF EXISTS {ROLE}, {CLEAR_ROLE}")
         for db in (CUSTODY, CHARS):
             sql(f"DROP DATABASE IF EXISTS {db}")
             sql(f"CREATE DATABASE {db}")
@@ -149,17 +168,19 @@ def main():
         sql("", CUSTODY, stdin=DDL.read_text())
         # Passwords go over stdin to the root client, never on a command line.
         sql("", "mysql", stdin="".join(f"CREATE USER '{n}'@'localhost' IDENTIFIED BY '{pw}';\n"
-                                       for n, pw in passwords.items()) + f"CREATE ROLE {ROLE};\n")
+                                       for n, pw in passwords.items()) + f"CREATE ROLE {ROLE}, {CLEAR_ROLE};\n")
         for statement in grants():
             sql(statement)
 
     try:
         server.start()
-        for case, setup_mode, record_mode in cases:
+        for case, setup_mode, record_mode, clear_mode in cases:
             fresh()
             socket_path = root / "run" / "proxy.sock"
             events = {}
-            for phase, mode in (("setup", setup_mode), ("record", record_mode)):
+            phases = [("setup", setup_mode), ("record", record_mode)]
+            phases += [] if clear_mode == "skip" else [("clear", clear_mode)]
+            for phase, mode in phases:
                 proxy = Proxy(socket_path, server.sock, None if mode == "none" else mode, 0)
                 try:
                     r = subprocess.run([str(binary), str(server.sock), str(socket_path), EXPECTED_VERSION, case,
@@ -180,10 +201,11 @@ def main():
                     checks.append({"case": case, "check": f"proxy_{phase}_{mode}", "phase": phase,
                                    "ok": proxy.events[:2] == want, "detail": str(proxy.events)})
             left = sql("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER IN "
-                       f"('{WRITER}', '{OPERATOR}', '{WORLD}')")
+                       f"('{WRITER}', '{OPERATOR}', '{WORLD}', '{CLEARER}')")
             checks.append({"case": case, "check": "no_sessions_left", "phase": "after", "ok": left == "0",
                            "detail": left})
-            runs.append({"case": case, "setup_mode": setup_mode, "record_mode": record_mode, "proxy_events": events})
+            runs.append({"case": case, "setup_mode": setup_mode, "record_mode": record_mode,
+                         "clear_mode": clear_mode, "proxy_events": events})
     finally:
         server.stop()
     failed = [c for c in checks if not c["ok"]]
@@ -191,10 +213,11 @@ def main():
                           text=True).stdout.strip()
     report = {"approval": args.approval, "release_acceptance": False, "head": head, "only": args.only,
               "override": args.override,
-              "scope": "test-only: exact native #202 journal writer and exact #203 RecordMySqlRestartGrantMarker on "
-                       "a real disposable MySQL with separate custody and Characters schemas; exact Writer root and "
-                       "seal; HARNESS DDL, principals, role, review source and connection set-up; synthetic rows; "
-                       "passwords not recorded",
+              "scope": "test-only: exact native journal writer (format 2), exact RecordMySqlRestartGrantMarker and "
+                       "exact ClearMySqlRestartGrant on a real disposable MySQL with separate custody and Characters "
+                       "schemas; exact Writer root and seal; HARNESS DDL, principals, roles, fixture-only review and "
+                       "approval sources and connection set-up; synthetic rows, none an authentic committed "
+                       "selection; passwords not recorded",
               "sources": {rel: blob(rel) for rel in INPUTS}, "migration": f"{STABLE_CORE}:{MIGRATION}",
               "grants": grants(), "runs": runs, "checks": checks, "cases": len(cases), "total_checks": len(checks),
               "failed_checks": len(failed)}
