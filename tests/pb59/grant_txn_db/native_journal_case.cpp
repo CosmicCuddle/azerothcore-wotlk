@@ -324,7 +324,8 @@ bool Provision()
         approvals = approvals && Admin().Raw("INSERT INTO " + C + "pb59_test_restart_approval VALUES (" +
             Hex(digest) + ", 0)");
     return approvals && Admin().Raw("INSERT INTO " + C + "pb59_custody_store (installation_id, realm_id, "
-            "format_version, restore_epoch, last_generation) VALUES (7, 1, 1, 0x0102030405060708090A0B0C0D0E0F10, 0)") &&
+            "format_version, restore_epoch, last_generation) VALUES "
+            "(7, 1, 1, 0x0102030405060708090A0B0C0D0E0F10, 0)") &&
         Admin().Raw("INSERT INTO " + K + "character_inventory (guid, bag, slot, item) VALUES " + links) &&
         Admin().Raw("INSERT INTO " + K + "item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, "
             "count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES " +

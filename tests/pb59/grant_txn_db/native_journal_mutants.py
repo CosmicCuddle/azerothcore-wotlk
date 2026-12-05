@@ -19,8 +19,9 @@ CODEC = SRC / "database/Database/Implementation/PB59GrantJournalCodec.h"
 POSITIVE = "native_commit_records"
 # name: (header, old, new, cases)
 MUTANTS = {
-    "marker_digest_not_recomputed": (MARKER, "        if (GrantJournalCodec::Digest(scope, root, journal->sealAllocator, "
-                                     "journal->members) != journal->digest)\n            return std::nullopt;\n", "",
+    "marker_digest_not_recomputed": (MARKER, "        if (GrantJournalCodec::Digest(scope, root, "
+                                     "journal->sealAllocator, journal->members) != journal->digest)\n"
+                                     "            return std::nullopt;\n", "",
                                      ["digest_replayed_from_other_root", "digest_replayed_from_other_epoch"]),
     "marker_lock_wait_unattested": (MARKER, "@@SESSION.lock_wait_timeout = ?", "? IS NOT NULL",
                                     ["session_lock_wait_mismatch", "session_pool_reset_before_handoff"]),
@@ -94,7 +95,8 @@ def main():
         ok = ok and built and caught == expected and not positive_broken
         label = "caught  " if caught else "SURVIVED" if built else "NO BUILD"
         last = r.stdout.strip().splitlines()[-1][:160] if r.stdout.strip() else r.stderr.strip()[-160:]
-        print(f"{label} {name}{' (expected: backed up elsewhere)' if not expected else ''}: {len(fails)} failed checks; "
+        note = " (expected: backed up elsewhere)" if not expected else ""
+        print(f"{label} {name}{note}: {len(fails)} failed checks; "
               f"first: {fails[0][:160] if fails else last}{'; POSITIVE CASE BROKEN' if positive_broken else ''}")
     print("all mutants as expected" if ok else "MUTANT RESULTS UNEXPECTED")
     sys.exit(0 if ok else 1)
