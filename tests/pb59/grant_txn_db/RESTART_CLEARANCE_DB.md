@@ -186,8 +186,22 @@ Privilege checks on every clear phase. These statements are denied with 1142, or
 
 ## Mutants
 
-See the mutant section posted with this branch (`native_journal_mutants.py`, 22 mutants). The expected survivors are
-listed in the script, with the reason each is backed up elsewhere.
+`native_journal_mutants.py` ran 22 single-guard mutants of the exact headers. Each runs on its own disposable
+instance, with the two positive cases (`native_commit_records` and `clear_after_marker`). The evidence is under
+`/root/pb59-custody-db-evidence/c206m/`. **15 were caught, and the 7 survivors are all expected.** In no mutant run did
+a positive case break.
+
+| Mutant (header) | Result |
+|---|---|
+| `selection_plan_unchecked` (`PB59RestartGrantMarker.h`) | caught: forged plan, re-digested plan and legacy journal |
+| `lease_row_wait_unattested` (`PB59MySqlRestartGrantMarker.h`) | caught: `clear_row_wait_mismatch` |
+| `clear_zero_row_bound_allowed` (`PB59MySqlRestartGrantClearance.h`) | caught: a zero bound then clears |
+| `clear_marker_not_compared` (`PB59RestartGrantClearance.h`) | caught: 25 checks across the marker tamper and forgery cases |
+| `clear_marker_approval_reusable` (`PB59RestartGrantClearance.h`) | caught: `clear_same_approval_as_marker` |
+| `clear_contents_unverified` (`PB59RestartGrantClearance.h`) | caught: 30 checks across the missing-equipment, candidate and plan cases |
+| `clear_review_operator_unchecked` (`PB59MySqlRestartGrantClearance.h`) | survived, expected: `Execute` refuses every mutation whose operator differs from the lease's |
+| `clear_children_uncounted` (`PB59RestartGrantClearance.h`) | survived: **not exercised**. No fixture creates a child attempt; this only shows that the positive cases survive |
+| the 14 #207 mutants, rerun on #206 | 9 caught, 5 expected survivors, as on #207 (role, principal, position, connection id, commit without journal) |
 
 ## Findings and remaining native limits
 
