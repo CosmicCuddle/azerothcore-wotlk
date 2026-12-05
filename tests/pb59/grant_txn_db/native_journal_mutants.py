@@ -194,11 +194,12 @@ MUTANTS = {
                                    ["journal_header_plan_altered_on_insert", "journal_header_epoch_altered_on_insert",
                                     "journal_header_count_altered_on_insert", "journal_readback_plan_denied"]),
     "readback_count_unchecked": ([(GRANT, " != 1 ||\n                _connection.ReadBound(GrantJournalStatement::"
-                                   "CountStoredMembers, memberCount) != count)", " != 1)")],
+                                   "CountStoredMembers, memberCount) != count)",
+                                   " != 1 ||\n                (void(memberCount), false))")],
                                  ["journal_extra_member_on_insert"]),
     "readback_members_unverified": ([(GRANT, "                if (_connection.ReadBound(GrantJournalStatement::"
                                       "VerifyStoredMember, bindings) != 1)\n                    return FailWrite();\n",
-                                      "")],
+                                      "                (void)bindings;\n")],
                                     ["journal_payload_altered_on_insert", "journal_member_moved_on_insert",
                                      "journal_member_guid_altered_on_insert", "journal_readback_payload_denied"]),
     # ---- the child (recovery) attempt negative controls ----

@@ -31,7 +31,12 @@ on both journal tables, and INSERT on the marker.
 
 ## Results
 
-<RESULTS>
+Run `c210a` at `a7a42baf`: **144 cases, 9 new, 10,396 checks, 0 failed**, report sha256 `aff67e5c…`,
+`release_acceptance: false`. Nothing under `src/` changed after `ff1a9448`; the later commits are documentation. The
+136 #211 cases all still pass with the readback in place. That includes:
+- every #208 session-drift and child case;
+- `native_commit_records` and `clear_after_marker`;
+- the forged-journal characterizations.
 
 ### The stored journal differs from the staged one (each refuses, nothing commits)
 
@@ -52,12 +57,27 @@ Each fault is a root-owned trigger that the harness creates before the grant and
 
 | Case | Change | Result |
 |---|---|---|
-| `journal_readback_payload_denied` | `REVOKE SELECT (payload)` on the member table | <PAYLOAD_DENIED> |
-| `journal_readback_plan_denied` | `REVOKE SELECT (plan_serial)` on the header table | <PLAN_DENIED> |
+| `journal_readback_payload_denied` | `REVOKE SELECT (payload)` on the member table | **Unconfirmed**; 0 items, journal `0\|0`, verified absent |
+| `journal_readback_plan_denied` | `REVOKE SELECT (plan_serial)` on the header table | **Unconfirmed**; the same |
 
 ## Mutants
 
-<MUTANTS>
+The three new mutants each remove one readback step. Each one alone lets the grant **commit**, with 2 durable items
+and the altered or unreadable journal:
+
+| Mutant | Cases that then commit |
+|---|---|
+| `readback_header_unverified` | header plan, epoch and count altered; plan read denied |
+| `readback_count_unchecked` | extra member (journal `1\|3`) |
+| `readback_members_unverified` | payload, position and GUID altered; payload read denied |
+
+So each step is the only guard for its cases, and no step is redundant.
+
+The full set is 41 mutants (the 38 from #211 plus these 3): **31 caught, and the 10 survivors are all expected**,
+the same 10 as on #211. No positive case broke.
+- Run `c210m` covered all 41. In it, the two readback mutants above did not build: removing the check left a
+  variable unused under `-Werror`.
+- After fixing that (the variable is now cast to void), run `c210m2` ran both, and both were caught.
 
 ## What #210 does not change
 
