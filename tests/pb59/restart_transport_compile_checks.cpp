@@ -26,6 +26,16 @@ static_assert(RestartGrantClearanceTransport<RestartGrantDetail::MySqlRestartGra
 static_assert(!MySqlRestartGrantClearanceSource<TestSource>);
 static_assert(!MySqlRestartGrantSource<TestClearanceSource>);
 
+[[maybe_unused]] bool BindFencedMarker(MYSQL* handle, MySqlRestartGrantMarkerSettings settings,
+    TestSource& source, RecoveryProof::MySqlRecoveryFence& fence,
+    RecoveryProof::ExecutionLease const& execution, RecoveryProof::MySqlRecoveryPrimary const& primary)
+{
+    settings.requirePhysicalFence = true;
+    auto const scope = settings.scope;
+    MySqlRestartGrantMarkerTransport transport(MySqlCustodyConnection::Connection(handle), std::move(settings), source);
+    return transport.BindPhysicalFence(fence, execution, primary) && transport.Open(scope).has_value();
+}
+
 [[maybe_unused]] bool OpenWriter(MYSQL* handle, InventoryWriterTransaction const& transaction,
     MySqlCustodySessionSettings settings)
 {

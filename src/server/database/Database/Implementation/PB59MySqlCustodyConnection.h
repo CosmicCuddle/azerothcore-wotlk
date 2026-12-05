@@ -52,6 +52,7 @@ public:
             !(connection->server_status & SERVER_STATUS_AUTOCOMMIT) ||
             mysql_get_option(connection, MYSQL_OPT_RECONNECT, &reconnect) || reconnect ||
             ReadOne("SELECT CONNECTION_ID()", {}) != connectionId ||
+            !MatchesPhysicalFence() ||
             (repeatableRead && mysql_query(connection, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")) ||
             !Healthy() || mysql_query(connection, "START TRANSACTION READ WRITE") || !InTransaction() || !Healthy())
         {
@@ -62,7 +63,10 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool Current() const noexcept { return _active && Healthy() && InTransaction(); }
+    [[nodiscard]] bool Current() const noexcept
+    {
+        return _active && (!_physicalFenceRequested || _physicalThread) && Healthy() && InTransaction();
+    }
     [[nodiscard]] MYSQL* Borrow() const noexcept { return Current() ? _connection.get() : nullptr; }
     void Invalidate() noexcept { _active = false; }
     void Close() noexcept
@@ -73,7 +77,8 @@ public:
 
     [[nodiscard]] bool Commit() noexcept
     {
-        bool const ready = Current() && ReadOne("SELECT CONNECTION_ID()", {}) == _connectionId && Current();
+        bool const ready = Current() && ReadOne("SELECT CONNECTION_ID()", {}) == _connectionId &&
+            MatchesPhysicalFence() && Current();
         bool const committed = ready && mysql_commit(_connection.get()) == 0 && Healthy() &&
             !(_connection->server_status & SERVER_STATUS_IN_TRANS);
         Close();
@@ -194,6 +199,12 @@ public:
 private:
     friend class RecoveryProof::MySqlRecoveryFence;
 
+    [[nodiscard]] bool MatchesPhysicalFence() noexcept
+    {
+        return !_physicalFenceRequested ||
+            (_physicalThread && ReadOne("SELECT PS_CURRENT_THREAD_ID()", {}) == _physicalThread);
+    }
+
     [[nodiscard]] std::optional<std::uint64_t> ReadIdleFenceScalar(std::uint64_t connectionId, std::string_view sql,
         std::span<MYSQL_BIND> inputs) noexcept
     {
@@ -265,6 +276,8 @@ private:
 
     Connection _connection;
     std::uint64_t _connectionId = 0;
+    std::uint64_t _physicalThread = 0;
+    bool _physicalFenceRequested = false;
     bool _attempted = false;
     bool _active = false;
 };
