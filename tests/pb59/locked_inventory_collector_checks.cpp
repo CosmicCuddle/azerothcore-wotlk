@@ -42,6 +42,7 @@ unsigned affectedQuery;
 unsigned long threadId;
 bool held = true, switched = false;
 std::string referenceTable, referenceKey;
+std::string_view qualifiedSchema;
 std::uint64_t referenceValue;
 bool referenceScanned;
 std::vector<std::vector<std::uint64_t>> ownerParameters;
@@ -87,6 +88,7 @@ void Reset(Fault injected = Fault::None, unsigned links = 70)
         ++threadId;
     referenceTable.clear();
     referenceKey.clear();
+    qualifiedSchema = {};
     referenceValue = 0;
     referenceScanned = false;
     ownerParameters.clear();
@@ -208,7 +210,7 @@ void PopulateReference(FakeStatement& stmt, std::string_view table, std::span<st
 std::optional<WholeInventoryObservation> Scan(std::span<std::uint32_t const> keys)
 {
     Session session;
-    auto result = ReadLockedMySqlInventory(session, Transaction, Owner, keys);
+    auto result = ReadLockedMySqlInventory(session, Transaction, Owner, keys, qualifiedSchema);
     CHECK(!current && prepared == closed);
     return result;
 }
@@ -235,6 +237,8 @@ int STDCALL mysql_stmt_prepare(MYSQL_STMT* statement, char const* sql, unsigned 
     CHECK(reinterpret_cast<FakeStatement*>(statement) == current);
     current->sql.assign(sql, length);
     CHECK(current->sql.starts_with("SELECT ") && current->sql.ends_with("LIMIT ? FOR SHARE NOWAIT"));
+    if (!qualifiedSchema.empty())
+        CHECK(Has(current->sql, " FROM `" + std::string(qualifiedSchema) + "`."));
     CHECK(!Has(current->sql, "SKIP LOCKED"));
     if (fault == Fault::MissingRecoveryColumn && Has(current->sql, " FROM recovery_item "))
         return 1;
@@ -259,6 +263,14 @@ auto STDCALL mysql_stmt_bind_param(MYSQL_STMT* statement, MYSQL_BIND* binds)
     return false;
 }
 
+#if MYSQL_VERSION_ID >= 80300
+bool STDCALL mysql_stmt_bind_named_param(MYSQL_STMT* statement, MYSQL_BIND* binds, unsigned count, char const** names)
+{
+    CHECK(count == mysql_stmt_param_count(statement) && !names);
+    return mysql_stmt_bind_param(statement, binds);
+}
+#endif
+
 int STDCALL mysql_stmt_execute(MYSQL_STMT*)
 {
     if (fault == Fault::FailedRead)
@@ -272,7 +284,9 @@ int STDCALL mysql_stmt_execute(MYSQL_STMT*)
     else
     {
         auto const begin = stmt.sql.find(" FROM ") + 6;
-        auto const table = std::string_view(stmt.sql).substr(begin, stmt.sql.find(' ', begin) - begin);
+        auto table = std::string_view(stmt.sql).substr(begin, stmt.sql.find(' ', begin) - begin);
+        if (!qualifiedSchema.empty())
+            table.remove_prefix(qualifiedSchema.size() + 3);
         auto const keys = std::span<std::uint64_t const>(stmt.parameters).first(stmt.parameters.size() - 1);
         if (stmt.parameters.back() == 1)
             PopulateReference(stmt, table, keys);
@@ -370,6 +384,12 @@ int main()
 
     Reset(Fault::None, 64);
     CHECK(Scan({}) && ownerPages == 2);
+    Reset(Fault::None, 2);
+    qualifiedSchema = "characters_fixture";
+    CHECK(Scan(std::array{MissingItem}) && prepared > 0 && probedItems.contains(MissingItem));
+    Reset(Fault::None, 2);
+    qualifiedSchema = "invalid`schema";
+    CHECK(!Scan({}) && prepared == 0);
     Reset(Fault::None, 0);
     CHECK(Scan({}) && prepared == 5 && ownerPages == 1);
     Reset(Fault::MissingRecoveryColumn, 0);

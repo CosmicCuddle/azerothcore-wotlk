@@ -988,3 +988,12 @@ scope, receipt, selected GUIDs and values. The writer compares the
 stored item and slot rows to that payload before committing. Missing or
 changed rows keep custody. The journal schema still requires review
 and provisioning before any activation.
+
+### PB59 native restart marker transport (5 December 2026)
+
+The standalone entry point owns an attested MySQL lease and binds
+the marker transaction to the reviewed account, role and custody
+schema. It verifies and decodes the committed grant journal, then reads
+the qualified Characters inventory and reference tables on the same
+lease. It inserts marker evidence only. Provisioning, the production
+approval source and clearance revalidation are pending.

@@ -57,7 +57,13 @@ public:
             inputs[index].buffer = &boundParameters[index];
             inputs[index].is_unsigned = true;
         }
-        if (mysql_stmt_bind_param(statement.get(), inputs.data()) || !Current() ||
+#if MYSQL_VERSION_ID >= 80300
+        if (mysql_stmt_bind_named_param(statement.get(), inputs.data(), inputs.size(), nullptr))
+#else
+        if (mysql_stmt_bind_param(statement.get(), inputs.data()))
+#endif
+            return std::nullopt;
+        if (!Current() ||
             mysql_stmt_execute(statement.get()) || !Current() || mysql_stmt_field_count(statement.get()) != N ||
             mysql_stmt_store_result(statement.get()) || !Current())
             return std::nullopt;
@@ -148,15 +154,21 @@ private:
 // it on failure and retains control of commit and abandonment.
 template<LockedInventorySession Session>
 [[nodiscard]] std::optional<WholeInventoryObservation> ReadLockedMySqlInventory(Session& session,
-    ClearanceTransaction const& transaction, std::uint32_t owner, std::span<std::uint32_t const> keys) noexcept
+    ClearanceTransaction const& transaction, std::uint32_t owner, std::span<std::uint32_t const> keys,
+    std::string_view charactersSchema = {}) noexcept
 {
-    if (!transaction.Valid() || transaction.connection > std::numeric_limits<unsigned long>::max())
+    if (!transaction.Valid() || transaction.connection > std::numeric_limits<unsigned long>::max() ||
+        charactersSchema.size() > 64 || charactersSchema.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string_view::npos)
         return std::nullopt;
 
     try
     {
+        std::string schemaPrefix;
+        if (!charactersSchema.empty())
+            schemaPrefix = "`" + std::string(charactersSchema) + "`.";
         InventoryCollector::MySqlReader reader(session, transaction);
-        auto observation = InventoryCollector::Collect(reader, owner, keys);
+        auto observation = InventoryCollector::Collect(reader, owner, keys, schemaPrefix);
         if (!reader.Current())
             return std::nullopt;
         return observation;

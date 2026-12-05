@@ -8,11 +8,12 @@ import subprocess
 import tempfile
 
 fixtures = ("real_gate_snapshot_checks.cpp", "locked_inventory_collector_checks.cpp")
+compile_fixture = "restart_transport_compile_checks.cpp"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--compiler", nargs="+", required=True)
 parser.add_argument("--ndebug", action="store_true")
 parser.add_argument("--client-include", action="append", help="Repeat to add multiple client header directories")
-parser.add_argument("--test", choices=fixtures, action="append", help="Run only the selected fixture")
+parser.add_argument("--test", choices=(*fixtures, compile_fixture), action="append", help="Run only the selected fixture")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 player = root / "src/server/game/Entities/Player"
@@ -45,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59BufferedReadbackFetch.h", "PB59CompleteReadbackResult.h", "PB59ReadbackQueryPlan.h",
                  "PB59ReadbackRowDecoder.h", "PB59ReadbackWireValues.h", "PB59DecodeCompleteReadback.h",
                  "PB59WholeInventoryClearance.h", "PB59WholeInventoryCollector.h",
-                 "PB59MySqlWholeInventoryCollector.h"):
+                 "PB59MySqlWholeInventoryCollector.h", "PB59RestartGrantMarker.h", "PB59MySqlRestartGrantMarker.h"):
         shutil.copyfile(player / name, work / name)
     shutil.copyfile(database / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
@@ -54,6 +55,11 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
     for directory in args.client_include or ["/usr/include/mysql"]:
         flags.extend(["-I", directory])
     for test in args.test or fixtures:
+        if test == compile_fixture:
+            subprocess.run(args.compiler + flags + ["-fsyntax-only", "-I", str(work), "-I", str(database),
+                "-I", str(database / "Implementation"), str(Path(__file__).with_name(test))], check=True, timeout=90)
+            print("restart marker MySQL entry point compiled")
+            continue
         binary = work / (Path(test).stem + ".exe")
         subprocess.run(args.compiler + flags + ["-I", str(work), "-I", str(database / "Implementation"),
             str(Path(__file__).with_name(test)), "-o", str(binary)],

@@ -778,10 +778,22 @@ An uncertain acknowledgement produces an unconfirmed result and never
 retries or releases keys. A fresh session may inspect the existing
 marker only after independently establishing the transaction outcome.
 
-This adapter provides a disposable test entry point for the marker
-transaction. The provisioner, canonical digest and payload codec,
-selected-set writer, native role-bound transport and clearance consumer
-remain integration dependencies. Clearance must independently repeat
+The native disposable entry point is
+`RecordMySqlRestartGrantMarker(connection, settings, source, request)`
+in `PB59MySqlRestartGrantMarker.h`. It consumes a dedicated MySQL
+connection configured for the exact custody schema and reviewed account.
+It checks the client and server connection identity, disabled reconnect,
+the expected account and active role, strict SQL mode and the exact
+positive session metadata timeout. It starts a new repeatable-read
+transaction and closes the connection on every outcome. It locks and
+decodes the journal itself, verifies the canonical digest, and runs the
+Characters inventory and reference queries on the same lease using the
+explicitly qualified Characters schema. The review source supplies the
+independent attested lease and durable one-use approval. It receives no
+MySQL handle or SQL execution interface.
+
+The provisioner, production review source and clearance consumer remain
+integration dependencies. Clearance must independently repeat
 the root, approval, durable selection and inventory proof under its own
 locked transaction. A marker is audit evidence and carries no release
 authority. The draft supplies no automatic migration or live wiring.
