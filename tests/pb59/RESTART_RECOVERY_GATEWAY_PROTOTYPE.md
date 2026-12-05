@@ -113,6 +113,15 @@ intent, acknowledged materialization, spent receipt, acknowledged marker
 and acknowledged legacy child use distinct domains. Verification of an
 envelope is separate from the policy checks for the current root and lease.
 
+The provider can use `VerifyRestartEvidence` and `VerifyLegacyEvidence`
+before returning a pre-spent review. They require all provenance records
+for the exact purpose, authenticate each with its configured role key,
+and reject mixed roots or timelines. The restart acknowledgement must
+precede or coincide with the spend on that timeline. The gateway still
+verifies the separate operator review, attested lease and exact locked
+rows. The store remains responsible for durably consuming each approval
+ID only once across both paths.
+
 The `gateway_signature_checks.cpp` fixture uses disposable keys and real
 OpenSSL verification. It covers changed evidence even when the digest is
 recomputed, issuer and key mismatch, and replay between record types.
