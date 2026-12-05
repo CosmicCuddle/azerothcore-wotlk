@@ -282,13 +282,16 @@ Same-lease replay cannot happen in today's native entry points: each consumes it
 
 ## Results
 
-Run `c213a`: **149 cases, 10,602 checks, 0 failed** on MySQL 8.0.46. The report sha256 is `a79606e7…`, with
-`release_acceptance: false`.
-- The report records head `52e5ebb9`, the commit that adds this document. Its source hashes match `6ae8ebf4`: the
-  report's `native_journal_case.cpp` blob is `d88ca981`, and that is the file in that commit.
-- The 144 #212 cases still pass unchanged beside the five new ones, which add 206 checks.
+Run `c213b` (latest): **153 cases, 10,943 checks, 0 failed** on MySQL 8.0.46. The report sha256 is `98993f93…`,
+with `release_acceptance: false`.
+- The report records head `d992fcb4`. Its `native_journal_case.cpp` blob is `1ae52667`, the file at `72332e57`, and
+  later commits change only documentation.
+- The 144 #212 cases and the first five #213 cases pass unchanged beside the four gateway-priority cases.
 
-#212's evidence was not repeated. This run is the regression check that the new cases change nothing in the old ones.
+Run `c213a` (the first five cases): 149 cases, 10,602 checks, 0 failed, report sha256 `a79606e7…`, source blob
+`d88ca981` (`6ae8ebf4`).
+
+#212's evidence was not repeated as new work; its cases run here only as regression.
 
 ## Not run (approval-gated)
 
