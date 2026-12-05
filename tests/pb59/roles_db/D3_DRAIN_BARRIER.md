@@ -80,6 +80,8 @@ Codex's native session-admission contract would enforce steps 1 to 3 inside Core
 admission is off, and report drained sessions as Unconfirmed with custody retained. A pre-commit re-check can be
 defence in depth, but per CS01 it can't replace the barrier.
 
+Evidence: `/root/pb59-custody-db-evidence/d3a2` at `f8031d40` (121 checks, 0 failed; report sha256 `2ac8e1f4…`).
+
 ## Running
 
 ```bash

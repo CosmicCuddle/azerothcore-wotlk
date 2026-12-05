@@ -81,7 +81,8 @@ environment. The report sets `release_acceptance: false`.
 - **Keep investigating D1-B separately**, as CS01 directed. It would remove the `LOCK TABLES` grant entirely.
 
 Evidence: `/root/pb59-custody-db-evidence/d1a3` at `887a3d51` (62 checks, 0 failed; report sha256 `9b6c042c…`); every
-input blob is recorded in the report.
+input blob is recorded in the report. The runner was re-run after its provisioning moved into shared functions:
+`d1a4` at `f8031d40`, 62 checks, 0 failed (`224017ed…`).
 
 ## Running
 
