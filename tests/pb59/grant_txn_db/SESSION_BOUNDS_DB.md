@@ -43,8 +43,9 @@ SQL or activation was touched.
 
 ## Results
 
-Run `c208a` at `2058ca06`: **133 cases, 9,410 checks, 0 failed.** Then `c208b` at `<FINAL>` with the three
-role and principal controls added: **<FULL>.** Evidence is under `/root/pb59-custody-db-evidence/`.
+Run `c208a` at `2058ca06`: **133 cases, 9,410 checks, 0 failed.** Then `c208b` at `8da26bb3`, with the three
+role and principal controls added: **136 cases, 9,566 checks, 0 failed**, report sha256 `d82f21a3…`. Evidence is
+under `/root/pb59-custody-db-evidence/`.
 `release_acceptance` is false.
 
 ### Writer: settings that differ at hand-over (refused before any evidence lock)
@@ -125,9 +126,9 @@ Both refusals happen after the review is served, so the one-use approval is cons
 `native_journal_mutants.py` can now apply several edits, across several headers, in one mutant. The runner accepts a
 repeated `--override`, and `--mutants` selects a subset. Each mutant runs on its own disposable instance, with the
 positive cases `native_commit_records` and `clear_after_marker`. A mutant is caught when a check fails and both
-positive cases still pass. Final run: `<MUTANT RUN>`.
+positive cases still pass. Final run: `c208m5` at `8da26bb3`.
 
-**<MUTANT SUMMARY>** In no mutant run did a positive case break.
+**38 mutants: 28 caught, and the 10 survivors are all expected.** In no mutant run did a positive case break.
 
 | Mutant | Result |
 |---|---|
