@@ -178,8 +178,8 @@ A mutant that skips `LockRecovery` is caught: the root clears with the altered m
    nothing durable). `CountChildren` then sees exactly one child, so a duplicate attempt doesn't make the root
    unclearable.
 9. **A partial state clears when the review describes it exactly.** With 778 gone, a review of `InInventory` plus
-   `Absent` clears the root. The review is the only evidence about which items exist. This is safe only if the
-   review comes from an authenticated read of the same locked rows.
+   `Absent` clears the root. CS01 ruled this is not acceptable for protected grants (#68 7429362201), so it is now a
+   contract gap. See the next section.
 
 ### Proposed runbook (for CS01's decision; nothing here is implemented)
 
@@ -189,12 +189,53 @@ A mutant that skips `LockRecovery` is caught: the root clears with the altered m
   the marker by hand. A reviewed path needs a Core change, which is Codex's to make if CS01 approves. For example: a
   marker writer that locks the unresolved root and its sealed grant set in its own transaction, without owning the
   generation, and binds the sealed receipt into the marker evidence.
-- A partial or mismatched state: leave it unresolved and escalate. Don't clear it with a review written to match.
+- A partial, mixed or mismatched state: leave it unresolved and escalate, even if a review describes it exactly
+  (CS01 #68 7429362201).
+- CS01 chose a reviewed native restart path (#68 7429362201). Codex designs it; I test it on a disposable DB.
 
 Evidence (all at `9db220b9`):
 - recovery-marker suite: `/root/pb59-custody-db-evidence/rm3`, report sha256 `ffc309bd…`;
 - mutant: `rmm2`, sha256 `9dcb68bf…`;
 - re-runs after the proxy change: W4 106/0 (`w4d`, `c3aaac98…`) and clearance 72/0 (`gc3`, `277d125c…`).
+
+## Partial and mixed sealed-grant sets (CS01 #68 7429362201): 23 cases, 402 checks, 0 failed; 3 contract gaps
+
+CS01 ruled that a sealed set is materialized atomically. After a #190 attempt, a partial or mixed set therefore
+means an intervening mutation or an unknown cause. Custody must be retained until a reconciliation is explicitly
+authorized; a review that matches the rows is not enough.
+
+Each case keeps its characterization of today's code, and those checks still pass. A separate `contract:` check
+records what the contract requires. The runner reports it apart (`contract`, `contract_gaps`) and doesn't count it as
+a harness failure.
+
+| Case | Database state | Review | Today | Contract |
+|---|---|---|---|---|
+| `partial_review_describes_it` | 778 deleted | InInventory, Absent (Recovered) | cleared | **retain: gap** |
+| `partial_first_missing_described` | 777 deleted | Absent, InInventory (Recovered) | cleared | **retain: gap** |
+| `mixed_after_not_applied` | nothing applied; then 778 inserted with #190's exact values | Absent, InInventory (Recovered) | cleared | **retain: gap** |
+| `partial_review_claims_both_absent` | 778 deleted | Absent ×2 | not cleared | retain: met |
+| `partial_unchanged_without_marker` | 778 deleted, no marker | InInventory, Absent (Unchanged) | not cleared | retain: met |
+| `partial_orphan_instance` | 778's inventory link deleted | InInventory, Absent | not cleared | retain: met |
+| `partial_dangling_link` | 778's instance deleted | InInventory, Absent | not cleared | retain: met |
+| `not_applied_no_marker_unchanged` | nothing applied | Absent ×2 (Unchanged) | cleared | cleared: met |
+| `applied_then_both_removed_absent` | applied, then both deleted | Absent ×2 (Unchanged) | cleared | cleared: met |
+
+The last row pins the verified-absent route that CS01 keeps. To the database, "both rows removed after an applied
+COMMIT" is the same as "never applied". Nothing is duplicated either way.
+
+**Prototype gate (test-only; not committed to Core).** The gate goes in `VerifyRows`: refuse unless every reviewed
+candidate has the same disposition. It touches only the sealed-candidate comparison. An empty grant list is uniform,
+so unrelated recovery flows are unaffected. With the patched header supplied through `--override`:
+- all 9 contract checks are met;
+- the only characterization changes are the 3 gap cases, each now retaining custody;
+- the 72-check clearance suite still passes.
+
+The gate itself is Codex's to write (CS01's instruction).
+
+Evidence, at `89d59be1`:
+- characterization: `/root/pb59-custody-db-evidence/rm5`, report sha256 `4c383c8c…`;
+- prototype: `rmg2`, report sha256 `b819c43a…`. The patched header is kept beside its report, sha256 `6c405143…`.
+- clearance suite with the prototype: 72/0, `gcg1`, sha256 `95060908…`.
 
 ## Running
 
