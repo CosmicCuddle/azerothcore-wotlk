@@ -5,7 +5,7 @@
 
 namespace PB59::Custody::RecoveryProof
 {
-enum class ReconciliationResult { ConflictingOrUnknown, StillHeld, MatchingDurableSuccess };
+enum class ReconciliationResult { ConflictingOrUnknown = 0, StillHeld = 1, MatchingDurableSuccess = 2 };
 enum class AuditState { Unresolved, Complete, Invalid };
 
 struct CustodyAudit
@@ -58,6 +58,18 @@ public:
     // complete read-only primary snapshot. A partial audit is Invalid.
     [[nodiscard]] ReconciliationResult Inspect(GatewayRequest const& request) noexcept
     {
+        return InspectAttempt(request, nullptr);
+    }
+
+    [[nodiscard]] ReconciliationResult InspectSpent(SpentApproval const& spent) noexcept
+    {
+        return InspectAttempt({spent.binding.target, spent.binding.purpose, spent.binding.approval}, &spent);
+    }
+
+private:
+    [[nodiscard]] ReconciliationResult InspectAttempt(GatewayRequest const& request, SpentApproval const* spent)
+        noexcept
+    {
         using Result = ReconciliationResult;
         if (!request.target.Valid() || !RestartGrantDetail::Nonzero(request.approval))
             return Result::ConflictingOrUnknown;
@@ -66,6 +78,7 @@ public:
             auto expected = _source.ReadAuthenticatedAttempt(request);
             if (!expected || expected->approved.target != request.target ||
                 expected->approved.approval != request.approval || expected->approved.purpose != request.purpose ||
+                (spent && (expected->approved != spent->binding || expected->execution != spent->lease)) ||
                 !Valid(*expected) || !_source.ExecutionFencedAndTerminal(*expected))
                 return Result::ConflictingOrUnknown;
 
@@ -83,7 +96,6 @@ public:
         }
     }
 
-private:
     static bool Valid(ReconciliationAttempt const& expected) noexcept
     {
         auto const& approved = expected.approved;

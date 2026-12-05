@@ -24,7 +24,7 @@ def exercise_approval_ledger(binary, work):
                                 timeout=10, capture_output=True, text=True)
         return int(result.stdout)
 
-    def initialize(path, instance=61, version=1, primary_key=True):
+    def initialize(path, instance=61, version=2, primary_key=True):
         key = "PRIMARY KEY" if primary_key else ""
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE approval_ledger_identity (instance_id BLOB NOT NULL, format INTEGER NOT NULL)")
@@ -32,6 +32,11 @@ def exercise_approval_ledger(binary, work):
             db.execute(f"""CREATE TABLE approval_spend (
                 approval_id BLOB NOT NULL {key} CHECK(length(approval_id) = 32),
                 evidence BLOB NOT NULL
+            ) STRICT""")
+            db.execute("""CREATE TABLE approval_resolution (
+                approval_id BLOB NOT NULL PRIMARY KEY CHECK(length(approval_id) = 32),
+                evidence BLOB NOT NULL,
+                outcome INTEGER NOT NULL CHECK(outcome IN (1, 2))
             ) STRICT""")
 
     ledger = work / "independent-approval.sqlite"
@@ -93,7 +98,8 @@ def exercise_approval_ledger(binary, work):
     states = [run("read", ledger, 6, variant) for variant in ("exact", "purpose")]
     check(sorted(states) == [exact, conflicting], "only the winning receipt survived")
 
-    for name, options in (("wrong-instance", {"instance": 62}), ("wrong-format", {"version": 4294967297}),
+    for name, options in (("wrong-instance", {"instance": 62}), ("wrong-format", {"version": 4294967298}),
+                          ("old-format", {"version": 1}),
                           ("wrong-schema", {"primary_key": False})):
         path = work / f"{name}.sqlite"
         initialize(path, **options)
@@ -113,4 +119,43 @@ def exercise_approval_ledger(binary, work):
             BEGIN UPDATE approval_spend SET evidence = X'00' WHERE approval_id = NEW.approval_id; END""")
     check(run("spend", drift, 8) == unconfirmed, "a schema with triggers cannot acknowledge a spend")
     check(run("read", drift, 8) == absent, "schema refusal did not insert a receipt")
+
+    reconciliation = work / "disposition.sqlite"
+    initialize(reconciliation)
+    all_reconciled, pending, disposition_unknown = 1, 0, 2
+    still_held, success = 4, 5
+    startup_held, startup_ready = 1, 2
+    check(run("disposition", reconciliation, 0) == all_reconciled, "empty ledger admits")
+    check(run("disposition", reconciliation, 0, "lost-fence") == disposition_unknown, "lost startup fence refuses")
+    check(run("reconcile-success", reconciliation, 1) == refused, "an absent spend cannot be marked terminal")
+    check(run("spend", reconciliation, 1) == committed, "spend exists before status reconciliation")
+    check(run("disposition", reconciliation, 0) == pending, "a pending spend blocks startup")
+    check(run("admit", reconciliation, 0) == startup_held, "empty custody keys cannot hide a lost acknowledgement")
+    check(run("reconcile-success", reconciliation, 1, "lease") == refused, "changed receipt cannot resolve the spend")
+    check(run("reconcile-other-lease", reconciliation, 1) == refused, "status for another exact lease is refused")
+    check(run("reconcile-live", reconciliation, 1) == refused, "a live worker remains unresolved")
+    check(run("read", reconciliation, 1) == exact, "failed proofs leave the exact receipt pending")
+    with closing(sqlite3.connect(reconciliation, isolation_level=None)) as db:
+        db.execute("BEGIN")
+        db.execute("SELECT evidence FROM approval_spend").fetchall()
+        check(run("reconcile-success", reconciliation, 1) == unconfirmed, "blocked disposition commit refuses")
+        db.execute("ROLLBACK")
+    check(run("disposition", reconciliation, 0) == pending, "uncertain disposition leaves startup blocked")
+    check(run("reconcile-success", reconciliation, 1) == committed, "exact terminal success is durable")
+    check(run("read", reconciliation, 1) == success, "restart reads the exact terminal disposition")
+    check(run("reconcile-held", reconciliation, 1) == spent, "a terminal disposition cannot be replaced")
+    check(run("spend", reconciliation, 1) == spent, "reconciliation never revives a spend")
+    check(run("disposition", reconciliation, 0) == all_reconciled, "all exact terminal records permit startup check")
+    check(run("admit", reconciliation, 0) == startup_ready, "reconciled ledger and empty custody keys admit")
+
+    check(run("spend", reconciliation, 2, "timeline") == committed, "spend on an independently retained timeline")
+    check(run("disposition", reconciliation, 0) == pending, "an older timeline cannot be filtered out at startup")
+    check(run("reconcile-held", reconciliation, 2, "timeline") == committed, "terminal held disposition persists")
+    check(run("read", reconciliation, 2, "timeline") == still_held, "durable held is distinct from success")
+    check(run("disposition", reconciliation, 0) == all_reconciled, "both dispositions are resolved")
+    check(run("admit-held", reconciliation, 0) == startup_held, "a terminal held execution retains custody")
+    with closing(sqlite3.connect(reconciliation)) as db, db:
+        db.execute("UPDATE approval_resolution SET evidence = X'00' WHERE outcome = 2")
+    check(run("read", reconciliation, 1) == unknown, "mismatched durable bytes invalidate exact status")
+    check(run("disposition", reconciliation, 0) == pending, "mismatched disposition cannot admit startup")
     print(f"durable approval ledger: {count} checks, 0 failures")

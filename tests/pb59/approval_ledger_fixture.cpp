@@ -26,6 +26,67 @@ constexpr SpentApproval MakeCandidate(std::uint8_t id, std::string_view variant)
         candidate.expiresAt = candidate.spentAt;
     return candidate;
 }
+
+ReviewedItemWrite const Original{43, 45, 47, 49, 51, 53, {71}};
+
+struct StatusSource
+{
+    SpentApproval const& candidate;
+    std::string_view action;
+
+    std::optional<ReconciliationAttempt> ReadAuthenticatedAttempt(GatewayRequest const&)
+    {
+        auto lease = candidate.lease;
+        if (action == "reconcile-other-lease")
+            ++lease.transaction.serial;
+        return ReconciliationAttempt{candidate.binding, Original, {}, {}, lease};
+    }
+
+    bool ExecutionFencedAndTerminal(ReconciliationAttempt const&) { return action != "reconcile-live"; }
+
+    std::optional<CustodyStatusSnapshot> ReadPrimarySnapshot(ReconciliationAttempt const&)
+    {
+        CustodyStatusSnapshot snapshot{candidate.binding.target, candidate.lease.timeline,
+            Original, {}, {}, {}, {AuditState::Unresolved, {}, {}, {}}, {Original.owner}, Original.items};
+        if (action == "reconcile-success")
+        {
+            snapshot.audit = {AuditState::Complete, Resolution::VerifiedUnchanged,
+                candidate.binding.operatorId, candidate.binding.reviewDigest};
+            snapshot.activeOwners.clear();
+            snapshot.activeItems.clear();
+        }
+        return snapshot;
+    }
+};
+
+struct StartupOwner
+{
+    std::optional<StartupFence> fence;
+    std::optional<StartupFence> CurrentStartupFence() noexcept { return fence; }
+};
+
+struct StartupReader
+{
+    StartupFence const& fence;
+    bool unresolved;
+
+    std::optional<ClearanceDigest> AttestedTimeline() noexcept { return fence.timeline; }
+    GrantIsolation CheckGrantIsolation(StoreScope const& scope) noexcept
+    {
+        return scope == fence.scope ? GrantIsolation::Accepted : GrantIsolation::Refused;
+    }
+    bool BeginReadOnlyAttested() noexcept { return true; }
+    bool FinishReadOnly() noexcept { return true; }
+    void Abandon() noexcept {}
+    std::optional<std::uint64_t> ReadInteger(std::string_view sql, std::span<Parameter const>) noexcept
+    {
+        if (sql == Statement::CountStores || sql == Statement::ReadStore)
+            return 1;
+        if (sql == Statement::HasUnresolvedCustody)
+            return unresolved;
+        return std::nullopt;
+    }
+};
 }
 
 int main(int argc, char** argv)
@@ -40,6 +101,32 @@ int main(int argc, char** argv)
         return 1;
     DurableApprovalLedger const ledger(argv[2], {61});
     auto const candidate = MakeCandidate(static_cast<std::uint8_t>(id), variant);
+    if (action == "disposition" || action == "admit" || action == "admit-held")
+    {
+        StartupFence const fence{candidate.binding.target.scope, candidate.lease.timeline, 42};
+        StartupOwner owner{fence};
+        if (variant == "lost-fence")
+            owner.fence.reset();
+        LedgerBootAuthority authority(owner, ledger);
+        if (action == "disposition")
+        {
+            auto const state = authority.ReadExecutionDisposition(fence);
+            std::cout << (state ? static_cast<int>(*state) : 2) << '\n';
+        }
+        else
+        {
+            StartupReader reader{fence, action == "admit-held"};
+            std::cout << static_cast<int>(InspectGatewayStartup(reader, authority, fence.scope)) << '\n';
+        }
+        return 0;
+    }
+    if (action.starts_with("reconcile-"))
+    {
+        StatusSource source{candidate, action};
+        RecoveryStatusReader reader(source);
+        std::cout << static_cast<int>(ledger.Reconcile(candidate, Issuer, reader)) << '\n';
+        return 0;
+    }
     if (action == "read")
     {
         std::cout << static_cast<int>(ledger.Read(candidate, Issuer)) << '\n';

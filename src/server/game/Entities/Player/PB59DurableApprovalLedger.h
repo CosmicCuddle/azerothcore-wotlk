@@ -1,5 +1,6 @@
 #pragma once
 
+#include "PB59GatewayReconciliation.h"
 #include "PB59SignedRecoveryEvidence.h"
 #include <cstring>
 #include <sqlite3.h>
@@ -8,7 +9,8 @@
 namespace PB59::Custody::RecoveryProof
 {
 enum class ApprovalSpend { Committed, AlreadySpent, Refused, Unconfirmed };
-enum class ApprovalSpendStatus { Absent, ExactPendingSpend, ConflictingSpend, Unknown };
+enum class ApprovalSpendStatus { Absent, ExactPendingSpend, ConflictingSpend, Unknown, ExactStillHeld, ExactSuccess };
+enum class ApprovalReconciliation { Committed, AlreadyRecorded, Refused, Unconfirmed };
 
 // Isolated authority storage. The trusted provider authenticates the
 // candidate before calling this class and hands it off only on Committed.
@@ -26,13 +28,10 @@ public:
         if (!evidence)
             return ApprovalSpend::Refused;
 
-        auto db = Open(SQLITE_OPEN_READWRITE);
-        if (!db || !ConfiguredForDurableWrites(db.get()) || !Execute(db.get(), "BEGIN IMMEDIATE"))
-            return ApprovalSpend::Unconfirmed;
-
         // Attest the instance in the same transaction as the insertion.
         // The insert owns the global approval ID across every purpose.
-        if (!MatchesInstance(db.get()) || HasTriggersOrUnknownSchema(db.get()))
+        auto db = BeginWrite();
+        if (!db)
             return ApprovalSpend::Unconfirmed;
         int changed = 0;
         {
@@ -49,7 +48,7 @@ public:
             return ApprovalSpend::AlreadySpent;
         if (changed != 1 ||
             ReadEvidence(db.get(), candidate.binding.approval, *evidence) != ApprovalSpendStatus::ExactPendingSpend ||
-            !Execute(db.get(), "COMMIT") || !sqlite3_get_autocommit(db.get()))
+            !Commit(db.get()))
             return ApprovalSpend::Unconfirmed;
         return ApprovalSpend::Committed;
     }
@@ -62,6 +61,74 @@ public:
             return ApprovalSpendStatus::Unknown;
 
         return ReadEvidence(db.get(), expected.binding.approval, *evidence);
+    }
+
+    // Capture primary status outside the SQLite write transaction. The
+    // caller holds the topology fence through persistence. Only a terminal,
+    // exact authenticated attempt may add a disposition.
+    template<GatewayStatusSource Source>
+    [[nodiscard]] ApprovalReconciliation Reconcile(SpentApproval const& expected, ReviewIssuer const& issuer,
+        RecoveryStatusReader<Source>& reader) const
+    {
+        using Result = ApprovalReconciliation;
+        auto const evidence = EncodeSpentApproval(expected, issuer);
+        if (!evidence)
+            return Result::Refused;
+        auto const previous = Read(expected, issuer);
+        if (previous == ApprovalSpendStatus::ExactStillHeld || previous == ApprovalSpendStatus::ExactSuccess)
+            return Result::AlreadyRecorded;
+        if (previous != ApprovalSpendStatus::ExactPendingSpend)
+            return previous == ApprovalSpendStatus::Unknown ? Result::Unconfirmed : Result::Refused;
+
+        auto const result = reader.InspectSpent(expected);
+        if (result == ReconciliationResult::ConflictingOrUnknown)
+            return Result::Refused;
+        auto const wanted = result == ReconciliationResult::StillHeld
+            ? ApprovalSpendStatus::ExactStillHeld : ApprovalSpendStatus::ExactSuccess;
+        auto db = BeginWrite();
+        if (!db)
+            return Result::Unconfirmed;
+        auto const current = ReadEvidence(db.get(), expected.binding.approval, *evidence);
+        if (current == wanted)
+            return Result::AlreadyRecorded;
+        if (current != ApprovalSpendStatus::ExactPendingSpend)
+            return Result::Unconfirmed;
+        {
+            auto insert = Prepare(db.get(),
+                "INSERT INTO approval_resolution (approval_id, evidence, outcome) VALUES (?1, ?2, ?3) "
+                "ON CONFLICT (approval_id) DO NOTHING");
+            if (!insert || !Bind(insert.get(), 1, expected.binding.approval) ||
+                sqlite3_bind_blob(insert.get(), 2, evidence->data(), static_cast<int>(evidence->size()),
+                    SQLITE_STATIC) != SQLITE_OK ||
+                sqlite3_bind_int(insert.get(), 3, static_cast<int>(result)) != SQLITE_OK ||
+                sqlite3_step(insert.get()) != SQLITE_DONE || sqlite3_changes(db.get()) != 1)
+                return Result::Unconfirmed;
+        }
+        return ReadEvidence(db.get(), expected.binding.approval, *evidence) == wanted && Commit(db.get())
+            ? Result::Committed : Result::Unconfirmed;
+    }
+
+    // The caller must already hold the startup exclusion fence. Include
+    // every retained timeline so an old, pending receipt still blocks.
+    [[nodiscard]] std::optional<ExecutionDisposition> ReadExecutionDisposition() const noexcept
+    {
+        auto db = Open(SQLITE_OPEN_READONLY);
+        if (!db || !Execute(db.get(), "BEGIN") || !MatchesInstance(db.get()) || HasTriggersOrUnknownSchema(db.get()))
+            return std::nullopt;
+        auto pending = Prepare(db.get(),
+            "SELECT EXISTS (SELECT 1 FROM approval_spend AS s LEFT JOIN approval_resolution AS r "
+            "ON s.approval_id = r.approval_id AND s.evidence = r.evidence "
+            "WHERE r.approval_id IS NULL OR typeof(r.outcome) != 'integer' OR r.outcome NOT IN (1, 2)) "
+            "OR EXISTS (SELECT 1 FROM approval_resolution AS r LEFT JOIN approval_spend AS s "
+            "ON s.approval_id = r.approval_id AND s.evidence = r.evidence WHERE s.approval_id IS NULL) "
+            "OR EXISTS (SELECT 1 FROM approval_resolution GROUP BY approval_id HAVING COUNT(*) != 1)");
+        if (!pending || sqlite3_step(pending.get()) != SQLITE_ROW ||
+            sqlite3_column_type(pending.get(), 0) != SQLITE_INTEGER)
+            return std::nullopt;
+        bool const held = sqlite3_column_int(pending.get(), 0);
+        if (sqlite3_step(pending.get()) != SQLITE_DONE)
+            return std::nullopt;
+        return held ? ExecutionDisposition::PendingOrUnknown : ExecutionDisposition::AllReconciled;
     }
 
 private:
@@ -81,6 +148,20 @@ private:
     static bool Execute(sqlite3* db, char const* sql) noexcept
     {
         return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+    }
+
+    [[nodiscard]] Connection BeginWrite() const noexcept
+    {
+        auto db = Open(SQLITE_OPEN_READWRITE);
+        if (!db || !ConfiguredForDurableWrites(db.get()) || !Execute(db.get(), "BEGIN IMMEDIATE") ||
+            !MatchesInstance(db.get()) || HasTriggersOrUnknownSchema(db.get()))
+            return Connection(nullptr, sqlite3_close);
+        return db;
+    }
+
+    static bool Commit(sqlite3* db) noexcept
+    {
+        return Execute(db, "COMMIT") && sqlite3_get_autocommit(db);
     }
 
     static Statement Prepare(sqlite3* db, char const* sql) noexcept
@@ -107,7 +188,8 @@ private:
     static ApprovalSpendStatus ReadEvidence(sqlite3* db, ClearanceDigest const& approval,
         std::string_view expected) noexcept
     {
-        auto select = Prepare(db, "SELECT evidence FROM approval_spend WHERE approval_id = ?1");
+        auto select = Prepare(db, "SELECT s.evidence, r.outcome, r.evidence = s.evidence FROM approval_spend AS s "
+            "LEFT JOIN approval_resolution AS r ON s.approval_id = r.approval_id WHERE s.approval_id = ?1");
         if (!select || !Bind(select.get(), 1, approval))
             return ApprovalSpendStatus::Unknown;
         auto const result = sqlite3_step(select.get());
@@ -117,9 +199,24 @@ private:
             return ApprovalSpendStatus::Unknown;
 
         bool const exact = SameBlob(select.get(), expected.data(), expected.size());
+        auto state = ApprovalSpendStatus::Unknown;
+        if (sqlite3_column_type(select.get(), 2) == SQLITE_NULL)
+            state = ApprovalSpendStatus::ExactPendingSpend;
+        else if (sqlite3_column_int(select.get(), 2) == 1 && sqlite3_column_type(select.get(), 1) == SQLITE_INTEGER)
+        {
+            switch (sqlite3_column_int64(select.get(), 1))
+            {
+                case static_cast<int>(ReconciliationResult::StillHeld):
+                    state = ApprovalSpendStatus::ExactStillHeld;
+                    break;
+                case static_cast<int>(ReconciliationResult::MatchingDurableSuccess):
+                    state = ApprovalSpendStatus::ExactSuccess;
+                    break;
+            }
+        }
         if (sqlite3_step(select.get()) != SQLITE_DONE)
             return ApprovalSpendStatus::Unknown;
-        return exact ? ApprovalSpendStatus::ExactPendingSpend : ApprovalSpendStatus::ConflictingSpend;
+        return exact ? state : ApprovalSpendStatus::ConflictingSpend;
     }
 
     [[nodiscard]] bool MatchesInstance(sqlite3* db) const noexcept
@@ -128,7 +225,7 @@ private:
         return meta && sqlite3_step(meta.get()) == SQLITE_ROW &&
             sqlite3_column_type(meta.get(), 0) == SQLITE_BLOB &&
             SameBlob(meta.get(), _instance.data(), _instance.size()) &&
-            sqlite3_column_type(meta.get(), 1) == SQLITE_INTEGER && sqlite3_column_int64(meta.get(), 1) == 1 &&
+            sqlite3_column_type(meta.get(), 1) == SQLITE_INTEGER && sqlite3_column_int64(meta.get(), 1) == 2 &&
             sqlite3_step(meta.get()) == SQLITE_DONE;
     }
 
@@ -155,5 +252,30 @@ private:
 
     std::string _path;
     ClearanceDigest _instance;
+};
+
+template<class FenceSource>
+class LedgerBootAuthority final
+{
+public:
+    LedgerBootAuthority(FenceSource& source, DurableApprovalLedger const& ledger) noexcept
+        : _source(source), _ledger(ledger) {}
+
+    [[nodiscard]] std::optional<StartupFence> CurrentStartupFence() noexcept
+    {
+        return _source.CurrentStartupFence();
+    }
+
+    [[nodiscard]] std::optional<ExecutionDisposition> ReadExecutionDisposition(StartupFence const& expected) noexcept
+    {
+        if (CurrentStartupFence() != expected)
+            return std::nullopt;
+        auto const disposition = _ledger.ReadExecutionDisposition();
+        return CurrentStartupFence() == expected ? disposition : std::nullopt;
+    }
+
+private:
+    FenceSource& _source;
+    DurableApprovalLedger const& _ledger;
 };
 }
