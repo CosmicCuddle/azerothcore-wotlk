@@ -6,10 +6,10 @@
 
 namespace PB59::Custody
 {
-// Owns a dedicated, already attested writer connection. Its default schema
-// must be the custody schema. The separately attested Characters schema
-// is explicitly named for both inserts. The provider still owns attestation
-// of the endpoint, principal, schema/triggers, durability and writer exclusion.
+// Owns the dedicated writer connection and verifies its actual session before
+// locking evidence and before commit. Both inserts name the approved Characters
+// schema. The provider attests the endpoint, exact grants, schema/triggers,
+// durability and exclusion of nonparticipating writers.
 class MySqlGrantTransaction final
 {
 public:
@@ -19,15 +19,19 @@ public:
     MySqlGrantTransaction(MySqlGrantTransaction const&) = delete;
     MySqlGrantTransaction& operator=(MySqlGrantTransaction const&) = delete;
 
-    [[nodiscard]] bool Begin(InventoryWriterTransaction const& transaction, std::string_view characters) noexcept
+    [[nodiscard]] bool Begin(InventoryWriterTransaction const& transaction,
+        MySqlCustodySessionSettings settings) noexcept
     {
-        if (!_connection.Begin(transaction.Valid() && MySqlCustodyConnection::ValidSchema(characters) ?
-                transaction.connection : 0))
+        if (!_connection.Begin(transaction.Valid() && settings.Valid() ? transaction.connection : 0))
             return false;
+        if (!settings.Verify(_connection))
+        {
+            Abandon();
+            return false;
+        }
 
         _transaction = transaction;
-        std::ranges::copy(characters, _characters.begin());
-        _charactersSize = characters.size();
+        _settings = std::move(settings);
         return true;
     }
 
@@ -66,7 +70,7 @@ public:
             auto payload = GrantJournalCodec::Encode(row);
             if (!payload)
                 return FailWrite();
-            std::string const prefix = "INSERT INTO `" + std::string(_characters.data(), _charactersSize) + "`.";
+            std::string const prefix = "INSERT INTO `" + _settings.charactersSchema + "`.";
             auto instance = InstanceBindings(row);
             auto link = MySqlCustodyConnection::Bind(row.owner, row.bag, row.slot, row.item);
             if (!_connection.Insert(prefix + "item_instance "
@@ -119,7 +123,7 @@ public:
                 if (!_connection.Insert(GrantJournalStatement::InsertMember, bindings))
                     return FailWrite();
             }
-            auto const schema = "`" + std::string(_characters.data(), _charactersSize) + "`.";
+            auto const schema = "`" + _settings.charactersSchema + "`.";
             for (auto const& member : _selected)
             {
                 auto const row = GrantJournalCodec::Decode(member.payload);
@@ -137,7 +141,7 @@ public:
 
     [[nodiscard]] bool CommitDurably(InventoryWriterTransaction const& transaction) noexcept
     {
-        if (_journalStaged && CurrentInventoryWrite() == transaction)
+        if (_journalStaged && CurrentInventoryWrite() == transaction && _settings.Verify(_connection))
             return _connection.Commit();
         Abandon();
         return false;
@@ -188,8 +192,7 @@ private:
 
     MySqlCustodyConnection _connection;
     InventoryWriterTransaction _transaction;
-    std::array<char, 64> _characters{};
-    std::size_t _charactersSize = 0;
+    MySqlCustodySessionSettings _settings;
     std::vector<LockedGrantJournal::Member> _selected;
     std::optional<GrantMaterializationAuthority> _journalAuthority;
     bool _journalStaged = false;

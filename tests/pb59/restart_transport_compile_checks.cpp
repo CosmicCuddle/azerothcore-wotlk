@@ -1,4 +1,5 @@
 #include "PB59MySqlRestartGrantClearance.h"
+#include "PB59MySqlGrantTransaction.h"
 
 namespace
 {
@@ -24,6 +25,13 @@ static_assert(RestartGrantMarkerTransport<MySqlRestartGrantMarkerTransport<TestS
 static_assert(RestartGrantClearanceTransport<RestartGrantDetail::MySqlRestartGrantClearanceTransport<TestClearanceSource>>);
 static_assert(!MySqlRestartGrantClearanceSource<TestSource>);
 static_assert(!MySqlRestartGrantSource<TestClearanceSource>);
+
+[[maybe_unused]] bool OpenWriter(MYSQL* handle, InventoryWriterTransaction const& transaction,
+    MySqlCustodySessionSettings settings)
+{
+    MySqlGrantTransaction writer{MySqlCustodyConnection::Connection(handle)};
+    return writer.Begin(transaction, std::move(settings));
+}
 
 [[maybe_unused]] RestartGrantMarkerStatus Record(MYSQL* handle, MySqlRestartGrantMarkerSettings settings,
     TestSource& source, RestartGrantMarkerRequest request)

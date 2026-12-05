@@ -35,6 +35,9 @@ struct MYSQL
     bool reconnect = false;
     std::uint64_t value = 0;
     unsigned long long affectedRows = 1;
+    std::string defaultSchema = "test_custody", account = "fixture_writer@localhost", role = "fixture_write_role";
+    unsigned metadataWait = 3, rowWait = 5, settingsReads = 0;
+    bool strict = true;
     unsigned closes = 0, starts = 0, commits = 0, pendingRows = 0, durableRows = 0, identityReads = 0;
     unsigned storedGrantChecks = 0;
     std::vector<std::string> inserts;
@@ -188,6 +191,16 @@ inline int mysql_stmt_fetch(MYSQL_STMT* statement)
     {
         auto const different = connection.fault == MYSQL::Fault::ConnectionId && connection.identityReads > 1;
         *static_cast<std::uint64_t*>(statement->result.buffer) = connection.thread + different;
+    }
+    else if (statement->sql.starts_with("SELECT CAST(DATABASE() AS BINARY)"))
+    {
+        ++connection.settingsReads;
+        *static_cast<std::uint64_t*>(statement->result.buffer) =
+            statement->parameters == std::vector<std::string>{connection.defaultSchema, connection.account,
+                connection.role, std::to_string(connection.metadataWait), std::to_string(connection.rowWait)} &&
+            statement->sql.find("@@SESSION.lock_wait_timeout = ?") != std::string::npos &&
+            statement->sql.find("@@SESSION.innodb_lock_wait_timeout = ?") != std::string::npos &&
+            connection.strict;
     }
     else if (statement->sql.starts_with("SELECT EXISTS (SELECT 1 FROM `"))
     {

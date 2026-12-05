@@ -47,6 +47,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-protected-grant-") as temporary:
             ("mysql_stmt_num_rows(statement.get()) != 1 || ", ""),
             ("!mysql_warning_count(connection) && ", ""),
             ("ExecuteMutation(sql, inputs) == 1", "ExecuteMutation(sql, inputs).has_value()"),
+            ("metadataLockWaitSeconds && rowLockWaitSeconds;", "metadataLockWaitSeconds;"),
+            ("connection.ReadBound(sql, input) == 1", "connection.ReadBound(sql, input).has_value()"),
             ("ReadOne(\"SELECT CONNECTION_ID()\", {}) == _connectionId &&",
              "ReadOne(\"SELECT CONNECTION_ID()\", {}).has_value() &&"),
         ] if args.mysql else [

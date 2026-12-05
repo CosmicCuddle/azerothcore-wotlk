@@ -11,8 +11,7 @@ struct MySqlRestartGrantMarkerSettings
 {
     StoreScope scope;
     ClearanceTransaction lease;
-    std::string custodySchema, charactersSchema, mysqlAccount, mysqlRole;
-    std::uint32_t lockWaitSeconds = 0;
+    MySqlCustodySessionSettings mysql;
 };
 
 // The review source consumes the exact one-use operator approval. It receives
@@ -39,7 +38,7 @@ public:
     {
         auto const id = ValidSettings(scope) && (_source.*Attest)(_settings.lease, scope)
             ? _settings.lease.connection : 0;
-        if (_connection.Begin(id, true) && CurrentTransaction() && VerifySettings())
+        if (_connection.Begin(id, true) && _settings.mysql.Verify(_connection) && CurrentTransaction())
             return _settings.lease;
         Abandon();
         return std::nullopt;
@@ -90,16 +89,15 @@ public:
     [[nodiscard]] std::optional<WholeInventoryObservation> ReadInventory(ClearanceTransaction const& transaction,
         std::uint32_t owner, std::span<std::uint32_t const> keys) noexcept
     {
-        return ReadLockedMySqlInventory(*this, transaction, owner, keys, _settings.charactersSchema);
+        return ReadLockedMySqlInventory(*this, transaction, owner, keys, _settings.mysql.charactersSchema);
     }
 
     void Abandon() noexcept { _connection.Close(); }
 
 protected:
     MySqlRestartGrantLease(MySqlCustodyConnection::Connection connection, MySqlRestartGrantMarkerSettings settings,
-        Source& source, std::uint32_t rowLockWaitSeconds = 0) noexcept
-        : _connection(std::move(connection)), _settings(std::move(settings)), _source(source),
-          _rowLockWaitSeconds(rowLockWaitSeconds) {}
+        Source& source) noexcept
+        : _connection(std::move(connection)), _settings(std::move(settings)), _source(source) {}
 
     [[nodiscard]] std::optional<std::uint64_t> ReadProofInteger(ClearanceTransaction const& transaction,
         std::string_view sql, std::span<ClearanceParameter const> parameters, std::string_view extraRead) noexcept
@@ -124,7 +122,8 @@ protected:
     template<class Authorized>
     [[nodiscard]] bool CommitLocked(ClearanceTransaction const& transaction, Authorized const& authorized) noexcept
     {
-        if (BorrowLockedPrimary(transaction) && VerifySettings() && CurrentTransaction() == transaction && authorized())
+        if (BorrowLockedPrimary(transaction) && _settings.mysql.Verify(_connection) &&
+            CurrentTransaction() == transaction && authorized())
             return _connection.Commit();
         Abandon();
         return false;
@@ -153,28 +152,7 @@ protected:
 private:
     [[nodiscard]] bool ValidSettings(StoreScope const& scope) const noexcept
     {
-        return scope == _settings.scope && scope.Valid() && _settings.lease.Valid() && _settings.lockWaitSeconds &&
-            MySqlCustodyConnection::ValidSchema(_settings.custodySchema) &&
-            MySqlCustodyConnection::ValidSchema(_settings.charactersSchema) &&
-            _settings.custodySchema != _settings.charactersSchema &&
-            !_settings.mysqlAccount.empty() && _settings.mysqlAccount.size() <= 288 &&
-            !_settings.mysqlRole.empty() && _settings.mysqlRole.size() <= 512;
-    }
-
-    [[nodiscard]] bool VerifySettings() noexcept
-    {
-        constexpr std::string_view sql =
-            "SELECT CAST(DATABASE() AS BINARY) = ? AND CAST(CURRENT_USER() AS BINARY) = ? "
-            "AND CAST(CURRENT_ROLE() AS BINARY) = ? AND @@SESSION.lock_wait_timeout = ? "
-            "AND (FIND_IN_SET('STRICT_ALL_TABLES', @@SESSION.sql_mode) "
-            "OR FIND_IN_SET('STRICT_TRANS_TABLES', @@SESSION.sql_mode))";
-        std::array const parameters{ClearanceParameter(std::string_view(_settings.custodySchema)),
-            ClearanceParameter(std::string_view(_settings.mysqlAccount)),
-            ClearanceParameter(std::string_view(_settings.mysqlRole)), ClearanceParameter(_settings.lockWaitSeconds)};
-        if (_connection.Read(sql, std::span<ClearanceParameter const>(parameters)) != 1)
-            return false;
-        return !_rowLockWaitSeconds || _connection.Read<ClearanceParameter>(
-            "SELECT @@SESSION.innodb_lock_wait_timeout", {}) == _rowLockWaitSeconds;
+        return scope == _settings.scope && scope.Valid() && _settings.lease.Valid() && _settings.mysql.Valid();
     }
 
     [[nodiscard]] std::optional<LockedGrantJournal> ReadJournal(ClearanceTransaction const& transaction,
@@ -238,7 +216,6 @@ private:
         return journal;
     }
 
-    std::uint32_t const _rowLockWaitSeconds;
     bool _storeLocked = false;
 };
 }
@@ -267,7 +244,11 @@ public:
     {
         if (!this->BorrowLockedPrimary(transaction) || request.scope != this->_settings.scope)
             return std::nullopt;
-        return this->_source.ReadAuthenticatedRestartReview(transaction, request);
+        auto review = this->_source.ReadAuthenticatedRestartReview(transaction, request);
+        if (!review || CurrentRecoveryOperator(transaction) != review->binding.operatorId)
+            return std::nullopt;
+        _operator = review->binding.operatorId;
+        return review;
     }
 
     [[nodiscard]] std::optional<std::uint64_t> ReadInteger(ClearanceTransaction const& transaction,
@@ -284,7 +265,7 @@ public:
             parameters.size() != bindings.size())
             return this->Refuse();
         auto const* id = std::get_if<std::string_view>(&parameters.back());
-        if (!id || CurrentRecoveryOperator(transaction) != *id)
+        if (!id || _operator.empty() || *id != _operator || CurrentRecoveryOperator(transaction) != _operator)
             return this->Refuse();
         auto inputs = MySqlCustodyConnection::BindParameters(parameters, bindings);
         inputs.back() = MySqlCustodyConnection::Bytes(id->data(), id->size());
@@ -297,12 +278,13 @@ public:
     [[nodiscard]] bool CommitDurably(ClearanceTransaction const& transaction) noexcept
     {
         if (_inserted)
-            return this->CommitLocked(transaction, [] { return true; });
+            return this->CommitLocked(transaction, [&] { return CurrentRecoveryOperator(transaction) == _operator; });
         this->Abandon();
         return false;
     }
 
 private:
+    std::string _operator;
     bool _inserted = false;
 };
 

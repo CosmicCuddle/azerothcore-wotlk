@@ -1028,3 +1028,12 @@ locks the marker evidence and reuses the authoritative journal and
 inventory collectors. Its write allowlist is limited to the clearance
 audit and exact root custody keys. Approval provisioning and disposable
 MySQL acceptance remain pending. Discard the draft to roll back.
+
+### PB59 mandatory MySQL session attestation (5 December 2026)
+
+The grant writer, restart marker and clearance require an exact
+account, active role and custody schema, strict SQL mode and positive
+metadata and row-lock timeouts before custody reads and before commit.
+A changed setting closes the physical lease. The disposable test
+provider must supply the intended session settings to each entry point.
+Production roles and approval provisioning remain pending.
