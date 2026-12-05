@@ -187,7 +187,8 @@ enum class After { None, FlipPayloadByte, SwapPositions, TruncatePayload, Delete
     ChangeAllocator, DigestOtherRoot, DigestOtherEpoch, WorldForgesSecond, WriterForgesSecond };
 // How the dedicated operator connection is set up.
 enum class Session { Exact, LockWaitMismatch, RoleNone, NonStrict, ReconnectOn, WorldPrincipal, CharactersDefault,
-    LeaseIdMismatch, PoolReset, InTransaction, AutocommitOff, SameSchemas };
+    LeaseIdMismatch, PoolReset, InTransaction, AutocommitOff, SameSchemas, OtherRoleExpected,
+    OtherPrincipalExpected };
 // What happens while Record runs.
 enum class During { None, LeaseRevoked, ConnectionKilled, MetadataLockOnJournal, RowLockOnJournal,
     RowLockOnStoreUnattested, RowLockOnStoreBounded };
@@ -208,7 +209,7 @@ enum class ClearFault { None, ZeroRowBound, RowWaitMismatch, RoleNone, MarkerPri
 using CS = ClearanceStatus;
 // #208: a session setting that differs at hand-over (start) or drifts on the lease itself after its writes and before
 // its commit. Principal at start means the settings name another account; drifted, COM_CHANGE_USER to acore_world.
-enum class Drift { None, RowWait, MetadataWait, Role, Strict, Schema, PoolReset, Principal };
+enum class Drift { None, RowWait, MetadataWait, Role, Strict, Schema, PoolReset, Principal, OtherRole };
 
 struct Scenario
 {
@@ -319,6 +320,10 @@ std::map<std::string, Scenario> const Cases{
     {"session_reconnect_enabled", {.session = Session::ReconnectOn, .approvalUnused = true}},
     {"session_wrong_principal", {.session = Session::WorldPrincipal, .approvalUnused = true}},
     {"session_wrong_default_schema", {.session = Session::CharactersDefault, .approvalUnused = true}},
+    // The operator is connected with its own privileged role, but the settings name another real principal or
+    // role: only the principal or role attestation refuses it (the compensating-guard controls for those checks).
+    {"session_other_role_expected", {.session = Session::OtherRoleExpected, .approvalUnused = true}},
+    {"session_other_principal_expected", {.session = Session::OtherPrincipalExpected, .approvalUnused = true}},
     {"session_lease_id_mismatch", {.session = Session::LeaseIdMismatch, .approvalUnused = true}},
     {"session_pool_reset_before_handoff", {.session = Session::PoolReset, .approvalUnused = true}},
     {"session_handed_over_in_transaction", {.session = Session::InTransaction, .approvalUnused = true}},
@@ -456,6 +461,10 @@ std::map<std::string, Scenario> const Cases{
         .verifiedAbsent = true, .grantStart = Drift::Schema}},
     {"grant_wrong_principal_at_start", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
         .verifiedAbsent = true, .grantStart = Drift::Principal}},
+    // The writer's own role is active and privileged, but the settings name another real role: only the role
+    // attestation refuses it (the compensating-guard control for the role check).
+    {"grant_other_role_expected_at_start", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantStart = Drift::OtherRole}},
     {"grant_pool_reset_before_handoff", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
         .verifiedAbsent = true, .grantStart = Drift::PoolReset}},
     // A writer lease whose session drifts after the items and journal are staged: nothing commits.
@@ -550,6 +559,7 @@ bool ApplyDrift(MYSQL* handle, Drift drift)
         case Drift::PoolReset: return !mysql_reset_connection(handle);
         case Drift::Principal:
             return !mysql_change_user(handle, "acore_world", worldPassword.c_str(), Characters.c_str());
+        case Drift::OtherRole: return false;   // a start-only variant: the settings name another role
     }
     return false;
 }
@@ -805,7 +815,8 @@ void Setup(Scenario const& s)
     grantSessionSetup = {"SET SESSION lock_wait_timeout = " + std::to_string(Bound),
         "SET SESSION innodb_lock_wait_timeout = " + std::to_string(Bound)};
     grantSettings = MySqlCustodySessionSettings{Custody, Characters,
-        s.grantStart == Drift::Principal ? "pb59_other_writer@localhost" : WriterId, WriterRoleId, Bound, Bound};
+        s.grantStart == Drift::Principal ? "pb59_other_writer@localhost" : WriterId,
+        s.grantStart == Drift::OtherRole ? RoleId : WriterRoleId, Bound, Bound};
     if (auto const statement = StartStatement(s.grantStart); !statement.empty())
         grantSessionSetup.push_back(statement);
     grantResetAfterSetup = s.grantStart == Drift::PoolReset;
@@ -1097,7 +1108,9 @@ Attempted RecordOnce(Scenario const& s, std::string const& socket, ClearanceDige
     auto connection = OperatorConnection(s, socket, thread);
     MySqlRestartGrantMarkerSettings settings{Scope(), ClearanceTransaction{LeaseAllocator(),
         s.session == Session::LeaseIdMismatch ? thread + 1000 : thread, 1}, MySqlCustodySessionSettings{Custody,
-        s.session == Session::SameSchemas ? Custody : Characters, OperatorId, RoleId, Bound, Bound}};
+        s.session == Session::SameSchemas ? Custody : Characters,
+        s.session == Session::OtherPrincipalExpected ? ClearerId : OperatorId,
+        s.session == Session::OtherRoleExpected ? ClearRoleId : RoleId, Bound, Bound}};
     Source source{s, settings.lease};
 
     std::unique_ptr<MySqlSession> holder;

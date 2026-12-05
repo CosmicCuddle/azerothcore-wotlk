@@ -111,7 +111,7 @@ def main():
     p.add_argument("--root", required=True, type=Path)
     p.add_argument("--approval", required=True)
     p.add_argument("--allow-root-daemon", action="store_true")
-    p.add_argument("--override", help="mutant runs only: <header name>=<path>")
+    p.add_argument("--override", action="append", help="mutant runs only: <header name>=<path>, repeatable")
     p.add_argument("--only", help="comma-separated case names (debugging)")
     args = p.parse_args()
     if not args.approval.startswith("owner-approved:") or len(args.approval) <= len("owner-approved:"):

@@ -157,13 +157,15 @@ def build(work, override=None, source="grant_txn_db_case.cpp"):
     for name in HEADERS:
         shutil.copyfile(PLAYER / name, work / name)
     shutil.copyfile(DATABASE / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
-    if override:                 # mutant runs only: the build directory precedes the source headers
-        name, path = override.split("=", 1)
+    # Mutant runs only: the build directory precedes the source headers. One "<header>=<path>" or a list of them.
+    overrides = [override] if isinstance(override, str) else list(override or [])
+    if overrides:
+        # Quoted includes resolve beside the includer first, so the includer must sit in the build directory too
+        # (an override of the includer itself replaces this copy below).
+        shutil.copyfile(DATABASE / "Implementation/PB59MySqlGrantTransaction.h", work / "PB59MySqlGrantTransaction.h")
+    for entry in overrides:
+        name, path = entry.split("=", 1)
         shutil.copyfile(path, work / name)
-        # Quoted includes resolve beside the includer first, so the includer must sit in the build directory too.
-        if name != "PB59MySqlGrantTransaction.h":
-            shutil.copyfile(DATABASE / "Implementation/PB59MySqlGrantTransaction.h",
-                            work / "PB59MySqlGrantTransaction.h")
     cflags = subprocess.run(["mysql_config", "--cflags"], capture_output=True, text=True, check=True).stdout.split()
     libs = subprocess.run(["mysql_config", "--libs"], capture_output=True, text=True, check=True).stdout.split()
     binary = work / Path(source).stem
