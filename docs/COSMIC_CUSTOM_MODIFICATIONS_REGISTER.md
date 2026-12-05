@@ -997,3 +997,14 @@ schema. It verifies and decodes the committed grant journal, then reads
 the qualified Characters inventory and reference tables on the same
 lease. It inserts marker evidence only. Provisioning, the production
 approval source and clearance revalidation are pending.
+
+### PB59 locked restart clearance verification (5 December 2026)
+
+The dormant Core gate requires a second, independently authenticated
+approval and verifies the exact marker, committed plan and whole
+inventory on a new exclusive lease. The custody audit and release
+commit together. Equipment and grant payload rows remain intact.
+The existing absent and mixed-grant checks retain their own behavior.
+Activation requires a journal format with authenticated durable plan
+provenance, a dedicated clearance transport and disposable database
+acceptance tests. Discard the isolated draft to roll back the code.

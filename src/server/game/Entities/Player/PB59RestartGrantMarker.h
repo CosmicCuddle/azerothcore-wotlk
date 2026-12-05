@@ -27,6 +27,7 @@ struct CommittedGrantSelection
     AllocatorIncarnation sealAllocator;
     ClearanceDigest digest;
     Recovery::InventoryReadbackRows rows;
+    std::uint64_t planSerial = 0;
 };
 
 enum class RestartGrantMarkerStatus { Refused, Unconfirmed, RecordedDurably };
@@ -69,6 +70,132 @@ concept RestartGrantMarkerTransport = requires(Transport& transport, RestartGran
     { transport.Abandon() } noexcept -> std::same_as<void>;
 };
 
+namespace RestartGrantDetail
+{
+template<class Bytes>
+[[nodiscard]] inline bool Nonzero(Bytes const& bytes) noexcept
+{
+    return std::ranges::any_of(bytes, [](auto byte) { return byte != 0; });
+}
+
+[[nodiscard]] inline bool ValidReview(RestartGrantMarkerRequest const& request,
+    ReviewedRestartGrant const& review) noexcept
+{
+    auto const& binding = review.binding;
+    auto const& original = binding.original;
+    ItemWriteEvidence const writes{original.owner, original.ownerIncarnation, original.sessionIncarnation,
+        original.ticket, original.stampSession, original.stampRevision, original.items};
+    return binding.scope == request.scope && binding.root == request.root && binding.digest == request.approval &&
+        binding.resolution == Resolution::VerifiedRecovered && !binding.recovery && writes.Valid() &&
+        !binding.operatorId.empty() && binding.operatorId.size() <= 128 &&
+        binding.operatorId.find('\0') == std::string::npos && Nonzero(review.sealAllocator) &&
+        !review.sealedCandidates.empty() && review.sealedCandidates.size() <= MaximumGrantCandidates &&
+        Nonzero(review.selectionDigest);
+}
+
+[[nodiscard]] inline bool VerifySelection(RestartGrantMarkerRequest const& request,
+    ReviewedRestartGrant const& review, CommittedGrantSelection& selection,
+    std::span<std::uint32_t const> candidates)
+{
+    using namespace Recovery;
+    auto& rows = selection.rows;
+    if (selection.scope != request.scope || selection.root != request.root ||
+        selection.sealAllocator != review.sealAllocator || selection.digest != review.selectionDigest ||
+        rows.links.empty() || rows.links.size() > candidates.size() || rows.instances.size() != rows.links.size() ||
+        !rows.gifts.empty())
+        return false;
+
+    std::ranges::sort(rows.links, {}, &InventoryReadbackLink::item);
+    std::ranges::sort(rows.instances, {}, &InventoryReadbackInstance::guid);
+    return std::ranges::adjacent_find(rows.links, {}, &InventoryReadbackLink::item) == rows.links.end() &&
+        std::ranges::includes(candidates, rows.links, {}, {}, &InventoryReadbackLink::item) &&
+        WholeInventoryDetail::ValidInventory(rows, review.binding.original.owner) &&
+        std::ranges::all_of(rows.instances, [](auto const& item) { return item.count == 1; });
+}
+
+template<class ReadInventory>
+[[nodiscard]] bool VerifyInventory(ReviewedRestartGrant& review, CommittedGrantSelection const& selection,
+    std::span<std::uint32_t const> candidates, ReadInventory const& readInventory)
+{
+    using namespace Recovery;
+    auto const& original = review.binding.original;
+    std::set<std::uint32_t> keys(original.items.begin(), original.items.end());
+    for (auto item : candidates)
+        if (!keys.insert(item).second)
+            return false;
+    for (auto const& row : review.expectedInventory.links)
+        keys.insert(row.item);
+    std::vector<std::uint32_t> lookup(keys.begin(), keys.end());
+
+    WholeInventoryReview inventory{review.binding, review.sealAllocator, std::move(review.expectedInventory), {}};
+    for (auto const& row : selection.rows.links)
+        inventory.grants.push_back({row.item, GrantDisposition::InInventory});
+
+    auto observed = readInventory(original.owner, lookup);
+    if (!observed || !WholeInventoryDetail::VerifyRows(inventory, *observed))
+        return false;
+
+    // VerifyRows has compared every owner row and sorted them by key.
+    // Require the independently recorded selected rows byte for byte.
+    auto const& rows = observed->rows;
+    for (auto const& selected : selection.rows.links)
+    {
+        auto const link = std::ranges::lower_bound(rows.links, selected.item, {}, &InventoryReadbackLink::item);
+        if (link == rows.links.end() ||
+            WholeInventoryDetail::Columns(*link) != WholeInventoryDetail::Columns(selected))
+            return false;
+    }
+    for (auto const& selected : selection.rows.instances)
+    {
+        auto const instance = std::ranges::lower_bound(rows.instances, selected.guid, {},
+            &InventoryReadbackInstance::guid);
+        if (instance == rows.instances.end() ||
+            WholeInventoryDetail::Columns(*instance) != WholeInventoryDetail::Columns(selected) ||
+            std::ranges::binary_search(rows.gifts, selected.guid, {}, &InventoryReadbackGift::item))
+            return false;
+    }
+    for (auto item : candidates)
+        if (!std::ranges::binary_search(selection.rows.links, item, {}, &InventoryReadbackLink::item) &&
+            std::ranges::binary_search(rows.links, item, {}, &InventoryReadbackLink::item))
+            return false;
+    return true;
+}
+
+template<class Transport, class ReadRoot, class Current, class SelectionCheck>
+[[nodiscard]] bool VerifyLockedContents(Transport& transport, ClearanceTransaction const& transaction,
+    RestartGrantMarkerRequest const& request, ReviewedRestartGrant& review, ReadRoot const& readRoot,
+    Current const& current, SelectionCheck const& checkSelection)
+{
+    auto const seal = ReadSealedGrantItems(readRoot, review.sealAllocator);
+    if (!seal || !std::ranges::equal(seal->Items(), review.sealedCandidates) || !current())
+        return false;
+
+    auto selection = transport.ReadLockedGrantSelection(transaction, request.scope, request.root);
+    if (!current() || !selection || !checkSelection(*selection) ||
+        !VerifySelection(request, review, *selection, seal->Items()))
+        return false;
+
+    for (auto const& item : selection->rows.links)
+    {
+        std::array const parameters{ClearanceParameter(request.scope.installation),
+            ClearanceParameter(request.scope.realm), ClearanceParameter(item.item)};
+        if (!current() || transport.ReadInteger(transaction, GrantStatement::IsActiveOriginal, parameters) != 0)
+            return false;
+    }
+
+    auto readInventory = [&](std::uint32_t owner, std::span<std::uint32_t const> keys)
+        -> std::optional<WholeInventoryObservation>
+    {
+        if (!current())
+            return std::nullopt;
+        auto result = transport.ReadInventory(transaction, owner, keys);
+        return current() ? std::move(result) : std::nullopt;
+    };
+    return VerifyInventory(review, *selection, seal->Items(), readInventory) && current();
+}
+
+}
+
 // Records immutable audit evidence. Only a subsequent separately verified
 // clearance transaction can release any of the original custody keys.
 template<RestartGrantMarkerTransport Transport>
@@ -83,7 +210,7 @@ public:
     {
         using Status = RestartGrantMarkerStatus;
         if (std::exchange(_attempted, true) || !request.scope.Valid() || !request.root.generation ||
-            !request.root.ordinal || !Nonzero(request.approval))
+            !request.root.ordinal || !RestartGrantDetail::Nonzero(request.approval))
             return Status::Refused;
 
         Completion completion{_transport};
@@ -96,7 +223,7 @@ public:
         try
         {
             auto review = _transport.ReadAuthenticatedRestartReview(*_transaction, request);
-            if (!review || !ValidReview(request, *review))
+            if (!review || !RestartGrantDetail::ValidReview(request, *review))
                 return Status::Unconfirmed;
             _operator = review->binding.operatorId;
             auto const& original = review->binding.original;
@@ -113,18 +240,8 @@ public:
                 readRoot(RestartGrantMarkerStatement::IsRecorded) != 0)
                 return Status::Unconfirmed;
 
-            auto const seal = ReadSealedGrantItems(readRoot, review->sealAllocator);
-            if (!seal || !std::ranges::equal(seal->Items(), review->sealedCandidates))
-                return Status::Unconfirmed;
-
-            auto selection = _transport.ReadLockedGrantSelection(*_transaction, request.scope, request.root);
-            if (!Current() || !selection || !VerifySelection(request, *review, *selection, seal->Items()))
-                return Status::Unconfirmed;
-            for (auto const& item : selection->rows.links)
-                if (Read(GrantStatement::IsActiveOriginal, request.scope.installation, request.scope.realm,
-                        item.item) != 0)
-                    return Status::Unconfirmed;
-            if (!VerifyInventory(*review, *selection, seal->Items()) ||
+            if (!RestartGrantDetail::VerifyLockedContents(_transport, *_transaction, request, *review, readRoot,
+                    [&] { return Current(); }, [](CommittedGrantSelection const&) { return true; }) ||
                 !InsertMarker(request, *review) || !_transport.CommitDurably(*_transaction))
                 return Status::Unconfirmed;
             completion.recorded = true;
@@ -148,94 +265,6 @@ private:
                 transport.Abandon();
         }
     };
-
-    template<class Bytes>
-    [[nodiscard]] static bool Nonzero(Bytes const& bytes) noexcept
-    {
-        return std::ranges::any_of(bytes, [](auto byte) { return byte != 0; });
-    }
-
-    [[nodiscard]] static bool ValidReview(RestartGrantMarkerRequest const& request,
-        ReviewedRestartGrant const& review) noexcept
-    {
-        auto const& binding = review.binding;
-        auto const& original = binding.original;
-        ItemWriteEvidence const writes{original.owner, original.ownerIncarnation, original.sessionIncarnation,
-            original.ticket, original.stampSession, original.stampRevision, original.items};
-        return binding.scope == request.scope && binding.root == request.root && binding.digest == request.approval &&
-            binding.resolution == Resolution::VerifiedRecovered && !binding.recovery && writes.Valid() &&
-            !binding.operatorId.empty() && binding.operatorId.size() <= 128 &&
-            binding.operatorId.find('\0') == std::string::npos && Nonzero(review.sealAllocator) &&
-            !review.sealedCandidates.empty() && review.sealedCandidates.size() <= MaximumGrantCandidates &&
-            Nonzero(review.selectionDigest);
-    }
-
-    [[nodiscard]] static bool VerifySelection(RestartGrantMarkerRequest const& request,
-        ReviewedRestartGrant const& review, CommittedGrantSelection& selection,
-        std::span<std::uint32_t const> candidates)
-    {
-        using namespace Recovery;
-        auto& rows = selection.rows;
-        if (selection.scope != request.scope || selection.root != request.root ||
-            selection.sealAllocator != review.sealAllocator || selection.digest != review.selectionDigest ||
-            rows.links.empty() || rows.links.size() > candidates.size() || rows.instances.size() != rows.links.size() ||
-            !rows.gifts.empty())
-            return false;
-
-        std::ranges::sort(rows.links, {}, &InventoryReadbackLink::item);
-        std::ranges::sort(rows.instances, {}, &InventoryReadbackInstance::guid);
-        return std::ranges::adjacent_find(rows.links, {}, &InventoryReadbackLink::item) == rows.links.end() &&
-            std::ranges::includes(candidates, rows.links, {}, {}, &InventoryReadbackLink::item) &&
-            WholeInventoryDetail::ValidInventory(rows, review.binding.original.owner) &&
-            std::ranges::all_of(rows.instances, [](auto const& item) { return item.count == 1; });
-    }
-
-    [[nodiscard]] bool VerifyInventory(ReviewedRestartGrant& review, CommittedGrantSelection const& selection,
-        std::span<std::uint32_t const> candidates)
-    {
-        using namespace Recovery;
-        auto const& original = review.binding.original;
-        std::set<std::uint32_t> keys(original.items.begin(), original.items.end());
-        for (auto item : candidates)
-            if (!keys.insert(item).second)
-                return false;
-        for (auto const& row : review.expectedInventory.links)
-            keys.insert(row.item);
-        std::vector<std::uint32_t> lookup(keys.begin(), keys.end());
-
-        WholeInventoryReview inventory{review.binding, review.sealAllocator, std::move(review.expectedInventory), {}};
-        for (auto const& row : selection.rows.links)
-            inventory.grants.push_back({row.item, GrantDisposition::InInventory});
-
-        auto observed = _transport.ReadInventory(*_transaction, original.owner, lookup);
-        if (!Current() || !observed || !WholeInventoryDetail::VerifyRows(inventory, *observed))
-            return false;
-
-        // VerifyRows has compared every owner row and sorted them by key.
-        // Require the independently recorded selected rows byte for byte.
-        auto const& rows = observed->rows;
-        for (auto const& selected : selection.rows.links)
-        {
-            auto const link = std::ranges::lower_bound(rows.links, selected.item, {}, &InventoryReadbackLink::item);
-            if (link == rows.links.end() ||
-                WholeInventoryDetail::Columns(*link) != WholeInventoryDetail::Columns(selected))
-                return false;
-        }
-        for (auto const& selected : selection.rows.instances)
-        {
-            auto const instance = std::ranges::lower_bound(rows.instances, selected.guid, {},
-                &InventoryReadbackInstance::guid);
-            if (instance == rows.instances.end() ||
-                WholeInventoryDetail::Columns(*instance) != WholeInventoryDetail::Columns(selected) ||
-                std::ranges::binary_search(rows.gifts, selected.guid, {}, &InventoryReadbackGift::item))
-                return false;
-        }
-        for (auto item : candidates)
-            if (!std::ranges::binary_search(selection.rows.links, item, {}, &InventoryReadbackLink::item) &&
-                std::ranges::binary_search(rows.links, item, {}, &InventoryReadbackLink::item))
-                return false;
-        return true;
-    }
 
     [[nodiscard]] bool Current() noexcept
     {

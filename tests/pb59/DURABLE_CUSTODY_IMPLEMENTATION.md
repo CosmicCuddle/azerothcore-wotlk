@@ -792,11 +792,33 @@ explicitly qualified Characters schema. The review source supplies the
 independent attested lease and durable one-use approval. It receives no
 MySQL handle or SQL execution interface.
 
-The provisioner, production review source and clearance consumer remain
-integration dependencies. Clearance must independently repeat
-the root, approval, durable selection and inventory proof under its own
-locked transaction. A marker is audit evidence and carries no release
-authority. The draft supplies no automatic migration or live wiring.
+### Verified restart custody clearance
+
+`RestartGrantClearance<Transport>::Clear` requires a fresh,
+purpose-bound, one-use clearance approval. It binds the exact prior
+marker, the original owner stamp, the complete reviewed inventory and
+the authenticated committed plan serial. The lease locks the unresolved
+root and original keys, verifies the exact marker and journal, and
+rereads inventory and item references before any mutation. Changed
+original equipment, missing selected grants, or any unselected grant
+reference retain custody. The existing verified-absent route remains
+available through its own approval and inventory checks.
+
+After every check passes, the transaction records resolution code 3 and
+the clearance approval digest, then removes the exact root's active item
+and owner keys. The journal, marker and inventory rows remain intact.
+All three custody writes must affect their expected row counts on the
+same connection and transaction. A lost commit acknowledgement is
+unconfirmed and requires authoritative reconciliation before another
+attempt. The original marker approval carries no release authority.
+
+The provisioner, production approval source and clearance transport
+remain integration dependencies. Journal format 1 has no authenticated
+plan serial and cannot pass this gate. The next journal format must
+bind the authenticated plan serial to the durable payload digest on the
+same transaction as the inventory writes. The transport must verify
+that provenance under the clearance lock. This draft supplies no
+automatic migration or live wiring.
 Discard the branch to roll back the code. If a reviewed disposable
 schema is later provisioned, retain its rows while a protected root is
 unresolved and reconcile before removing any participating code.

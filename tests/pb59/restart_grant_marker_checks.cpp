@@ -1,4 +1,4 @@
-#include "PB59RestartGrantMarker.h"
+#include "PB59RestartGrantClearance.h"
 #include <iostream>
 #include <stdexcept>
 
@@ -25,7 +25,7 @@ void Check(bool passed, char const* expression, int line)
     if (!passed)
     {
         ++failures;
-        std::cerr << "restart marker line " << line << " " << expression << '\n';
+        std::cerr << "restart recovery line " << line << " " << expression << '\n';
     }
 }
 #define CHECK(...) Check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
@@ -336,6 +336,178 @@ void InvalidRequestAndCompleteSelection()
     CHECK(marker.Record(Request) == RestartGrantMarkerStatus::RecordedDurably);
     CHECK(storedMarker && complete.writes == 1 && complete.commits == 1);
 }
+
+constexpr RestartGrantClearanceRequest ClearRequest{Scope, Root, NewApproval};
+constexpr std::uint64_t PlanSerial = 77;
+
+struct ClearanceTransport : Transport
+{
+    ClearanceTransport(bool& marker, bool& custody) : Transport(marker), custodyHeld(custody)
+    {
+        review.binding.digest = NewApproval;
+        selection.planSerial = PlanSerial;
+    }
+
+    RecordedRestartGrantMarker approvedMarker{Scope, Root, OldAllocator, SelectionDigest, Approval, "marker operator"};
+    RecordedRestartGrantMarker lockedMarker = approvedMarker;
+    std::uint64_t approvedPlan = PlanSerial;
+    bool& custodyHeld;
+    bool approved = true, approvalUsed = false;
+    unsigned markerReads = 0;
+
+    std::optional<std::string_view> CurrentClearanceOperator(ClearanceTransaction const& tx) noexcept
+    {
+        CHECK(open && tx == current);
+        return principal;
+    }
+
+    std::optional<ReviewedRestartGrantClearance> ReadAuthenticatedRestartClearance(ClearanceTransaction const& tx,
+        RestartGrantClearanceRequest const& request)
+    {
+        CHECK(open && tx == current && storeLocked && !rootReads);
+        if (!approved || request.scope != Scope || request.root != Root || request.approval != NewApproval ||
+            std::exchange(approvalUsed, true))
+            return std::nullopt;
+        return ReviewedRestartGrantClearance{review, approvedMarker, approvedPlan};
+    }
+
+    std::optional<RecordedRestartGrantMarker> ReadLockedRestartMarker(ClearanceTransaction const& tx,
+        StoreScope const& scope, Attempt root)
+    {
+        CHECK(open && tx == current && storeLocked && rootReads == 2 && scope == Scope && root == Root && !scans);
+        ++markerReads;
+        return storedMarker ? std::optional(lockedMarker) : std::nullopt;
+    }
+
+    Scalar ReadInteger(ClearanceTransaction const& tx, std::string_view sql,
+        std::span<ClearanceParameter const> params) noexcept
+    {
+        if (sql != ClearanceStatement::LockRoot)
+            return Transport::ReadInteger(tx, sql, params);
+        CHECK(rootReads == 0);
+        return Transport::ReadInteger(tx, GrantStatement::LockRoot, params) == Root.ordinal && custodyHeld
+            ? Scalar(1) : std::nullopt;
+    }
+
+    Scalar Execute(ClearanceTransaction const& tx, std::string_view sql,
+        std::span<ClearanceParameter const> params) noexcept
+    {
+        CHECK(open && tx == current && storeLocked && markerReads == 1 && scans == 1 && custodyHeld);
+        CHECK(std::ranges::count(sql, '?') == static_cast<std::ptrdiff_t>(params.size()));
+        constexpr std::array scope{ClearanceParameter(Scope.installation), ClearanceParameter(Scope.realm),
+            ClearanceParameter(Root.generation), ClearanceParameter(Root.ordinal)};
+        switch (++writes)
+        {
+            case 1:
+                CHECK(sql == ClearanceStatement::RecordClearance);
+                CHECK((std::ranges::equal(params.first(3), std::array{
+                    ClearanceParameter(principal), ClearanceParameter(3u), ClearanceParameter(NewApproval)})));
+                CHECK(std::ranges::equal(params.subspan(3, 4), scope));
+                CHECK((std::ranges::equal(params.subspan(7), std::array{
+                    ClearanceParameter(45u), ClearanceParameter(20u), ClearanceParameter(21u)})));
+                if (fault == Fault::AuthorityLostAfterInsert)
+                    principal = "reassigned";
+                return 1;
+            case 2:
+                CHECK(sql == ClearanceStatement::ReleaseItems && std::ranges::equal(params, scope));
+                return Originals.size();
+            case 3:
+                CHECK(sql == ClearanceStatement::ReleaseOwner && std::ranges::equal(params.first(4), scope) &&
+                    std::get<std::uint64_t>(params.back()) == 45);
+                return fault == Fault::StatementCount ? 0 : 1;
+        }
+        CHECK(false);
+        return std::nullopt;
+    }
+
+    bool CommitDurably(ClearanceTransaction const& tx) noexcept
+    {
+        CHECK(open && tx == current && writes == 3 && storedMarker && custodyHeld);
+        ++commits;
+        custodyHeld = fault == Fault::AckNotApplied;
+        open = false;
+        return fault != Fault::AckApplied && fault != Fault::AckNotApplied;
+    }
+};
+
+static_assert(RestartGrantClearanceTransport<ClearanceTransport>);
+
+template<class Configure>
+void RejectClearance(Configure configure)
+{
+    bool storedMarker = true, custodyHeld = true;
+    ClearanceTransport transport(storedMarker, custodyHeld);
+    configure(transport);
+    RestartGrantClearance clearance(transport);
+    CHECK(clearance.Clear(ClearRequest) == ClearanceStatus::Unconfirmed);
+    CHECK(!transport.writes && !transport.commits && transport.abandons == 1 && custodyHeld);
+}
+
+void FreshClearanceProof()
+{
+    RejectClearance([](auto& t) { t.approved = false; });
+    RejectClearance([](auto& t) { t.approvalUsed = true; });
+    RejectClearance([](auto& t) { t.approvedMarker.markerApproval = NewApproval; });
+    RejectClearance([](auto& t) { t.storedMarker = false; });
+    RejectClearance([](auto& t) { ++t.lockedMarker.scope.epoch[0]; });
+    RejectClearance([](auto& t) { ++t.lockedMarker.markerApproval[0]; });
+    RejectClearance([](auto& t) { ++t.lockedMarker.selectionDigest[0]; });
+    RejectClearance([](auto& t) { t.lockedMarker.operatorId = "another marker operator"; });
+    RejectClearance([](auto& t) { t.selection.planSerial = 0; });
+    RejectClearance([](auto& t) { ++t.selection.planSerial; });
+    RejectClearance([](auto& t) { t.approvedPlan = 0; });
+    RejectClearance([](auto& t) { t.children = 1; });
+    RejectClearance([](auto& t) { t.foreignOriginal = 101; });
+    RejectClearance([](auto& t) { t.principal = "another clearance operator"; });
+    RejectClearance([](auto& t) { t.fault = Fault::ConnectionChanged; });
+    RejectClearance([](auto& t) { t.fault = Fault::ThrowDuringScan; });
+    RejectClearance([](auto& t) { t.observation.rows.instances.erase(t.observation.rows.instances.begin()); });
+    RejectClearance([](auto& t) { AddItem(t.observation.rows, 102, 4); });
+    RejectClearance([](auto& t) { t.observation.externalReferences.push_back(103); });
+    RejectClearance([](auto& t)
+    {
+        ++t.review.expectedInventory.instances.back().durability;
+        t.observation.rows = t.review.expectedInventory;
+    });
+}
+
+void ClearanceCommitAndReplay()
+{
+    for (auto fault : {Fault::None, Fault::StatementCount, Fault::AuthorityLostAfterInsert,
+            Fault::AckApplied, Fault::AckNotApplied})
+    {
+        bool storedMarker = true, custodyHeld = true;
+        ClearanceTransport transport(storedMarker, custodyHeld);
+        transport.fault = fault;
+        bool const committed = fault == Fault::None || fault == Fault::AckApplied;
+        RestartGrantClearance clearance(transport);
+        CHECK(clearance.Clear(ClearRequest) ==
+            (fault == Fault::None ? ClearanceStatus::ClearedDurably : ClearanceStatus::Unconfirmed));
+        CHECK(std::ranges::equal(transport.lookup, std::array{17u, 18u, 76u, 101u, 102u, 103u}));
+        CHECK(transport.writes == (fault == Fault::AuthorityLostAfterInsert ? 1 : 3));
+        CHECK(transport.commits == unsigned(committed || fault == Fault::AckNotApplied));
+        CHECK(transport.abandons == unsigned(fault != Fault::None));
+        CHECK(storedMarker && custodyHeld == !committed);
+        CHECK(clearance.Clear(ClearRequest) == ClearanceStatus::Refused && transport.opens == 1);
+        if (committed)
+        {
+            ClearanceTransport fresh(storedMarker, custodyHeld);
+            ++fresh.current.connection;
+            RestartGrantClearance alreadyCleared(fresh);
+            CHECK(alreadyCleared.Clear(ClearRequest) == ClearanceStatus::Unconfirmed);
+            CHECK(!fresh.markerReads && !fresh.scans && !fresh.writes && !fresh.commits);
+        }
+    }
+
+    bool storedMarker = true, custodyHeld = true;
+    ClearanceTransport complete(storedMarker, custodyHeld);
+    complete.AddSelected(102, 4);
+    complete.AddSelected(103, 5);
+    complete.observation.rows = complete.review.expectedInventory;
+    RestartGrantClearance clearance(complete);
+    CHECK(clearance.Clear(ClearRequest) == ClearanceStatus::ClearedDurably);
+    CHECK(storedMarker && !custodyHeld && complete.commits == 1);
+}
 }
 
 int main()
@@ -344,5 +516,10 @@ int main()
     CommitAndReplay();
     InvalidRequestAndCompleteSelection();
     std::cout << "restart grant marker: " << checks << " checks, " << failures << " failures\n";
+    auto const markerChecks = checks, markerFailures = failures;
+    FreshClearanceProof();
+    ClearanceCommitAndReplay();
+    std::cout << "restart grant clearance: " << checks - markerChecks << " checks, " <<
+        failures - markerFailures << " failures\n";
     return failures ? 1 : 0;
 }
