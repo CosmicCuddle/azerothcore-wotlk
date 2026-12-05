@@ -264,6 +264,30 @@ Evidence, at `89d59be1`:
 - prototype: `rmg2`, report sha256 `b819c43a…`. The patched header is kept beside its report, sha256 `6c405143…`.
 - clearance suite with the prototype: 72/0, `gcg1`, sha256 `95060908…`.
 
+## On #197 (`22769e48`): the exact gate meets the contract
+
+Codex asked for the 23 cases to be rerun on the exact #197 header (#81). This branch merges #198 onto #197; the
+headers under `src/` are byte-identical to `22769e48`. The suites are unchanged.
+
+- **Recovery markers:** 23 cases, 402 checks. **All 9 contract checks are met; 0 gaps.** 9 characterization
+  checks now fail, and only the expected ones: `clear_exit_status_0`, `cleared_durably` and
+  `root_released_and_audited` in each of `partial_review_describes_it`, `partial_first_missing_described` and
+  `mixed_after_not_applied`. Each now retains custody (Unconfirmed, root still unresolved, no audit row). These are
+  exactly the 9 that flipped under my test-only prototype (`rmg2`).
+- **Gate removed** (the disposition comparison replaced with `false`, through `--override`): 402 checks, 0 failed, and the same 3
+  contract gaps as before #197. So the 9 changes come from the gate alone.
+- **Clearance:** 6 cases, 72 checks, 0 failed.
+- **W4:** 114 checks, 0 failed, including the #195 warning case.
+
+So #197 does what the prototype did, with no other change in behaviour on these fixtures. The characterization
+checks of the 3 gap cases describe the pre-#197 behaviour, so their expectations would change if #197 lands.
+
+Evidence:
+- recovery: `/root/pb59-custody-db-evidence/rm197a`, report sha256 `15d2a11b…`;
+- gate removed: `rm197m`, `ea4879e4…`; mutated header beside it, `af326c3f…`;
+- clearance: `gc197a`, `7fd77329…`;
+- W4: `w197a`, `68f40bc2…`.
+
 ## Running
 
 ```bash
