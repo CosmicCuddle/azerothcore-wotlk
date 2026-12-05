@@ -1,4 +1,4 @@
-#include "PB59RestartGrantClearance.h"
+#include "PB59RestartRecoveryGateway.h"
 #include <iostream>
 #include <stdexcept>
 
@@ -509,6 +509,273 @@ void ClearanceCommitAndReplay()
     CHECK(clearance.Clear(ClearRequest) == ClearanceStatus::ClearedDurably);
     CHECK(storedMarker && !custodyHeld && complete.commits == 1);
 }
+
+namespace Proof = PB59::Custody::RecoveryProof;
+constexpr ClearanceDigest MarkerId{80}, ClearanceId{81}, Executor{82}, Timeline{83}, Issuer{84}, Intent{85}, RunId{86};
+constexpr Proof::GatewayRequest MarkGateway{{Scope, Root}, Proof::Purpose::RecordRestartMarker, MarkerId};
+constexpr Proof::GatewayRequest ClearGateway{{Scope, Root}, Proof::Purpose::ClearRestart, ClearanceId};
+
+template<class Database>
+struct GatewayLease : Database
+{
+    using Database::Database;
+    ClearanceDigest timeline = Timeline;
+    bool attested = false, allowedToOpen = false;
+    std::uint64_t deadlineClock = 50;
+
+    std::optional<Proof::ExecutionLease> Attest(Proof::RootIdentity const&, Proof::Purpose) noexcept
+    {
+        CHECK(!this->open && !attested);
+        attested = true;
+        return CurrentExecution();
+    }
+
+    std::optional<Proof::ExecutionLease> CurrentExecution() noexcept
+    {
+        return attested ? std::optional(Proof::ExecutionLease{this->current, Executor, timeline}) : std::nullopt;
+    }
+
+    std::optional<std::string_view> Operator() noexcept { return this->principal; }
+    std::uint64_t Now() noexcept { return deadlineClock; }
+
+    std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
+    {
+        CHECK(attested && allowedToOpen);
+        return Database::Open(scope);
+    }
+
+    std::optional<RecordedRestartGrantMarker> ReadLockedRestartMarker(ClearanceTransaction const& tx,
+        StoreScope const& scope, Attempt root)
+    {
+        if constexpr (std::same_as<Database, ClearanceTransport>)
+            return Database::ReadLockedRestartMarker(tx, scope, root);
+        CHECK(false);
+        return std::nullopt;
+    }
+
+    bool CommitDurably(ClearanceTransaction const& tx) noexcept
+    {
+        auto const result = Database::CommitDurably(tx);
+        attested = false;
+        return result;
+    }
+
+    void Abandon() noexcept
+    {
+        if (std::exchange(attested, false))
+            Database::Abandon();
+    }
+};
+
+struct AuthorityFixture
+{
+    std::set<ClearanceDigest> spentIds;
+    std::optional<Proof::AcknowledgedMarker> prior;
+    std::optional<Proof::PreSpentRestartReview> offered;
+    std::string signedBytes;
+    ClearanceDigest signedDigest{};
+    bool const* open = nullptr;
+    bool* allowOpen = nullptr;
+    unsigned spendCalls = 0, verifications = 0, publications = 0;
+    bool publish = true;
+
+    template<class Lease>
+    void Offer(Lease& lease, Proof::GatewayRequest const& request)
+    {
+        auto const& reviewed = lease.review;
+        auto const marker = prior ? std::optional(prior->marker) : std::nullopt;
+        Proof::ApprovalBinding binding{request.target, request.purpose, reviewed.binding.operatorId,
+            request.approval, reviewed.binding.digest, marker};
+        Proof::Materialization materialization{request.target, reviewed.binding.original,
+            reviewed.sealAllocator, reviewed.sealedCandidates, {101}, reviewed.selectionDigest, reviewed.planSerial};
+        Proof::ClaimedIntent intent{materialization, Intent, RunId, Timeline, 10, 20, 30};
+        Proof::CommitWitness witness{materialization, Intent, RunId, Timeline, Proof::CommitOutcome::Acknowledged, 25};
+        offered = Proof::PreSpentRestartReview{
+            {std::move(binding), {lease.current, Executor, lease.timeline}, 40, 45, 60},
+            reviewed, {Issuer, 4}, "fixture signature", std::move(intent), std::move(witness), prior};
+        signedBytes = Proof::EncodeRestartReview(offered->spent.binding, offered->review, offered->issuer).value_or("");
+        signedDigest = offered->spent.binding.reviewDigest;
+        CHECK(!signedBytes.empty());
+        open = &lease.open;
+        allowOpen = &lease.allowedToOpen;
+    }
+
+    std::optional<Proof::PreSpentRestartReview> Spend(Proof::GatewayRequest const& request,
+        Proof::ExecutionLease const&)
+    {
+        CHECK(open && !*open);
+        ++spendCalls;
+        if (offered && spentIds.insert(request.approval).second)
+            return offered;
+        return std::nullopt;
+    }
+
+    bool VerifyReview(Proof::ReviewIssuer const& issuer, std::string_view bytes, std::string_view signature,
+        ClearanceDigest const& digest)
+    {
+        CHECK(open && !*open);
+        ++verifications;
+        bool const valid = issuer.issuer == Issuer && issuer.keyVersion == 4 && signature == "fixture signature" &&
+            bytes == signedBytes && digest == signedDigest;
+        *allowOpen = valid;
+        return valid;
+    }
+
+    bool PublishMarker(Proof::AcknowledgedMarker const& marker)
+    {
+        CHECK(open && !*open && !prior);
+        ++publications;
+        if (publish)
+            prior = marker;
+        return publish;
+    }
+};
+
+using MarkLease = GatewayLease<Transport>;
+using ClearLease = GatewayLease<ClearanceTransport>;
+using MarkAdapter = Proof::RestartRecoveryGateway<AuthorityFixture, MarkLease>;
+template<class Gateway>
+concept HasRawExecute = requires(Gateway& g) { g.Execute(Transaction, MarkerSql::Insert, {}); };
+static_assert(!HasRawExecute<MarkAdapter>);
+
+void GatewayCommitAndReplay()
+{
+    bool storedMarker = false, custodyHeld = true;
+    AuthorityFixture authority;
+    MarkLease markerLease(storedMarker);
+    authority.Offer(markerLease, MarkGateway);
+    Proof::RestartRecoveryGateway mark(authority, markerLease);
+    CHECK(mark.Run(MarkGateway) == Proof::GatewayResult::RecordedDurably);
+    CHECK(storedMarker && authority.prior && authority.publications == 1 && markerLease.commits == 1);
+    CHECK(mark.Run(MarkGateway) == Proof::GatewayResult::Refused && authority.spendCalls == 1);
+    MarkLease replayLease(storedMarker);
+    authority.open = &replayLease.open;
+    authority.allowOpen = &replayLease.allowedToOpen;
+    Proof::RestartRecoveryGateway replay(authority, replayLease);
+    CHECK(replay.Run(MarkGateway) == Proof::GatewayResult::Refused && !replayLease.opens);
+
+    ClearLease clearLease(storedMarker, custodyHeld);
+    clearLease.lockedMarker = authority.prior.value_or(Proof::AcknowledgedMarker{}).marker;
+    ++clearLease.current.serial;
+    ClearLease stolenLease(storedMarker, custodyHeld);
+    ++stolenLease.current.serial;
+    auto stolen = ClearGateway;
+    stolen.approval = MarkerId;
+    authority.Offer(stolenLease, stolen);
+    Proof::RestartRecoveryGateway crossPurpose(authority, stolenLease);
+    CHECK(crossPurpose.Run(stolen) == Proof::GatewayResult::Refused && !stolenLease.opens && custodyHeld);
+    authority.Offer(clearLease, ClearGateway);
+    Proof::RestartRecoveryGateway clear(authority, clearLease);
+    CHECK(clear.Run(ClearGateway) == Proof::GatewayResult::ClearedDurably);
+    CHECK(storedMarker && !custodyHeld && clearLease.commits == 1 && clearLease.writes == 3);
+}
+
+template<class Alter>
+void GatewayRefuses(Alter alter, bool opens)
+{
+    bool storedMarker = false;
+    AuthorityFixture authority;
+    MarkLease lease(storedMarker);
+    authority.Offer(lease, MarkGateway);
+    auto request = MarkGateway;
+    alter(authority, lease, request);
+    Proof::RestartRecoveryGateway gateway(authority, lease);
+    CHECK(gateway.Run(request) == (opens ? Proof::GatewayResult::Unconfirmed : Proof::GatewayResult::Refused));
+    CHECK(lease.opens == unsigned(opens) && !storedMarker && !lease.writes && !lease.commits &&
+        !authority.publications);
+}
+
+void GatewayRefusesUnverifiedEvidence()
+{
+    GatewayRefuses([](auto&, auto&, auto& request) { ++request.target.root.ordinal; }, false);
+    GatewayRefuses([](auto&, auto&, auto& request) { request.purpose = Proof::Purpose::ClearRestart; }, false);
+    GatewayRefuses([](auto&, auto&, auto& request) { request.purpose = Proof::Purpose::ClearRecovered; }, false);
+    GatewayRefuses([](auto& a, auto&, auto&) { ++a.offered->spent.binding.reviewDigest[0]; }, false);
+    GatewayRefuses([](auto& a, auto&, auto&)
+    {
+        a.offered->spent.binding.reviewDigest = a.offered->review.binding.digest = NewApproval;
+    }, false);
+    GatewayRefuses([](auto& a, auto&, auto&) { a.offered->signature = "invalid"; }, false);
+    GatewayRefuses([](auto& a, auto&, auto&) { ++a.offered->issuer.keyVersion; }, false);
+    GatewayRefuses([](auto& a, auto&, auto&) { ++a.offered->review.expectedInventory.instances[0].durability; }, false);
+    GatewayRefuses([](auto& a, auto&, auto&) { a.offered->witness.reset(); }, false);
+    GatewayRefuses([](auto&, auto& l, auto&) { ++l.timeline[0]; }, false);
+    GatewayRefuses([](auto&, auto& l, auto&) { l.deadlineClock = 60; }, false);
+    GatewayRefuses([](auto& a, auto&, auto&) { ++a.offered->intent->grant.target.root.ordinal; }, true);
+    GatewayRefuses([](auto& a, auto&, auto&) { a.offered->witness->outcome = Proof::CommitOutcome::Unknown; }, true);
+    GatewayRefuses([](auto&, auto& l, auto&) { ++l.selection.digest[0]; }, true);
+    GatewayRefuses([](auto&, auto& l, auto&) { l.observation.externalReferences.push_back(103); }, true);
+}
+
+void GatewayClearanceOutcomes()
+{
+    for (auto fault : {Fault::NoRoot, Fault::StatementCount, Fault::AuthorityLostAfterInsert,
+        Fault::AckApplied, Fault::AckNotApplied})
+    {
+        bool storedMarker = true, custodyHeld = true;
+        AuthorityFixture authority;
+        ClearLease lease(storedMarker, custodyHeld);
+        authority.prior = Proof::AcknowledgedMarker{lease.lockedMarker, MarkerId, Timeline};
+        lease.fault = fault;
+        authority.Offer(lease, ClearGateway);
+        Proof::RestartRecoveryGateway clear(authority, lease);
+        CHECK(clear.Run(ClearGateway) == Proof::GatewayResult::Unconfirmed);
+        CHECK(storedMarker && custodyHeld == (fault != Fault::AckApplied));
+        CHECK(lease.abandons == unsigned(fault != Fault::AckApplied && fault != Fault::AckNotApplied) &&
+            !lease.attested);
+        CHECK(clear.Run(ClearGateway) == Proof::GatewayResult::Refused && authority.spendCalls == 1);
+    }
+}
+
+void CanonicalReview()
+{
+    bool storedMarker = false;
+    MarkLease lease(storedMarker);
+    AuthorityFixture authority;
+    authority.Offer(lease, MarkGateway);
+    auto const expected = authority.signedBytes;
+    auto& proof = *authority.offered;
+    auto encode = [&] { return Proof::EncodeRestartReview(proof.spent.binding, proof.review, proof.issuer); };
+    std::ranges::reverse(proof.review.expectedInventory.links);
+    std::ranges::reverse(proof.review.expectedInventory.instances);
+    CHECK(encode() == expected);
+    proof.review.expectedInventory.instances.front().text.reset();
+    CHECK(encode().has_value() && encode() != expected);
+    proof.review.expectedInventory.instances.front().text = std::string();
+    CHECK(encode() == expected);
+    proof.review.expectedInventory.links.push_back(proof.review.expectedInventory.links.front());
+    proof.review.expectedInventory.instances.push_back(proof.review.expectedInventory.instances.front());
+    CHECK(!encode());
+}
+
+void GatewayRetainsOnUnknownCommit()
+{
+    for (auto fault : {Fault::None, Fault::AckApplied, Fault::AckNotApplied})
+    {
+        bool storedMarker = false, custodyHeld = true;
+        AuthorityFixture authority;
+        authority.publish = false;
+        MarkLease markLease(storedMarker);
+        markLease.fault = fault;
+        authority.Offer(markLease, MarkGateway);
+        Proof::RestartRecoveryGateway mark(authority, markLease);
+        CHECK(mark.Run(MarkGateway) == Proof::GatewayResult::Unconfirmed);
+        CHECK(storedMarker == (fault != Fault::AckNotApplied) && !authority.prior);
+        CHECK(authority.publications == unsigned(fault == Fault::None));
+        CHECK(mark.Run(MarkGateway) == Proof::GatewayResult::Refused);
+
+        if (!storedMarker)
+            continue;
+        ClearLease clearLease(storedMarker, custodyHeld);
+        authority.prior = Proof::AcknowledgedMarker{clearLease.lockedMarker, MarkerId, Timeline};
+        authority.Offer(clearLease, ClearGateway);
+        authority.prior.reset();
+        authority.offered->prior.reset(); // There is a marker in MySQL only.
+        Proof::RestartRecoveryGateway clear(authority, clearLease);
+        CHECK(clear.Run(ClearGateway) == Proof::GatewayResult::Refused);
+        CHECK(custodyHeld && !clearLease.opens && !clearLease.writes && !clearLease.commits);
+    }
+}
 }
 
 int main()
@@ -522,5 +789,13 @@ int main()
     ClearanceCommitAndReplay();
     std::cout << "restart grant clearance: " << checks - markerChecks << " checks, " <<
         failures - markerFailures << " failures\n";
+    auto const gatewayChecks = checks, gatewayFailures = failures;
+    GatewayCommitAndReplay();
+    GatewayRefusesUnverifiedEvidence();
+    GatewayClearanceOutcomes();
+    CanonicalReview();
+    GatewayRetainsOnUnknownCommit();
+    std::cout << "restart recovery gateway: " << checks - gatewayChecks << " checks, " <<
+        failures - gatewayFailures << " failures\n";
     return failures ? 1 : 0;
 }

@@ -1,0 +1,63 @@
+# Isolated restart recovery gateway prototype
+
+The draft runs the existing `RestartGrantMarker` and
+`RestartGrantClearance` gates through the same one-attempt gateway.
+Production use requires a separate decision.
+[Maintenance scope](https://github.com/CosmicCuddle/Naxxramas-Server-Coordination/issues/68#issuecomment-7445324052)
+
+## Interfaces for independent tests
+
+| Interface | Contract |
+| --- | --- |
+| `RestartRecoveryGateway<Authority, Lease>::Run(GatewayRequest)` | Accepts a typed purpose, exact scope and root, and opaque approval ID. Trusted infrastructure is supplied at construction. Returns `Refused`, `Unconfirmed`, `RecordedDurably` or `ClearedDurably`. |
+| `RestartGatewayAuthority::Spend(request, execution)` | Returns an independently durable, globally once-issued `PreSpentRestartReview`. Authenticate the materialization intent, commit witness and prior marker witness before returning. Bind the receipt to the already attested execution. |
+| `RestartGatewayAuthority::VerifyReview(issuer, canonicalBytes, signature, auditDigest)` | Verify the allowed issuer, key version and signature on exactly these bytes. Verify that SHA-256 of the same bytes equals the audit digest. The mock checks exact approved values. |
+| `RestartGatewayAuthority::PublishMarker(AcknowledgedMarker)` | Publish the exact marker, its spent approval ID and timeline only after the owned marker commit was acknowledged and the lease closed. Publication failure returns `Unconfirmed`. |
+| `RestartGatewayLease` | Attest the dedicated identity before starting a transaction. Derive the live local executor, timeline, connection, operator and trusted time. Recompute the journal digest from exact bytes on the same locked transaction as the inventory collector. Close without retry. |
+
+The opaque approval ID addresses the durable spend. The canonical
+review digest becomes the existing Core request approval, marker
+`review_digest` and final clearance audit evidence digest. These
+values may differ. The encoding fixes the version and restart purpose,
+issuer and key version, exact operator and original stamp, ordered
+sealed items, selected journal digest and plan, and the previous marker
+where applicable. It includes all typed inventory values as item-keyed
+rows, with distinct SQL NULL and present encodings. The version fixes
+the existing complete reference scan and requires absence of external
+references.
+
+Canonical integers use their fixed-width little-endian representation.
+Byte arrays keep their fixed widths. Variable strings and lists carry
+32-bit lengths, and optional columns carry a one-byte presence tag.
+The field order is `EncodeRestartReview` and the existing inventory
+column tuples. Original and sealed member orders stay as approved.
+
+## Ordering and hold
+
+1. Attest the private lease. Spend the approval and verify the signed
+   review before opening the custody transaction. All independent
+   authority reads complete outside the database lock.
+2. Open the same lease and get the store lock. Existing Core verifies
+   root, originals, child absence and seal. It reads the journal and
+   prior marker where applicable. The gateway compares the selected
+   journal and authenticated intent/witness on this exact root and
+   timeline, with no authority service I/O under the lock.
+3. Existing Core performs its complete inventory and reference proof.
+   The gateway checks the lease, clock and operator continuously.
+   Core runs the marker INSERT, or the single audit update and exact key
+   releases, and commits once. A missing or uncertain acknowledgement
+   stays unconfirmed, with no implicit retry. Closure follows all exits.
+
+The separate marker witness prevents a raw row standing alone from
+authorizing release. Independent publication can fail after the marker
+has committed. Retain custody in that case and reconcile the exact
+state before issuing any new approval.
+
+Neither legacy clearance purpose is admitted by this restart
+prototype. Legacy parity still needs exact child or verified-absent
+proof with an explicit refusal to substitute for a restart grant. The
+read-only status reader, real signer and durable spend implementation,
+privileged backend and effective-grant manifest also remain open. The
+standalone fixtures use no database role, network service or production
+activation. Their API-surface check proves the caller has no raw
+mutation method. It does not establish actual MySQL grant isolation.
