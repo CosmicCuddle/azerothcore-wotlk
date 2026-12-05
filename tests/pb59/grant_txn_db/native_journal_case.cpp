@@ -29,6 +29,9 @@
 #include "grant_txn_session.h"
 
 #include "PB59MySqlRestartGrantClearance.h"
+#include "PB59RestartRecoveryGateway.h"
+
+#include <openssl/evp.h>
 
 #include <chrono>
 #include <future>
@@ -38,6 +41,7 @@
 #include <vector>
 
 namespace Recovery = PB59::Recovery;
+namespace RP = PB59::Custody::RecoveryProof;
 
 namespace
 {
@@ -216,6 +220,10 @@ enum class Drift { None, RowWait, MetadataWait, Role, Strict, Schema, PoolReset,
 // #213 negative controls: the record phase replaces Record with a direct use of a principal's own login.
 enum class Forge { None, OperatorMarker, WriterChildLegacy, LegacyChildAbsent, ClearerOtherRoot, Grants,
     GateMatrix };
+// #220 gateway (test-only child): how the record and clear phases drive RestartRecoveryGateway. Exact adds the
+// replay checks; RawMarker records with the operator's own login instead; the rest are fixture-authority faults.
+enum class Gateway { None, Exact, Plain, RawMarker, AlterAfterSigning, BindingFaults };
+using GR = RP::GatewayResult;
 
 struct Scenario
 {
@@ -260,6 +268,9 @@ struct Scenario
     Forge forge = Forge::None;
     bool gateProbe = false;             // probe the store gate while the source reads and spends the approval
     bool reviewFollowsDb = false;       // the clearance source serves the altered inventory under approval C
+    Gateway gateway = Gateway::None;
+    GR gatewayRecord = GR::RecordedDurably;
+    GR gatewayClear = GR::Refused;
 };
 
 // A clearance case: the marker records first (approval A), then a new process clears (approval C).
@@ -566,6 +577,29 @@ std::map<std::string, Scenario> const Cases{
         .clearExpect = CS::ClearedDurably, .released = true, .reviewFollowsDb = true})},
     // Control: the same change with the approved review refuses.
     {"clear_other_equipment_altered_refused", Cl({.beforeClear = Tamper::AlterOtherEquipment})},
+    // ---- #220 gateway, test-only child (CS01 #80 7445532774) ----
+    // RestartRecoveryGateway on the exact native transports and real role logins. The authority is a deterministic
+    // HARNESS fake: it spends the same one-use approval rows, but its "signature" is a public hash, not authentication.
+    {"gateway_records_then_clears", {.markers = 1, .clear = Clear::Once, .released = true, .gateway = Gateway::Exact,
+        .gatewayClear = GR::ClearedDurably}},
+    // The operator inserts the marker with its own login (as DEFECT_operator_raw_marker_clears); nothing is published.
+    {"gateway_raw_operator_marker_refused", {.markers = 1, .clear = Clear::Once, .gateway = Gateway::RawMarker}},
+    // A database administrator changes the recorded marker after the authority published it.
+    {"gateway_marker_substituted_unconfirmed", {.markers = 1, .clear = Clear::Once,
+        .beforeClear = Tamper::MarkerOperatorChanged, .gateway = Gateway::Plain, .gatewayClear = GR::Unconfirmed}},
+    // Equipment changes after the review; the signed review still expects the old durability.
+    {"gateway_equipment_changed_unconfirmed", {.markers = 1, .clear = Clear::Once,
+        .beforeClear = Tamper::AlterOtherEquipment, .gateway = Gateway::Plain, .gatewayClear = GR::Unconfirmed}},
+    // The review handed to the gateway differs from the bytes the authority signed.
+    {"gateway_review_altered_after_signing_refused", {.markers = 1, .clear = Clear::Once,
+        .gateway = Gateway::AlterAfterSigning}},
+    // The writer forges the journal for a not-applied grant (as writer_forged_journal_clears); the authority's
+    // witness is for the materialization the grant transaction intended, {0, 1}.
+    {"gateway_writer_forged_journal_unconfirmed", {.grant = Grant::AckLostNotApplied,
+        .grantStatus = G::Unconfirmed, .durable = "0", .journal = "0|0", .after = After::WriterForgesSecond,
+        .reviewed = {1}, .setupMode = "not_applied", .gateway = Gateway::Plain, .gatewayRecord = GR::Unconfirmed}},
+    // Consistently signed proofs for another root and from an unauthorized issuer, then a genuine record.
+    {"gateway_binding_faults_refused", {.markers = 1, .gateway = Gateway::BindingFaults}},
 };
 
 char const* Name(S status)
@@ -1542,12 +1576,19 @@ void ConcurrentRecord(Scenario const& s)
 }
 
 void ForgePhase(Scenario const& s);
+void GatewayRecord(Scenario const& s);
+void GatewayClear(Scenario const& s);
 
 void Record(Scenario const& s)
 {
     if (s.forge != Forge::None)
     {
         ForgePhase(s);
+        return;
+    }
+    if (s.gateway != Gateway::None)
+    {
+        GatewayRecord(s);
         return;
     }
     {
@@ -1949,6 +1990,11 @@ void VerifyClear(Scenario const& s, std::string const& inventory, std::string co
 
 void ClearPhase(Scenario const& s)
 {
+    if (s.gateway != Gateway::None)
+    {
+        GatewayClear(s);
+        return;
+    }
     {
         MySqlSession boot(socketPath, Custody, Expected());
         Check("boot_unresolved_before_clear", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
@@ -2360,6 +2406,575 @@ void ForgeGateMatrix()
     }
     Check("candidate_gate_dropped", Admin().Raw("DROP USER " + probe) &&
         Admin().Raw("ALTER TABLE " + C + "pb59_custody_store DROP COLUMN pb59_test_gate"));
+}
+
+// ---- #220 gateway, test-only child (CS01 #80 7445532774) --------------------------------------------------------
+//
+// What is real here: the exact RestartRecoveryGateway, the exact native marker and clearance transports, the dedicated
+// operator and clearer logins with their actual grants, the journal, marker and custody rows, and the one-use approval
+// rows (spent on their own root connection, as before). What is HARNESS: the authority (FakeAuthority) and the
+// lease's identity source (GatewayLeaseSource). The authority's "signature" is a SHA-256 tag anyone can compute, its
+// issuer key is a constant, and its intent, witness and published marker are fixture records: nothing here
+// authenticates them, and no result below says that an authority would.
+
+char const* Name(GR result)
+{
+    switch (result)
+    {
+        case GR::RecordedDurably: return "RecordedDurably";
+        case GR::ClearedDurably: return "ClearedDurably";
+        case GR::Unconfirmed: return "Unconfirmed";
+        default: return "Refused";
+    }
+}
+
+ClearanceDigest Sha256(std::string_view bytes)
+{
+    ClearanceDigest digest{};
+    unsigned size = 0;
+    if (!EVP_Digest(bytes.data(), bytes.size(), digest.data(), &size, EVP_sha256(), nullptr) || size != digest.size())
+        digest = {};
+    return digest;
+}
+
+template<std::size_t N>
+std::array<std::uint8_t, N> FromHex(std::string_view text)
+{
+    std::array<std::uint8_t, N> bytes{};
+    for (std::size_t i = 0; i < N && 2 * i + 1 < text.size(); ++i)
+        bytes[i] = static_cast<std::uint8_t>(std::stoul(std::string(text.substr(2 * i, 2)), nullptr, 16));
+    return bytes;
+}
+
+std::vector<std::string> Split(std::string const& text)
+{
+    std::vector<std::string> parts{""};
+    for (char c : text)
+    {
+        if (c == '|')
+            parts.emplace_back();
+        else
+            parts.back().push_back(c);
+    }
+    return parts;
+}
+
+std::uint64_t Seconds() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Fixture identities: the provisioned lineage (timeline), the executor, the authorized review issuer.
+ClearanceDigest const GatewayTimeline = Fill(0x7E), GatewayExecutor = Fill(0x7D);
+RP::ReviewIssuer const AuthorizedIssuer{Fill(0x15), 1};
+std::string const AuthorityMarkers = C + "pb59_test_authority_marker";
+
+// HARNESS stand-in for the native transports' identity source. The gateway lease keeps the approval and review with
+// the authority, but each native transport still learns its operator from ReadAuthenticated*. This source answers
+// with the lease's own operator and nothing else: no approval, no review content, no I/O but the liveness query.
+struct GatewayLeaseSource
+{
+    ClearanceTransaction lease;
+    std::string account, operatorId;
+    std::shared_ptr<MySqlSession> root = std::make_shared<MySqlSession>(socketPath, Custody, Expected());
+
+    bool LeaseAttested(ClearanceTransaction const& transaction, StoreScope const& scope) noexcept
+    {
+        return transaction == lease && scope == Scope() && LeaseLive(*root, transaction, account);
+    }
+    bool ClearanceLeaseAttested(ClearanceTransaction const& transaction, StoreScope const& scope) noexcept
+    {
+        return LeaseAttested(transaction, scope);
+    }
+    std::optional<std::string_view> CurrentRecoveryOperator(ClearanceTransaction const& transaction) noexcept
+    {
+        return transaction == lease ? std::optional<std::string_view>(operatorId) : std::nullopt;
+    }
+    std::optional<std::string_view> CurrentClearanceOperator(ClearanceTransaction const& transaction) noexcept
+    {
+        return CurrentRecoveryOperator(transaction);
+    }
+    std::optional<ReviewedRestartGrant> ReadAuthenticatedRestartReview(ClearanceTransaction const& transaction,
+        RestartGrantMarkerRequest const&)
+    {
+        if (transaction != lease)
+            return std::nullopt;
+        ReviewedRestartGrant identity;
+        identity.binding.operatorId = operatorId;
+        return identity;
+    }
+    std::optional<ReviewedRestartGrantClearance> ReadAuthenticatedRestartClearance(
+        ClearanceTransaction const& transaction, RestartGrantClearanceRequest const& request)
+    {
+        auto identity = ReadAuthenticatedRestartReview(transaction, {request.scope, request.root, request.approval});
+        if (!identity)
+            return std::nullopt;
+        return ReviewedRestartGrantClearance{*identity, {}};
+    }
+};
+
+static_assert(MySqlRestartGrantSource<GatewayLeaseSource>);
+static_assert(MySqlRestartGrantClearanceSource<GatewayLeaseSource>);
+
+// HARNESS gateway lease over the exact native transports. Attest opens the dedicated login for the purpose (operator
+// for the marker, clearer for the clearance) before any BEGIN; the transport is primed with its operator right after
+// the store row is locked, which is the first point the native transports accept it.
+class GatewayDbLease
+{
+public:
+    explicit GatewayDbLease(Scenario const& s) : _s(s) {}
+    GatewayDbLease(GatewayDbLease const&) = delete;
+    GatewayDbLease& operator=(GatewayDbLease const&) = delete;
+
+    unsigned long thread = 0;
+    std::size_t attests = 0, opens = 0;
+
+    std::optional<RP::ExecutionLease> Attest(RP::RootIdentity const& target, RP::Purpose purpose) noexcept
+    {
+        try
+        {
+            ++attests;
+            bool const clear = purpose == RP::Purpose::ClearRestart;
+            if (_source || target.scope != Scope() || (!clear && purpose != RP::Purpose::RecordRestartMarker))
+                return std::nullopt;
+            unsigned long id = 0;
+            auto connection = clear ? ClearerConnection(_s, socketPath, id) : OperatorConnection(_s, socketPath, id);
+            if (!id)
+                return std::nullopt;
+            thread = id;
+            MySqlRestartGrantMarkerSettings const settings = clear ? ClearSettings(_s, id)
+                : MySqlRestartGrantMarkerSettings{Scope(), ClearanceTransaction{LeaseAllocator(), id, 1},
+                    MySqlCustodySessionSettings{Custody, Characters, OperatorId, RoleId, Bound, Bound}};
+            _source.emplace(GatewayLeaseSource{settings.lease, clear ? ClearerAccount : OperatorAccount,
+                clear ? ClearerId : OperatorId});
+            if (clear)
+                _clear.emplace(std::move(connection), settings, *_source);
+            else
+                _marker.emplace(std::move(connection), settings, *_source);
+            _root = target.root;
+            _execution = RP::ExecutionLease{settings.lease, GatewayExecutor, GatewayTimeline};
+            return LeaseLive(*_source->root, settings.lease, _source->account) ? _execution : std::nullopt;
+        }
+        catch (...)
+        {
+            return std::nullopt;
+        }
+    }
+
+    std::optional<RP::ExecutionLease> CurrentExecution() noexcept
+    {
+        if (!_execution || _closed)
+            return std::nullopt;
+        // Before BEGIN the native connection is not current by definition; the lease checks its own login.
+        if (!_opened)
+            return LeaseLive(*_source->root, _execution->transaction, _source->account) ? _execution : std::nullopt;
+        auto const current = _clear ? _clear->CurrentTransaction() : _marker->CurrentTransaction();
+        return current == _execution->transaction ? _execution : std::nullopt;
+    }
+
+    std::optional<std::string_view> Operator() noexcept
+    {
+        return _source && !_closed ? std::optional<std::string_view>(_source->operatorId) : std::nullopt;
+    }
+
+    std::uint64_t Now() noexcept { return Seconds(); }
+
+    std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
+    {
+        ++opens;
+        if (!_execution || _opened || _closed)
+            return std::nullopt;
+        _opened = true;
+        return _clear ? _clear->Open(scope) : _marker->Open(scope);
+    }
+
+    std::optional<RecordedRestartGrantMarker> ReadLockedRestartMarker(ClearanceTransaction const& transaction,
+        StoreScope const& scope, Attempt root)
+    {
+        return _clear ? _clear->ReadLockedRestartMarker(transaction, scope, root) : std::nullopt;
+    }
+
+    std::optional<CommittedGrantSelection> ReadLockedGrantSelection(ClearanceTransaction const& transaction,
+        StoreScope const& scope, Attempt root)
+    {
+        return _clear ? _clear->ReadLockedGrantSelection(transaction, scope, root)
+            : _marker ? _marker->ReadLockedGrantSelection(transaction, scope, root) : std::nullopt;
+    }
+
+    std::optional<WholeInventoryObservation> ReadInventory(ClearanceTransaction const& transaction,
+        std::uint32_t owner, std::span<std::uint32_t const> keys)
+    {
+        return _clear ? _clear->ReadInventory(transaction, owner, keys)
+            : _marker ? _marker->ReadInventory(transaction, owner, keys) : std::nullopt;
+    }
+
+    std::optional<std::uint64_t> ReadInteger(ClearanceTransaction const& transaction, std::string_view sql,
+        std::span<ClearanceParameter const> parameters) noexcept
+    {
+        if (!_opened || _closed)
+            return std::nullopt;
+        auto const value = _clear ? _clear->ReadInteger(transaction, sql, parameters)
+                                  : _marker->ReadInteger(transaction, sql, parameters);
+        if (!value || sql != Statement::LockStore)
+            return value;
+        try
+        {
+            RestartGrantClearanceRequest const identity{Scope(), _root, GatewayExecutor};
+            bool const primed = _clear ? _clear->ReadAuthenticatedRestartClearance(transaction, identity).has_value()
+                : _marker->ReadAuthenticatedRestartReview(transaction, {Scope(), _root, GatewayExecutor}).has_value();
+            return primed ? value : std::nullopt;
+        }
+        catch (...)
+        {
+            return std::nullopt;
+        }
+    }
+
+    std::optional<std::uint64_t> Execute(ClearanceTransaction const& transaction, std::string_view sql,
+        std::span<ClearanceParameter const> parameters) noexcept
+    {
+        if (!_opened || _closed)
+            return std::nullopt;
+        return _clear ? _clear->Execute(transaction, sql, parameters) : _marker->Execute(transaction, sql, parameters);
+    }
+
+    bool CommitDurably(ClearanceTransaction const& transaction) noexcept
+    {
+        if (!_opened || _closed)
+            return false;
+        bool const committed = _clear ? _clear->CommitDurably(transaction) : _marker->CommitDurably(transaction);
+        Abandon();
+        return committed;
+    }
+
+    void Abandon() noexcept
+    {
+        if (_clear)
+            _clear->Abandon();
+        if (_marker)
+            _marker->Abandon();
+        _closed = _execution.has_value();
+    }
+
+private:
+    Scenario const& _s;
+    std::optional<GatewayLeaseSource> _source;
+    std::optional<MySqlRestartGrantMarkerTransport<GatewayLeaseSource>> _marker;
+    std::optional<RestartGrantDetail::MySqlRestartGrantClearanceTransport<GatewayLeaseSource>> _clear;
+    std::optional<RP::ExecutionLease> _execution;
+    Attempt _root{};
+    bool _opened = false, _closed = false;
+};
+
+static_assert(RP::RestartGatewayLease<GatewayDbLease>);
+
+// The published-marker store: one row, written only by PublishMarker (root connection, outside every lease).
+std::optional<RP::AcknowledgedMarker> PublishedMarker()
+{
+    auto const row = Scalar("SELECT CONCAT_WS('|', generation, ordinal, HEX(seal_allocator), HEX(selection_digest), "
+        "HEX(marker_approval), operator_id, HEX(approval), HEX(timeline)) FROM " + AuthorityMarkers);
+    auto const f = Split(row);
+    if (f.size() != 8)
+        return std::nullopt;
+    RP::AcknowledgedMarker published;
+    published.marker = RecordedRestartGrantMarker{Scope(), Attempt{std::stoull(f[0]), std::stoull(f[1])},
+        FromHex<16>(f[2]), FromHex<32>(f[3]), FromHex<32>(f[4]), f[5]};
+    published.approval = FromHex<32>(f[6]);
+    published.timeline = FromHex<32>(f[7]);
+    return published;
+}
+
+enum class AuthorityFault { None, ReplayReceipt, OtherRoot, UnauthorizedIssuer, AlterAfterSigning };
+
+std::string FixtureTag(std::string_view bytes)
+{
+    return Hex(Sha256("pb59 fixture issuer v1|" + std::string(bytes)));
+}
+
+// HARNESS authority. Spend probes the store gate (the lease has attested but not begun), consumes the one-use
+// approval row on its own root connection, and returns a review whose digest is SHA-256 of its exact encoding.
+struct FakeAuthority
+{
+    Scenario const& s;
+    AuthorityFault fault = AuthorityFault::None;
+    std::size_t spends = 0, verifies = 0, publishes = 0;
+    bool consumed = false;
+    std::optional<RP::PreSpentRestartReview> last;
+
+    std::optional<RP::PreSpentRestartReview> Spend(RP::GatewayRequest const& request,
+        RP::ExecutionLease const& execution)
+    {
+        ++spends;
+        ProbeGate(execution.transaction.connection);
+        if (fault == AuthorityFault::ReplayReceipt && last)
+            return last;   // the receipt an earlier lease spent, presented again
+        bool const clear = request.purpose == RP::Purpose::ClearRestart;
+        std::optional<RP::AcknowledgedMarker> prior;
+        if (clear && !(prior = PublishedMarker()))
+            return std::nullopt;   // nothing was published for this root: refused before any approval is spent
+        if (!ConsumeApproval(request.approval))
+            return std::nullopt;
+        consumed = true;
+
+        RP::RootIdentity target = request.target;
+        if (fault == AuthorityFault::OtherRoot)
+            target.root = Attempt{1, 2};
+        RP::ApprovalBinding binding{target, request.purpose, clear ? ClearerId : OperatorId, request.approval,
+            Fill(0x01), prior ? std::optional(prior->marker) : std::nullopt};
+        auto review = FixtureReview(s, {target.scope, target.root, binding.reviewDigest}, binding.operatorId);
+        auto issuer = AuthorizedIssuer;
+        if (fault == AuthorityFault::UnauthorizedIssuer)
+            issuer.issuer = Fill(0x16);
+        auto const bytes = RP::EncodeRestartReview(binding, review, issuer);
+        if (!bytes)
+            return std::nullopt;
+        // The digest is not part of the encoding, so it is computed over the bytes it then names.
+        binding.reviewDigest = review.binding.digest = Sha256(*bytes);
+        auto const named = RP::EncodeRestartReview(binding, review, issuer);
+        if (!named || *named != *bytes)
+            return std::nullopt;
+
+        RP::Materialization grant{target, review.binding.original, Allocator(),
+            {Candidates.begin(), Candidates.end()}, {Candidates.begin(), Candidates.end()}, JournalDigest({0, 1}),
+            PlanSerial};
+        ClearanceDigest const intent = Fill(0x17), executionId = Fill(0x18);
+        auto const now = Seconds();
+        RP::PreSpentRestartReview proof{RP::SpentApproval{binding, execution, now, now, now + 600}, review, issuer,
+            FixtureTag(*bytes), RP::ClaimedIntent{grant, intent, executionId, GatewayTimeline, 1, 2, now + 600},
+            RP::CommitWitness{grant, intent, executionId, GatewayTimeline, RP::CommitOutcome::Acknowledged, 3}, prior};
+        if (fault == AuthorityFault::AlterAfterSigning)
+            for (auto& instance : proof.review.expectedInventory.instances)
+                if (instance.guid == 104)
+                    instance.durability = 55;
+        last = proof;
+        return proof;
+    }
+
+    bool VerifyReview(RP::ReviewIssuer const& issuer, std::string_view bytes, std::string_view signature,
+        ClearanceDigest const& digest)
+    {
+        ++verifies;
+        return issuer.issuer == AuthorizedIssuer.issuer && issuer.keyVersion == AuthorizedIssuer.keyVersion &&
+            signature == FixtureTag(bytes) && digest == Sha256(bytes);
+    }
+
+    bool PublishMarker(RP::AcknowledgedMarker const& published)
+    {
+        ++publishes;
+        auto const& m = published.marker;
+        return Admin().Raw("INSERT INTO " + AuthorityMarkers + " VALUES (1, " + std::to_string(m.root.generation) +
+            ", " + std::to_string(m.root.ordinal) + ", " + Hex(m.sealAllocator) + ", " + Hex(m.selectionDigest) +
+            ", " + Hex(m.markerApproval) + ", '" + m.operatorId + "', " + Hex(published.approval) + ", " +
+            Hex(published.timeline) + ")");
+    }
+};
+
+static_assert(RP::RestartGatewayAuthority<FakeAuthority>);
+
+// At Spend the lease has attested its login but has not begun: it holds no store-row lock and a writer is not blocked.
+void CheckSpendBeforeGate(std::string const& phase)
+{
+    std::string const detail = "held=" + gateAtSpend.held + " writer_update=" + std::to_string(gateAtSpend.update) +
+        " writer_nowait=" + std::to_string(gateAtSpend.nowait);
+    Check("gateway_" + phase + "_spends_before_store_gate", gateAtSpend.probed && gateAtSpend.held == "0" &&
+        gateAtSpend.update == 0 && gateAtSpend.nowait == 0, detail);
+    gateAtSpend = {};
+}
+
+std::string Consumed(ClearanceDigest const& approval)
+{
+    return Scalar("SELECT consumed FROM pb59_test_restart_approval WHERE approval_digest = " + Hex(approval));
+}
+
+struct GatewayRun
+{
+    GR result;
+    std::size_t spends, opens;
+    unsigned long thread;
+};
+
+GatewayRun RunGateway(Scenario const& s, RP::Purpose purpose, ClearanceDigest approval,
+    AuthorityFault fault = AuthorityFault::None, std::optional<RP::PreSpentRestartReview> replay = std::nullopt,
+    std::optional<RP::PreSpentRestartReview>* spent = nullptr)
+{
+    FakeAuthority authority{s, fault, 0, 0, 0, false, std::move(replay)};
+    GatewayDbLease lease(s);
+    RP::RestartRecoveryGateway gateway(authority, lease);
+    RP::GatewayRequest const request{{Scope(), Root}, purpose, approval};
+    auto const result = gateway.Run(request);
+    if (spent)
+        *spent = authority.last;
+    // The same gateway object refuses a second Run without reaching the authority or the lease.
+    auto const spends = authority.spends, attests = lease.attests;
+    auto const again = gateway.Run(request);
+    Check("gateway_second_run_same_object_refused_without_spend", again == GR::Refused &&
+        authority.spends == spends && lease.attests == attests, Name(again));
+    if (lease.thread)
+        Check("gateway_lease_closed", LeaseGone(lease.thread));
+    return {result, spends, lease.opens, lease.thread};
+}
+
+// The marker row is the one the gateway expected and the authority published, and its review_digest is the
+// SHA-256 of the review the authority encoded.
+void CheckPublished(std::optional<RP::PreSpentRestartReview> const& spent)
+{
+    auto const published = PublishedMarker();
+    auto const row = Scalar("SELECT CONCAT_WS('|', HEX(seal_allocator), HEX(selection_digest), HEX(review_digest), "
+        "operator_id) FROM pb59_custody_restart_marker WHERE generation = 1 AND ordinal = 1");
+    bool const ok = spent && published && published->approval == spent->spent.binding.approval &&
+        published->timeline == GatewayTimeline && published->marker.markerApproval == spent->spent.binding.reviewDigest &&
+        row == Hex(published->marker.sealAllocator).substr(2) + "|" +
+            Hex(published->marker.selectionDigest).substr(2) + "|" + Hex(published->marker.markerApproval).substr(2) +
+            "|" + published->marker.operatorId;
+    Check("gateway_marker_row_equals_published_marker_and_review_digest", ok, row);
+}
+
+void GatewayBindingFaults(Scenario const& s)
+{
+    // Each proof is internally consistent (signed bytes, digest, spent receipt on this lease); only what the gateway
+    // compares it against differs.
+    auto const otherRoot = RunGateway(s, RP::Purpose::RecordRestartMarker, ApprovalA, AuthorityFault::OtherRoot);
+    Check("gateway_binding_for_other_root_refused_before_begin", otherRoot.result == GR::Refused &&
+        otherRoot.spends == 1 && otherRoot.opens == 0, Name(otherRoot.result));
+    CheckSpendBeforeGate("other_root");
+    auto const issuer = RunGateway(s, RP::Purpose::RecordRestartMarker, ApprovalB,
+        AuthorityFault::UnauthorizedIssuer);
+    Check("gateway_unauthorized_issuer_refused_before_begin", issuer.result == GR::Refused && issuer.opens == 0,
+        Name(issuer.result));
+    CheckSpendBeforeGate("unauthorized_issuer");
+    Check("faulted_approvals_spent", Consumed(ApprovalA) == "1" && Consumed(ApprovalB) == "1");
+    std::string const markers = Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker");
+    Check("no_marker_after_refusals", markers == "0", markers);
+    std::optional<RP::PreSpentRestartReview> spent;
+    auto const genuine = RunGateway(s, RP::Purpose::RecordRestartMarker, ApprovalC, AuthorityFault::None,
+        std::nullopt, &spent);
+    Check("gateway_genuine_record_after_refusals", genuine.result == GR::RecordedDurably, Name(genuine.result));
+    CheckSpendBeforeGate("record");
+    CheckPublished(spent);
+}
+
+void GatewayRecord(Scenario const& s)
+{
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_unresolved_after_restart", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    Check("authority_marker_store_created", Admin().Raw("CREATE TABLE " + AuthorityMarkers + " (id TINYINT "
+        "PRIMARY KEY, generation INT UNSIGNED NOT NULL, ordinal INT UNSIGNED NOT NULL, seal_allocator BINARY(16) NOT "
+        "NULL, selection_digest BINARY(32) NOT NULL, marker_approval BINARY(32) NOT NULL, operator_id VARCHAR(128) "
+        "NOT NULL, approval BINARY(32) NOT NULL, timeline BINARY(32) NOT NULL)"));
+    std::string const before = InventoryFingerprint();
+    if (s.gateway == Gateway::RawMarker)
+        ForgeOperatorMarker();
+    else if (s.gateway == Gateway::BindingFaults)
+        GatewayBindingFaults(s);
+    else
+    {
+        std::optional<RP::PreSpentRestartReview> spent;
+        auto const run = RunGateway(s, RP::Purpose::RecordRestartMarker, ApprovalA, AuthorityFault::None,
+            std::nullopt, &spent);
+        Check("gateway_record_status", run.result == s.gatewayRecord, Name(run.result));
+        CheckSpendBeforeGate("record");
+        if (run.result == GR::RecordedDurably)
+            CheckPublished(spent);
+        if (s.gateway == Gateway::Exact)
+        {
+            // The spent receipt presented again by the authority, on a fresh lease of the same login.
+            auto const replayed = RunGateway(s, RP::Purpose::RecordRestartMarker, ApprovalA,
+                AuthorityFault::ReplayReceipt, spent);
+            Check("gateway_receipt_replayed_on_new_lease_refused_before_begin", replayed.result == GR::Refused &&
+                replayed.opens == 0, Name(replayed.result));
+            gateAtSpend = {};
+            // The spent approval presented again to a fresh authority.
+            auto const again = RunGateway(s, RP::Purpose::RecordRestartMarker, ApprovalA);
+            Check("gateway_spent_approval_replay_refused_before_begin", again.result == GR::Refused &&
+                again.opens == 0, Name(again.result));
+            gateAtSpend = {};
+        }
+    }
+    std::string const markers = Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker WHERE generation = 1 AND "
+        "ordinal = 1");
+    Check("markers_for_root", markers == std::to_string(s.markers), markers);
+    std::string const published = Scalar("SELECT COUNT(*) FROM " + AuthorityMarkers);
+    bool const publishes = s.gateway != Gateway::RawMarker && s.gatewayRecord == GR::RecordedDurably;
+    Check("published_markers", published == (publishes ? "1" : "0"), published);
+    std::string const held = HeldKeys() + "|" + RootState();
+    Check("root_owner_and_keys_still_held", held == "1|3|0|-|-|-", held);
+    std::string const after = InventoryFingerprint();
+    Check("inventory_unchanged", after == before, before + " -> " + after);
+}
+
+void GatewayClear(Scenario const& s)
+{
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_unresolved_before_clear", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    Check("before_clear", ApplyTamper(s, s.beforeClear));
+    std::string const inventory = InventoryFingerprint(), evidence = EvidenceFingerprint();
+    std::string const custody = CustodyFingerprint();
+    if (s.gateway == Gateway::Exact)
+    {
+        // Cross-purpose replay: the marker's approval A presented for the clearance.
+        auto const crossed = RunGateway(s, RP::Purpose::ClearRestart, ApprovalA);
+        Check("gateway_marker_approval_for_clearance_refused_before_begin", crossed.result == GR::Refused &&
+            crossed.opens == 0, Name(crossed.result));
+        gateAtSpend = {};
+    }
+    auto const fault = s.gateway == Gateway::AlterAfterSigning ? AuthorityFault::AlterAfterSigning
+                                                                : AuthorityFault::None;
+    std::optional<RP::PreSpentRestartReview> spent;
+    auto const run = RunGateway(s, RP::Purpose::ClearRestart, ApprovalC, fault, std::nullopt, &spent);
+    Check("gateway_clear_status", run.result == s.gatewayClear, Name(run.result));
+    if (s.gateway == Gateway::RawMarker)
+    {
+        Check("refused_without_published_marker_before_spend", run.opens == 0 && Consumed(ApprovalC) == "0",
+            Consumed(ApprovalC));
+        gateAtSpend = {};
+    }
+    else
+        CheckSpendBeforeGate("clear");
+    if (s.gateway == Gateway::AlterAfterSigning)
+        Check("altered_review_refused_before_begin", run.opens == 0 && Consumed(ApprovalC) == "1");
+    if (s.gateway == Gateway::Exact)
+    {
+        auto const again = RunGateway(s, RP::Purpose::ClearRestart, ApprovalC);
+        Check("gateway_spent_clear_approval_replay_refused", again.result == GR::Refused && again.opens == 0,
+            Name(again.result));
+        gateAtSpend = {};
+    }
+
+    std::string const root = RootState(), held = HeldKeys();
+    if (s.released)
+    {
+        // The audit evidence is the clearance review digest the authority signed, not the approval identifier.
+        bool const ok = spent && root == "1|" + ClearerId + "|3|" + Hex(spent->spent.binding.reviewDigest).substr(2);
+        Check("root_cleared_with_clear_review_digest_as_evidence", ok, root);
+        Check("root_owner_and_keys_released", held == "0|0", held);
+    }
+    else
+    {
+        Check("root_still_uncleared", root == "0|-|-|-", root);
+        Check("root_owner_and_keys_still_held", held == "1|3", held);
+    }
+    std::string const custodyAfter = CustodyFingerprint();
+    Check("root_identity_members_and_seal_unchanged", custodyAfter == custody, custody + " -> " + custodyAfter);
+    std::string const inventoryAfter = InventoryFingerprint();
+    Check("inventory_unchanged_by_clear", inventoryAfter == inventory, inventory + " -> " + inventoryAfter);
+    std::string const evidenceAfter = EvidenceFingerprint();
+    Check("journal_and_marker_unchanged_by_clear", evidenceAfter == evidence, evidence + " -> " + evidenceAfter);
+    BootStatus boot;
+    {
+        MySqlSession session(socketPath, Custody, Expected());
+        boot = InspectBeforeUpdates(session, Scope());
+    }
+    if (s.released)
+        Emit("boot_after_release", true, Name(boot));
+    else
+        Check("boot_still_unresolved", boot == BootStatus::Unresolved, Name(boot));
+    Emit("approvals_consumed_A_B_C_D", true, Scalar("SELECT GROUP_CONCAT(consumed ORDER BY approval_digest) FROM "
+        "pb59_test_restart_approval"));
 }
 
 void ForgePhase(Scenario const& s)
