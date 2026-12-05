@@ -101,7 +101,18 @@ be reconciled before calling the database updater. In particular, an
 applied clearance with a lost acknowledgement can leave the active
 tables empty. Its unresolved execution still blocks startup. The
 startup owner must hold the fence through the loader callback and
-admission. This draft leaves actual Worldserver wiring for integration.
+admission.
+
+`MakeGatewayDatabaseLoader` composes the existing `DatabaseLoader`
+with this pre-update check and a continuation check pinned to the
+original startup fence. It rechecks that fence before each populate,
+update and statement preparation operation and before returning success.
+A lost or replaced fence closes the open pools and refuses admission.
+An already-running database operation finishes or fails under its
+existing contract. The real startup owner must prevent writes on both
+stores for the full admission interval. The ordinary Worldserver
+entry point still needs an authenticated authority and reader to use
+this guarded loader.
 
 ## Signed evidence
 

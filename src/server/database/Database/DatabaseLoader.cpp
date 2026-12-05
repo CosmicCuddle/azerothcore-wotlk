@@ -57,6 +57,13 @@ DatabaseLoader::DatabaseLoader(std::string const& logger, uint32 defaultUpdateMa
     _preUpdateCheck.emplace(std::move(preUpdateCheck));
 }
 
+DatabaseLoader::DatabaseLoader(std::string const& logger, uint32 defaultUpdateMask, std::string_view modulesList,
+    std::function<bool()> preUpdateCheck, std::function<bool()> admissionCheck)
+    : DatabaseLoader(logger, defaultUpdateMask, modulesList, std::move(preUpdateCheck))
+{
+    _admissionCheck.emplace(std::move(admissionCheck));
+}
+
 template <class T>
 DatabaseLoader& DatabaseLoader::AddDatabase(DatabaseWorkerPool<T>& pool, std::string const& name)
 {
@@ -230,7 +237,7 @@ bool DatabaseLoader::Load()
     if (!PrepareStatements())
         return false;
 
-    return true;
+    return CheckAdmission();
 }
 
 bool DatabaseLoader::OpenDatabases()
@@ -240,17 +247,17 @@ bool DatabaseLoader::OpenDatabases()
 
 bool DatabaseLoader::PopulateDatabases()
 {
-    return Process(_populate);
+    return Process(_populate, true);
 }
 
 bool DatabaseLoader::UpdateDatabases()
 {
-    return Process(_update);
+    return Process(_update, true);
 }
 
 bool DatabaseLoader::PrepareStatements()
 {
-    return Process(_prepare);
+    return Process(_prepare, true);
 }
 
 void DatabaseLoader::CloseDatabases()
@@ -262,10 +269,30 @@ void DatabaseLoader::CloseDatabases()
     }
 }
 
-bool DatabaseLoader::Process(std::queue<Predicate>& queue)
+bool DatabaseLoader::CheckAdmission()
+{
+    if (!_admissionCheck)
+        return true;
+    try
+    {
+        if (*_admissionCheck && (*_admissionCheck)())
+            return true;
+    }
+    catch (...)
+    {
+        // Do not expose private authority or database details.
+    }
+    LOG_ERROR(_logger, "Database startup admission was lost.");
+    CloseDatabases();
+    return false;
+}
+
+bool DatabaseLoader::Process(std::queue<Predicate>& queue, bool checkAdmission)
 {
     while (!queue.empty())
     {
+        if (checkAdmission && !CheckAdmission())
+            return false;
         if (!queue.front()())
         {
             // Close all open databases which have a registered close operation
