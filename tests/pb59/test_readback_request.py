@@ -14,7 +14,9 @@ fixtures = ("readback_request_checks.cpp", "receipt_store_checks.cpp", "retained
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--compiler", nargs="+", required=True)
 parser.add_argument("--ndebug", action="store_true")
-parser.add_argument("--test", choices=fixtures, action="append", help="Run only the selected fixture")
+# Selectable but not in the default run: inputs the policy accepts today (CS03-IP review of #216).
+gaps = ("recovery_proof_policy_gaps.cpp",)
+parser.add_argument("--test", choices=fixtures + gaps, action="append", help="Run only the selected fixture")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 player = root / "src/server/game/Entities/Player"
