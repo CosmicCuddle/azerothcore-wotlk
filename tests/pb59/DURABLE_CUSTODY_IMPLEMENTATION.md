@@ -691,13 +691,16 @@ dispatch retain their existing entry points.
 
 ### Physical grant transaction and native save staging
 
-`MySqlGrantTransaction` takes exclusive ownership of a dedicated,
-already attested MySQL connection. The default database is the custody
-schema. The Characters schema is supplied by the provider and qualified
-for both `INSERT` statements. The adapter refuses an existing
-transaction or enabled reconnect, checks the client thread and server
-`CONNECTION_ID()` at open and before commit, and checks transaction
-continuity through the fixed custody reads and inventory inserts.
+`MySqlGrantTransaction` takes exclusive ownership of a dedicated MySQL
+connection. `Begin` takes `MySqlCustodySessionSettings` for the expected
+custody and Characters schemas, account, active role and positive
+metadata and InnoDB row-lock timeouts. Both `INSERT` statements qualify
+the Characters schema. The adapter checks the identity of the physical
+connection, exact session values and strict SQL mode before acquiring
+custody locks and again before commit. An invalid or changed setting
+closes the lease and discards staged writes. The provider still attests
+the endpoint, grants, schema and triggers, durability and writer
+exclusion.
 
 `Player::StagePB59AttachedGrantSave` reads the exact live links and new
 item fields while the forward ticket and owner reservation are current.
@@ -791,8 +794,9 @@ The native disposable entry point is
 in `PB59MySqlRestartGrantMarker.h`. It consumes a dedicated MySQL
 connection configured for the exact custody schema and reviewed account.
 It checks the client and server connection identity, disabled reconnect,
-the expected account and active role, strict SQL mode and the exact
-positive session metadata timeout. It starts a new repeatable-read
+the expected account and active role, strict SQL mode and both exact
+positive lock timeouts using the same session settings as the grant
+writer and clearance role. It starts a new repeatable-read
 transaction and closes the connection on every outcome. It locks and
 decodes the journal itself, verifies the canonical digest, and runs the
 Characters inventory and reference queries on the same lease using the

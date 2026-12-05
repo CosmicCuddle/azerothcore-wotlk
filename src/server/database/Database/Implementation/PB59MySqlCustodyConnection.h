@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -246,5 +247,37 @@ private:
     std::uint64_t _connectionId = 0;
     bool _attempted = false;
     bool _active = false;
+};
+
+struct MySqlCustodySessionSettings
+{
+    std::string custodySchema, charactersSchema, mysqlAccount, mysqlRole;
+    std::uint32_t metadataLockWaitSeconds = 0, rowLockWaitSeconds = 0;
+
+    [[nodiscard]] bool Valid() const noexcept
+    {
+        return MySqlCustodyConnection::ValidSchema(custodySchema) &&
+            MySqlCustodyConnection::ValidSchema(charactersSchema) && custodySchema != charactersSchema &&
+            !mysqlAccount.empty() && mysqlAccount.size() <= 288 && mysqlAccount.find('\0') == std::string::npos &&
+            !mysqlRole.empty() && mysqlRole != "NONE" && mysqlRole.size() <= 512 &&
+            mysqlRole.find('\0') == std::string::npos &&
+            metadataLockWaitSeconds && rowLockWaitSeconds;
+    }
+
+    [[nodiscard]] bool Verify(MySqlCustodyConnection& connection) const noexcept
+    {
+        if (!Valid())
+            return false;
+
+        constexpr std::string_view sql =
+            "SELECT CAST(DATABASE() AS BINARY) = ? AND CAST(CURRENT_USER() AS BINARY) = ? "
+            "AND CAST(CURRENT_ROLE() AS BINARY) = ? AND @@SESSION.lock_wait_timeout = ? "
+            "AND @@SESSION.innodb_lock_wait_timeout = ? "
+            "AND (FIND_IN_SET('STRICT_ALL_TABLES', @@SESSION.sql_mode) "
+            "OR FIND_IN_SET('STRICT_TRANS_TABLES', @@SESSION.sql_mode))";
+        auto input = MySqlCustodyConnection::Bind(std::string_view(custodySchema), std::string_view(mysqlAccount),
+            std::string_view(mysqlRole), metadataLockWaitSeconds, rowLockWaitSeconds);
+        return connection.ReadBound(sql, input) == 1;
+    }
 };
 }

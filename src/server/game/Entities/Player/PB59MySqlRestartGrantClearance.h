@@ -5,11 +5,7 @@
 
 namespace PB59::Custody
 {
-struct MySqlRestartGrantClearanceSettings
-{
-    MySqlRestartGrantMarkerSettings lease;
-    std::uint32_t rowLockWaitSeconds = 0;
-};
+using MySqlRestartGrantClearanceSettings = MySqlRestartGrantMarkerSettings;
 
 // The provider authenticates a dedicated clearance lease, verifies its
 // narrowly scoped grants and consumes an independent one-use approval.
@@ -36,16 +32,7 @@ class MySqlRestartGrantClearanceTransport final :
 public:
     MySqlRestartGrantClearanceTransport(MySqlCustodyConnection::Connection connection,
         MySqlRestartGrantClearanceSettings settings, Source& source) noexcept
-        : Lease(std::move(connection), std::move(settings.lease), source, settings.rowLockWaitSeconds),
-          _boundedRowWait(settings.rowLockWaitSeconds != 0) {}
-
-    [[nodiscard]] std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
-    {
-        if (_boundedRowWait)
-            return Lease::Open(scope);
-        this->Abandon();
-        return std::nullopt;
-    }
+        : Lease(std::move(connection), std::move(settings), source) {}
 
     [[nodiscard]] std::optional<std::string_view> CurrentClearanceOperator(
         ClearanceTransaction const& transaction) noexcept
@@ -143,7 +130,6 @@ public:
     }
 
 private:
-    bool const _boundedRowWait;
     bool _approvalRead = false;
     std::string _operator;
     std::size_t _mutations = 0;

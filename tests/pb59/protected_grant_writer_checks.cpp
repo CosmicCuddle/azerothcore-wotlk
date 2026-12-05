@@ -402,13 +402,15 @@ struct NativeSession : Session
 {
     MYSQL connection;
     MySqlGrantTransaction writer{MySqlGrantTransaction::Connection(&connection)};
-    std::string_view characters = "test_characters";
+    MySqlCustodySessionSettings settings{"test_custody", "test_characters", "fixture_writer@localhost",
+        "fixture_write_role", 3, 5};
     bool changeOwner = false;
+    bool resetTimeoutsBeforeCommit = false;
 
     std::optional<InventoryWriterTransaction> OpenGrantMaterialization(StoreScope const& scope) noexcept
     {
         auto const opened = Session::OpenGrantMaterialization(scope);
-        if (!opened || !writer.Begin(*opened, characters))
+        if (!opened || !writer.Begin(*opened, settings))
             return std::nullopt;
         return opened;
     }
@@ -455,6 +457,11 @@ struct NativeSession : Session
     bool CommitDurably(InventoryWriterTransaction const& tx) noexcept
     {
         CHECK(saves == plan.items.size() && connection.pendingRows == 7);
+        if (resetTimeoutsBeforeCommit)
+        {
+            connection.metadataWait = 31536000;
+            connection.rowWait = 50;
+        }
         return writer.CommitDurably(tx);
     }
 
@@ -489,12 +496,13 @@ void NativeTransactions()
         CHECK(db.commits == unsigned(committed || ackLost));
         CHECK(db.durableRows == ((committed || ackLost) ? 7 : 0));
         CHECK(session.retains == unsigned(!beforeEffects && !committed));
-        CHECK(!session.writer.Begin(Transaction, session.characters));
+        CHECK(!session.writer.Begin(Transaction, session.settings));
         if (beforeEffects)
             CHECK(db.inserts.empty() && session.callbacks == 0);
         else if (committed)
         {
             CHECK(db.inserts.size() == 7 && db.identityReads == 2 && session.callbacks == 2);
+            CHECK(db.settingsReads == 2);
             CHECK(db.storedGrantChecks == 4);
             CHECK(db.inserts[0].starts_with("INSERT INTO `test_characters`.item_instance "));
             CHECK(db.inserts[1].starts_with("INSERT INTO `test_characters`.character_inventory "));
@@ -552,7 +560,7 @@ void NativeTransactions()
     {
         NativeSession session;
         if (state == 0)
-            session.characters = "bad`schema";
+            session.settings.charactersSchema = "bad`schema";
         else if (state == 1)
             session.connection.reconnect = true;
         else if (state == 2)
@@ -568,6 +576,40 @@ void NativeTransactions()
         CHECK(session.connection.closes == 1 && session.connection.inserts.empty() && !session.connection.commits);
         CHECK(session.connection.starts == unsigned(session.changeOwner));
     }
+}
+
+template<class Configure>
+void RefuseNativeSettings(Configure configure, bool validConfig = true)
+{
+    NativeSession session;
+    configure(session);
+    auto const& db = session.connection;
+    ProtectedGrantWriter writer(session);
+    CHECK(writer.Run({Scope, Root, Allocator, Original}, Seal()) == GrantMaterializationStatus::Refused);
+    CHECK(db.closes == 1 && db.starts == unsigned(validConfig) && db.settingsReads == unsigned(validConfig));
+    CHECK(db.inserts.empty() && !session.callbacks && !db.commits && !db.durableRows && !db.pendingRows);
+}
+
+void NativeSettingsAttestation()
+{
+    RefuseNativeSettings([](auto& s) { s.connection.defaultSchema = "other_custody"; });
+    RefuseNativeSettings([](auto& s) { s.connection.account = "other_writer@localhost"; });
+    RefuseNativeSettings([](auto& s) { s.connection.role = "NONE"; });
+    RefuseNativeSettings([](auto& s) { s.connection.strict = false; });
+    RefuseNativeSettings([](auto& s) { s.connection.metadataWait = 31536000; });
+    RefuseNativeSettings([](auto& s) { s.connection.rowWait = 50; });
+    RefuseNativeSettings([](auto& s) { s.settings.metadataLockWaitSeconds = 0; }, false);
+    RefuseNativeSettings([](auto& s) { s.settings.rowLockWaitSeconds = 0; }, false);
+    RefuseNativeSettings([](auto& s) { s.settings.charactersSchema = s.settings.custodySchema; }, false);
+    RefuseNativeSettings([](auto& s) { s.settings.mysqlRole = s.connection.role = "NONE"; }, false);
+
+    NativeSession session;
+    session.resetTimeoutsBeforeCommit = true;
+    auto const& db = session.connection;
+    ProtectedGrantWriter writer(session);
+    CHECK(writer.Run({Scope, Root, Allocator, Original}, Seal()) == GrantMaterializationStatus::Unconfirmed);
+    CHECK(db.inserts.size() == 7 && db.settingsReads == 2 && session.retains == 1);
+    CHECK(db.closes == 1 && !db.commits && !db.durableRows && !db.pendingRows);
 }
 
 void NativeMutationResults()
@@ -601,6 +643,7 @@ int main()
 {
 #ifdef PB59_TEST_MYSQL_GRANT
     NativeTransactions();
+    NativeSettingsAttestation();
     NativeMutationResults();
 #else
     Success();

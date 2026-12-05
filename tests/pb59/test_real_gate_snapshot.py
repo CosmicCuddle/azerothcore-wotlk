@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
         if test == compile_fixture:
             subprocess.run(args.compiler + flags + ["-fsyntax-only", "-I", str(work), "-I", str(database),
                 "-I", str(database / "Implementation"), str(Path(__file__).with_name(test))], check=True, timeout=90)
-            print("restart marker and clearance MySQL entry points compiled")
+            print("grant writer, restart marker and clearance MySQL entry points compiled")
             continue
         binary = work / (Path(test).stem + ".exe")
         subprocess.run(args.compiler + flags + ["-I", str(work), "-I", str(database / "Implementation"),
