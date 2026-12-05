@@ -456,8 +456,11 @@ struct LegacyLease : Transport
 {
     using Transport::Transport;
     bool attested = false, allowedToOpen = false;
+    std::atomic<bool> ownerClaimed{false};
     unsigned artifactReads = 0;
     std::array<Result, 3> restartArtifacts{0, 0, 0};
+
+    bool TryClaimOwner() noexcept { return !ownerClaimed.exchange(true, std::memory_order_relaxed); }
 
     std::optional<Proof::ExecutionLease> Attest(Proof::RootIdentity const& target, Proof::Purpose) noexcept
     {
@@ -583,6 +586,12 @@ struct LegacyAuthorityFixture
         CHECK(false);
         return false;
     }
+
+    bool ConfirmTerminated(Proof::ExecutionLease const&)
+    {
+        CHECK(!lease.open);
+        return true;
+    }
 };
 
 constexpr Proof::GatewayRequest Recover{{Scope, Root}, Proof::Purpose::ClearRecovered, ApprovalId};
@@ -611,7 +620,7 @@ void LegacyGatewayParity()
         CHECK(lease.durable && lease.writes == 3 && lease.artifactReads == 3 && lease.commits == 1);
         CHECK(gateway.Run(request) == Proof::GatewayResult::Refused && authority.spends == 1);
         Proof::RecoveryGateway second(authority, lease);
-        CHECK(second.Run(request) == Proof::GatewayResult::Refused && authority.spends == 2 && lease.opens == 1);
+        CHECK(second.Run(request) == Proof::GatewayResult::Refused && authority.spends == 1 && lease.opens == 1);
     }
 
     RejectLegacyGateway([](auto&, auto& authority) { authority.offered.child.reset(); }, false);

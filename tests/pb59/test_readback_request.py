@@ -10,7 +10,7 @@ import tempfile
 
 fixtures = ("readback_request_checks.cpp", "receipt_store_checks.cpp", "retained_readback_checks.cpp",
             "whole_inventory_clearance_checks.cpp", "restart_grant_marker_checks.cpp",
-            "recovery_proof_policy_checks.cpp")
+            "recovery_proof_policy_checks.cpp", "gateway_reconciliation_checks.cpp")
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--compiler", nargs="+", required=True)
 parser.add_argument("--ndebug", action="store_true")
@@ -44,11 +44,12 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59CharacterSaveEvidence.h", "PB59RestartGrantMarker.h", "PB59RestartGrantClearance.h",
                  "PB59RecoveryProofPolicy.h", "PB59RestartReviewEncoding.h", "PB59RestartRecoveryGateway.h",
                  "PB59LegacyRecoveryGateway.h",
+                 "PB59GatewayReconciliation.h",
                  "PB59WholeInventoryCollector.h", "PB59CompleteReadbackResult.h", "PB59ReadbackQueryPlan.h",
                  "PB59ReadbackRowDecoder.h", "PB59ReadbackWireValues.h"):
         shutil.copyfile(player / name, work / name)
     shutil.copyfile(database / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
-    flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
+    flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread"]
     if args.ndebug:
         flags += ["-DNDEBUG", "-O2"]
     for test in args.test or fixtures:
