@@ -192,6 +192,10 @@ inline bool VerifyRows(WholeInventoryReview& review, WholeInventoryObservation& 
     return std::ranges::all_of(review.binding.original.items, present) &&
         std::ranges::all_of(review.grants, [&](auto const& grant)
         {
+            // The seal records candidate GUIDs. Without a durable selected
+            // write set, a mixed outcome requires separate reconciliation.
+            if (grant.disposition != review.grants.front().disposition)
+                return false;
             if (grant.disposition == GrantDisposition::Absent)
                 return !present(grant.item);
             return grant.disposition == GrantDisposition::InInventory &&

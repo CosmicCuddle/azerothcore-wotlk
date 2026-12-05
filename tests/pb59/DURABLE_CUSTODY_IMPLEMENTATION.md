@@ -541,8 +541,13 @@ mail and auction attachments. Compare all columns, including nullable
 values and gift metadata. Require every original, even if recovery never
 rewrote it. An explicitly absent grant must have no rows or references.
 A present grant requires an explicitly reviewed recovered outcome and
-matching inventory rows. Partial reads and unidentified dispositions fail
-before any custody update. The proof can include more than 64 rows.
+matching inventory rows. A mixture of present and absent grants retains
+the entire protected root even when the report exactly matches the scan.
+The candidate seal carries no durable selection proof to distinguish a
+valid subset from a partial write or later mutation. Empty and wholly
+absent grant sets still qualify when the full proof succeeds. Partial
+reads and unidentified dispositions fail before any custody update.
+The proof can include more than 64 rows.
 
 The authenticated primary session and its writer exclusion must span
 history locks, evidence reads, the full scan, audit and durable commit.
