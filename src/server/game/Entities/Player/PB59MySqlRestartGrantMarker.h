@@ -83,7 +83,8 @@ public:
         auto const journal = ReadJournal(transaction, scope, root);
         if (!journal)
             return std::nullopt;
-        if (GrantJournalCodec::Digest(scope, root, journal->sealAllocator, journal->members) != journal->digest)
+        if (GrantJournalCodec::Digest(scope, root, journal->sealAllocator, journal->members,
+                journal->format, journal->planSerial) != journal->digest)
             return std::nullopt;
         Recovery::InventoryReadbackRows rows;
         rows.links.reserve(journal->members.size());
@@ -100,7 +101,8 @@ public:
         }
         if (!BorrowLockedPrimary(transaction))
             return std::nullopt;
-        return CommittedGrantSelection{scope, root, journal->sealAllocator, journal->digest, std::move(rows)};
+        return CommittedGrantSelection{scope, root, journal->sealAllocator, journal->digest,
+            std::move(rows), journal->planSerial};
     }
 
     [[nodiscard]] std::optional<WholeInventoryObservation> ReadInventory(ClearanceTransaction const& transaction,
@@ -200,12 +202,26 @@ private:
         auto const cells = Views<5>(header->front());
         LockedGrantJournal journal{scope, root, {}, {}, {}};
         RestoreEpoch storedEpoch{};
-        std::uint32_t format = 0, count = 0;
+        std::uint32_t count = 0;
         if (!CopyBlob(cells[0], storedEpoch) || storedEpoch != scope.epoch ||
             !CopyBlob(cells[1], journal.sealAllocator) || !CopyBlob(cells[2], journal.digest) ||
-            !Integer(cells[3], format) || format != GrantJournalFormat ||
+            !Integer(cells[3], journal.format) ||
+            (journal.format != LegacyGrantJournalFormat && journal.format != GrantJournalFormat) ||
             !Integer(cells[4], count) || !count || count > MaximumGrantCandidates)
             return std::nullopt;
+
+        if (journal.format == GrantJournalFormat)
+        {
+            constexpr std::string_view lockPlan =
+                "SELECT plan_serial FROM pb59_custody_grant_write_set WHERE installation_id = ? AND realm_id = ? "
+                "AND generation = ? AND ordinal = ? AND restore_epoch = ? AND format_version = ? FOR UPDATE";
+            auto input = MySqlCustodyConnection::Bind(scope.installation, scope.realm, root.generation,
+                root.ordinal, scope.epoch, journal.format);
+            auto const plan = _connection.ReadBound(lockPlan, input);
+            if (!plan || !*plan || !reader.Current())
+                return std::nullopt;
+            journal.planSerial = *plan;
+        }
 
         parameters.back() = count + 1;
         auto const memberPredicate = std::string(predicate) + " ORDER BY pb59_custody_grant_write_member.`position`";

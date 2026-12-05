@@ -1008,3 +1008,14 @@ The existing absent and mixed-grant checks retain their own behavior.
 Activation requires a journal format with authenticated durable plan
 provenance, a dedicated clearance transport and disposable database
 acceptance tests. Discard the isolated draft to roll back the code.
+
+### PB59 authenticated grant journal format (5 December 2026)
+
+The dormant materializer writes the authenticated save-permit plan
+serial with the inventory and journal commit. The versioned digest
+binds the serial, restore scope, root, seal and exact selected rows.
+Marker and clearance approvals require the same nonzero committed
+serial. Format 1 rows retain their original digest and require
+independent reconciliation. Provisioning the plan column and the
+dedicated writer role, authenticating the review source, and testing
+the clearance transport remain integration work.

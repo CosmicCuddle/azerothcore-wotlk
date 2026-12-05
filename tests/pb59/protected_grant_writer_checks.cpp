@@ -501,7 +501,8 @@ void NativeTransactions()
                 "93", "45", "0", "0", "1", "700", "-1 0 0 0 0 ", "17", "0 0 0 ", "-78", "57", "0", "", "207"}));
             CHECK((db.parameters[1] == std::vector<std::string>{"45", "19", "5", "207"}));
             CHECK((db.parameters[3] == std::vector<std::string>{"45", "19", "6", "201"}));
-            CHECK(db.inserts[4] == GrantJournalStatement::InsertSet && db.parameters[4][8] == "2");
+            CHECK(db.inserts[4] == GrantJournalStatement::InsertSet && db.parameters[4][7] == "2" &&
+                db.parameters[4][8] == "2" && db.parameters[4][9] == "28");
             CHECK(db.inserts[5] == GrantJournalStatement::InsertMember && db.parameters[5][5] == "201");
             CHECK(db.inserts[6] == GrantJournalStatement::InsertMember && db.parameters[6][5] == "207");
             auto first = GrantJournalCodec::Decode(db.parameters[5][6]);
@@ -510,21 +511,31 @@ void NativeTransactions()
             CHECK(second && second->item == 207 && second->slot == 5 && second->charges == "-1 0 0 0 0 ");
             std::array const entries{LockedGrantJournal::Member{201, db.parameters[5][6]},
                 LockedGrantJournal::Member{207, db.parameters[6][6]}};
-            auto const digest = GrantJournalCodec::Digest(Scope, Root, Allocator, entries);
+            auto const legacy = GrantJournalCodec::Digest(Scope, Root, Allocator, entries, LegacyGrantJournalFormat, 0);
             constexpr GrantJournalDigest expected{0x46, 0xe7, 0x22, 0xa4, 0x6a, 0x40, 0x6a, 0x5c,
                 0xac, 0xac, 0xb9, 0x70, 0x19, 0x70, 0x58, 0xe3, 0xf7, 0x20, 0x38, 0x4f, 0x0a, 0x8d, 0x6b, 0xf8,
                 0x6a, 0xd2, 0xc8, 0x6f, 0x93, 0x90, 0x52, 0x5d};
-            CHECK(digest == expected);
+            CHECK(legacy == expected);
+            auto const digest = GrantJournalCodec::Digest(Scope, Root, Allocator, entries, GrantJournalFormat, 28);
             CHECK(digest && db.parameters[4][6] ==
                 std::string(reinterpret_cast<char const*>(digest->data()), digest->size()));
+            CHECK(digest != legacy);
+            CHECK(GrantJournalCodec::Digest(Scope, Root, Allocator, entries, GrantJournalFormat, 29) != digest);
+            CHECK(!GrantJournalCodec::Digest(Scope, Root, Allocator, entries, GrantJournalFormat, 0));
+            CHECK(!GrantJournalCodec::Digest(Scope, Root, Allocator, entries, LegacyGrantJournalFormat, 28));
+            CHECK(!GrantJournalCodec::Digest(Scope, Root, Allocator, entries, GrantJournalFormat + 1, 28));
+            auto const otherEpoch = GrantJournalCodec::Digest({9, 4, {18}}, Root, Allocator, entries, GrantJournalFormat, 28);
+            auto const otherRoot = GrantJournalCodec::Digest(Scope, {1, 2}, Allocator, entries, GrantJournalFormat, 28);
+            CHECK(otherEpoch && otherEpoch != digest);
+            CHECK(otherRoot && otherRoot != digest);
             auto const& payload = entries.front().payload;
             CHECK(!GrantJournalCodec::Decode(std::string_view(payload).substr(0, payload.size() - 1)));
             CHECK(!GrantJournalCodec::Decode(payload + "x"));
             auto changed = entries;
             changed.front().payload.back() ^= 1;
-            CHECK(GrantJournalCodec::Digest(Scope, Root, Allocator, changed) != digest);
+            CHECK(GrantJournalCodec::Digest(Scope, Root, Allocator, changed, GrantJournalFormat, 28) != digest);
             std::ranges::reverse(changed);
-            CHECK(!GrantJournalCodec::Digest(Scope, Root, Allocator, changed));
+            CHECK(!GrantJournalCodec::Digest(Scope, Root, Allocator, changed, GrantJournalFormat, 28));
         }
         else if (fault == NativeFault::DuplicateSlot)
             CHECK(db.inserts.size() == 2 && session.callbacks == 1);

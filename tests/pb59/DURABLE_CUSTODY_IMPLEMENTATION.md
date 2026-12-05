@@ -727,17 +727,20 @@ active ownership tables keep their current formats.
 
 | Table | Proposed durable contents |
 | --- | --- |
-| `pb59_custody_grant_write_set` | One row per root, with a foreign key to the candidate seal. Store the restore epoch, seal allocator, format, selected count and SHA-256 digest of the canonical selected rows. The protected grant writer inserts this row on the same transaction as the two inventory inserts. |
+| `pb59_custody_grant_write_set` | One row per root, with a foreign key to the candidate seal. Store the restore epoch, seal allocator, format, selected count, authenticated plan serial and SHA-256 digest of the canonical selected rows. The protected grant writer inserts this row on the same transaction as the two inventory inserts. |
 | `pb59_custody_grant_write_member` | Ordered typed link and instance payloads for the selected GUIDs. Key by root and position, with a unique root and item key. Use a bounded, versioned encoding preserving every column, including SQL NULL and exact string bytes. The grant writer inserts all members in the same materialization commit. |
 | `pb59_custody_restart_marker` | One insert per root, with a foreign key to the write set. Store the restore epoch, seal allocator, selection digest, approved evidence digest, authenticated operator identity and database timestamp. Require a unique approved evidence digest per installation, realm and epoch. |
 
 The native grant transaction builds the selected journal from the exact
 rows admitted by its save permits. The durable source uses
-`allocator_incarnation`, `format_version` and `selected_count` in the
+`allocator_incarnation`, `format_version`, `selected_count` and `plan_serial` in the
 write-set header, and `position`, `item_guid` and `payload` in each member.
-The marker cannot be inferred by reconstructing old item rows. Format 1
-binds the scope and restore epoch, root, old allocator, selected count,
-sorted GUIDs and bounded payload bytes with SHA-256. The member payload
+The schema contract uses a nullable `BIGINT UNSIGNED` for `plan_serial`.
+Format 2 requires a nonzero value. Existing format 1 rows retain their
+original digest and carry no plan authority. Format 2 adds the serial to
+the canonical SHA-256 input immediately after the old allocator and
+before the selected count. The digest also binds the version, scope and
+restore epoch, root, sorted GUIDs and bounded payload bytes. The member payload
 contains the fixed-width typed columns and three non-null, length-prefixed
 strings written by the protected grant path. It refuses malformed or
 oversized payloads. A journal insert failure poisons the same lease that
@@ -748,8 +751,9 @@ missing or changed row closes the lease without committing any of the
 items or journal. An uncertain acknowledgement never triggers a retry.
 
 The reviewed approval binds the existing root and original owner stamp,
-the old seal allocator and exact candidate list, the durable selection
-digest, the complete reviewed inventory and the authenticated operator.
+the old seal allocator and exact candidate list, the authenticated plan
+serial, the durable selection digest, the complete reviewed inventory
+and the authenticated operator.
 The loader resolves that approval from a trusted review source and
 consumes its one-use authority independently of the marker transaction.
 The request supplies only the scope, root and approval digest. A repeat
@@ -770,9 +774,13 @@ The existing verified-absent clearance route remains independent.
 
 The operator needs scoped custody reads and reviewed lock privileges,
 the collector's exact inventory and reference reads, and INSERT on the
-restart-marker table only for this API. The grant writer needs INSERT
-on the two selected-set tables. Neither role gains schema-wide write
-access. The lease must enforce the session timeout, no reconnect,
+restart-marker table only for this API. Only the dedicated grant writer
+may insert into the two selected-set tables. Deny UPDATE and DELETE on
+those tables to that writer, and all journal writes to the operator,
+Worldserver and updater roles. The digest binds the committed bytes;
+provenance also depends on the attested writer and role grants. A
+privileged database administrator or compromised materialization writer
+falls outside this assurance. The lease must enforce the session timeout, no reconnect,
 readback completeness and exclusive writer admission through commit.
 An uncertain acknowledgement produces an unconfirmed result and never
 retries or releases keys. A fresh session may inspect the existing
@@ -813,12 +821,11 @@ unconfirmed and requires authoritative reconciliation before another
 attempt. The original marker approval carries no release authority.
 
 The provisioner, production approval source and clearance transport
-remain integration dependencies. Journal format 1 has no authenticated
-plan serial and cannot pass this gate. The next journal format must
-bind the authenticated plan serial to the durable payload digest on the
-same transaction as the inventory writes. The transport must verify
-that provenance under the clearance lock. This draft supplies no
-automatic migration or live wiring.
+remain integration dependencies. Both restart approvals require the
+nonzero plan from the format 2 journal. Format 1 evidence remains
+available for audit. Keep existing rows in their original format and
+hold unresolved custody for independent reconciliation. This draft
+supplies no automatic migration or live wiring.
 Discard the branch to roll back the code. If a reviewed disposable
 schema is later provisioned, retain its rows while a protected root is
 unresolved and reconcile before removing any participating code.

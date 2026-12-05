@@ -99,12 +99,13 @@ public:
             std::ranges::sort(_selected, {}, &LockedGrantJournal::Member::item);
             auto const& scope = authority.scope;
             auto const& root = authority.root;
-            auto const digest = GrantJournalCodec::Digest(scope, root, authority.allocator, _selected);
+            auto const digest = GrantJournalCodec::Digest(scope, root, authority.allocator, _selected,
+                GrantJournalFormat, authority.planSerial);
             if (!digest)
                 return FailWrite();
             auto const count = static_cast<std::uint32_t>(_selected.size());
             auto set = MySqlCustodyConnection::Bind(scope.installation, scope.realm, root.generation, root.ordinal,
-                scope.epoch, authority.allocator, *digest, GrantJournalFormat, count);
+                scope.epoch, authority.allocator, *digest, GrantJournalFormat, count, authority.planSerial);
             if (!_connection.Insert(GrantJournalStatement::InsertSet, set))
                 return FailWrite();
             for (std::uint32_t index = 0; index < count; ++index)
