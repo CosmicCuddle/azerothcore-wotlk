@@ -13,8 +13,9 @@ native_journal_case.cpp runs each case as two processes on fresh databases:
   COMMIT's acknowledgement.
 
 The custody and Characters schemas are separate, as #203 requires. Principals:
-- pb59_writer: the R1 custody grants, INSERT only on the two journal tables, and INSERT and SELECT on the two inventory
-  tables (the writer rereads its rows before commit).
+- pb59_writer: holds nothing itself. #208 requires an active role on the writer lease too, so its default role
+  pb59_writer_role has the R1 custody grants, INSERT only on the two journal tables, and INSERT and SELECT on the two
+  inventory tables (the writer rereads its rows before commit).
 - pb59_restart_operator: holds nothing itself. Its default role pb59_restart_role has the scoped custody and inventory
   reads, LOCK TABLES on the custody schema, and INSERT on the marker table only.
 - pb59_restart_clearer: holds nothing itself. Its default role pb59_restart_clearance_role has the same scoped reads
@@ -51,6 +52,7 @@ TEMPLATES = ["data/sql/updates/pending_db_characters/pb59_custody_v1.sql.in",
              "data/sql/updates/pending_db_characters/pb59_custody_grants_v1.sql.in"]
 WRITER, OPERATOR, WORLD, ROLE = "pb59_writer", "pb59_restart_operator", "acore_world", "pb59_restart_role"
 CLEARER, CLEAR_ROLE = "pb59_restart_clearer", "pb59_restart_clearance_role"
+WRITER_ROLE = "pb59_writer_role"
 JOURNAL = ["pb59_custody_grant_write_set", "pb59_custody_grant_write_member"]
 MARKER = "pb59_custody_restart_marker"
 INPUTS = ["tests/pb59/grant_txn_db/native_journal_case.cpp", "tests/pb59/grant_txn_db/native_journal_tables.test.sql",
@@ -81,12 +83,13 @@ def blob(rel):
 
 
 def grants():
-    w, o = f"'{WRITER}'@'localhost'", ROLE
+    w, o = WRITER_ROLE, ROLE
     out = [f"GRANT SELECT, UPDATE (last_generation) ON {CUSTODY}.pb59_custody_store TO {w}"]
     out += [f"GRANT SELECT, INSERT ON {CUSTODY}.{t} TO {w}" for t in CUSTODY_TABLES[1:]]
     out += [f"GRANT LOCK TABLES ON {CUSTODY}.* TO {w}"]
     out += [f"GRANT INSERT ON {CUSTODY}.{t} TO {w}" for t in JOURNAL]
     out += [f"GRANT SELECT, INSERT ON {CHARS}.{t} TO {w}" for t in ("item_instance", "character_inventory")]
+    out += [f"GRANT {w} TO '{WRITER}'@'localhost'", f"SET DEFAULT ROLE {w} TO '{WRITER}'@'localhost'"]
     out += [f"GRANT SELECT ON {CUSTODY}.{t} TO {o}" for t in CUSTODY_TABLES + JOURNAL + [MARKER]]
     out += [f"GRANT LOCK TABLES ON {CUSTODY}.* TO {o}", f"GRANT INSERT ON {CUSTODY}.{MARKER} TO {o}"]
     out += [f"GRANT SELECT ON {CHARS}.{t} TO {o}" for t in TABLES]
@@ -155,7 +158,7 @@ def main():
     def fresh():
         for name in (WRITER, OPERATOR, WORLD, CLEARER):
             sql(f"DROP USER IF EXISTS '{name}'@'localhost'")
-        sql(f"DROP ROLE IF EXISTS {ROLE}, {CLEAR_ROLE}")
+        sql(f"DROP ROLE IF EXISTS {ROLE}, {CLEAR_ROLE}, {WRITER_ROLE}")
         for db in (CUSTODY, CHARS):
             sql(f"DROP DATABASE IF EXISTS {db}")
             sql(f"CREATE DATABASE {db}")
@@ -168,7 +171,8 @@ def main():
         sql("", CUSTODY, stdin=DDL.read_text())
         # Passwords go over stdin to the root client, never on a command line.
         sql("", "mysql", stdin="".join(f"CREATE USER '{n}'@'localhost' IDENTIFIED BY '{pw}';\n"
-                                       for n, pw in passwords.items()) + f"CREATE ROLE {ROLE}, {CLEAR_ROLE};\n")
+                                       for n, pw in passwords.items())
+                + f"CREATE ROLE {ROLE}, {CLEAR_ROLE}, {WRITER_ROLE};\n")
         for statement in grants():
             sql(statement)
 
@@ -214,7 +218,8 @@ def main():
     report = {"approval": args.approval, "release_acceptance": False, "head": head, "only": args.only,
               "override": args.override,
               "scope": "test-only: exact native journal writer (format 2), exact RecordMySqlRestartGrantMarker and "
-                       "exact ClearMySqlRestartGrant on a real disposable MySQL with separate custody and Characters "
+                       "exact ClearMySqlRestartGrant with #208 session attestation on a real disposable MySQL "
+                       "with separate custody and Characters "
                        "schemas; exact Writer root and seal; HARNESS DDL, principals, roles, fixture-only review and "
                        "approval sources and connection set-up; synthetic rows, none an authentic committed "
                        "selection; passwords not recorded",

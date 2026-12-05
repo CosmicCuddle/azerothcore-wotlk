@@ -37,6 +37,10 @@ std::string Custody = "acore_pb59_custody", Characters = "acore_characters";
 std::uint8_t slotBase = 23;        // backpack slot of the first granted item
 unsigned long grantThread = 0;     // the grant connection's server thread id, which the provider would attest
 std::vector<std::string> grantSessionSetup;   // statements run on the grant connection after connecting
+bool grantResetAfterSetup = false;            // a pool's COM_RESET_CONNECTION after the setup statements (#208)
+MYSQL* grantHandle = nullptr;                 // the grant connection, for faults that drift its own session
+// #208: the writer verifies its actual session against these before evidence locks and before commit.
+MySqlCustodySessionSettings grantSettings;
 
 void Emit(std::string const& check, bool ok, std::string const& detail = {})
 {
@@ -136,6 +140,9 @@ MySqlGrantTransaction::Connection Connect(bool reconnect)
             mysql_close(mysql);
             return MySqlGrantTransaction::Connection(nullptr);
         }
+    if (grantResetAfterSetup && mysql_reset_connection(mysql))
+        Emit("grant_session_reset", false, std::to_string(mysql_errno(mysql)));
+    grantHandle = mysql;
     // Set after connecting: mysql_real_connect resets MYSQL_OPT_RECONNECT on some client versions.
     bool const flag = reconnect;
     mysql_options(mysql, MYSQL_OPT_RECONNECT, &flag);
@@ -179,7 +186,7 @@ struct DbSession
             other = std::make_unique<MySqlSession>(socketPath, Custody, Expected(), account, password);
             tx.connection = other->Thread();
         }
-        if (!writer.Begin(tx, Characters))
+        if (!writer.Begin(tx, grantSettings))
             return std::nullopt;
         return tx;
     }
