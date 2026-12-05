@@ -1019,3 +1019,12 @@ serial. Format 1 rows retain their original digest and require
 independent reconciliation. Provisioning the plan column and the
 dedicated writer role, authenticating the review source, and testing
 the clearance transport remain integration work.
+
+### PB59 native MySQL restart clearance transport (5 December 2026)
+
+The dormant entry point owns a new, attested clearance-role connection.
+It checks role, principal, transaction and lock timeout settings,
+locks the marker evidence and reuses the authoritative journal and
+inventory collectors. Its write allowlist is limited to the clearance
+audit and exact root custody keys. Approval provisioning and disposable
+MySQL acceptance remain pending. Discard the draft to roll back.

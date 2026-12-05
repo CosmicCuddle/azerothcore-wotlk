@@ -29,17 +29,15 @@ concept MySqlRestartGrantSource = requires(Source& source, ClearanceTransaction 
         -> std::same_as<std::optional<ReviewedRestartGrant>>;
 };
 
-template<MySqlRestartGrantSource Source>
-class MySqlRestartGrantMarkerTransport final
+namespace RestartGrantDetail
+{
+template<class Source, auto Attest>
+class MySqlRestartGrantLease
 {
 public:
-    MySqlRestartGrantMarkerTransport(MySqlCustodyConnection::Connection connection,
-        MySqlRestartGrantMarkerSettings settings, Source& source) noexcept
-        : _connection(std::move(connection)), _settings(std::move(settings)), _source(source) {}
-
     [[nodiscard]] std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
     {
-        auto const id = ValidSettings(scope) && _source.LeaseAttested(_settings.lease, scope)
+        auto const id = ValidSettings(scope) && (_source.*Attest)(_settings.lease, scope)
             ? _settings.lease.connection : 0;
         if (_connection.Begin(id, true) && CurrentTransaction() && VerifySettings())
             return _settings.lease;
@@ -49,30 +47,14 @@ public:
 
     [[nodiscard]] std::optional<ClearanceTransaction> CurrentTransaction() noexcept
     {
-        if (!_connection.Current() || !_source.LeaseAttested(_settings.lease, _settings.scope))
+        if (!_connection.Current() || !(_source.*Attest)(_settings.lease, _settings.scope))
             return std::nullopt;
         return _settings.lease;
-    }
-
-    [[nodiscard]] std::optional<std::string_view> CurrentRecoveryOperator(
-        ClearanceTransaction const& transaction) noexcept
-    {
-        if (CurrentTransaction() != transaction)
-            return std::nullopt;
-        return _source.CurrentRecoveryOperator(transaction);
     }
 
     [[nodiscard]] MYSQL* BorrowLockedPrimary(ClearanceTransaction const& transaction) noexcept
     {
         return _storeLocked && CurrentTransaction() == transaction ? _connection.Borrow() : nullptr;
-    }
-
-    [[nodiscard]] std::optional<ReviewedRestartGrant> ReadAuthenticatedRestartReview(
-        ClearanceTransaction const& transaction, RestartGrantMarkerRequest const& request)
-    {
-        if (!BorrowLockedPrimary(transaction) || request.scope != _settings.scope)
-            return std::nullopt;
-        return _source.ReadAuthenticatedRestartReview(transaction, request);
     }
 
     [[nodiscard]] std::optional<CommittedGrantSelection> ReadLockedGrantSelection(
@@ -111,16 +93,24 @@ public:
         return ReadLockedMySqlInventory(*this, transaction, owner, keys, _settings.charactersSchema);
     }
 
-    [[nodiscard]] std::optional<std::uint64_t> ReadInteger(ClearanceTransaction const& transaction,
-        std::string_view sql, std::span<ClearanceParameter const> parameters) noexcept
+    void Abandon() noexcept { _connection.Close(); }
+
+protected:
+    MySqlRestartGrantLease(MySqlCustodyConnection::Connection connection, MySqlRestartGrantMarkerSettings settings,
+        Source& source, std::uint32_t rowLockWaitSeconds = 0) noexcept
+        : _connection(std::move(connection)), _settings(std::move(settings)), _source(source),
+          _rowLockWaitSeconds(rowLockWaitSeconds) {}
+
+    [[nodiscard]] std::optional<std::uint64_t> ReadProofInteger(ClearanceTransaction const& transaction,
+        std::string_view sql, std::span<ClearanceParameter const> parameters, std::string_view extraRead) noexcept
     {
         constexpr std::array allowed{GrantStatement::LockRoot, GrantStatement::LockOriginalAt,
             GrantStatement::CountOriginals, GrantStatement::CountActiveOriginals, GrantStatement::IsActiveOriginal,
             GrantStatement::LockSet, GrantStatement::CountCandidates, GrantStatement::LockCandidateAt,
-            ClearanceStatement::CountChildren, RestartGrantMarkerStatement::IsRecorded};
+            ClearanceStatement::CountChildren};
         bool const lockStore = sql == Statement::LockStore;
         if (CurrentTransaction() != transaction || lockStore == _storeLocked ||
-            (!lockStore && std::ranges::find(allowed, sql) == allowed.end()))
+            (!lockStore && sql != extraRead && std::ranges::find(allowed, sql) == allowed.end()))
             return Refuse();
 
         auto const value = _connection.Read(sql, parameters);
@@ -131,33 +121,34 @@ public:
         return value;
     }
 
-    [[nodiscard]] std::optional<std::uint64_t> Execute(ClearanceTransaction const& transaction,
-        std::string_view sql, std::span<ClearanceParameter const> parameters) noexcept
+    template<class Authorized>
+    [[nodiscard]] bool CommitLocked(ClearanceTransaction const& transaction, Authorized const& authorized) noexcept
     {
-        std::array<MYSQL_BIND, 9> bindings{};
-        if (!BorrowLockedPrimary(transaction) || _inserted || sql != RestartGrantMarkerStatement::Insert ||
-            parameters.size() != bindings.size())
-            return Refuse();
-        auto const* id = std::get_if<std::string_view>(&parameters.back());
-        if (!id || CurrentRecoveryOperator(transaction) != *id)
-            return Refuse();
-        auto inputs = MySqlCustodyConnection::BindParameters(parameters, bindings);
-        inputs.back() = MySqlCustodyConnection::Bytes(id->data(), id->size());
-        if (!_connection.Insert(sql, inputs) || CurrentTransaction() != transaction)
-            return Refuse();
-        _inserted = true;
-        return 1;
-    }
-
-    [[nodiscard]] bool CommitDurably(ClearanceTransaction const& transaction) noexcept
-    {
-        if (_inserted && BorrowLockedPrimary(transaction) && VerifySettings() && CurrentTransaction() == transaction)
+        if (BorrowLockedPrimary(transaction) && VerifySettings() && CurrentTransaction() == transaction && authorized())
             return _connection.Commit();
         Abandon();
         return false;
     }
 
-    void Abandon() noexcept { _connection.Close(); }
+    template<std::size_t N>
+    [[nodiscard]] static bool CopyBlob(Recovery::ReadbackWire::Cell const& cell,
+        std::array<std::uint8_t, N>& output) noexcept
+    {
+        if (!cell || cell->size() != N)
+            return false;
+        std::ranges::copy(*cell, output.begin());
+        return std::ranges::any_of(output, [](auto byte) { return byte != 0; });
+    }
+
+    [[nodiscard]] std::nullopt_t Refuse() noexcept
+    {
+        _connection.Invalidate();
+        return std::nullopt;
+    }
+
+    MySqlCustodyConnection _connection;
+    MySqlRestartGrantMarkerSettings const _settings;
+    Source& _source;
 
 private:
     [[nodiscard]] bool ValidSettings(StoreScope const& scope) const noexcept
@@ -180,7 +171,10 @@ private:
         std::array const parameters{ClearanceParameter(std::string_view(_settings.custodySchema)),
             ClearanceParameter(std::string_view(_settings.mysqlAccount)),
             ClearanceParameter(std::string_view(_settings.mysqlRole)), ClearanceParameter(_settings.lockWaitSeconds)};
-        return _connection.Read(sql, std::span<ClearanceParameter const>(parameters)) == 1;
+        if (_connection.Read(sql, std::span<ClearanceParameter const>(parameters)) != 1)
+            return false;
+        return !_rowLockWaitSeconds || _connection.Read<ClearanceParameter>(
+            "SELECT @@SESSION.innodb_lock_wait_timeout", {}) == _rowLockWaitSeconds;
     }
 
     [[nodiscard]] std::optional<LockedGrantJournal> ReadJournal(ClearanceTransaction const& transaction,
@@ -193,7 +187,7 @@ private:
             QueryColumn{"selection_digest", 32}, QueryColumn{"format_version", 5}, QueryColumn{"selected_count", 4}};
         constexpr std::array memberColumns{QueryColumn{"position", 4}, QueryColumn{"item_guid", 10},
             QueryColumn{"payload", GrantJournalMaximumPayload}};
-        MySqlReader reader(*this, transaction);
+        MySqlReader<MySqlRestartGrantLease> reader(*this, transaction);
         std::array<std::uint64_t, 5> parameters{scope.installation, scope.realm, root.generation, root.ordinal, 2};
         auto header = reader.Query(Select(headerColumns, "pb59_custody_grant_write_set", predicate, {}),
             headerColumns, parameters, 1);
@@ -244,26 +238,71 @@ private:
         return journal;
     }
 
-    template<std::size_t N>
-    [[nodiscard]] static bool CopyBlob(Recovery::ReadbackWire::Cell const& cell,
-        std::array<std::uint8_t, N>& output) noexcept
-    {
-        if (!cell || cell->size() != N)
-            return false;
-        std::ranges::copy(*cell, output.begin());
-        return std::ranges::any_of(output, [](auto byte) { return byte != 0; });
-    }
-
-    [[nodiscard]] std::nullopt_t Refuse() noexcept
-    {
-        _connection.Invalidate();
-        return std::nullopt;
-    }
-
-    MySqlCustodyConnection _connection;
-    MySqlRestartGrantMarkerSettings const _settings;
-    Source& _source;
+    std::uint32_t const _rowLockWaitSeconds;
     bool _storeLocked = false;
+};
+}
+
+template<MySqlRestartGrantSource Source>
+class MySqlRestartGrantMarkerTransport final :
+    public RestartGrantDetail::MySqlRestartGrantLease<Source, &Source::LeaseAttested>
+{
+    using Lease = RestartGrantDetail::MySqlRestartGrantLease<Source, &Source::LeaseAttested>;
+
+public:
+    MySqlRestartGrantMarkerTransport(MySqlCustodyConnection::Connection connection,
+        MySqlRestartGrantMarkerSettings settings, Source& source) noexcept
+        : Lease(std::move(connection), std::move(settings), source) {}
+
+    [[nodiscard]] std::optional<std::string_view> CurrentRecoveryOperator(
+        ClearanceTransaction const& transaction) noexcept
+    {
+        if (this->CurrentTransaction() != transaction)
+            return std::nullopt;
+        return this->_source.CurrentRecoveryOperator(transaction);
+    }
+
+    [[nodiscard]] std::optional<ReviewedRestartGrant> ReadAuthenticatedRestartReview(
+        ClearanceTransaction const& transaction, RestartGrantMarkerRequest const& request)
+    {
+        if (!this->BorrowLockedPrimary(transaction) || request.scope != this->_settings.scope)
+            return std::nullopt;
+        return this->_source.ReadAuthenticatedRestartReview(transaction, request);
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> ReadInteger(ClearanceTransaction const& transaction,
+        std::string_view sql, std::span<ClearanceParameter const> parameters) noexcept
+    {
+        return this->ReadProofInteger(transaction, sql, parameters, RestartGrantMarkerStatement::IsRecorded);
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> Execute(ClearanceTransaction const& transaction,
+        std::string_view sql, std::span<ClearanceParameter const> parameters) noexcept
+    {
+        std::array<MYSQL_BIND, 9> bindings{};
+        if (!this->BorrowLockedPrimary(transaction) || _inserted || sql != RestartGrantMarkerStatement::Insert ||
+            parameters.size() != bindings.size())
+            return this->Refuse();
+        auto const* id = std::get_if<std::string_view>(&parameters.back());
+        if (!id || CurrentRecoveryOperator(transaction) != *id)
+            return this->Refuse();
+        auto inputs = MySqlCustodyConnection::BindParameters(parameters, bindings);
+        inputs.back() = MySqlCustodyConnection::Bytes(id->data(), id->size());
+        if (!this->_connection.Insert(sql, inputs) || this->CurrentTransaction() != transaction)
+            return this->Refuse();
+        _inserted = true;
+        return 1;
+    }
+
+    [[nodiscard]] bool CommitDurably(ClearanceTransaction const& transaction) noexcept
+    {
+        if (_inserted)
+            return this->CommitLocked(transaction, [] { return true; });
+        this->Abandon();
+        return false;
+    }
+
+private:
     bool _inserted = false;
 };
 

@@ -34,6 +34,7 @@ struct MYSQL
     unsigned long thread = 61;
     bool reconnect = false;
     std::uint64_t value = 0;
+    unsigned long long affectedRows = 1;
     unsigned closes = 0, starts = 0, commits = 0, pendingRows = 0, durableRows = 0, identityReads = 0;
     unsigned storedGrantChecks = 0;
     std::vector<std::string> inserts;
@@ -171,7 +172,7 @@ inline unsigned long long mysql_stmt_num_rows(MYSQL_STMT* statement)
 }
 inline unsigned long long mysql_stmt_affected_rows(MYSQL_STMT* statement)
 {
-    return statement->connection->fault == MYSQL::Fault::ZeroAffected ? 0 : 1;
+    return statement->connection->fault == MYSQL::Fault::ZeroAffected ? 0 : statement->connection->affectedRows;
 }
 inline bool mysql_stmt_bind_result(MYSQL_STMT* statement, MYSQL_BIND* result)
 {

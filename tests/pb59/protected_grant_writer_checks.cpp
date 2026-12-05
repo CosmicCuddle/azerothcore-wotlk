@@ -1,5 +1,6 @@
 #ifdef PB59_TEST_MYSQL_GRANT
 #include "PB59MySqlGrantTransaction.h"
+#include <limits>
 #else
 #include "PB59ProtectedGrantWriter.h"
 #endif
@@ -568,6 +569,31 @@ void NativeTransactions()
         CHECK(session.connection.starts == unsigned(session.changeOwner));
     }
 }
+
+void NativeMutationResults()
+{
+    for (auto const count : {0ull, 1ull, 2ull, std::numeric_limits<unsigned long long>::max()})
+    {
+        MYSQL db;
+        db.affectedRows = count;
+        MySqlCustodyConnection connection{MySqlCustodyConnection::Connection(&db)};
+        CHECK(connection.Begin(db.thread));
+        auto const result = connection.ExecuteMutation("DELETE FROM fixture_custody WHERE root = 19", {});
+        if (count == std::numeric_limits<unsigned long long>::max())
+            CHECK(!result && !connection.Current());
+        else
+            CHECK(result == count && connection.Current());
+        connection.Close();
+        CHECK(db.closes == 1 && db.commits == 0);
+    }
+
+    MYSQL db;
+    MySqlCustodyConnection connection{MySqlCustodyConnection::Connection(&db)};
+    CHECK(connection.Begin(db.thread));
+    CHECK(!connection.ExecuteMutation("SELECT 1", {}) && !connection.Current());
+    connection.Close();
+    CHECK(db.closes == 1 && db.commits == 0);
+}
 #endif
 }
 
@@ -575,6 +601,7 @@ int main()
 {
 #ifdef PB59_TEST_MYSQL_GRANT
     NativeTransactions();
+    NativeMutationResults();
 #else
     Success();
     Preflight();
