@@ -1037,3 +1037,12 @@ metadata and row-lock timeouts before custody reads and before commit.
 A changed setting closes the physical lease. The disposable test
 provider must supply the intended session settings to each entry point.
 Production roles and approval provisioning remain pending.
+
+### PB59 pre-commit grant journal readback (5 December 2026)
+
+The protected grant transaction checks the persisted header, exact
+member count, positions, GUIDs and binary payloads before committing.
+Missing read privileges and unexpected rows roll back the journal and
+both inventory inserts together. The draft requires reviewed read
+access to the evidence columns and retains INSERT as the writer's
+only journal mutation. Disposable database acceptance remains pending.

@@ -66,10 +66,21 @@ with tempfile.TemporaryDirectory(prefix="pb59-protected-grant-") as temporary:
              "(void(_session.StageSelectedGrantJournal(*_transaction, *_authority, plan->items)), false)"),
             ("!_session.CommitDurably(*_transaction)", "(void(_session.CommitDurably(*_transaction)), false)"),
         ])
-        for index, (before, after) in enumerate(variants):
-            if source.count(before) != 1:
+        cases = [(header, source, before, after) for before, after in variants]
+        if args.mysql:
+            writer = work / "PB59MySqlGrantTransaction.h"
+            writer_source = writer.read_text(encoding="utf-8")
+            cases.extend((writer, writer_source, before, after) for before, after in [
+                ("_connection.ReadBound(GrantJournalStatement::VerifyStoredSet, set) != 1 ||", "false ||"),
+                ("_connection.ReadBound(GrantJournalStatement::CountStoredMembers, memberCount) != count",
+                 "(void(memberCount), false)"),
+                ("_connection.ReadBound(GrantJournalStatement::VerifyStoredMember, bindings) != 1",
+                 "(void(bindings), false)"),
+            ])
+        for index, (target, original, before, after) in enumerate(cases):
+            if original.count(before) != 1:
                 raise RuntimeError(f"Expected one mutation site for {before}")
-            header.write_text(source.replace(before, after), encoding="utf-8")
+            target.write_text(original.replace(before, after), encoding="utf-8")
             mutant = work / f"protected-grants-{index}.exe"
             mutant_command = command.copy()
             mutant_command[mutant_command.index("-o") + 1] = str(mutant)
@@ -77,4 +88,5 @@ with tempfile.TemporaryDirectory(prefix="pb59-protected-grant-") as temporary:
             result = subprocess.run([str(mutant)], capture_output=True, text=True, timeout=30)
             if result.returncode != 1 or not result.stderr.startswith("protected grant line "):
                 raise RuntimeError(f"Expected the grant fixture to reject {before}. Got {result!r}")
-        print(f"{len(variants)}/{len(variants)} protected grant variants rejected")
+            target.write_text(original, encoding="utf-8")
+        print(f"{len(cases)}/{len(cases)} protected grant variants rejected")

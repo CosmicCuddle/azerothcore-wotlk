@@ -37,6 +37,18 @@ namespace GrantJournalStatement
     inline constexpr std::string_view InsertMember =
         "INSERT INTO pb59_custody_grant_write_member (installation_id, realm_id, generation, ordinal, "
         "`position`, item_guid, payload) VALUES (?, ?, ?, ?, ?, ?, ?)";
+    inline constexpr std::string_view VerifyStoredSet =
+        "SELECT EXISTS (SELECT 1 FROM pb59_custody_grant_write_set "
+        "WHERE installation_id = ? AND realm_id = ? AND generation = ? AND ordinal = ? "
+        "AND CAST(restore_epoch AS BINARY) = ? AND CAST(allocator_incarnation AS BINARY) = ? "
+        "AND CAST(selection_digest AS BINARY) = ? AND format_version = ? AND selected_count = ? AND plan_serial = ?)";
+    inline constexpr std::string_view CountStoredMembers =
+        "SELECT COUNT(*) FROM (SELECT `position` FROM pb59_custody_grant_write_member "
+        "WHERE installation_id = ? AND realm_id = ? AND generation = ? AND ordinal = ? LIMIT ?) AS members";
+    inline constexpr std::string_view VerifyStoredMember =
+        "SELECT EXISTS (SELECT 1 FROM pb59_custody_grant_write_member "
+        "WHERE installation_id = ? AND realm_id = ? AND generation = ? AND ordinal = ? "
+        "AND `position` = ? AND item_guid = ? AND CAST(payload AS BINARY) = ?)";
 }
 
 namespace GrantJournalCodec
