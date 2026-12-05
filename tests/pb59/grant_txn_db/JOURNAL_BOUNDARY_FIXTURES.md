@@ -145,17 +145,20 @@ Codex has since given the candidate interface:
 - [Core #217](https://github.com/CosmicCuddle/azerothcore-wotlk/pull/217) `ab9041e2e1073daceea951eeca52d344a093945f`
   compares the boundary options.
 
-The separate test-only draft [Core #218](https://github.com/CosmicCuddle/azerothcore-wotlk/pull/218) `355113da`
+The separate test-only draft [Core #218](https://github.com/CosmicCuddle/azerothcore-wotlk/pull/218) `eb9ada7b`
 (branch `claude/core216-proof-policy-gaps-20261205`, child of #216) holds a pure fixture,
-`recovery_proof_policy_gaps.cpp`. It has 12 checks and passes in debug and NDEBUG. Beside it, #216's own 119 checks
-and the debug regression of the other fixtures still pass (5,644 whole-inventory, 4,622 marker and 2,709
-restart-clearance checks). Each GAP check passes against #216's exact header while the gap is present:
+`recovery_proof_policy_gaps.cpp`. It has 15 checks, including G4 and G5 below, and passes in debug and NDEBUG.
+Beside it, #216's own 119 checks and the debug regression of the other fixtures still pass (5,644
+whole-inventory, 4,622 marker and 2,709 restart-clearance checks). Each GAP check passes against #216's exact
+header while the gap is present:
 
 | Gap | Input the policy accepts | Same gap end to end here |
 |---|---|---|
 | G1 | `ClearRecovered` and `ClearUnchanged` need only "no locked marker". The policy has no input for a grant set, a journal or child provenance. | `DEFECT_writer_raw_child_clears_legacy` |
 | G2 | `ClearRestart` accepts a locked marker whose `markerApproval` was never issued or spent, and whose `operator_id` is any string. | `DEFECT_operator_raw_marker_clears` |
 | G3 | The two functions share no inputs. Each of these passes both functions: a genuine witness for root 13 with an approval and marker for root 14; a marker whose selection digest or seal differs from the witnessed journal; a witness checked against one timeline while the lease attests another. | (composition; no single DB case) |
+| G4 | The same receipt matches twice on the same lease. One approval ID matches under three purposes or roots. | (provider's job; see "Replay") |
+| G5 | `reviewDigest` is compared only to itself, so one approval matches a different, equally witnessed materialization. | `DEFECT_approval_not_bound_to_expected_inventory` |
 
 A test-only `Composed` function in the fixture adds the missing equalities on data the policy already receives. These
 are lease timeline, target, marker root, selection digest and seal. With them it refuses every G3 input and accepts the
@@ -173,6 +176,109 @@ On #217:
 4. The gateway's table-level DELETE is the capability `DEFECT_clearer_releases_other_root` demonstrates. Isolating
    that credential is the only control on it, so the prototype's acceptance should include this case run with the
    gateway's own login.
+
+## Gateway priorities (CS01 #80 7445324883, #68 7445324052)
+
+CS01 has since chosen the isolated C++ gateway for the prototype. CS01 asked for four things:
+- the actual gate privilege matrix;
+- spending the approval before BEGIN, versus today's spend after LockStore;
+- same-lease, cross-purpose and cross-root replay;
+- binding of the full locked journal and expected inventory.
+
+The four cases below run on disposable MySQL and show what holds today. The pure gaps G4 and G5 are on #218.
+
+### The gate privilege matrix (`gate_privilege_matrix_and_candidate_gate`)
+
+Each role's own login runs `SELECT COUNT(*)`, `… FOR SHARE` and `… FOR UPDATE` on every custody table, first with
+today's grants and then with the role's LOCK TABLES revoked. LOCK TABLES is restored at once. In the table, `+`
+means allowed and `-` means 1142.
+
+| Table | writer now / without | operator now / without | clearer now / without |
+|---|---|---|---|
+| store | `+++` / `+++` | `+++` / `++-` | `+++` / `++-` |
+| attempt | `+++` / `++-` | `+++` / `++-` | `+++` / `+++` |
+| member | `+++` / `++-` | `+++` / `++-` | `+++` / `++-` |
+| active_owner, active_item | `+++` / `++-` | `+++` / `++-` | `+++` / `+++` |
+| grant_set, grant_candidate | `+++` / `++-` | `+++` / `++-` | `+++` / `++-` |
+| grant_write_set, grant_write_member | `+++` / `++-` | `+++` / `++-` | `+++` / `++-` |
+| restart_marker | `---` / `---` | `+++` / `++-` | `+++` / `++-` |
+
+What the table shows:
+- `FOR SHARE` follows SELECT everywhere.
+- `FOR UPDATE` works without LOCK TABLES only where the role also holds UPDATE or DELETE:
+  - the writer's `UPDATE (last_generation)` on the store;
+  - the clearer's audit-column UPDATE on attempt, and its DELETE on the two key tables.
+- So every role's current `FOR UPDATE` proof reads on the other tables rely on schema-wide LOCK TABLES. That includes
+  the operator's and clearer's LockStore and the writer's root and member locks. LOCK TABLES is also what lets every
+  role take the store gate (`effective_grants_and_lock_privileges`).
+
+**Candidate least-privilege gate, tested.** The harness adds a column `pb59_test_gate` to the store on the disposable
+schema only. A probe principal then holds SELECT on the store and `UPDATE (pb59_test_gate)` alone. With that:
+- it can `FOR UPDATE` the store row;
+- it is refused UPDATE of `restore_epoch` (1143) and of `last_generation` (1143);
+- it is refused `LOCK TABLES` (1044);
+- while it holds the row, the writer's `FOR UPDATE` waits and fails with 1205, and the writer's admission read
+  (`FOR SHARE NOWAIT`) fails with 3572.
+
+So an exclusive gate does not need epoch or generation mutation, or LOCK TABLES. Proof reads under the gate can use
+`FOR SHARE`, except on rows the boundary itself then changes (root audit, keys), where it already holds the
+mutation grant. 8.4 is not run.
+
+### The approval is spent under the store gate (`DEFECT_approval_spent_under_store_gate`)
+
+Both exact sources were probed at the moment they read the approval, just before spending it: the marker's
+`ReadAuthenticatedRestartReview` and the clearance's `ReadAuthenticatedRestartClearance`. At that moment:
+- `performance_schema.data_locks` shows the lease's exclusive record lock on `pb59_custody_store` (`held=1`);
+- a writer's `FOR UPDATE` on the store fails with 1205;
+- a writer's admission `FOR SHARE NOWAIT` fails with 3572.
+
+Both the marker and the clearance then complete normally. Any approval-provider latency, retry or remote I/O
+therefore runs while every writer and every admission on the realm is excluded. #217's step 2 spends before BEGIN.
+The current adapter's `Open` begins the transaction, and LockStore precedes the source call. This confirms CS01's
+correction (1). Under the gateway this case should flip: `held=0`, and the writer is not blocked at spend time.
+
+### The approval is not bound to the expected inventory (`DEFECT_approval_not_bound_to_expected_inventory`)
+
+The setup is:
+- the marker records under approval A, reviewed with item 104 at durability 100;
+- before clearance, item 104's durability changes to 55;
+- the clearance source serves the changed inventory under the same approval C.
+
+The result is **ClearedDurably**. The control, `clear_other_equipment_altered_refused`, serves the approved review
+instead and refuses (Unconfirmed, root and keys held).
+
+The native transport's only binding is `binding.digest == request.approval`. Nothing derives that digest from the
+expected inventory, the references or the locked journal bytes, so the source's word is the binding. #216's
+`reviewDigest` has the same property (G5 below). This is CS01's correction (2). The gateway must compute the canonical
+digest of the full expected inventory, references and locked journal on its own lease, and compare it to the signed
+review digest.
+
+### Replay (#218 G4, pure)
+
+- The same `SpentApproval` receipt matches `MatchesSpentApproval` twice on the same lease.
+- One approval ID matches under `ClearUnchanged`, `ClearRecovered`, and `ClearUnchanged` for another root.
+
+The policy cannot see either; only the provider can. CS01's correction (3) puts them on the provider and executor,
+durable across rollback.
+
+What already holds today on the database:
+- a spent approval is refused on a fresh lease (`clear_approval_already_consumed`, `approval_already_consumed`);
+- the marker's approval is refused for clearance (`clear_same_approval_as_marker`, `clear_marker_approval_replayed`);
+- an approval stays spent after a failed or killed attempt (`clear_killed_*`, `clear_lease_revoked_mid_clear`).
+
+Same-lease replay cannot happen in today's native entry points: each consumes its connection and refuses a second
+`Clear` or `Record` on the same object. The gateway, which keeps a lease across steps, must show it.
+
+### Demonstrated now vs gateway acceptance
+
+| Requirement | Demonstrated today | Gateway acceptance test (expected) |
+|---|---|---|
+| Exclusive gate, least privilege | every role takes the gate through LOCK TABLES; candidate column gate works | no caller LOCK TABLES; the gateway holds only the gate column UPDATE plus its audit and key grants; matrix re-run with the gateway login |
+| Spend before BEGIN | spend happens with `held=1`, writer 1205, admission 3572 | `held=0` at spend; gate held only from BEGIN to commit; provider timeout leaves no lock |
+| Same-lease replay | not reachable in native entry points; G4 shows the policy accepts it | second use of a receipt on the same lease refused, durable across rollback |
+| Cross-purpose and cross-root replay | G4 | one approval ID spent once globally; every other purpose or root refused |
+| Full proof binding | `DEFECT_approval_not_bound_to_expected_inventory`; G5 | the review digest recomputed from the locked journal, inventory and references on the gateway lease; any drift refuses |
+| Raw caller mutation | the five `DEFECT_` raw-login cases above | the same cases with each caller's login refuse (1142), and with the gateway's own login nothing outside the request changes |
 
 ## Results
 
