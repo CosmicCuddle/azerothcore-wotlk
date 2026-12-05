@@ -200,7 +200,7 @@ enum class During { None, LeaseRevoked, ConnectionKilled, MetadataLockOnJournal,
 enum class Tamper { None, DeleteSelected, DeleteOriginal, DeleteOtherEquipment, AlterSelected, MailSelected,
     AuctionSelected, GiftSelected, ForeignUnselected, OrphanUnselected, OtherOwnerUnselected, LegacyJournal,
     PlanChanged, PlanChangedRedigested, PlanNull, MarkerOperatorChanged, MarkerApprovalChanged,
-    MarkerSelectionChanged, MarkerDeleted, ChildAttempt };
+    MarkerSelectionChanged, MarkerDeleted, ChildAttempt, AlterOtherEquipment };
 // The clearance process: none, one attempt, one attempt then a fresh session with a fresh approval, or two
 // simultaneous attempts on separate leases.
 enum class Clear { None, Once, ThenFresh, Concurrent };
@@ -214,7 +214,8 @@ using CS = ClearanceStatus;
 // its commit. Principal at start means the settings name another account; drifted, COM_CHANGE_USER to acore_world.
 enum class Drift { None, RowWait, MetadataWait, Role, Strict, Schema, PoolReset, Principal, OtherRole };
 // #213 negative controls: the record phase replaces Record with a direct use of a principal's own login.
-enum class Forge { None, OperatorMarker, WriterChildLegacy, LegacyChildAbsent, ClearerOtherRoot, Grants };
+enum class Forge { None, OperatorMarker, WriterChildLegacy, LegacyChildAbsent, ClearerOtherRoot, Grants,
+    GateMatrix };
 
 struct Scenario
 {
@@ -257,6 +258,8 @@ struct Scenario
     Drift clearDrift = Drift::None;
     bool childByWriter = false;         // the exact Writer records a recovery (child) attempt under the root
     Forge forge = Forge::None;
+    bool gateProbe = false;             // probe the store gate while the source reads and spends the approval
+    bool reviewFollowsDb = false;       // the clearance source serves the altered inventory under approval C
 };
 
 // A clearance case: the marker records first (approval A), then a new process clears (approval C).
@@ -551,6 +554,18 @@ std::map<std::string, Scenario> const Cases{
     {"DEFECT_clearer_releases_other_root", {.forge = Forge::ClearerOtherRoot}},
     // Effective grants and the locking-read privilege rule each role depends on.
     {"effective_grants_and_lock_privileges", {.forge = Forge::Grants}},
+    // ---- CS01 #80 7445324883 / #68 7445324052 ----
+    // Every role x custody table x lock mode, with and without LOCK TABLES, and a dedicated gate column as the
+    // least-privilege exclusive gate.
+    {"gate_privilege_matrix_and_candidate_gate", {.forge = Forge::GateMatrix}},
+    // The marker and clearance sources read and spend their approvals while the lease holds the store gate.
+    {"DEFECT_approval_spent_under_store_gate", Cl({.clearExpect = CS::ClearedDurably, .released = true,
+        .gateProbe = true})},
+    // Equipment changes after the review; the source serves the changed inventory under the same approval C.
+    {"DEFECT_approval_not_bound_to_expected_inventory", Cl({.beforeClear = Tamper::AlterOtherEquipment,
+        .clearExpect = CS::ClearedDurably, .released = true, .reviewFollowsDb = true})},
+    // Control: the same change with the approved review refuses.
+    {"clear_other_equipment_altered_refused", Cl({.beforeClear = Tamper::AlterOtherEquipment})},
 };
 
 char const* Name(S status)
@@ -855,6 +870,8 @@ bool ApplyTamper(Scenario const& s, Tamper tamper)
             return Admin().Raw("UPDATE " + marker + " SET selection_digest = " + Hex(JournalDigest({0})));
         case Tamper::MarkerDeleted:
             return Admin().Raw("DELETE FROM " + marker);
+        case Tamper::AlterOtherEquipment:
+            return Admin().Raw("UPDATE " + K + "item_instance SET durability = 55 WHERE guid = 104");
         case Tamper::ChildAttempt:
             // A root replay of exactly the rows the Writer records in marker_child_attempt_by_writer.
             return Admin().Raw("INSERT INTO " + C + "pb59_custody_attempt (installation_id, realm_id, generation, "
@@ -1012,6 +1029,52 @@ AllocatorIncarnation LeaseAllocator()
     return lease;
 }
 
+// The server's errno for a statement, including one that fails while its rows are fetched (a row-lock wait on a
+// SELECT), which Try reports only as 1.
+unsigned Errno(MySqlSession& session, std::string const& sql)
+{
+    MYSQL* handle = session.Handle();
+    if (!handle)
+        return 2006;
+    if (mysql_real_query(handle, sql.data(), sql.size()))
+        return mysql_errno(handle);
+    if (MYSQL_RES* result = mysql_store_result(handle))
+        mysql_free_result(result);
+    return mysql_errno(handle);
+}
+
+// What the store gate looked like when a source was about to spend its approval: the lease's own exclusive locks on
+// the store row, and a writer's exclusive read and admission read (FOR SHARE NOWAIT) from another session.
+struct GateAtSpend
+{
+    bool probed = false;
+    std::string held;
+    unsigned update = 0, nowait = 0;
+};
+GateAtSpend gateAtSpend;
+
+void ProbeGate(unsigned long connection)
+{
+    gateAtSpend.probed = true;
+    gateAtSpend.held = Scalar("SELECT COUNT(*) FROM performance_schema.data_locks l JOIN performance_schema.threads t "
+        "USING (THREAD_ID) WHERE t.PROCESSLIST_ID = " + std::to_string(connection) + " AND l.OBJECT_SCHEMA = "
+        "'acore_pb59_custody' AND l.OBJECT_NAME = 'pb59_custody_store' AND l.LOCK_TYPE = 'RECORD' AND "
+        "l.LOCK_MODE LIKE 'X%'");
+    MySqlSession writer(socketPath, Custody, Expected(), account, password);
+    bool const bounded = writer.Raw("SET SESSION innodb_lock_wait_timeout = 1");
+    gateAtSpend.update = bounded ? Errno(writer, "SELECT last_generation FROM pb59_custody_store FOR UPDATE") : 1;
+    gateAtSpend.nowait = Errno(writer, "SELECT last_generation FROM pb59_custody_store FOR SHARE NOWAIT");
+}
+
+void CheckGateAtSpend(std::string const& name)
+{
+    std::string const detail = "held=" + gateAtSpend.held + " writer_update=" + std::to_string(gateAtSpend.update) +
+        " writer_nowait=" + std::to_string(gateAtSpend.nowait);
+    Check("DEFECT_" + name + "_approval_spent_under_store_gate", gateAtSpend.probed && gateAtSpend.held != "0" &&
+        gateAtSpend.held != "<error>" && gateAtSpend.update == 1205 && gateAtSpend.nowait == 3572, detail);
+    gateAtSpend = {};
+}
+
 // Consumes a one-use approval on its own root connection, independently of any lease transaction.
 bool ConsumeApproval(ClearanceDigest const& approval)
 {
@@ -1114,7 +1177,11 @@ struct Source
     std::optional<ReviewedRestartGrant> ReadAuthenticatedRestartReview(ClearanceTransaction const& transaction,
         RestartGrantMarkerRequest const& request)
     {
-        if (transaction != lease || !ConsumeApproval(request.approval))
+        if (transaction != lease)
+            return std::nullopt;
+        if (s.gateProbe)
+            ProbeGate(lease.connection);
+        if (!ConsumeApproval(request.approval))
             return std::nullopt;
         reviewServed = true;
         return FixtureReview(s, request, OperatorId);
@@ -1499,6 +1566,8 @@ void Record(Scenario const& s)
     bool const proxied = std::string(s.recordMode) != "none";
     auto const first = RecordOnce(s, proxied ? grantSocket : socketPath, ApprovalA);
     Check("status", first.status == s.expect, Name(first.status));
+    if (s.gateProbe)
+        CheckGateAtSpend("marker");
     Check("elapsed_within_expectation", first.seconds >= s.minSeconds && first.seconds <= s.maxSeconds,
         std::to_string(first.seconds));
     if (s.approvalUnused)
@@ -1621,6 +1690,8 @@ struct ClearSource
     {
         if (transaction != lease)
             return std::nullopt;
+        if (s.gateProbe)
+            ProbeGate(lease.connection);
         // A defective provider serving the marker's own approval again skips its one-use check here.
         if (s.clearFault != ClearFault::SameApprovalAsMarker && !ConsumeApproval(request.approval))
             return std::nullopt;
@@ -1639,6 +1710,10 @@ struct ClearSource
                 break;
             default: break;
         }
+        if (s.reviewFollowsDb)
+            for (auto& instance : review.inventory.expectedInventory.instances)
+                if (instance.guid == 104)
+                    instance.durability = 55;   // what the DB now holds, not what approval C's review saw
         return review;
     }
 };
@@ -1901,6 +1976,8 @@ void ClearPhase(Scenario const& s)
             s.clearFault == ClearFault::MarkerApprovalReplayed ? markerApproval : ApprovalC;
         auto const first = ClearOnce(s, proxied ? grantSocket : socketPath, approval, markerApproval);
         Check("clear_status", first.status == s.clearExpect, Name(first.status));
+        if (s.gateProbe)
+            CheckGateAtSpend("clear");
         Check("clear_elapsed_within_expectation", first.seconds >= s.clearMin && first.seconds <= s.clearMax,
             std::to_string(first.seconds));
         if (s.clearFault == ClearFault::KillAfterAudit || s.clearFault == ClearFault::KillAfterItems ||
@@ -2185,6 +2262,106 @@ void ForgeGrants()
     Check("writer_reads_journal_without_row_predicate_CHARACTERIZATION", all == "1|2", all);
 }
 
+// Every role x custody table x {SELECT, FOR SHARE, FOR UPDATE}: '+' allowed, '-' 1142, else the errno.
+std::string Matrix(std::string const& user, std::string const& secret)
+{
+    static std::array<char const*, 10> const tables{"pb59_custody_store", "pb59_custody_attempt",
+        "pb59_custody_member", "pb59_custody_active_owner", "pb59_custody_active_item", "pb59_custody_grant_set",
+        "pb59_custody_grant_candidate", "pb59_custody_grant_write_set", "pb59_custody_grant_write_member",
+        "pb59_custody_restart_marker"};
+    MySqlSession session(socketPath, Custody, Expected(), user, secret);
+    std::string out;
+    for (auto const* table : tables)
+    {
+        out += std::string(out.empty() ? "" : " ") + (table + 12) + ":";
+        for (char const* mode : {"", " FOR SHARE", " FOR UPDATE"})
+        {
+            unsigned const error = Errno(session, std::string("SELECT COUNT(*) FROM ") + table + mode);
+            out += error == 0 ? "+" : error == 1142 ? "-" : "(" + std::to_string(error) + ")";
+        }
+    }
+    return out;
+}
+
+// The store-gate cell of a matrix: SELECT, FOR SHARE, FOR UPDATE.
+std::string Cell(std::string const& matrix, std::string const& table)
+{
+    auto const at = matrix.find(table + ":");
+    return at == std::string::npos ? "?" : matrix.substr(at + table.size() + 1, 3);
+}
+
+void ForgeGateMatrix()
+{
+    std::string const schema = C.substr(0, C.size() - 1) + ".*";
+    struct Principal { std::string user, secret, role; };
+    std::array<Principal, 3> const principals{Principal{account, password, "pb59_writer_role"},
+        Principal{OperatorAccount, operatorPassword, "pb59_restart_role"},
+        Principal{ClearerAccount, clearerPassword, "pb59_restart_clearance_role"}};
+    std::map<std::string, std::pair<std::string, std::string>> matrices;
+    for (auto const& p : principals)
+    {
+        std::string const now = Matrix(p.user, p.secret);
+        bool const revoked = Admin().Raw("REVOKE LOCK TABLES ON " + schema + " FROM " + p.role);
+        std::string const without = Matrix(p.user, p.secret);
+        bool const restored = Admin().Raw("GRANT LOCK TABLES ON " + schema + " TO " + p.role);
+        Check(p.user + "_lock_tables_revoked_and_restored", revoked && restored);
+        Emit("matrix_" + p.user + "_current", true, now);
+        Emit("matrix_" + p.user + "_without_lock_tables", true, without);
+        matrices[p.user] = {now, without};
+        // FOR SHARE needs nothing beyond SELECT: wherever SELECT is allowed, so is FOR SHARE, with or without.
+        bool share = true;
+        for (auto const& m : {now, without})
+            for (std::size_t at = 0; (at = m.find(':', at)) != std::string::npos; ++at)
+                share = share && (m[at + 1] != '+' || m[at + 2] == '+');
+        Check(p.user + "_for_share_follows_select", share);
+    }
+    // The store gate today: every role's exclusive read works, through LOCK TABLES or a column UPDATE.
+    for (auto const& p : principals)
+        Check(p.user + "_store_gate_exclusive_today", Cell(matrices[p.user].first, "store") == "+++",
+            Cell(matrices[p.user].first, "store"));
+    // Without LOCK TABLES only the writer keeps it (its UPDATE (last_generation)); the operator's and clearer's
+    // LockStore, and the operator's write-set and marker locks, fail closed.
+    Check("writer_store_gate_from_column_update", Cell(matrices[account].second, "store") == "+++",
+        Cell(matrices[account].second, "store"));
+    for (auto const& user : {OperatorAccount, ClearerAccount})
+        Check(user + "_store_gate_needs_lock_tables", Cell(matrices[user].second, "store") == "++-",
+            Cell(matrices[user].second, "store"));
+    Check("clearer_root_and_keys_lock_from_own_mutation_grants",
+        Cell(matrices[ClearerAccount].second, "attempt") == "+++" &&
+        Cell(matrices[ClearerAccount].second, "active_item") == "+++" &&
+        Cell(matrices[ClearerAccount].second, "member") == "++-",
+        matrices[ClearerAccount].second);
+
+    // Candidate: a dedicated gate column that nothing treats as evidence, UPDATE granted on it alone.
+    std::string const probe = "'pb59_probe'@'localhost'", secret = ProbePassword();
+    bool const made = Admin().Raw("ALTER TABLE " + C + "pb59_custody_store ADD COLUMN pb59_test_gate TINYINT "
+            "UNSIGNED NOT NULL DEFAULT 0") &&
+        Admin().Raw("CREATE USER " + probe + " IDENTIFIED BY '" + secret + "'") &&
+        Admin().Raw("GRANT SELECT, UPDATE (pb59_test_gate) ON " + C + "pb59_custody_store TO " + probe);
+    Check("candidate_gate_column_and_probe", made);
+    {
+        MySqlSession gate(socketPath, Custody, Expected(), "pb59_probe", secret);
+        unsigned const epoch = Try(gate, "UPDATE pb59_custody_store SET restore_epoch = restore_epoch");
+        unsigned const generation = Try(gate, "UPDATE pb59_custody_store SET last_generation = last_generation");
+        unsigned const lockTables = Try(gate, "LOCK TABLES pb59_custody_store WRITE");
+        Check("candidate_gate_denies_epoch_generation_and_lock_tables", epoch == 1143 && generation == 1143 &&
+            lockTables != 0, std::to_string(epoch) + "/" + std::to_string(generation) + "/" +
+            std::to_string(lockTables));
+        Emit("candidate_gate_other_tables", true, Matrix("pb59_probe", secret).substr(0, 40));
+        bool const held = gate.Raw("START TRANSACTION") &&
+            gate.Raw("SELECT last_generation FROM pb59_custody_store FOR UPDATE");
+        MySqlSession writer(socketPath, Custody, Expected(), account, password);
+        bool const bounded = writer.Raw("SET SESSION innodb_lock_wait_timeout = 1");
+        unsigned const update = Errno(writer, "SELECT last_generation FROM pb59_custody_store FOR UPDATE");
+        unsigned const nowait = Errno(writer, "SELECT last_generation FROM pb59_custody_store FOR SHARE NOWAIT");
+        Check("candidate_gate_excludes_writer_and_admission", held && bounded && update == 1205 && nowait == 3572,
+            std::to_string(update) + "/" + std::to_string(nowait));
+        Check("candidate_gate_released", gate.Raw("ROLLBACK"));
+    }
+    Check("candidate_gate_dropped", Admin().Raw("DROP USER " + probe) &&
+        Admin().Raw("ALTER TABLE " + C + "pb59_custody_store DROP COLUMN pb59_test_gate"));
+}
+
 void ForgePhase(Scenario const& s)
 {
     {
@@ -2198,6 +2375,7 @@ void ForgePhase(Scenario const& s)
         case Forge::LegacyChildAbsent: ForgeWriterChild(false); break;
         case Forge::ClearerOtherRoot: ForgeClearerOtherRoot(); break;
         case Forge::Grants: ForgeGrants(); break;
+        case Forge::GateMatrix: ForgeGateMatrix(); break;
         case Forge::None: break;
     }
 }
