@@ -14,7 +14,10 @@ fixtures = ("readback_request_checks.cpp", "receipt_store_checks.cpp", "retained
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--compiler", nargs="+", required=True)
 parser.add_argument("--ndebug", action="store_true")
-parser.add_argument("--test", choices=fixtures, action="append", help="Run only the selected fixture")
+crypto_fixture = "gateway_signature_checks.cpp"
+parser.add_argument("--test", choices=(*fixtures, crypto_fixture), action="append",
+                    help="Run only the selected fixture")
+parser.add_argument("--crypto-library", default="-lcrypto", help="Link real OpenSSL for the signature fixture")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 player = root / "src/server/game/Entities/Player"
@@ -54,7 +57,14 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
         flags += ["-DNDEBUG", "-O2"]
     for test in args.test or fixtures:
         binary = work / (Path(test).stem + ".exe")
-        subprocess.run(args.compiler + flags + ["-I", str(work), "-I", str(database / "Implementation"),
-            str(Path(__file__).with_name(test)), "-o", str(binary)],
-            check=True, timeout=90)
+        command = args.compiler + flags + ["-I", str(work), "-I", str(database / "Implementation")]
+        libraries = []
+        if test == crypto_fixture:
+            name = "PB59SignedRecoveryEvidence.h"
+            shutil.copyfile(player / name, work / name)
+            for include in ("review_crypto", "mysql_grant"):
+                command += ["-I", str(Path(__file__).with_name("fixtures") / include)]
+            libraries.append(args.crypto_library)
+        command += [str(Path(__file__).with_name(test)), "-o", str(binary)] + libraries
+        subprocess.run(command, check=True, timeout=90)
         subprocess.run([str(binary)], check=True, timeout=30)

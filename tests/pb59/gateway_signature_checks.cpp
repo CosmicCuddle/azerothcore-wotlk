@@ -1,0 +1,185 @@
+#include "PB59SignedRecoveryEvidence.h"
+#include <iostream>
+#include <memory>
+
+namespace
+{
+using namespace PB59::Custody;
+using namespace PB59::Custody::RecoveryProof;
+
+constexpr ReviewIssuer Issuer{{51}, 5};
+constexpr RootIdentity Root{{9, 3, {29}}, {7, 13}};
+constexpr ClearanceDigest Timeline{19}, IntentId{23}, ExecutionId{29}, ApprovalId{37};
+
+unsigned checks = 0, failures = 0;
+void Check(bool passed, char const* expression, int line)
+{
+    ++checks;
+    if (!passed)
+    {
+        ++failures;
+        std::cerr << "gateway signature line " << line << ' ' << expression << '\n';
+    }
+}
+#define CHECK(...) Check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
+
+class FixtureSigner
+{
+    using PrivateKey = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using Context = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+
+public:
+    explicit FixtureSigner(std::uint8_t testByte) : _key(CreateFixtureKey(testByte)) {}
+
+    [[nodiscard]] PinnedEvidenceKey Pinned() const
+    {
+        PinnedEvidenceKey key{Issuer, {}};
+        auto size = key.publicKey.size();
+        CHECK(_key && EVP_PKEY_get_raw_public_key(_key.get(), key.publicKey.data(), &size) == 1);
+        CHECK(size == key.publicKey.size());
+        return key;
+    }
+
+    [[nodiscard]] std::string Sign(std::string_view message) const
+    {
+        Context context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        std::array<unsigned char, 64> signature{};
+        auto size = signature.size();
+        if (!_key || !context || EVP_DigestSignInit(context.get(), nullptr, nullptr, nullptr, _key.get()) != 1 ||
+            EVP_DigestSign(context.get(), signature.data(), &size,
+                reinterpret_cast<unsigned char const*>(message.data()), message.size()) != 1 ||
+            size != signature.size())
+            return {};
+        return {reinterpret_cast<char const*>(signature.data()), size};
+    }
+
+private:
+    static PrivateKey CreateFixtureKey(std::uint8_t testByte)
+    {
+        // Public deterministic fixture seeds. The runtime verifier has no signing path.
+        std::array<unsigned char, 32> seed{};
+        seed.fill(testByte);
+        return PrivateKey(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed.data(), seed.size()),
+            EVP_PKEY_free);
+    }
+    PrivateKey _key;
+};
+
+void ReviewBytes()
+{
+    FixtureSigner signer(1), unrelatedSigner(2);
+    auto const key = signer.Pinned();
+    ApprovalBinding approval{Root, Purpose::RecordRestartMarker, "marker-operator", ApprovalId, {1}, {}};
+    ReviewedRestartGrant review{{Root.scope, Root.root, {43, 45, 47, 49, 51, 53, {71}}, {},
+        approval.operatorId, Resolution::VerifiedRecovered, approval.reviewDigest},
+        {55}, {101}, {57}, {}, 59};
+    review.expectedInventory.links.push_back({43, 0, 1, 71});
+    review.expectedInventory.instances.push_back(
+        {71, 61, 43, 0, 0, 1, 0, {}, 0, "0", 0, 62, 0, std::string("reviewed original")});
+
+    auto const encode = [&] { return EncodeRestartReview(approval, review, Issuer).value_or(""); };
+    auto const bytes = encode();
+    auto const digest = EvidenceDigest(bytes).value_or(ClearanceDigest{});
+    auto const signature = signer.Sign(bytes);
+    CHECK(signature.size() == 64);
+
+    approval.reviewDigest = review.binding.digest = digest;
+    CHECK(encode() == bytes);
+    CHECK(VerifyEvidenceSignature(key, Issuer, bytes, signature, digest));
+    CHECK(!VerifyEvidenceSignature(unrelatedSigner.Pinned(), Issuer, bytes, signature, digest));
+    CHECK(!VerifyEvidenceSignature(key, Issuer, bytes, std::string_view(signature).substr(1), digest));
+    CHECK(!VerifyEvidenceSignature(key, Issuer, bytes, unrelatedSigner.Sign(bytes), digest));
+    CHECK(!VerifyEvidenceSignature(key, Issuer, bytes, signature, ClearanceDigest{1}));
+    auto wrongIssuer = Issuer;
+    ++wrongIssuer.keyVersion;
+    CHECK(!VerifyEvidenceSignature(key, wrongIssuer, bytes, signature, digest));
+    wrongIssuer = Issuer;
+    ++wrongIssuer.issuer[0];
+    CHECK(!VerifyEvidenceSignature(key, wrongIssuer, bytes, signature, digest));
+
+    auto& item = review.expectedInventory.instances.front();
+    ++item.durability;
+    auto changed = encode();
+    CHECK(!changed.empty() && changed != bytes);
+    CHECK(!VerifyEvidenceSignature(key, Issuer, changed, signature,
+        EvidenceDigest(changed).value_or(ClearanceDigest{})));
+    --item.durability;
+    item.charges = "";  // A value with zero bytes differs from SQL NULL.
+    changed = encode();
+    CHECK(!changed.empty() && changed != bytes &&
+        !VerifyEvidenceSignature(key, Issuer, changed, signature, EvidenceDigest(changed).value_or(ClearanceDigest{})));
+    item.charges.reset();
+
+    auto legacyApproval = approval;
+    legacyApproval.purpose = Purpose::ClearUnchanged;
+    WholeInventoryReview legacy{review.binding, review.sealAllocator, review.expectedInventory,
+        {{101, GrantDisposition::Absent}}};
+    legacy.binding.resolution = Resolution::VerifiedUnchanged;
+    auto const legacyBytes = EncodeLegacyReview(legacyApproval, legacy, Issuer).value_or("");
+    auto const legacyDigest = EvidenceDigest(legacyBytes).value_or(ClearanceDigest{});
+    CHECK(!legacyBytes.empty() && legacyBytes != bytes);
+    CHECK(!VerifyEvidenceSignature(key, Issuer, legacyBytes, signature, legacyDigest));
+    legacyApproval.reviewDigest = legacy.binding.digest = legacyDigest;
+    CHECK(EncodeLegacyReview(legacyApproval, legacy, Issuer) == legacyBytes);
+    CHECK(VerifyEvidenceSignature(key, Issuer, legacyBytes, signer.Sign(legacyBytes), legacyDigest));
+
+    constexpr ClearanceDigest abcDigest{0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+        0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3,
+        0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad};
+    CHECK(EvidenceDigest("abc") == abcDigest && !EvidenceDigest({}));
+}
+
+void AuthorityRecords()
+{
+    FixtureSigner signer(3);
+    auto const key = signer.Pinned();
+    Materialization const grant{Root, {43, 45, 47, 49, 51, 53, {71}}, {55},
+        {101, 102}, {101}, {57}, 59};
+    ClaimedIntent intent{grant, IntentId, ExecutionId, Timeline, 10, 20, 30};
+    CommitWitness witness{grant, IntentId, ExecutionId, Timeline, CommitOutcome::Acknowledged, 25};
+    RecordedRestartGrantMarker const marker{Root.scope, Root.root, grant.sealAllocator, grant.journalDigest,
+        {63}, "marker-operator"};
+    SpentApproval receipt{{Root, Purpose::ClearRestart, "clearance-operator", ApprovalId, {67}, marker},
+        {{{69}, 71, 73}, {75}, Timeline}, 31, 32, 40};
+    AcknowledgedMarker const markerWitness{marker, {79}, Timeline};
+    AcknowledgedLegacyChild const child{Root,
+        {{7, 14}, Root.root, grant.original, 1, 85, 87}, Timeline, std::string("canonical inventory\0", 20)};
+
+    std::array const records{EncodeClaimedIntent(intent, Issuer), EncodeCommitWitness(witness, Issuer),
+        EncodeSpentApproval(receipt, Issuer), EncodeMarkerWitness(markerWitness, Issuer),
+        EncodeLegacyChildWitness(child, Issuer)};
+    for (auto const& record : records)
+    {
+        CHECK(record.has_value());
+        if (!record)
+            continue;
+        auto const signature = signer.Sign(*record);
+        CHECK(VerifyEvidenceSignature(key, Issuer, *record, signature, *EvidenceDigest(*record)));
+        for (auto const& other : records)
+            if (other && &other != &record)
+                CHECK(!VerifyEvidenceSignature(key, Issuer, *other, signature, *EvidenceDigest(*other)));
+    }
+
+    auto const intentSignature = signer.Sign(records[0].value_or(""));
+    ++intent.grant.target.root.ordinal;
+    auto const wrongRoot = EncodeClaimedIntent(intent, Issuer);
+    CHECK(wrongRoot && !VerifyEvidenceSignature(key, Issuer, *wrongRoot, intentSignature, *EvidenceDigest(*wrongRoot)));
+
+    witness.outcome = CommitOutcome::Unknown;
+    CHECK(!EncodeCommitWitness(witness, Issuer));
+    auto const receiptSignature = signer.Sign(records[2].value_or(""));
+    ++receipt.lease.transaction.serial;
+    auto const swapped = EncodeSpentApproval(receipt, Issuer);
+    CHECK(swapped && !VerifyEvidenceSignature(key, Issuer, *swapped, receiptSignature, *EvidenceDigest(*swapped)));
+    receipt.spentAt = receipt.expiresAt;
+    CHECK(!EncodeSpentApproval(receipt, Issuer));
+}
+}
+
+int main()
+{
+    ReviewBytes();
+    AuthorityRecords();
+    std::cout << "gateway signature verification: " << checks << " checks, " << failures << " failures\n";
+    return failures ? 1 : 0;
+}
