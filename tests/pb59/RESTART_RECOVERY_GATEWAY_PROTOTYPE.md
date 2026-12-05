@@ -153,11 +153,26 @@ committed receipt and hand it to the custody gateway.
 An unavailable, unrecognized or busy ledger never authorizes custody
 work. An uncertain commit must be investigated with the exact read-only
 status. A matching row means pending even after process exit. An absent
-row does not authorize retry. This component has no issuance, reset,
-restore or terminal-disposition method. It depends on a trusted,
+row does not authorize retry. This component has no issuance, reset or
+restore method. It depends on a trusted,
 dedicated file and filesystem. Choosing a safe restore boundary and
 preventing old or cloned copies from reviving spent IDs remain provider
 integration requirements.
+
+The version 2 disposable ledger appends a terminal disposition only
+after the authenticated status reader checks the same exact spent
+receipt and execution. It rechecks the stored receipt in its own write
+transaction and preserves the original spend. Success and still held
+remain distinct. Ambiguous status or an unconfirmed write leaves the
+attempt pending until authoritative readback. Existing version 1 files
+are refused. No operational migration is supplied.
+
+`LedgerBootAuthority` gives the startup check a consistent read-only
+view of all retained spends under the startup owner's fence. A pending
+receipt from an older timeline, mismatched durable evidence or a lost
+fence still blocks admission. A terminal still-held disposition settles
+the independent execution only. The custody snapshot separately keeps
+startup held while the inventory keys or unresolved root remain.
 
 The `approval_ledger_fixture.cpp` target links real SQLite. A disposable
 Python driver initializes only test databases and exercises concurrent
@@ -191,5 +206,5 @@ disposable primary still require MySQL acceptance.
 [MySQL thread visibility and lifetime](https://dev.mysql.com/doc/refman/8.4/en/performance-schema-threads-table.html)
 [MySQL current thread function](https://dev.mysql.com/doc/refman/8.0/en/performance-schema-functions.html)
 
-The signer service, provider integration, effective-grant manifest,
-terminal disposition and Worldserver admission remain open.
+The signer service, authenticated native status source,
+effective-grant manifest and Worldserver runtime integration remain open.
