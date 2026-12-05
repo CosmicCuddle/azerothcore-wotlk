@@ -468,6 +468,9 @@ public:
     void TakeRunePower(bool didHit);
     void TakeReagents();
     void TakeCastItem();
+    // Server-script opt-in for a single immediate cast. No cost, cooldown,
+    // target validation or triggered-cast flags are changed.
+    void SetCastItemConsumptionSuppressed(bool suppress) { _suppressCastItemConsumption = suppress; }
 
     SpellCastResult CheckCast(bool strict, uint32* param1 = nullptr, uint32* param2 = nullptr);
     SpellCastResult CheckPetCast(Unit* target);
@@ -799,6 +802,7 @@ public:
     SpellEvent* _spellEvent;
     TriggerCastFlags _triggeredCastFlags;
     bool _fromPreDeathAura{false};
+    bool _suppressCastItemConsumption{false};
 
     // if need this can be replaced by Aura copy
     // we can't store original aura link to prevent access to deleted auras
