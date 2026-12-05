@@ -11,7 +11,7 @@ Production use requires a separate decision.
 | --- | --- |
 | `RestartRecoveryGateway<Authority, Lease>::Run(GatewayRequest)` | Accepts a typed purpose, exact scope and root, and opaque approval ID. Trusted infrastructure is supplied at construction. Returns `Refused`, `Unconfirmed`, `RecordedDurably` or `ClearedDurably`. |
 | `RestartGatewayAuthority::Spend(request, execution)` | Returns an independently durable, globally once-issued `PreSpentRestartReview`. Authenticate the materialization intent, commit witness and prior marker witness before returning. Bind the receipt to the already attested execution. |
-| `RestartGatewayAuthority::VerifyReview(issuer, canonicalBytes, signature, auditDigest)` | Verify the allowed issuer, key version and signature on exactly these bytes. Verify that SHA-256 of the same bytes equals the audit digest. The mock checks exact approved values. |
+| `RestartGatewayAuthority::VerifyReview(issuer, canonicalBytes, signature, auditDigest)` | Verify the allowed issuer, key version and signature on exactly these bytes. Verify that SHA-256 of the same bytes equals the audit digest. The standalone lifecycle mock checks exact approved values. |
 | `ConfirmTerminated(ExecutionLease)` | Independent authority check after acknowledged commit. Confirm the exact execution has terminated and is fenced. A local closed flag alone is insufficient. |
 | `RestartGatewayAuthority::PublishMarker(AcknowledgedMarker)` | Publish the exact marker, its spent approval ID and timeline only after acknowledged commit and independent termination proof. Publication failure returns `Unconfirmed`. |
 | `RestartGatewayLease` | `TryClaimOwner` atomically claims the physical lease once for its lifetime. Attest the dedicated identity before starting a transaction. Derive the live local executor, timeline, connection, operator and trusted time. Recompute the journal digest from exact bytes on the same locked transaction as the inventory collector. Close without retry. |
@@ -103,8 +103,22 @@ tables empty. Its unresolved execution still blocks startup. The
 startup owner must hold the fence through the loader callback and
 admission. This draft leaves actual Worldserver wiring for integration.
 
-The real signer and durable spend implementation, privileged backend
-and effective-grant manifest remain open. The standalone fixtures use
-no database role, network service or production activation. Their
-API-surface check proves the caller has no raw mutation method. Actual
+## Signed evidence
+
+`VerifyEvidenceSignature` verifies the SHA-256 audit digest and an Ed25519
+signature over the same canonical bytes using OpenSSL. The authority
+must choose a pinned issuer, version and public key from trusted
+configuration for the record kind and purpose. Approval review, claimed
+intent, acknowledged materialization, spent receipt, acknowledged marker
+and acknowledged legacy child use distinct domains. Verification of an
+envelope is separate from the policy checks for the current root and lease.
+
+The `gateway_signature_checks.cpp` fixture uses disposable keys and real
+OpenSSL verification. It covers changed evidence even when the digest is
+recomputed, issuer and key mismatch, and replay between record types.
+Run it with `test_readback_request.py --test gateway_signature_checks.cpp`
+and `--crypto-library` to select the library when necessary.
+
+The signer service, durable spend implementation, provider integration,
+privileged backend and effective-grant manifest remain open. Actual
 MySQL grant isolation and connection fencing require separate evidence.
