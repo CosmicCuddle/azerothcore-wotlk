@@ -88,6 +88,11 @@ def grants():
     out += [f"GRANT SELECT, INSERT ON {CUSTODY}.{t} TO {w}" for t in CUSTODY_TABLES[1:]]
     out += [f"GRANT LOCK TABLES ON {CUSTODY}.* TO {w}"]
     out += [f"GRANT INSERT ON {CUSTODY}.{t} TO {w}" for t in JOURNAL]
+    # #210 (CS01 #68 7440166192, draft and disposable role only): SELECT on exactly the compared journal columns.
+    key = "installation_id, realm_id, generation, ordinal"
+    out += [f"GRANT SELECT ({key}, restore_epoch, allocator_incarnation, selection_digest, format_version, "
+            f"selected_count, plan_serial) ON {CUSTODY}.{JOURNAL[0]} TO {w}",
+            f"GRANT SELECT ({key}, `position`, item_guid, payload) ON {CUSTODY}.{JOURNAL[1]} TO {w}"]
     out += [f"GRANT SELECT, INSERT ON {CHARS}.{t} TO {w}" for t in ("item_instance", "character_inventory")]
     out += [f"GRANT {w} TO '{WRITER}'@'localhost'", f"SET DEFAULT ROLE {w} TO '{WRITER}'@'localhost'"]
     out += [f"GRANT SELECT ON {CUSTODY}.{t} TO {o}" for t in CUSTODY_TABLES + JOURNAL + [MARKER]]
@@ -218,7 +223,8 @@ def main():
     report = {"approval": args.approval, "release_acceptance": False, "head": head, "only": args.only,
               "override": args.override,
               "scope": "test-only: exact native journal writer (format 2), exact RecordMySqlRestartGrantMarker and "
-                       "exact ClearMySqlRestartGrant with #208 session attestation on a real disposable MySQL "
+                       "exact ClearMySqlRestartGrant with #208 session attestation and the #210 stored-journal "
+                       "readback on a real disposable MySQL "
                        "with separate custody and Characters "
                        "schemas; exact Writer root and seal; HARNESS DDL, principals, roles, fixture-only review and "
                        "approval sources and connection set-up; synthetic rows, none an authentic committed "

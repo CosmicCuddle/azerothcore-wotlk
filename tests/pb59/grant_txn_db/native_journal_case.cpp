@@ -181,7 +181,8 @@ using G = GrantMaterializationStatus;
 // Faults of the native grant transaction.
 enum class Grant { Exact, AckLostApplied, AckLostNotApplied, PlanFirstOnly, KillBeforeJournal, JournalPreseeded,
     MemberInsertFails, ItemRowTrigger, PayloadTrigger, NoJournalInsert, JournalMetadataLock, JournalRowLock,
-    HandedInTransaction };
+    HandedInTransaction, HeaderPlanTrigger, HeaderEpochTrigger, HeaderCountTrigger, MemberMovedTrigger,
+    MemberGuidTrigger, ExtraMemberTrigger, NoPayloadRead, NoPlanRead };
 // What happens to the committed state before the restart.
 enum class After { None, FlipPayloadByte, SwapPositions, TruncatePayload, DeleteMember, ChangeEpoch,
     ChangeAllocator, DigestOtherRoot, DigestOtherEpoch, WorldForgesSecond, WriterForgesSecond };
@@ -281,8 +282,27 @@ std::map<std::string, Scenario> const Cases{
         .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
     {"item_row_altered_before_reread", {.grant = Grant::ItemRowTrigger, .grantStatus = G::Unconfirmed,
         .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
-    // FINDING: the writer rereads the item rows against its in-memory journal, not the stored journal rows.
-    {"journal_payload_altered_on_insert", {.grant = Grant::PayloadTrigger}},
+    // #210: the writer verifies the stored header, the member count and every stored member before commit, so a
+    // journal the server stores differently from the staged one rolls back with the items (#207 finding 3).
+    {"journal_payload_altered_on_insert", {.grant = Grant::PayloadTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_header_plan_altered_on_insert", {.grant = Grant::HeaderPlanTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_header_epoch_altered_on_insert", {.grant = Grant::HeaderEpochTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_header_count_altered_on_insert", {.grant = Grant::HeaderCountTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_member_moved_on_insert", {.grant = Grant::MemberMovedTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_member_guid_altered_on_insert", {.grant = Grant::MemberGuidTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_extra_member_on_insert", {.grant = Grant::ExtraMemberTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    // The readback fails closed when the role cannot read a compared column.
+    {"journal_readback_payload_denied", {.grant = Grant::NoPayloadRead, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_readback_plan_denied", {.grant = Grant::NoPlanRead, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
     {"writer_without_journal_insert", {.grant = Grant::NoJournalInsert, .grantStatus = G::Unconfirmed,
         .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
     // LOCK TABLES on the journal table also locks its foreign-key parent, so the bounded wait ends at the seal read,
@@ -623,6 +643,18 @@ std::string GrantItemValues(std::size_t position)
         std::to_string(row.durability) + ", 3, '')";
 }
 
+bool HeaderTrigger(std::string const& body)
+{
+    return Admin().Raw("CREATE TRIGGER " + C + "pb59_test_header_alter BEFORE INSERT ON " + C +
+        "pb59_custody_grant_write_set FOR EACH ROW BEGIN " + body + " END");
+}
+
+bool MemberTrigger(std::string const& body)
+{
+    return Admin().Raw("CREATE TRIGGER " + C + "pb59_test_member_alter BEFORE INSERT ON " + C +
+        "pb59_custody_grant_write_member FOR EACH ROW BEGIN " + body + " END");
+}
+
 // As root, before the grant runs.
 bool PrepareGrantFault(Grant fault)
 {
@@ -645,6 +677,27 @@ bool PrepareGrantFault(Grant fault)
                 "END IF; END");
         case Grant::NoJournalInsert:
             return Admin().Raw("REVOKE INSERT ON " + C + "pb59_custody_grant_write_set FROM pb59_writer_role");
+        case Grant::HeaderPlanTrigger:
+            return HeaderTrigger("SET NEW.plan_serial = NEW.plan_serial + 1;");
+        case Grant::HeaderEpochTrigger:
+            return HeaderTrigger("SET NEW.restore_epoch = UNHEX(REPEAT('EE', 16));");
+        case Grant::HeaderCountTrigger:
+            return HeaderTrigger("SET NEW.selected_count = NEW.selected_count + 1;");
+        case Grant::MemberMovedTrigger:
+            return MemberTrigger("IF NEW.`position` = 1 THEN SET NEW.`position` = 7; END IF;");
+        case Grant::MemberGuidTrigger:
+            return MemberTrigger("IF NEW.`position` = 1 THEN SET NEW.item_guid = NEW.item_guid + 1000; END IF;");
+        case Grant::ExtraMemberTrigger:
+            // The trigger runs as its definer (root): the writer itself has no second member to insert.
+            return Admin().Raw("CREATE TRIGGER " + C + "pb59_test_extra_member AFTER INSERT ON " + C +
+                "pb59_custody_grant_write_set FOR EACH ROW INSERT INTO " + C + "pb59_custody_grant_write_member "
+                "VALUES (NEW.installation_id, NEW.realm_id, NEW.generation, NEW.ordinal, 9, 999999, 0x00)");
+        case Grant::NoPayloadRead:
+            return Admin().Raw("REVOKE SELECT (payload) ON " + C + "pb59_custody_grant_write_member "
+                "FROM pb59_writer_role");
+        case Grant::NoPlanRead:
+            return Admin().Raw("REVOKE SELECT (plan_serial) ON " + C + "pb59_custody_grant_write_set "
+                "FROM pb59_writer_role");
         default:
             return true;
     }
@@ -924,7 +977,8 @@ void Setup(Scenario const& s)
         Check("role_marker_insert_revoked", Admin().Raw("REVOKE INSERT ON " + C + "pb59_custody_restart_marker "
             "FROM pb59_restart_role"));
     for (auto const& trigger : {C + "pb59_test_member_fail", K + "pb59_test_item_alter",
-             C + "pb59_test_payload_alter"})
+             C + "pb59_test_payload_alter", C + "pb59_test_header_alter", C + "pb59_test_member_alter",
+             C + "pb59_test_extra_member"})
         Check("fixture_trigger_dropped", Admin().Raw("DROP TRIGGER IF EXISTS " + trigger));
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""TEST-ONLY: mutants of the exact native journal, marker, #206 clearance and #208 session attestation code against
-run_native_journal_acceptance.py.
+"""TEST-ONLY: mutants of the exact native journal, marker, #206 clearance, #208 session attestation and #210
+stored-journal readback code against run_native_journal_acceptance.py.
 
 Each mutant edits one guard (a pair mutant: a guard together with the guard that backs it up) in the exact headers and
 runs only the cases aimed at it, plus the two supported positive cases (marker, and marker then clearance), on its own
@@ -140,6 +140,19 @@ MUTANTS = {
                                  "clear_metadata_wait_drift_before_commit", "clear_strict_drift_before_commit"]),
     "marker_commit_operator_unchecked": ([(MARKER, "[&] { return CurrentRecoveryOperator(transaction) == _operator; }",
                                            "[] { return true; }")], ["marker_operator_drift_before_commit"]),
+    # ---- #210: the stored-journal readback before commit ----
+    "readback_header_unverified": ([(GRANT, "if (_connection.ReadBound(GrantJournalStatement::VerifyStoredSet, set) "
+                                     "!= 1 ||\n                _connection", "if (_connection")],
+                                   ["journal_header_plan_altered_on_insert", "journal_header_epoch_altered_on_insert",
+                                    "journal_header_count_altered_on_insert", "journal_readback_plan_denied"]),
+    "readback_count_unchecked": ([(GRANT, " != 1 ||\n                _connection.ReadBound(GrantJournalStatement::"
+                                   "CountStoredMembers, memberCount) != count)", " != 1)")],
+                                 ["journal_extra_member_on_insert"]),
+    "readback_members_unverified": ([(GRANT, "                if (_connection.ReadBound(GrantJournalStatement::"
+                                      "VerifyStoredMember, bindings) != 1)\n                    return FailWrite();\n",
+                                      "")],
+                                    ["journal_payload_altered_on_insert", "journal_member_moved_on_insert",
+                                     "journal_member_guid_altered_on_insert", "journal_readback_payload_denied"]),
     # ---- the child (recovery) attempt negative controls ----
     "marker_children_uncounted": ([(MARKER_CORE, "                readRoot(ClearanceStatement::CountChildren) != 0 ||\n",
                                     "")], ["marker_child_attempt_by_writer"]),
