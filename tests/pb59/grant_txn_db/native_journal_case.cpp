@@ -32,7 +32,9 @@
 
 #include <chrono>
 #include <future>
+#include <random>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace Recovery = PB59::Recovery;
@@ -211,6 +213,8 @@ using CS = ClearanceStatus;
 // #208: a session setting that differs at hand-over (start) or drifts on the lease itself after its writes and before
 // its commit. Principal at start means the settings name another account; drifted, COM_CHANGE_USER to acore_world.
 enum class Drift { None, RowWait, MetadataWait, Role, Strict, Schema, PoolReset, Principal, OtherRole };
+// #213 negative controls: the record phase replaces Record with a direct use of a principal's own login.
+enum class Forge { None, OperatorMarker, WriterChildLegacy, LegacyChildAbsent, ClearerOtherRoot, Grants };
 
 struct Scenario
 {
@@ -252,6 +256,7 @@ struct Scenario
     bool operatorDrift = false;         // the source reports another operator after the marker INSERT
     Drift clearDrift = Drift::None;
     bool childByWriter = false;         // the exact Writer records a recovery (child) attempt under the root
+    Forge forge = Forge::None;
 };
 
 // A clearance case: the marker records first (approval A), then a new process clears (approval C).
@@ -530,6 +535,22 @@ std::map<std::string, Scenario> const Cases{
         .durable = "0", .journal = "0|0", .after = After::WriterForgesSecond, .reviewed = {1},
         .expect = S::RecordedDurably, .markers = 1, .setupMode = "not_applied", .clear = Clear::Once,
         .clearExpect = CS::ClearedDurably, .released = true}},
+    // ---- #213 negative controls (CS01 #80 7445056183) ----
+    // DEFECT (current code): each case passes while the weakness is present. Under a boundary that implements #213,
+    // each must instead refuse; JOURNAL_BOUNDARY_FIXTURES.md gives the expected outcome per case.
+    // The operator role's table-wide marker INSERT, used directly: no Record proof, approval A never read.
+    {"DEFECT_operator_raw_marker_clears", {.clear = Clear::Once, .clearExpect = CS::ClearedDurably, .released = true,
+        .forge = Forge::OperatorMarker}},
+    // The writer role's table-wide attempt and member INSERT, used directly to forge a recovery child; the legacy
+    // verified-recovered route then releases the restart-granted root.
+    {"DEFECT_writer_raw_child_clears_legacy", {.forge = Forge::WriterChildLegacy}},
+    // Control: the same legacy request without the forged rows.
+    {"legacy_child_claimed_but_absent_refused", {.forge = Forge::LegacyChildAbsent}},
+    // The clearance role's table-wide audit UPDATE and key DELETE, used directly on a second root it has no request
+    // or approval for, and committed.
+    {"DEFECT_clearer_releases_other_root", {.forge = Forge::ClearerOtherRoot}},
+    // Effective grants and the locking-read privilege rule each role depends on.
+    {"effective_grants_and_lock_privileges", {.forge = Forge::Grants}},
 };
 
 char const* Name(S status)
@@ -1260,7 +1281,8 @@ private:
     std::optional<ClearanceTransaction> _transaction;
 };
 
-ClearanceStatus ExistingClearance(Resolution resolution, GrantDisposition disposition, bool grantRows)
+ClearanceStatus ExistingClearance(Resolution resolution, GrantDisposition disposition, bool grantRows,
+    std::optional<ClearanceRecovery> recovery = std::nullopt)
 {
     ClearTransport transport(socketPath, Custody, Expected());
     transport.review.allocator = Allocator();
@@ -1278,7 +1300,7 @@ ClearanceStatus ExistingClearance(Resolution resolution, GrantDisposition dispos
             transport.review.expected.instances.push_back(GrantInstance(p));
         }
     }
-    ClearanceRequest request{Scope(), Root, Original(), std::nullopt, "operator-1", resolution, Fill(0xEE)};
+    ClearanceRequest request{Scope(), Root, Original(), recovery, "operator-1", resolution, Fill(0xEE)};
     WholeInventoryClearance<ClearTransport> clearance(transport, Scope());
     return clearance.Clear(request);
 }
@@ -1452,8 +1474,15 @@ void ConcurrentRecord(Scenario const& s)
     Check("exactly_one_concurrent_marker_recorded", recorded == 1, std::to_string(recorded));
 }
 
+void ForgePhase(Scenario const& s);
+
 void Record(Scenario const& s)
 {
+    if (s.forge != Forge::None)
+    {
+        ForgePhase(s);
+        return;
+    }
     {
         MySqlSession boot(socketPath, Custody, Expected());
         Check("boot_unresolved_after_restart", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
@@ -1897,6 +1926,280 @@ void ClearPhase(Scenario const& s)
         }
     }
     VerifyClear(s, inventory, evidence, custody);
+}
+
+// ---- #213 negative controls (CS01 #80 7445056183) ----------------------------------------------------------------
+
+// Every row of a query, columns joined by ',' and rows by "; ".
+std::string Lines(MySqlSession& session, std::string const& sql)
+{
+    if (mysql_query(session.Handle(), sql.c_str()))
+        return "<error " + std::to_string(mysql_errno(session.Handle())) + ">";
+    MYSQL_RES* result = mysql_store_result(session.Handle());
+    if (!result)
+        return "<no result>";
+    std::string out;
+    unsigned const columns = mysql_num_fields(result);
+    while (MYSQL_ROW row = mysql_fetch_row(result))
+    {
+        out += out.empty() ? "" : "; ";
+        for (unsigned i = 0; i < columns; ++i)
+            out += std::string(i ? "," : "") + (row[i] ? row[i] : "NULL");
+    }
+    mysql_free_result(result);
+    return out;
+}
+
+std::string RootStateOf(int generation)
+{
+    return Scalar("SELECT CONCAT_WS('|', cleared_at IS NOT NULL, COALESCE(CAST(resolved_by AS CHAR), '-'), "
+        "COALESCE(resolution_code, '-')) FROM pb59_custody_attempt WHERE generation = " + std::to_string(generation) +
+        " AND ordinal = 1");
+}
+
+std::string HeldKeysOf(int generation)
+{
+    std::string const where = " WHERE generation = " + std::to_string(generation) + " AND ordinal = 1";
+    return Scalar("SELECT CONCAT_WS('|', (SELECT COUNT(*) FROM pb59_custody_active_owner" + where + "), "
+        "(SELECT COUNT(*) FROM pb59_custody_active_item" + where + "))");
+}
+
+std::string const ChildAttemptInsert = "INSERT INTO " + C + "pb59_custody_attempt (installation_id, realm_id, "
+    "generation, ordinal, kind, root_generation, root_ordinal, owner_guid, owner_incarnation, session_incarnation, "
+    "operation_ticket, stamp_session, stamp_revision, receipt_slot, receipt_serial, save_sequence, item_count) VALUES "
+    "(7, 1, 1, 2, 2, 1, 1, 500, 11, 12, 13, 14, 16, 0, 1, 1, 3)";
+std::string const ChildMemberInsert = "INSERT INTO " + C + "pb59_custody_member (installation_id, realm_id, "
+    "generation, ordinal, `position`, item_guid) VALUES (7, 1, 1, 2, 0, 101), (7, 1, 1, 2, 1, 102), "
+    "(7, 1, 1, 2, 2, 103)";
+
+// The legacy #197 whole-inventory route, as a recovery of root (1,1) by child (1,2) with the grants in inventory.
+ClearanceStatus LegacyRecoveredClear()
+{
+    RecoveryEvidence evidence{Root, ItemWriteEvidence{500, 11, 12, 13, 14, 16, Originals}, 0, 1, 1};
+    return ExistingClearance(Resolution::VerifiedRecovered, GrantDisposition::InInventory, true,
+        ClearanceRecovery{Attempt{1, 2}, evidence});
+}
+
+// The operator principal inserts a marker for the root with approval A's values, without Record.
+void ForgeOperatorMarker()
+{
+    MySqlSession op(socketPath, Custody, Expected(), OperatorAccount, operatorPassword);
+    Check("operator_connects", op.Open());
+    std::string const values = "(7, 1, 1, 1, 0x0102030405060708090A0B0C0D0E0F10, " + Hex(Allocator()) + ", " +
+        Hex(JournalDigest({0, 1})) + ", ";
+    std::string const insert = "INSERT INTO pb59_custody_restart_marker (installation_id, realm_id, generation, "
+        "ordinal, restore_epoch, seal_allocator, selection_digest, review_digest, operator_id) VALUES " + values;
+    // The marker's operator_id is free text: the operator can name any operator. Rolled back.
+    bool const began = op.Raw("START TRANSACTION");
+    unsigned const other = Try(op, insert + Hex(Fill(0x99)) + ", 'pb59_other_operator@localhost')");
+    Check("operator_names_other_operator_rolled_back", began && op.Raw("ROLLBACK"));
+    Emit("DEFECT_operator_marker_names_any_operator", other == 0, std::to_string(other));
+    unsigned const error = Try(op, insert + Hex(ApprovalA) + ", '" + OperatorId + "')");
+    Check("DEFECT_operator_raw_marker_inserted", error == 0, std::to_string(error));
+    std::string const consumed = Scalar("SELECT consumed FROM pb59_test_restart_approval WHERE approval_digest = " +
+        Hex(ApprovalA));
+    Check("approval_a_never_read_or_consumed", consumed == "0", consumed);
+    std::string const row = Scalar("SELECT CONCAT_WS('|', HEX(m.seal_allocator), m.selection_digest = "
+        "sw.selection_digest, m.operator_id) FROM pb59_custody_restart_marker m JOIN pb59_custody_grant_write_set sw "
+        "USING (installation_id, realm_id, generation, ordinal)");
+    Check("raw_marker_indistinguishable_from_record",
+        row == "5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A|1|" + OperatorId, row);
+}
+
+// The writer principal inserts a recovery child under the root, and the legacy route releases the root.
+void ForgeWriterChild(bool forged)
+{
+    std::string const inventory = InventoryFingerprint();
+    if (forged)
+    {
+        MySqlSession world(socketPath, Characters, Expected(), "acore_world", worldPassword);
+        unsigned const denied = Try(world, ChildAttemptInsert);
+        Check("world_child_insert_denied_1142", denied == 1142, std::to_string(denied));
+        MySqlSession writer(socketPath, Custody, Expected(), account, password);
+        unsigned const a = Try(writer, ChildAttemptInsert), b = Try(writer, ChildMemberInsert);
+        Check("DEFECT_writer_raw_child_inserted", a == 0 && b == 0, std::to_string(a) + "/" + std::to_string(b));
+        std::string const rows = ChildRows();
+        Check("forged_child_equals_exact_writer_child", rows == ChildFixture, rows);
+        std::string const store = Scalar("SELECT last_generation FROM pb59_custody_store");
+        Emit("store_allocation_untouched_by_forgery", store == "1", store);
+    }
+    Check("root_held_before_legacy_clear", RootStateOf(1) == "0|-|-" && HeldKeysOf(1) == "1|3",
+        RootStateOf(1) + " " + HeldKeysOf(1));
+    auto const status = LegacyRecoveredClear();
+    std::string const root = RootStateOf(1), held = HeldKeysOf(1);
+    if (forged)
+    {
+        Check("DEFECT_legacy_route_cleared_with_forged_child", status == CS::ClearedDurably, Name(status));
+        Check("DEFECT_root_cleared_as_verified_recovered", root.substr(0, 1) == "1", root);
+        Check("DEFECT_root_owner_and_keys_released", held == "0|0", held);
+    }
+    else
+    {
+        Check("legacy_route_refused_without_child", status != CS::ClearedDurably, Name(status));
+        Check("root_still_uncleared", root == "0|-|-", root);
+        Check("root_owner_and_keys_still_held", held == "1|3", held);
+    }
+    std::string const grants = Scalar("SELECT COUNT(*) FROM " + K + "character_inventory WHERE item IN (777, 778)");
+    Check("restart_grants_still_in_inventory", grants == "2", grants);
+    std::string const after = InventoryFingerprint();
+    Check("inventory_unchanged", after == inventory, inventory + " -> " + after);
+}
+
+// The clearance principal clears and releases a second root that no request or approval names, and commits.
+void ForgeClearerOtherRoot()
+{
+    bool const made = Admin().Raw("UPDATE " + C + "pb59_custody_store SET last_generation = 2") &&
+        Admin().Raw("INSERT INTO " + C + "pb59_custody_attempt (installation_id, realm_id, generation, ordinal, kind, "
+            "owner_guid, owner_incarnation, session_incarnation, operation_ticket, stamp_session, stamp_revision, "
+            "item_count) VALUES (7, 1, 2, 1, 1, 600, 21, 22, 23, 24, 25, 1)") &&
+        Admin().Raw("INSERT INTO " + C + "pb59_custody_member (installation_id, realm_id, generation, ordinal, "
+            "`position`, item_guid) VALUES (7, 1, 2, 1, 0, 201)") &&
+        Admin().Raw("INSERT INTO " + C + "pb59_custody_active_owner VALUES (7, 1, 600, 2, 1)") &&
+        Admin().Raw("INSERT INTO " + C + "pb59_custody_active_item VALUES (7, 1, 201, 2, 1)");
+    Check("second_root_held", made && RootStateOf(2) == "0|-|-" && HeldKeysOf(2) == "1|1",
+        RootStateOf(2) + " " + HeldKeysOf(2));
+    std::string const custody = CustodyFingerprint(), inventory = InventoryFingerprint();
+    std::string const approvals = Scalar("SELECT GROUP_CONCAT(consumed ORDER BY approval_digest) FROM "
+        "pb59_test_restart_approval");
+    MySqlSession clr(socketPath, Custody, Expected(), ClearerAccount, clearerPassword);
+    Check("clearer_connects", clr.Open());
+    std::string const where = " WHERE installation_id = 7 AND realm_id = 1 AND generation = 2 AND ordinal = 1";
+    auto affected = [&clr](std::string const& sql) {
+        return clr.Raw(sql) ? std::to_string(mysql_affected_rows(clr.Handle())) : "e" + std::to_string(
+            clr.Errors().empty() ? 0u : clr.Errors().back());
+    };
+    bool const began = clr.Raw("START TRANSACTION");
+    std::string const audit = affected("UPDATE pb59_custody_attempt SET cleared_at = NOW(6), resolved_by = '" +
+        ClearerId + "', resolution_code = 3, evidence_digest = " + Hex(Fill(0x77)) + where);
+    std::string const items = affected("DELETE FROM pb59_custody_active_item" + where);
+    std::string const owner = affected("DELETE FROM pb59_custody_active_owner" + where);
+    bool const committed = began && clr.Raw("COMMIT");
+    Check("DEFECT_clearer_cleared_other_root_without_request", committed && audit == "1" && items == "1" &&
+        owner == "1", audit + "/" + items + "/" + owner);
+    Check("DEFECT_other_root_cleared_and_released", RootStateOf(2) == "1|" + ClearerId + "|3" &&
+        HeldKeysOf(2) == "0|0", RootStateOf(2) + " " + HeldKeysOf(2));
+    Check("own_root_untouched", RootStateOf(1) == "0|-|-" && HeldKeysOf(1) == "1|3",
+        RootStateOf(1) + " " + HeldKeysOf(1));
+    std::string const approvalsAfter = Scalar("SELECT GROUP_CONCAT(consumed ORDER BY approval_digest) FROM "
+        "pb59_test_restart_approval");
+    Check("no_approval_consumed", approvalsAfter == approvals && approvals == "0,0,0,0", approvalsAfter);
+    std::string const custodyAfter = CustodyFingerprint(), inventoryAfter = InventoryFingerprint();
+    Check("root_1_identity_and_inventory_unchanged", custodyAfter == custody && inventoryAfter == inventory,
+        custodyAfter);
+    MySqlSession boot(socketPath, Custody, Expected());
+    Check("boot_still_unresolved_for_root_1", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+}
+
+std::string ProbePassword()
+{
+    std::random_device random;
+    std::string out;
+    for (int i = 0; i < 32; ++i)
+        out += "0123456789abcdef"[random() & 15];
+    return out;
+}
+
+// What each principal can do with LOCK TABLES and locking reads, and what the server grants it.
+void ForgeGrants()
+{
+    for (auto const& [user, role] : {std::pair{std::string("pb59_writer"), WriterRoleId},
+             std::pair{OperatorAccount, RoleId}, std::pair{ClearerAccount, ClearRoleId}})
+        Emit("effective_grants_" + user, true, Lines(Admin(), "SHOW GRANTS FOR '" + user + "'@'localhost' USING " +
+            role));
+    Emit("effective_grants_acore_world", true, Lines(Admin(), "SHOW GRANTS FOR 'acore_world'@'localhost'"));
+    std::string const global = Scalar("SELECT CONCAT_WS('|', @@global.mandatory_roles, "
+        "@@global.activate_all_roles_on_login)");
+    Check("no_mandatory_roles_and_no_role_auto_activation", global == "|0", global);
+    std::string const objects = Scalar("SELECT CONCAT_WS('|', (SELECT COUNT(*) FROM information_schema.TRIGGERS "
+        "WHERE TRIGGER_SCHEMA IN ('acore_pb59_custody', 'acore_characters')), (SELECT COUNT(*) FROM "
+        "information_schema.ROUTINES WHERE ROUTINE_SCHEMA IN ('acore_pb59_custody', 'acore_characters')), "
+        "(SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = 'acore_pb59_custody'))");
+    Check("no_triggers_routines_or_events_today", objects == "0|0|0", objects);
+
+    // DEFECT: schema-wide LOCK TABLES lets every role hold the store gate; others' locking reads then time out.
+    for (auto const& [user, secret] : {std::pair{std::string("pb59_writer"), password},
+             std::pair{OperatorAccount, operatorPassword}, std::pair{ClearerAccount, clearerPassword}})
+    {
+        MySqlSession holder(socketPath, Custody, Expected(), user, secret);
+        unsigned const locked = Try(holder, "LOCK TABLES pb59_custody_store WRITE");
+        MySqlSession other(socketPath, Custody, Expected());
+        bool const wait = other.Raw("SET SESSION lock_wait_timeout = 1");
+        unsigned const blocked = Try(other, "SELECT last_generation FROM pb59_custody_store FOR UPDATE");
+        Check("DEFECT_" + user + "_holds_store_gate", locked == 0 && wait && blocked == 1205,
+            std::to_string(locked) + "/" + std::to_string(blocked));
+        Check(user + "_unlocks", holder.Raw("UNLOCK TABLES"));
+    }
+
+    // The 8.0.22+ locking-read rule, on a disposable probe principal created and dropped here.
+    std::string const probe = "'pb59_probe'@'localhost'", secret = ProbePassword();
+    bool const created = Admin().Raw("CREATE USER " + probe + " IDENTIFIED BY '" + secret + "'") &&
+        Admin().Raw("GRANT SELECT ON " + C + "pb59_custody_store TO " + probe);
+    Check("probe_created_select_only", created);
+    auto reads = [&](char const* label) {
+        MySqlSession session(socketPath, Custody, Expected(), "pb59_probe", secret);
+        unsigned const plain = Try(session, "SELECT last_generation FROM pb59_custody_store");
+        unsigned const share = Try(session, "SELECT last_generation FROM pb59_custody_store FOR SHARE");
+        unsigned const update = Try(session, "SELECT last_generation FROM pb59_custody_store FOR UPDATE");
+        Emit(std::string("locking_reads_") + label, true, "plain=" + std::to_string(plain) + " share=" +
+            std::to_string(share) + " update=" + std::to_string(update));
+        return std::array{plain, share, update};
+    };
+    auto const selectOnly = reads("select_only");
+    // On 8.0.22+ FOR SHARE needs SELECT only; FOR UPDATE needs SELECT and one of DELETE, LOCK TABLES or UPDATE.
+    Check("select_only_allows_share_refuses_update", selectOnly[0] == 0 && selectOnly[1] == 0 &&
+        selectOnly[2] == 1142);
+    Check("probe_column_update", Admin().Raw("GRANT UPDATE (last_generation) ON " + C + "pb59_custody_store TO " +
+        probe));
+    auto const columnUpdate = reads("select_and_column_update");
+    Check("probe_lock_tables", Admin().Raw("REVOKE UPDATE (last_generation) ON " + C + "pb59_custody_store FROM " +
+        probe) && Admin().Raw("GRANT LOCK TABLES ON " + C.substr(0, C.size() - 1) + ".* TO " + probe));
+    auto const lockTables = reads("select_and_lock_tables");
+    Check("lock_tables_allows_both_locking_reads", lockTables[1] == 0 && lockTables[2] == 0);
+    Check("column_update_allows_locking_reads", columnUpdate[1] == 0 && columnUpdate[2] == 0,
+        std::to_string(columnUpdate[1]) + "/" + std::to_string(columnUpdate[2]));
+    Check("probe_dropped", Admin().Raw("DROP USER " + probe));
+
+    // Without the schema-wide LOCK TABLES, the marker's and clearance's own FOR UPDATE reads on tables they only
+    // read are refused; FOR SHARE is not. Each grant is restored before the next.
+    std::string const schema = C.substr(0, C.size() - 1) + ".*";
+    for (auto const& [user, secret, role, table] : {
+             std::tuple{OperatorAccount, operatorPassword, std::string("pb59_restart_role"),
+                 std::string("pb59_custody_grant_write_set")},
+             std::tuple{ClearerAccount, clearerPassword, std::string("pb59_restart_clearance_role"),
+                 std::string("pb59_custody_member")}})
+    {
+        bool const revoked = Admin().Raw("REVOKE LOCK TABLES ON " + schema + " FROM " + role);
+        MySqlSession session(socketPath, Custody, Expected(), user, secret);
+        unsigned const update = Try(session, "SELECT COUNT(*) FROM " + table + " FOR UPDATE");
+        unsigned const share = Try(session, "SELECT COUNT(*) FROM " + table + " FOR SHARE");
+        bool const restored = Admin().Raw("GRANT LOCK TABLES ON " + schema + " TO " + role);
+        Check(user + "_for_update_needs_lock_tables_for_share_does_not", revoked && restored && update == 1142 &&
+            share == 0, std::to_string(update) + "/" + std::to_string(share));
+    }
+
+    // The writer's journal SELECT has no row predicate: it reads every root's header and payloads.
+    MySqlSession writer(socketPath, Custody, Expected(), account, password);
+    std::string const all = writer.Scalar("SELECT CONCAT_WS('|', (SELECT COUNT(*) FROM "
+        "pb59_custody_grant_write_set), (SELECT COUNT(*) FROM pb59_custody_grant_write_member WHERE payload IS NOT "
+        "NULL))").value_or("<error>");
+    Check("writer_reads_journal_without_row_predicate_CHARACTERIZATION", all == "1|2", all);
+}
+
+void ForgePhase(Scenario const& s)
+{
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_unresolved_after_restart", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    switch (s.forge)
+    {
+        case Forge::OperatorMarker: ForgeOperatorMarker(); break;
+        case Forge::WriterChildLegacy: ForgeWriterChild(true); break;
+        case Forge::LegacyChildAbsent: ForgeWriterChild(false); break;
+        case Forge::ClearerOtherRoot: ForgeClearerOtherRoot(); break;
+        case Forge::Grants: ForgeGrants(); break;
+        case Forge::None: break;
+    }
 }
 }
 
