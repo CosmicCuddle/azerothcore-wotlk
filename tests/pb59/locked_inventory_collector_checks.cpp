@@ -1,4 +1,5 @@
 #include "PB59MySqlWholeInventoryCollector.h"
+#include "PB59MySqlUnchangedRecoverySnapshot.h"
 #include <cstring>
 #include <iostream>
 
@@ -6,6 +7,8 @@ namespace
 {
 using namespace PB59::Custody;
 using namespace InventoryCollector;
+namespace Status = RecoveryProof;
+namespace Snapshot = Status::UnchangedSnapshotDetail;
 
 constexpr ClearanceTransaction Transaction{{17}, 61, 9};
 constexpr std::uint32_t Owner = 45;
@@ -18,15 +21,21 @@ enum class Fault
     ChangedOwnerLink, WrongKey, InvalidReference, MissingBinary, WrongParameterCount
 };
 
+enum class StatusCase
+{
+    Inventory, Held, Cleared, PartialAudit, WrongDigest, WrongEpoch, WrongGeneration, WrongPosition, WrongItems,
+    ExtraItem, Child, Marker, JournalHeader, JournalMember, ReadWrite, Reconnect
+};
+
 using WireRow = std::vector<std::optional<std::string>>;
 struct FakeStatement
 {
     std::string sql;
     std::vector<std::uint64_t> parameters;
     std::vector<WireRow> rows;
-    std::array<MYSQL_FIELD, 14> fields{};
-    std::array<std::string, 14> names;
-    std::array<MYSQL_BIND, 14> bindings{};
+    std::array<MYSQL_FIELD, Snapshot::RootColumns.size()> fields{};
+    std::array<std::string, Snapshot::RootColumns.size()> names;
+    std::array<MYSQL_BIND, Snapshot::RootColumns.size()> bindings{};
     unsigned width = 0;
     std::size_t cursor = 0;
     bool affected = false;
@@ -36,6 +45,7 @@ MYSQL connection{}, replacement{};
 MYSQL_RES metadata{};
 FakeStatement* current = nullptr;
 Fault fault = Fault::None;
+StatusCase statusCase = StatusCase::Inventory;
 unsigned checks = 0, failures = 0, prepared = 0, closed = 0, warning = 0;
 unsigned nOwnerLinks = 0, ownerPages = 0;
 unsigned affectedQuery;
@@ -78,10 +88,12 @@ void Reset(Fault injected = Fault::None, unsigned links = 70)
 {
     CHECK(!current);
     fault = injected;
+    statusCase = StatusCase::Inventory;
     prepared = closed = warning = ownerPages = 0;
     affectedQuery = 1;
     held = true;
     switched = false;
+    connection.server_status = 0;
     nOwnerLinks = links;
     threadId = Transaction.connection;
     if (fault == Fault::WrongThread)
@@ -214,6 +226,156 @@ std::optional<WholeInventoryObservation> Scan(std::span<std::uint32_t const> key
     CHECK(!current && prepared == closed);
     return result;
 }
+
+Status::StartupFence constexpr StatusFence{{5, 2, {225}}, {33}, 44};
+Attempt constexpr StatusRoot{6, 7};
+ClearanceDigest constexpr ReviewDigest{231};
+
+template<std::size_t N>
+std::string Bytes(std::array<std::uint8_t, N> const& data)
+{
+    return {reinterpret_cast<char const*>(data.data()), data.size()};
+}
+
+void PopulateStatus(FakeStatement& stmt, std::string_view table)
+{
+    if (table == "pb59_custody_store")
+    {
+        CHECK(stmt.parameters == std::vector<std::uint64_t>{5, 2, 2});
+        Project(stmt, Snapshot::StoreColumns);
+        stmt.rows.push_back({statusCase == StatusCase::WrongGeneration ? "5" : "8", "1",
+            statusCase == StatusCase::WrongEpoch ? Bytes(RestoreEpoch{12}) : Bytes(StatusFence.scope.epoch)});
+        return;
+    }
+    CHECK(stmt.parameters.size() == 5 && stmt.parameters[0] == 5 && stmt.parameters[1] == 2 &&
+        stmt.parameters[2] == 6 && stmt.parameters[3] == 7);
+    bool const hasAudit = statusCase == StatusCase::Cleared || statusCase == StatusCase::PartialAudit ||
+        statusCase == StatusCase::WrongDigest;
+    if (table == "pb59_custody_attempt" && !Has(stmt.sql, "AND root_generation = ?"))
+    {
+        CHECK(stmt.parameters.back() == 2);
+        Project(stmt, Snapshot::RootColumns);
+        WireRow root{"1", {}, {}, "45", "44", "43", "42", "41", "40", "2", {}, {}, {}, {}, {}, {}, {}};
+        if (hasAudit)
+        {
+            root[13] = "2026-12-05 00:00:00.000000";
+            root[14] = "fixture-operator";
+            root[15] = "1";
+            if (statusCase != StatusCase::PartialAudit)
+                root[16] = statusCase == StatusCase::WrongDigest ? Bytes(ClearanceDigest{192}) : Bytes(ReviewDigest);
+        }
+        stmt.rows.push_back(std::move(root));
+    }
+    else if (table == "pb59_custody_member")
+    {
+        CHECK(stmt.parameters.back() == 3 && Has(stmt.sql, "ORDER BY pb59_custody_member.`position`"));
+        Project(stmt, Snapshot::MemberColumns);
+        stmt.rows = {{statusCase == StatusCase::WrongPosition ? "1" : "0", "100"},
+            {"1", statusCase == StatusCase::WrongItems ? "202" : "101"}};
+        if (statusCase == StatusCase::ExtraItem)
+            stmt.rows.push_back({"2", "102"});
+    }
+    else if (table == "pb59_custody_active_owner")
+    {
+        CHECK(stmt.parameters.back() == 2);
+        Project(stmt, Snapshot::OwnerColumn);
+        if (!hasAudit)
+            stmt.rows.push_back({"45"});
+    }
+    else if (table == "pb59_custody_active_item")
+    {
+        CHECK(stmt.parameters.back() == MaximumMembers + 1);
+        Project(stmt, Snapshot::ItemColumn);
+        if (!hasAudit)
+            stmt.rows = {{"101"}, {"100"}};
+    }
+    else
+    {
+        CHECK(stmt.parameters.back() == 1);
+        Project(stmt, Snapshot::ArtifactColumn);
+        if ((table == "pb59_custody_attempt" && statusCase == StatusCase::Child) ||
+            (table == "pb59_custody_restart_marker" && statusCase == StatusCase::Marker) ||
+            (table == "pb59_custody_grant_write_set" && statusCase == StatusCase::JournalHeader) ||
+            (table == "pb59_custody_grant_write_member" && statusCase == StatusCase::JournalMember))
+            stmt.rows.push_back({"8"});
+    }
+}
+
+struct StatusSession : Session
+{
+    Status::ReconciliationAttempt expected{
+        {{StatusFence.scope, StatusRoot}, Status::Purpose::ClearUnchanged, "fixture-operator", {1}, ReviewDigest, {}},
+        {45, 44, 43, 42, 41, 40, {100, 101}}, {}, {}, {{{18}, 62, 10}, {22}, StatusFence.timeline}};
+    bool terminal = true;
+    ClearanceTransaction observer = Transaction;
+
+    [[nodiscard]] std::optional<Status::StartupFence> CurrentStatusFence() noexcept
+    {
+        return held ? std::optional(StatusFence) : std::nullopt;
+    }
+    [[nodiscard]] MYSQL* BorrowReadOnlyStatus(ClearanceTransaction const& transaction) noexcept
+    {
+        return BorrowLockedPrimary(transaction);
+    }
+    [[nodiscard]] std::optional<Status::ReconciliationAttempt> ReadAuthenticatedAttempt(Status::GatewayRequest const&)
+    {
+        return expected;
+    }
+    [[nodiscard]] bool ExecutionFencedAndTerminal(Status::ReconciliationAttempt const&) { return terminal; }
+    [[nodiscard]] std::optional<Status::CustodyStatusSnapshot> ReadPrimarySnapshot(
+        Status::ReconciliationAttempt const& attempt)
+    {
+        auto result = Status::ReadNativeUnchangedRecoverySnapshot(*this, observer, StatusFence, attempt);
+        CHECK(!current && prepared == closed);
+        return result;
+    }
+};
+
+void ResetStatus(StatusCase scenario, Fault injected = Fault::None)
+{
+    Reset(injected);
+    statusCase = scenario;
+    connection.server_status = SERVER_STATUS_IN_TRANS;
+    if (scenario != StatusCase::ReadWrite)
+        connection.server_status |= SERVER_STATUS_IN_TRANS_READONLY;
+}
+
+void CheckRecoverySnapshot()
+{
+    using Result = Status::ReconciliationResult;
+    StatusSession session;
+    Status::RecoveryStatusReader reader(session);
+    Status::GatewayRequest const query{session.expected.approved.target, session.expected.approved.purpose,
+        session.expected.approved.approval};
+    ResetStatus(StatusCase::Held);
+    CHECK(reader.Inspect(query) == Result::StillHeld && prepared == 9);
+    ResetStatus(StatusCase::Cleared);
+    CHECK(reader.Inspect(query) == Result::MatchingDurableSuccess && prepared == 9);
+    for (auto scenario : {StatusCase::PartialAudit, StatusCase::WrongDigest, StatusCase::WrongEpoch,
+            StatusCase::WrongGeneration, StatusCase::WrongPosition, StatusCase::WrongItems, StatusCase::ExtraItem,
+            StatusCase::Child, StatusCase::Marker, StatusCase::JournalHeader, StatusCase::JournalMember,
+            StatusCase::ReadWrite, StatusCase::Reconnect})
+    {
+        ResetStatus(scenario);
+        CHECK(reader.Inspect(query) == Result::ConflictingOrUnknown);
+    }
+    for (auto injected : {Fault::WrongThread, Fault::LostGuard, Fault::NewConnection, Fault::WrongField,
+            Fault::Truncation, Fault::BadLength, Fault::Warning, Fault::CloseError})
+    {
+        ResetStatus(StatusCase::Cleared, injected);
+        CHECK(reader.Inspect(query) == Result::ConflictingOrUnknown);
+    }
+    ResetStatus(StatusCase::Held);
+    session.terminal = false;
+    CHECK(reader.Inspect(query) == Result::ConflictingOrUnknown && prepared == 0);
+    session.terminal = true;
+    session.observer.connection = session.expected.execution.transaction.connection;
+    CHECK(reader.Inspect(query) == Result::ConflictingOrUnknown && prepared == 0);
+    session.observer = Transaction;
+    auto wrong = session.expected;
+    wrong.approved.purpose = Status::Purpose::ClearRecovered;
+    CHECK(!session.ReadPrimarySnapshot(wrong) && prepared == 0);
+}
 }
 
 extern "C"
@@ -222,6 +384,13 @@ unsigned long STDCALL mysql_thread_id(MYSQL*) { return threadId; }
 unsigned int STDCALL mysql_errno(MYSQL*) { return 0; }
 unsigned int STDCALL mysql_warning_count(MYSQL*) { return warning; }
 auto STDCALL mysql_more_results(MYSQL*) -> decltype(mysql_more_results(nullptr)) { return false; }
+int STDCALL mysql_get_option(MYSQL*, mysql_option option, void const* value)
+{
+    CHECK(option == MYSQL_OPT_RECONNECT);
+    using ClientBool = decltype(mysql_more_results(nullptr));
+    *static_cast<ClientBool*>(const_cast<void*>(value)) = statusCase == StatusCase::Reconnect;
+    return 0;
+}
 
 MYSQL_STMT* STDCALL mysql_stmt_init(MYSQL* db)
 {
@@ -236,7 +405,10 @@ int STDCALL mysql_stmt_prepare(MYSQL_STMT* statement, char const* sql, unsigned 
 {
     CHECK(reinterpret_cast<FakeStatement*>(statement) == current);
     current->sql.assign(sql, length);
-    CHECK(current->sql.starts_with("SELECT ") && current->sql.ends_with("LIMIT ? FOR SHARE NOWAIT"));
+    CHECK(current->sql.starts_with("SELECT "));
+    CHECK(statusCase == StatusCase::Inventory
+        ? current->sql.ends_with("LIMIT ? FOR SHARE NOWAIT")
+        : current->sql.ends_with("LIMIT ?") && !Has(current->sql, "FOR SHARE") && !Has(current->sql, "FOR UPDATE"));
     if (!qualifiedSchema.empty())
         CHECK(Has(current->sql, " FROM `" + std::string(qualifiedSchema) + "`."));
     CHECK(!Has(current->sql, "SKIP LOCKED"));
@@ -279,7 +451,13 @@ int STDCALL mysql_stmt_execute(MYSQL_STMT*)
         warning = 1;
 
     auto& stmt = *current;
-    if (Has(stmt.sql, " ORDER BY "))
+    if (statusCase != StatusCase::Inventory)
+    {
+        auto const begin = stmt.sql.find(" FROM ") + 6;
+        auto const table = std::string_view(stmt.sql).substr(begin, stmt.sql.find(' ', begin) - begin);
+        PopulateStatus(stmt, table);
+    }
+    else if (Has(stmt.sql, " ORDER BY "))
         PopulateOwnerPage(stmt);
     else
     {
@@ -449,5 +627,9 @@ int main()
     CHECK(carriedWithRecovery && carriedWithRecovery->externalReferences == std::vector<std::uint32_t>{1});
 
     std::cout << "locked inventory collector: " << checks << " checks, " << failures << " failures\n";
+    auto const inventoryChecks = checks, inventoryFailures = failures;
+    CheckRecoverySnapshot();
+    std::cout << "native unchanged recovery status: " << checks - inventoryChecks << " checks, "
+        << failures - inventoryFailures << " failures\n";
     return failures ? 1 : 0;
 }

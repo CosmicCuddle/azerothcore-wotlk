@@ -22,16 +22,20 @@ struct StatementCloser
 using Statement = std::unique_ptr<MYSQL_STMT, StatementCloser>;
 using BindFlag = std::remove_pointer_t<decltype(MYSQL_BIND{}.is_null)>;
 
-template<LockedInventorySession Session>
+template<class Session, auto BorrowPrimary = &Session::BorrowLockedPrimary>
+    requires requires(Session& session, ClearanceTransaction const& transaction)
+    {
+        { (session.*BorrowPrimary)(transaction) } noexcept -> std::same_as<MYSQL*>;
+    }
 class MySqlReader final
 {
 public:
     MySqlReader(Session& session, ClearanceTransaction const& transaction) noexcept
-        : _session(session), _transaction(transaction), _connection(session.BorrowLockedPrimary(transaction)) {}
+        : _session(session), _transaction(transaction), _connection((session.*BorrowPrimary)(transaction)) {}
 
     [[nodiscard]] bool Current() const noexcept
     {
-        return _connection && _session.BorrowLockedPrimary(_transaction) == _connection &&
+        return _connection && (_session.*BorrowPrimary)(_transaction) == _connection &&
             Recovery::ReadbackWire::QueryExecutionDetail::SameConnection(_connection, _transaction.connection);
     }
 
