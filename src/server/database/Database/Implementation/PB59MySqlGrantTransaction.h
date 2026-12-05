@@ -114,18 +114,27 @@ public:
                 return FailWrite();
             for (std::uint32_t index = 0; index < count; ++index)
             {
-                auto const& item = _selected[index];
-                auto member = MySqlCustodyConnection::Bind(scope.installation, scope.realm,
-                    root.generation, root.ordinal, index, item.item);
-                std::array<MYSQL_BIND, 7> bindings{};
-                std::ranges::copy(member, bindings.begin());
-                bindings.back() = MySqlCustodyConnection::Bytes(item.payload.data(), item.payload.size());
-                if (!_connection.Insert(GrantJournalStatement::InsertMember, bindings))
+                auto member = JournalMemberBindings(scope, root, index, _selected[index]);
+                if (!_connection.Insert(GrantJournalStatement::InsertMember, member))
                     return FailWrite();
             }
+
+            // These reads see our staged rows. A mismatch aborts both the
+            // journal and inventory writes before the transaction can commit.
+            auto const limit = count + 1;
+            auto memberCount = MySqlCustodyConnection::Bind(scope.installation, scope.realm, root.generation,
+                root.ordinal, limit);
+            if (_connection.ReadBound(GrantJournalStatement::VerifyStoredSet, set) != 1 ||
+                _connection.ReadBound(GrantJournalStatement::CountStoredMembers, memberCount) != count)
+                return FailWrite();
+
             auto const schema = "`" + _settings.charactersSchema + "`.";
-            for (auto const& member : _selected)
+            for (std::uint32_t index = 0; index < count; ++index)
             {
+                auto const& member = _selected[index];
+                auto bindings = JournalMemberBindings(scope, root, index, member);
+                if (_connection.ReadBound(GrantJournalStatement::VerifyStoredMember, bindings) != 1)
+                    return FailWrite();
                 auto const row = GrantJournalCodec::Decode(member.payload);
                 if (!row || !VerifyStoredGrant(schema, *row))
                     return FailWrite();
@@ -150,6 +159,18 @@ public:
     void Abandon() noexcept { _connection.Close(); }
 
 private:
+    [[nodiscard]] static auto JournalMemberBindings(StoreScope const& scope, Attempt const& root,
+        std::uint32_t const& position, LockedGrantJournal::Member const& member) noexcept
+        -> std::array<MYSQL_BIND, 7>
+    {
+        auto const key = MySqlCustodyConnection::Bind(scope.installation, scope.realm,
+            root.generation, root.ordinal, position, member.item);
+        std::array<MYSQL_BIND, 7> bindings{};
+        std::ranges::copy(key, bindings.begin());
+        bindings.back() = MySqlCustodyConnection::Bytes(member.payload.data(), member.payload.size());
+        return bindings;
+    }
+
     [[nodiscard]] static auto InstanceBindings(GrantStorageRow const& row) noexcept
         -> std::array<MYSQL_BIND, 14>
     {

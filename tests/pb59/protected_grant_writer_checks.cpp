@@ -504,6 +504,7 @@ void NativeTransactions()
             CHECK(db.inserts.size() == 7 && db.identityReads == 2 && session.callbacks == 2);
             CHECK(db.settingsReads == 2);
             CHECK(db.storedGrantChecks == 4);
+            CHECK(db.journalHeaderReads == 1 && db.journalCountReads == 1 && db.journalMemberReads == 2);
             CHECK(db.inserts[0].starts_with("INSERT INTO `test_characters`.item_instance "));
             CHECK(db.inserts[1].starts_with("INSERT INTO `test_characters`.character_inventory "));
             CHECK((db.parameters[0] == std::vector<std::string>{
@@ -578,6 +579,29 @@ void NativeTransactions()
     }
 }
 
+void NativeJournalReadback()
+{
+    using Fault = MYSQL::Fault;
+    for (auto const fault : {Fault::JournalReadDenied, Fault::StoredJournalHeaderChanged,
+        Fault::StoredJournalMemberChanged, Fault::StoredJournalMemberMissing, Fault::StoredJournalMemberExtra,
+        Fault::StoredJournalMemberMoved})
+    {
+        NativeSession session;
+        auto& db = session.connection;
+        db.fault = fault;
+        ProtectedGrantWriter writer(session);
+        CHECK(writer.Run({Scope, Root, Allocator, Original}, Seal()) == GrantMaterializationStatus::Unconfirmed);
+        CHECK(db.inserts.size() == 7 && session.saves == 2 && session.retains == 1);
+        CHECK(db.settingsReads == 1 && db.closes == 1 && !db.commits && !db.durableRows && !db.pendingRows);
+        CHECK(db.journalHeaderReads == unsigned(fault != Fault::JournalReadDenied));
+        CHECK(db.journalCountReads == unsigned(fault != Fault::JournalReadDenied &&
+            fault != Fault::StoredJournalHeaderChanged));
+        CHECK(db.journalMemberReads == unsigned(fault == Fault::StoredJournalMemberChanged ||
+            fault == Fault::StoredJournalMemberMoved));
+        CHECK(db.storedGrantChecks == 0);
+    }
+}
+
 template<class Configure>
 void RefuseNativeSettings(Configure configure, bool validConfig = true)
 {
@@ -643,6 +667,7 @@ int main()
 {
 #ifdef PB59_TEST_MYSQL_GRANT
     NativeTransactions();
+    NativeJournalReadback();
     NativeSettingsAttestation();
     NativeMutationResults();
 #else

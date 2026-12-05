@@ -28,7 +28,8 @@ struct MYSQL
 {
     enum class Fault { None, Begin, ConnectionId, ReadNull, ReadMultiple, ReadTruncated, DuplicateInstance,
         DuplicateSlot, JournalMember, StoredGrantChanged, ReconnectAfterInstance, ImplicitCommit, InsertWarning,
-        ZeroAffected, CommitLost };
+        ZeroAffected, CommitLost, JournalReadDenied, StoredJournalHeaderChanged, StoredJournalMemberChanged,
+        StoredJournalMemberMissing, StoredJournalMemberExtra, StoredJournalMemberMoved };
     Fault fault = Fault::None;
     unsigned int server_status = SERVER_STATUS_AUTOCOMMIT, warnings = 0;
     unsigned long thread = 61;
@@ -40,6 +41,9 @@ struct MYSQL
     bool strict = true;
     unsigned closes = 0, starts = 0, commits = 0, pendingRows = 0, durableRows = 0, identityReads = 0;
     unsigned storedGrantChecks = 0;
+    unsigned journalHeaderReads = 0, journalCountReads = 0, journalMemberReads = 0;
+    std::vector<std::string> journalHeader;
+    std::vector<std::vector<std::string>> journalMembers;
     std::vector<std::string> inserts;
     std::vector<std::vector<std::string>> parameters;
 };
@@ -147,7 +151,8 @@ inline int mysql_stmt_execute(MYSQL_STMT* statement)
         return 0;
     }
     if (!statement->sql.starts_with("INSERT"))
-        return 0;
+        return connection.fault == MYSQL::Fault::JournalReadDenied &&
+            statement->sql.find("pb59_custody_grant_write_") != std::string::npos;
 
     bool instance = statement->sql.find(".item_instance") != std::string::npos;
     connection.inserts.push_back(statement->sql);
@@ -157,6 +162,28 @@ inline int mysql_stmt_execute(MYSQL_STMT* statement)
         return 1;
     if (connection.fault == (instance ? MYSQL::Fault::DuplicateInstance : MYSQL::Fault::DuplicateSlot))
         return 1;
+    if (statement->sql.starts_with("INSERT INTO pb59_custody_grant_write_set"))
+    {
+        connection.journalHeader = statement->parameters;
+        if (connection.fault == MYSQL::Fault::StoredJournalHeaderChanged)
+            connection.journalHeader.back() += '0';
+    }
+    if (statement->sql.starts_with("INSERT INTO pb59_custody_grant_write_member"))
+    {
+        bool const first = statement->parameters[4] == "0";
+        if (!first || connection.fault != MYSQL::Fault::StoredJournalMemberMissing)
+            connection.journalMembers.push_back(statement->parameters);
+        if (first && connection.fault == MYSQL::Fault::StoredJournalMemberChanged)
+            connection.journalMembers.back().back().back() ^= 1;
+        if (first && connection.fault == MYSQL::Fault::StoredJournalMemberMoved)
+            connection.journalMembers.back()[4] = "7";
+        if (first && connection.fault == MYSQL::Fault::StoredJournalMemberExtra)
+        {
+            connection.journalMembers.push_back(statement->parameters);
+            connection.journalMembers.back()[4] = "2";
+            connection.journalMembers.back()[5] = "1000";
+        }
+    }
     ++connection.pendingRows;
     if (connection.fault == MYSQL::Fault::ReconnectAfterInstance && instance)
         ++connection.thread;
@@ -207,6 +234,30 @@ inline int mysql_stmt_fetch(MYSQL_STMT* statement)
         ++connection.storedGrantChecks;
         *static_cast<std::uint64_t*>(statement->result.buffer) =
             connection.fault != MYSQL::Fault::StoredGrantChanged;
+    }
+    else if (statement->sql.starts_with("SELECT EXISTS (SELECT 1 FROM pb59_custody_grant_write_set"))
+    {
+        ++connection.journalHeaderReads;
+        *static_cast<std::uint64_t*>(statement->result.buffer) = statement->parameters == connection.journalHeader &&
+            statement->sql.find("CAST(selection_digest AS BINARY) = ?") != std::string::npos &&
+            statement->sql.find("plan_serial = ?") != std::string::npos;
+    }
+    else if (statement->sql.starts_with("SELECT COUNT(*) FROM (SELECT `position` FROM pb59_custody_grant_write_member"))
+    {
+        ++connection.journalCountReads;
+        auto members = std::ranges::count_if(connection.journalMembers, [&](auto const& row)
+        {
+            return std::equal(row.begin(), row.begin() + 4, statement->parameters.begin());
+        });
+        auto const limit = std::stoll(statement->parameters.at(4));
+        *static_cast<std::uint64_t*>(statement->result.buffer) = std::min<long long>(limit, members);
+    }
+    else if (statement->sql.starts_with("SELECT EXISTS (SELECT 1 FROM pb59_custody_grant_write_member"))
+    {
+        ++connection.journalMemberReads;
+        *static_cast<std::uint64_t*>(statement->result.buffer) =
+            std::ranges::find(connection.journalMembers, statement->parameters) != connection.journalMembers.end() &&
+            statement->sql.find("CAST(payload AS BINARY) = ?") != std::string::npos;
     }
     else
     {

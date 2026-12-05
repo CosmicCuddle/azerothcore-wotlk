@@ -108,7 +108,8 @@ public:
         {
             auto const* id = std::get_if<std::string_view>(&parameters.front());
             auto const* resolution = std::get_if<std::uint64_t>(&parameters[1]);
-            if (!id || *id != _operator || !resolution || *resolution != std::uint64_t(Resolution::VerifiedRestartRecovered))
+            if (!id || *id != _operator || !resolution ||
+                *resolution != std::uint64_t(Resolution::VerifiedRestartRecovered))
                 return this->Refuse();
             inputs.front() = MySqlCustodyConnection::Bytes(id->data(), id->size());
         }

@@ -748,10 +748,12 @@ contains the fixed-width typed columns and three non-null, length-prefixed
 strings written by the protected grant path. It refuses malformed or
 oversized payloads. A journal insert failure poisons the same lease that
 holds both inventory inserts. Commit requires the complete exact selected
-set. Before commit, the writer rereads each staged instance and link
-against its journal payload. Text fields compare as binary bytes. A
-missing or changed row closes the lease without committing any of the
-items or journal. An uncertain acknowledgement never triggers a retry.
+set. Before commit, the writer verifies the stored header, bounded member
+count, and every stored position, GUID and binary payload against the
+staged journal. It also rereads each staged instance and link against
+its payload. A denied read, missing row, extra member or changed value
+closes the lease and rolls back the items and journal. An uncertain
+acknowledgement never triggers a retry.
 
 The reviewed approval binds the existing root and original owner stamp,
 the old seal allocator and exact candidate list, the authenticated plan
@@ -780,7 +782,13 @@ the collector's exact inventory and reference reads, and INSERT on the
 restart-marker table only for this API. Only the dedicated grant writer
 may insert into the two selected-set tables. Deny UPDATE and DELETE on
 those tables to that writer, and all journal writes to the operator,
-Worldserver and updater roles. The digest binds the committed bytes;
+Worldserver and updater roles. The writer needs read access to the
+compared columns on the same physical transaction. The required
+header columns are the four root key columns, `restore_epoch`,
+`allocator_incarnation`, `selection_digest`, `format_version`,
+`selected_count` and `plan_serial`. The required member columns
+are the four root key columns, `position`, `item_guid` and `payload`.
+The digest binds the committed bytes;
 provenance also depends on the attested writer and role grants. A
 privileged database administrator or compromised materialization writer
 falls outside this assurance. The lease must enforce the session timeout, no reconnect,
