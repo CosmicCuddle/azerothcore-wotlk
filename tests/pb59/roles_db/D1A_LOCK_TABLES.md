@@ -80,6 +80,9 @@ environment. The report sets `release_acceptance: false`.
      throughout.
 - **Keep investigating D1-B separately**, as CS01 directed. It would remove the `LOCK TABLES` grant entirely.
 
+Evidence: `/root/pb59-custody-db-evidence/d1a3` at `887a3d51` (62 checks, 0 failed; report sha256 `9b6c042c…`); every
+input blob is recorded in the report.
+
 ## Running
 
 ```bash
