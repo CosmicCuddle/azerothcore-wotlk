@@ -1,0 +1,126 @@
+# One isolated compile/link candidate. Never merge this CI-only branch into stable.
+name: CS01 combined six-component release candidate - NO DEPLOY
+on:
+  pull_request:
+    branches: [feature/cs01-aqual-cast-item-20261205]
+    paths: [.github/workflows/cs01-combined-release-20261205.yml]
+permissions:
+  contents: read
+concurrency:
+  group: cs01-combined-release-20261205
+  cancel-in-progress: false
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - name: Checkout exact azerothcore-wotlk
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/azerothcore-wotlk
+          ref: e6310e8e63b96fc5db3aaedd074e76c035536ad6
+          path: acore
+          persist-credentials: false
+      - name: Checkout exact mod-playerbots
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: f463701d0bab3c9be2600766c45ed63c03cfe974
+          path: acore/modules/mod-playerbots
+          persist-credentials: false
+      - name: Checkout exact mod-individual-progression
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: b7d1eaf2260b05266b29f7c30e2c5f87e87821d0
+          path: acore/modules/mod-individual-progression
+          persist-credentials: false
+      - name: Checkout exact Mod-Naxxramas-Core
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/Mod-Naxxramas-Core
+          ref: 5426ea615385989992319b130f21efeddc2a62ee
+          path: acore/modules/mod-naxxramas-core
+          persist-credentials: false
+      - name: Checkout exact mod-world-party-scaling
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-world-party-scaling
+          ref: 36ad573c0ee22e24abf3f48b6e40c4bc360ec8e8
+          path: acore/modules/mod-world-party-scaling
+          persist-credentials: false
+      - name: Checkout exact mod-character-services
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: f43bc2c98aa7a291b673158fd578be304607b5e1
+          path: acore/modules/mod-character-services
+          persist-credentials: false
+      - name: Verify exact revisions before compilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C 'acore' rev-parse HEAD)" = 'e6310e8e63b96fc5db3aaedd074e76c035536ad6'
+          git -C 'acore' log -1 --format='%H %s'
+          test "$(git -C 'acore/modules/mod-playerbots' rev-parse HEAD)" = 'f463701d0bab3c9be2600766c45ed63c03cfe974'
+          git -C 'acore/modules/mod-playerbots' log -1 --format='%H %s'
+          test "$(git -C 'acore/modules/mod-individual-progression' rev-parse HEAD)" = 'b7d1eaf2260b05266b29f7c30e2c5f87e87821d0'
+          git -C 'acore/modules/mod-individual-progression' log -1 --format='%H %s'
+          test "$(git -C 'acore/modules/mod-naxxramas-core' rev-parse HEAD)" = '5426ea615385989992319b130f21efeddc2a62ee'
+          git -C 'acore/modules/mod-naxxramas-core' log -1 --format='%H %s'
+          test "$(git -C 'acore/modules/mod-world-party-scaling' rev-parse HEAD)" = '36ad573c0ee22e24abf3f48b6e40c4bc360ec8e8'
+          git -C 'acore/modules/mod-world-party-scaling' log -1 --format='%H %s'
+          test "$(git -C 'acore/modules/mod-character-services' rev-parse HEAD)" = 'f43bc2c98aa7a291b673158fd578be304607b5e1'
+          git -C 'acore/modules/mod-character-services' log -1 --format='%H %s'
+      - name: Install compile dependencies on disposable runner only
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git cmake ninja-build g++ make pkg-config file libmysqlclient-dev \
+            libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev
+      - name: Run Aqual policy regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for test in test_aqual test_physical_charge test_save_size; do
+            g++ -std=c++17 -O1 -Wall -Wextra -Werror -pedantic -fsanitize=undefined -fno-sanitize-recover=all "acore/modules/mod-individual-progression/tests/aqual/$test.cpp" -o "/tmp/$test"
+            "/tmp/$test"
+          done
+      - name: Configure exact pinned Worldserver
+        run: |
+          cmake -S acore -B acore-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DMODULES=static -DSCRIPTS=static -DAPPS_BUILD=world-only \
+            -DTOOLS_BUILD=none -DUSE_COREPCH=ON -DUSE_SCRIPTPCH=ON
+      - name: Require key changed units in native compile graph
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          entries=json.loads(Path("acore-build/compile_commands.json").read_text())
+          for suffix in (
+              "/src/server/game/Spells/Spell.cpp",
+              "/mod-individual-progression/src/vanillaScripts/instance_molten_core.cpp",
+              "/mod-playerbots/src/Bot/Factory/PlayerbotFactory.cpp",
+              "/mod-naxxramas-core/src/Systems/BotRaidConsumables.cpp",
+              "/mod-naxxramas-core/src/Systems/HunterAmmoProvision.cpp",
+          ):
+              found=[e for e in entries if e["file"].replace("\\","/").endswith(suffix)]
+              assert len(found)==1,(suffix,len(found))
+              print("Present:",suffix)
+          PY
+      - name: Compile and link Worldserver without launching it
+        run: cmake --build acore-build --target worldserver --parallel 2
+      - name: Verify linked binary
+        run: |
+          set -euo pipefail
+          binary=acore-build/src/server/apps/worldserver
+          test -s "$binary" && test -x "$binary"
+          file "$binary"
+          sha256sum "$binary"
+      - name: Safety boundary
+        if: always()
+        run: |
+          echo 'Disposable hosted compile only. No server launch, database connection, production credentials, SQL execution, installation, deployment or stable merges.'
+          echo 'A passing build is not gameplay acceptance; native item use, roster, persistence and ammunition tracker concurrency require separate verification.'
