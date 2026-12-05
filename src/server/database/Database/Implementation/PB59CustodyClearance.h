@@ -7,7 +7,7 @@ namespace PB59::Custody
 using ClearanceDigest = std::array<std::uint8_t, 32>;
 using ClearanceParameter = std::variant<std::uint64_t, RestoreEpoch, std::string_view, ClearanceDigest>;
 
-enum class Resolution : std::uint8_t { VerifiedUnchanged = 1, VerifiedRecovered = 2 };
+enum class Resolution : std::uint8_t { VerifiedUnchanged = 1, VerifiedRecovered = 2, VerifiedRestartRecovered = 3 };
 enum class ClearanceStatus { Refused, Unconfirmed, ClearedDurably };
 
 struct ClearanceRecovery
@@ -75,6 +75,19 @@ namespace ClearanceStatement
     inline constexpr std::string_view ReleaseOwner =
         "DELETE FROM pb59_custody_active_owner WHERE installation_id = ? AND realm_id = ? "
         "AND generation = ? AND ordinal = ? AND owner_guid = ?";
+
+    template<class ExecuteCount>
+    [[nodiscard]] bool RecordAndRelease(ClearanceRequest const& request, ExecuteCount const& execute) noexcept
+    {
+        auto const& scope = request.scope;
+        auto const root = request.root;
+        auto const& original = request.original;
+        return execute(1, RecordClearance, request.operatorId, static_cast<std::uint64_t>(request.resolution),
+                request.evidenceDigest, scope.installation, scope.realm, root.generation, root.ordinal,
+                original.ownerGuid, original.ownerIncarnation, original.sessionIncarnation) &&
+            execute(original.items.size(), ReleaseItems, scope.installation, scope.realm, root.generation, root.ordinal) &&
+            execute(1, ReleaseOwner, scope.installation, scope.realm, root.generation, root.ordinal, original.ownerGuid);
+    }
 }
 
 // Separate operator connection on the authoritative primary with verified
@@ -225,16 +238,11 @@ private:
 
     [[nodiscard]] bool RecordAndRelease(ClearanceRequest const& request) noexcept
     {
-        auto const root = request.root;
-        auto const& original = request.original;
-        return ExecuteCount(1, ClearanceStatement::RecordClearance, request.operatorId,
-                static_cast<std::uint64_t>(request.resolution), request.evidenceDigest, _scope.installation,
-                _scope.realm, root.generation, root.ordinal, original.ownerGuid, original.ownerIncarnation,
-                original.sessionIncarnation) &&
-            ExecuteCount(original.items.size(), ClearanceStatement::ReleaseItems,
-                _scope.installation, _scope.realm, root.generation, root.ordinal) &&
-            ExecuteCount(1, ClearanceStatement::ReleaseOwner,
-                _scope.installation, _scope.realm, root.generation, root.ordinal, original.ownerGuid);
+        return ClearanceStatement::RecordAndRelease(request,
+            [this](std::uint64_t count, std::string_view sql, auto const&... args)
+            {
+                return ExecuteCount(count, sql, args...);
+            });
     }
 
     Session& _session;

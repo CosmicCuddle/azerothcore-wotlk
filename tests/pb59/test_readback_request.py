@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
     for name in ("PB59ExpectedInventoryWrites.h", "PB59InventoryReadbackComparison.h",
                  "PB59InventoryReadbackRequest.h", "PB59RetainedInventoryReadback.h", "PB59RecoveryEvidence.h",
                  "PB59InventoryBatchPlan.h", "PB59InventorySlotFacts.h", "PB59WholeInventoryClearance.h",
-                 "PB59CharacterSaveEvidence.h", "PB59RestartGrantMarker.h"):
+                 "PB59CharacterSaveEvidence.h", "PB59RestartGrantMarker.h", "PB59RestartGrantClearance.h"):
         shutil.copyfile(player / name, work / name)
     shutil.copyfile(database / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
