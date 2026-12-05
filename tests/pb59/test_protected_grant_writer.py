@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-protected-grant-") as temporary:
             ("|| null || error ||", "|| false || error ||"),
             ("|| null || error ||", "|| null || false ||"),
             ("mysql_stmt_num_rows(statement.get()) != 1 || ", ""),
-            ("mysql_stmt_warning_count(statement.get()) || ", ""),
+            ("!mysql_warning_count(connection) && ", ""),
             ("mysql_stmt_affected_rows(statement.get()) == 1 &&", "true &&"),
             ("ReadOne(\"SELECT CONNECTION_ID()\", {}) == transaction.connection &&",
              "ReadOne(\"SELECT CONNECTION_ID()\", {}).has_value() &&"),
