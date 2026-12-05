@@ -52,6 +52,7 @@ void RejectBind(Change change)
     Fixture fixture;
     change(fixture);
     CHECK(!fixture.Bind());
+    CHECK(!fixture.connection.Begin(Execution.transaction.connection));
     fixture.WorkerGone();
     CHECK(!fixture.Confirm());
     CHECK(fixture.worker.starts == 0 && fixture.observer.starts == 0);
@@ -136,12 +137,36 @@ void FenceContinuity()
     observerLost.observer.visibleThreads = {{103, 63}};
     CHECK(!observerLost.Confirm());
 }
+
+void WorkerContinuity()
+{
+    Fixture beginMismatch;
+    CHECK(beginMismatch.Bind());
+    ++beginMismatch.worker.physicalThread;
+    CHECK(!beginMismatch.connection.Begin(Execution.transaction.connection));
+    CHECK(beginMismatch.worker.starts == 0 && beginMismatch.worker.closes == 1);
+
+    Fixture commitMismatch;
+    CHECK(commitMismatch.Bind());
+    CHECK(commitMismatch.connection.Begin(Execution.transaction.connection));
+    ++commitMismatch.worker.physicalThread;
+    CHECK(!commitMismatch.connection.Commit());
+    CHECK(commitMismatch.worker.commits == 0 && commitMismatch.worker.closes == 1);
+
+    Fixture uninstrumented;
+    CHECK(uninstrumented.Bind());
+    CHECK(uninstrumented.connection.Begin(Execution.transaction.connection));
+    uninstrumented.worker.physicalThread = 0;
+    CHECK(!uninstrumented.connection.Commit());
+    CHECK(uninstrumented.worker.commits == 0);
+}
 }
 
 int main()
 {
     BindPreconditions();
     FenceContinuity();
+    WorkerContinuity();
     std::cout << "MySQL recovery fence: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

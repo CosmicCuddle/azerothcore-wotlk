@@ -31,7 +31,8 @@ public:
     [[nodiscard]] bool Bind(MySqlCustodyConnection& worker, ExecutionLease const& execution,
         MySqlRecoveryPrimary const& primary) noexcept
     {
-        if (std::exchange(_bindAttempted, true) || !_primary.Valid() || primary != _primary ||
+        bool const previousWorkerRequest = std::exchange(worker._physicalFenceRequested, true);
+        if (std::exchange(_bindAttempted, true) || previousWorkerRequest || !_primary.Valid() || primary != _primary ||
             !execution.Valid() || execution.timeline != _primary.timeline || !_observer._connection)
             return false;
 
@@ -47,6 +48,7 @@ public:
         _workerThread = *workerThread;
         if (Observe(execution.transaction.connection) != ThreadState::Present)
             return false;
+        worker._physicalThread = _workerThread;
         _execution = execution;
         return true;
     }

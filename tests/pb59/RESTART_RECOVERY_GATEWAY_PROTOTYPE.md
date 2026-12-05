@@ -196,6 +196,13 @@ of topology, observer loss or a reused connection ID leaves the
 execution pending. This observation proves physical termination only.
 It does not decide whether an uncertain transaction committed.
 
+The restart transport's gateway settings require a successful physical
+bind before BEGIN. Any explicitly refused bind also bars admission.
+After binding, the worker must still match the original Performance
+Schema thread at BEGIN and commit. The existing direct fixture path
+retains its default settings for comparison. Production role isolation
+must ensure there is no alternate path around the gated transport.
+
 The prototype needs a bounded, nonreconnecting observer with a dedicated
 read-only account and SELECT on `performance_schema.threads`. The
 authority must keep its topology fence from pre-BEGIN binding through

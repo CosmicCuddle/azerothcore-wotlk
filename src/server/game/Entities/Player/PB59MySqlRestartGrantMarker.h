@@ -13,6 +13,7 @@ struct MySqlRestartGrantMarkerSettings
     StoreScope scope;
     ClearanceTransaction lease;
     MySqlCustodySessionSettings mysql;
+    bool requirePhysicalFence = false;
 };
 
 // The review source consumes the exact one-use operator approval. It receives
@@ -38,12 +39,20 @@ public:
     [[nodiscard]] bool BindPhysicalFence(RecoveryProof::MySqlRecoveryFence& fence,
         RecoveryProof::ExecutionLease const& execution, RecoveryProof::MySqlRecoveryPrimary const& primary) noexcept
     {
-        return execution.transaction == _settings.lease && ValidSettings(_settings.scope) &&
+        if (std::exchange(_fenceBindingAttempted, true))
+            return false;
+        _physicalFenceBound = execution.transaction == _settings.lease && ValidSettings(_settings.scope) &&
             (_source.*Attest)(_settings.lease, _settings.scope) && fence.Bind(_connection, execution, primary);
+        return _physicalFenceBound;
     }
 
     [[nodiscard]] std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
     {
+        if ((_settings.requirePhysicalFence || _fenceBindingAttempted) && !_physicalFenceBound)
+        {
+            Abandon();
+            return std::nullopt;
+        }
         auto const id = ValidSettings(scope) && (_source.*Attest)(_settings.lease, scope)
             ? _settings.lease.connection : 0;
         if (_connection.Begin(id, true) && _settings.mysql.Verify(_connection) && CurrentTransaction())
@@ -225,6 +234,8 @@ private:
     }
 
     bool _storeLocked = false;
+    bool _fenceBindingAttempted = false;
+    bool _physicalFenceBound = false;
 };
 }
 

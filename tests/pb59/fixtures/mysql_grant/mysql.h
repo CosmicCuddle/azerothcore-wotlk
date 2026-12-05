@@ -224,6 +224,11 @@ inline int mysql_stmt_fetch(MYSQL_STMT* statement)
         auto const different = connection.fault == MYSQL::Fault::ConnectionId && connection.identityReads > 1;
         *static_cast<std::uint64_t*>(statement->result.buffer) = connection.thread + different;
     }
+    else if (statement->sql == "SELECT PS_CURRENT_THREAD_ID()")
+    {
+        *statement->result.is_null = !connection.performanceSchema || !connection.physicalThread;
+        *static_cast<std::uint64_t*>(statement->result.buffer) = connection.physicalThread;
+    }
     else if (statement->sql.starts_with("SELECT CASE WHEN CAST(@@global.server_uuid AS BINARY)"))
     {
         auto const& params = statement->parameters;
