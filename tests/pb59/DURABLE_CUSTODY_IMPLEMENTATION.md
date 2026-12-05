@@ -820,11 +820,26 @@ same connection and transaction. A lost commit acknowledgement is
 unconfirmed and requires authoritative reconciliation before another
 attempt. The original marker approval carries no release authority.
 
-The provisioner, production approval source and clearance transport
-remain integration dependencies. Both restart approvals require the
-nonzero plan from the format 2 journal. Format 1 evidence remains
-available for audit. Keep existing rows in their original format and
-hold unresolved custody for independent reconciliation. This draft
+The standalone `ClearMySqlRestartGrant` entry point consumes a dedicated
+clearance-role connection. It verifies the expected account, role, schema,
+strict mode and exact positive session metadata and InnoDB row lock
+timeouts before locking evidence. It rechecks these settings and the
+authenticated clearance operator immediately before commit. Every SQL
+error closes the attempted clearance, including a statement-only lock
+timeout. An unknown commit requires reconciliation from a new connection.
+
+The MySQL clearance adapter locks the exact recorded marker and uses the
+same bounded journal and inventory readers as marker recording. Its
+write allowlist is the audit update and the two scoped custody-key
+deletes, in that order. The production provider must verify its exact
+table and column privileges, deny marker and grant-journal writes to
+the clearance role, and bind the one-use authenticated approval to
+this physical lease. The provider receives no MySQL handle.
+
+Both restart approvals require the nonzero plan from the format 2
+journal. Keep format 1 rows for audit and hold unresolved custody for
+independent reconciliation. The provisioner, production approval source
+and real database acceptance remain integration dependencies. This draft
 supplies no automatic migration or live wiring.
 Discard the branch to roll back the code. If a reviewed disposable
 schema is later provisioned, retain its rows while a protected root is

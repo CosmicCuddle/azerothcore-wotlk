@@ -101,16 +101,25 @@ public:
 
     [[nodiscard]] bool Insert(std::string_view sql, std::span<MYSQL_BIND> inputs) noexcept
     {
-        if (Current())
-        {
-            auto statement = Execute(sql, inputs);
-            if (statement && !mysql_stmt_field_count(statement.get()) &&
-                mysql_stmt_affected_rows(statement.get()) == 1 &&
-                mysql_stmt_close(statement.release()) == 0 && Current())
-                return true;
-        }
+        if (ExecuteMutation(sql, inputs) == 1)
+            return true;
         Invalidate();
         return false;
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> ExecuteMutation(std::string_view sql,
+        std::span<MYSQL_BIND> inputs) noexcept
+    {
+        auto statement = Current() ? Execute(sql, inputs) : Statement{};
+        if (statement && !mysql_stmt_field_count(statement.get()))
+        {
+            auto const affected = mysql_stmt_affected_rows(statement.get());
+            if (affected != static_cast<decltype(mysql_stmt_affected_rows(statement.get()))>(-1) &&
+                mysql_stmt_close(statement.release()) == 0 && Current())
+                return affected;
+        }
+        Invalidate();
+        return std::nullopt;
     }
 
     [[nodiscard]] static bool ValidSchema(std::string_view schema) noexcept

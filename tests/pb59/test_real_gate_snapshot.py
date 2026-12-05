@@ -46,7 +46,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59BufferedReadbackFetch.h", "PB59CompleteReadbackResult.h", "PB59ReadbackQueryPlan.h",
                  "PB59ReadbackRowDecoder.h", "PB59ReadbackWireValues.h", "PB59DecodeCompleteReadback.h",
                  "PB59WholeInventoryClearance.h", "PB59WholeInventoryCollector.h",
-                 "PB59MySqlWholeInventoryCollector.h", "PB59RestartGrantMarker.h", "PB59MySqlRestartGrantMarker.h"):
+                 "PB59MySqlWholeInventoryCollector.h", "PB59RestartGrantMarker.h", "PB59MySqlRestartGrantMarker.h",
+                 "PB59RestartGrantClearance.h", "PB59MySqlRestartGrantClearance.h"):
         shutil.copyfile(player / name, work / name)
     shutil.copyfile(database / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
@@ -58,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
         if test == compile_fixture:
             subprocess.run(args.compiler + flags + ["-fsyntax-only", "-I", str(work), "-I", str(database),
                 "-I", str(database / "Implementation"), str(Path(__file__).with_name(test))], check=True, timeout=90)
-            print("restart marker MySQL entry point compiled")
+            print("restart marker and clearance MySQL entry points compiled")
             continue
         binary = work / (Path(test).stem + ".exe")
         subprocess.run(args.compiler + flags + ["-I", str(work), "-I", str(database / "Implementation"),
