@@ -82,7 +82,8 @@ second `Verify` refuses to commit, and the close rolls the transaction back.
 - the lease is closed.
 
 `marker_operator_drift_before_commit` keeps every session setting. Only the operator the source reports changes after
-the INSERT, so #208's stored `_operator` is what refuses the commit.
+the INSERT. The core's `Current()` reads the operator again right after the INSERT and refuses. #208's commit check on
+the stored `_operator` is a second guard behind it (see the mutants).
 
 ### Clearance: drift after all three writes (Unconfirmed, then a fresh lease clears)
 
@@ -122,24 +123,40 @@ Both refusals happen after the review is served, so the one-use approval is cons
 ## Mutants
 
 `native_journal_mutants.py` can now apply several edits, across several headers, in one mutant. The runner accepts a
-repeated `--override`. Each mutant runs on its own disposable instance, with the positive cases
-`native_commit_records` and `clear_after_marker`. Evidence is under `/root/pb59-custody-db-evidence/c208m/`.
+repeated `--override`, and `--mutants` selects a subset. Each mutant runs on its own disposable instance, with the
+positive cases `native_commit_records` and `clear_after_marker`. A mutant is caught when a check fails and both
+positive cases still pass. Final run: `<MUTANT RUN>`.
 
-**<MUTANT SUMMARY>**
+**<MUTANT SUMMARY>** In no mutant run did a positive case break.
 
-<MUTANT TABLE>
+| Mutant | Result |
+|---|---|
+| `session_{schema,principal,role,metadata_wait,row_wait,strict}_unattested` (each comparison in `Verify`) | all caught: 8 to 32 failed checks each, across the writer start, writer, marker and clearance drift cases and the marker-lease controls |
+| `writer_begin_unverified` | caught: all seven writer start cases commit |
+| `writer_commit_unverified` | caught: all seven writer drift cases commit (40 checks) |
+| `lease_open_unverified` | caught: the marker-lease and clearance-lease mismatch cases |
+| `lease_commit_unverified` | caught: the marker and clearance drift cases |
+| `marker_commit_operator_unchecked` | survived, expected: the core's `Current()` refuses first |
+| `pair_marker_operator_binding` (the commit check and the core's comparison; the operator is still read) | **caught**: the marker records under a drifted operator |
+| `session_zero_bounds_valid` (`Valid()` accepts a 0 wait) | survived, expected: MySQL's minimum for both waits is 1, so `Verify` can never match 0 |
+| `marker_children_uncounted` | **caught**: `marker_child_attempt_by_writer` records a marker |
+| `clear_children_uncounted` | **caught**: `clear_child_attempt_present` clears (#206's coverage gap is closed) |
+| the 15 #206 mutants still present on #208 | 11 caught, 4 expected survivors (below) |
 
 ### The six guards that survived alone on #206
 
-| #206 survivor | Evidence on #208 |
-|---|---|
-| role unattested | <ROLE> |
-| principal unattested | <PRINCIPAL> |
-| member position unchecked | <POSITION> |
-| connection id unchecked at `Begin` | <CONNID> |
-| writer commits without journal | <JOURNAL> |
-| clearance review operator unchecked | <OPERATOR> |
-| (children uncounted, the coverage gap) | <CHILDREN> |
+Each guard that survives alone is caught once its backups are removed too. That shows the backups are real and
+named, not luck.
+
+| #206 survivor | Backed up by | Evidence on #208 |
+|---|---|---|
+| role unattested | the role grants nothing without it | the check is now in `Verify`. `session_role_unattested` is **caught alone**, by the new controls (`grant_other_role_expected_at_start`, `session_other_role_expected`: own privileged role active, settings name another real role) and by every role drift after staging (`SET ROLE NONE` does not undo writes already made, so only `Verify` refuses the commit) |
+| principal unattested | the world principal has no custody privileges | `session_principal_unattested` is **caught alone**, by `grant_wrong_principal_at_start` and `session_other_principal_expected`. A principal change mid-transaction (`mysql_change_user`) also resets the session and rolls back, so that case does not depend on the check |
+| member position unchecked | strictly increasing GUIDs, then the digest recompute | alone: survives. With GUID order: **still survives**, because swapping positions also changes the order the digest is recomputed over. With GUID order and the digest recompute: **caught** (`members_reordered` records) |
+| connection id unchecked at `Begin` | `Healthy()` compares the lease id with the client thread id | the pair is **caught** (`session_lease_id_mismatch` consumes the approval instead of refusing at `Open`) |
+| writer commits without journal | four layers | each step survives: alone; with `FailWrite`'s invalidate; plus the `ProtectedGrantWriter` short-circuit; plus `Healthy()`'s `mysql_errno`. Remove the connection's own invalidate on a failed statement as well, and it is **caught**: items commit with journal `1\|1` (member insert fails) or no journal (insert revoked) |
+| clearance review operator unchecked | `Execute`, the marker read, the commit and the core's `Current()` | removing all six operator comparisons is **caught** (`clear_review_operator_mismatch` clears) |
+| (children uncounted, the coverage gap) | none | both counts are now **caught alone** by the real child controls |
 
 ## Open items (not resolved by #208)
 
@@ -154,6 +171,8 @@ These are production blockers, not test failures. CS01 kept them open in #68 744
 4. **The stored-journal reread** is [Core #210](https://github.com/CosmicCuddle/azerothcore-wotlk/pull/210), tested
    separately.
 5. **Style:** `PB59MySqlRestartGrantClearance.h` line 111 is 125 columns on #208. #210 wraps it.
+6. **The older drivers are not adapted to #208.** `grant_txn_db_case.cpp` and the recovery-marker drivers include
+   `grant_txn_session.h` but do not set `grantSettings`, so they would be refused. They are not run here.
 
 ## Plan only: crash/restart, MySQL 8.4, restore/failover
 
@@ -177,8 +196,9 @@ for any new installation, replication or administrative action.
      authentication-plugin changes.
    - Codex's simulated 8.4 NDEBUG profile and header compile are not a server run.
 3. **Restore and failover.**
-   - Restore a logical backup taken between the grant commit and the marker. The marker must refuse, because
-     `restore_epoch` and the seal allocator change.
+   - Restore a synthetic logical backup taken between the grant commit and the marker. The question to answer: does
+     the restore procedure advance `restore_epoch` so that the marker refuses? That depends on the restore runbook,
+     not on code tested here.
    - Promote a replica that missed the last clearance. The root must read uncleared and need a fresh approval.
    - Check that the spent-approval store and the custody schema cannot diverge across a failover. This depends on
      Codex's provenance design.
