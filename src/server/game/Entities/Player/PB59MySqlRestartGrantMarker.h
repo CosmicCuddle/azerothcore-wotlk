@@ -2,6 +2,7 @@
 
 #include "PB59GrantJournalCodec.h"
 #include "PB59MySqlCustodyConnection.h"
+#include "PB59MySqlRecoveryFence.h"
 #include "PB59MySqlWholeInventoryCollector.h"
 #include "PB59RestartGrantMarker.h"
 
@@ -34,6 +35,13 @@ template<class Source, auto Attest>
 class MySqlRestartGrantLease
 {
 public:
+    [[nodiscard]] bool BindPhysicalFence(RecoveryProof::MySqlRecoveryFence& fence,
+        RecoveryProof::ExecutionLease const& execution, RecoveryProof::MySqlRecoveryPrimary const& primary) noexcept
+    {
+        return execution.transaction == _settings.lease && ValidSettings(_settings.scope) &&
+            (_source.*Attest)(_settings.lease, _settings.scope) && fence.Bind(_connection, execution, primary);
+    }
+
     [[nodiscard]] std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
     {
         auto const id = ValidSettings(scope) && (_source.*Attest)(_settings.lease, scope)

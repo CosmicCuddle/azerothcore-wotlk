@@ -16,6 +16,8 @@
 
 namespace PB59::Custody
 {
+namespace RecoveryProof { class MySqlRecoveryFence; }
+
 // Physical lease for the typed grant and restart-marker adapters. The
 // enclosing adapter owns the authenticated scope and statement allowlist.
 class MySqlCustodyConnection final
@@ -190,6 +192,24 @@ public:
     }
 
 private:
+    friend class RecoveryProof::MySqlRecoveryFence;
+
+    [[nodiscard]] std::optional<std::uint64_t> ReadIdleFenceScalar(std::uint64_t connectionId, std::string_view sql,
+        std::span<MYSQL_BIND> inputs) noexcept
+    {
+        if (_attempted || (_connectionId && _connectionId != connectionId))
+            return std::nullopt;
+        _connectionId = connectionId;
+        auto* const connection = _connection.get();
+        using ClientBool = decltype(mysql_more_results(connection));
+        ClientBool reconnect = true;
+        if (!Healthy() || (connection->server_status & SERVER_STATUS_IN_TRANS) ||
+            !(connection->server_status & SERVER_STATUS_AUTOCOMMIT) ||
+            mysql_get_option(connection, MYSQL_OPT_RECONNECT, &reconnect) || reconnect)
+            return std::nullopt;
+        return ReadOne(sql, inputs);
+    }
+
     [[nodiscard]] bool Healthy() const noexcept
     {
         auto* const connection = _connection.get();

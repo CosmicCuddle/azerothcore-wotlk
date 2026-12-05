@@ -154,7 +154,31 @@ spending, custody rollback, committed process exit and failed commit.
 Select the fixture with `test_readback_request.py --test approval_ledger_fixture.cpp`
 and `--sqlite-library` when necessary.
 
-The signer service, provider integration, privileged backend and
-effective-grant manifest remain open. Actual MySQL grant isolation,
-physical connection fencing and Worldserver admission require separate
-evidence.
+## Physical MySQL session observation
+
+`MySqlRecoveryFence` uses a separate, exclusively owned observer
+connection with reconnect disabled. Before the worker's BEGIN it reads
+each connection's own server UUID, connection ID and Performance
+Schema thread ID. A fixed prepared observer query also requires the
+worker's exact foreground row. This binds the positive observation to
+the exact execution and externally attested primary timeline.
+
+After the worker closes, the same observer must still see its own exact
+foreground row on that primary. No thread may match either worker ID.
+The observer refuses missing, incomplete or ambiguous results. A change
+of topology, observer loss or a reused connection ID leaves the
+execution pending. This observation proves physical termination only.
+It does not decide whether an uncertain transaction committed.
+
+The prototype needs a bounded, nonreconnecting observer with a dedicated
+read-only account and SELECT on `performance_schema.threads`. The
+authority must keep its topology fence from pre-BEGIN binding through
+termination and publication, and supply fresh externally attested
+primary data. The fixture simulates the MySQL client API. Executing
+the fixed queries and proving actual visibility and termination on a
+disposable primary still require MySQL acceptance.
+[MySQL thread visibility and lifetime](https://dev.mysql.com/doc/refman/8.4/en/performance-schema-threads-table.html)
+[MySQL current thread function](https://dev.mysql.com/doc/refman/8.0/en/performance-schema-functions.html)
+
+The signer service, provider integration, effective-grant manifest,
+terminal disposition and Worldserver admission remain open.

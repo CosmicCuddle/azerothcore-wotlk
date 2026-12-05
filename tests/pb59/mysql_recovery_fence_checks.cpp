@@ -1,0 +1,147 @@
+#include "PB59MySqlRecoveryFence.h"
+#include <iostream>
+
+namespace
+{
+using namespace PB59::Custody;
+using namespace PB59::Custody::RecoveryProof;
+
+constexpr ExecutionLease Execution{{{21}, 61, 36}, {37}, {39}};
+MySqlRecoveryPrimary const Primary{Execution.timeline, "e2450afe-08dc-4e40-80e8-e5ac8e731ba9"};
+
+unsigned checks = 0, failures = 0;
+void Check(bool passing, char const* expression, int line)
+{
+    ++checks;
+    if (!passing)
+    {
+        ++failures;
+        std::cerr << "MySQL recovery fence line " << line << ' ' << expression << '\n';
+    }
+}
+#define CHECK(...) Check((__VA_ARGS__), #__VA_ARGS__, __LINE__)
+
+struct Fixture
+{
+    MYSQL worker, observer;
+    MySqlCustodyConnection connection{MySqlCustodyConnection::Connection(&worker)};
+    MySqlRecoveryFence fence{MySqlCustodyConnection::Connection(&observer), Primary};
+
+    Fixture()
+    {
+        worker.thread = 61;
+        worker.physicalThread = 101;
+        observer.thread = 63;
+        observer.physicalThread = 103;
+        observer.visibleThreads = {{101, 61}, {103, 63}};
+    }
+
+    [[nodiscard]] bool Bind() { return fence.Bind(connection, Execution, Primary); }
+    [[nodiscard]] bool Confirm() { return fence.ConfirmTerminated(Execution, Primary); }
+
+    void WorkerGone()
+    {
+        connection.Close();
+        observer.visibleThreads = {{103, 63}};
+    }
+};
+
+template<class Change>
+void RejectBind(Change change)
+{
+    Fixture fixture;
+    change(fixture);
+    CHECK(!fixture.Bind());
+    fixture.WorkerGone();
+    CHECK(!fixture.Confirm());
+    CHECK(fixture.worker.starts == 0 && fixture.observer.starts == 0);
+}
+
+void BindPreconditions()
+{
+    RejectBind([](Fixture& f) { f.worker.physicalThread = 0; });
+    RejectBind([](Fixture& f) { f.observer.physicalThread = 0; });
+    RejectBind([](Fixture& f) { f.worker.thread = 62; });
+    RejectBind([](Fixture& f) { f.observer.thread = 61; });
+    RejectBind([](Fixture& f) { f.worker.reconnect = true; });
+    RejectBind([](Fixture& f) { f.observer.reconnect = true; });
+    RejectBind([](Fixture& f) { f.worker.server_status |= SERVER_STATUS_IN_TRANS; });
+    RejectBind([](Fixture& f) { f.observer.server_status |= SERVER_STATUS_IN_TRANS; });
+    RejectBind([](Fixture& f) { f.worker.serverUuid[0] = 'f'; });
+    RejectBind([](Fixture& f) { f.observer.serverUuid[0] = 'f'; });
+    RejectBind([](Fixture& f) { f.observer.visibleThreads.erase(f.observer.visibleThreads.begin()); });
+    RejectBind([](Fixture& f) { ++f.observer.visibleThreads.front().thread; });
+    RejectBind([](Fixture& f) { f.observer.visibleThreads.front().foreground = false; });
+    RejectBind([](Fixture& f) { f.observer.visibleThreads.push_back({102, 61}); });
+}
+
+template<class Change>
+void RejectClosure(Change change)
+{
+    Fixture fixture;
+    CHECK(fixture.Bind());
+    fixture.WorkerGone();
+    change(fixture.observer);
+    CHECK(!fixture.Confirm());
+    CHECK(fixture.worker.commits == 0 && fixture.observer.commits == 0);
+}
+
+void FenceContinuity()
+{
+    Fixture fixture;
+    CHECK(!fixture.Confirm());
+    CHECK(fixture.Bind());
+    CHECK(!fixture.Bind());
+    CHECK(fixture.connection.Begin(Execution.transaction.connection));
+    CHECK(!fixture.Confirm());
+    CHECK(fixture.connection.Commit());
+    CHECK(fixture.worker.closes == 1);
+    CHECK(!fixture.Confirm()); // Local close can precede server cleanup.
+    fixture.observer.visibleThreads = {{103, 63}};
+    CHECK(fixture.Confirm());
+    CHECK(fixture.observer.starts == 0 && fixture.observer.commits == 0);
+
+    auto execution = Execution;
+    ++execution.transaction.serial;
+    CHECK(!fixture.fence.ConfirmTerminated(execution, Primary));
+    execution = Execution;
+    ++execution.executor[0];
+    CHECK(!fixture.fence.ConfirmTerminated(execution, Primary));
+    auto primary = Primary;
+    ++primary.timeline[0];
+    CHECK(!fixture.fence.ConfirmTerminated(Execution, primary));
+    primary = Primary;
+    primary.serverUuid[0] = 'f';
+    CHECK(!fixture.fence.ConfirmTerminated(Execution, primary));
+    CHECK(fixture.Confirm());
+
+    RejectClosure([](MYSQL& db) { db.performanceSchema = false; });
+    RejectClosure([](MYSQL& db) { db.visibleThreads.clear(); });
+    RejectClosure([](MYSQL& db) { db.visibleThreads.front().foreground = false; });
+    RejectClosure([](MYSQL& db) { db.visibleThreads.push_back({104, 61}); });
+    RejectClosure([](MYSQL& db) { db.visibleThreads.push_back({101, 64}); });
+    RejectClosure([](MYSQL& db) { db.serverUuid[0] = 'f'; });
+    RejectClosure([](MYSQL& db) { ++db.physicalThread; });
+    RejectClosure([](MYSQL& db) { ++db.thread; });
+    RejectClosure([](MYSQL& db) { db.reconnect = true; });
+    RejectClosure([](MYSQL& db) { db.fault = MYSQL::Fault::ReadMultiple; });
+    RejectClosure([](MYSQL& db) { db.warnings = 1; });
+
+    Fixture observerLost;
+    CHECK(observerLost.Bind());
+    observerLost.WorkerGone();
+    observerLost.observer.visibleThreads.clear();
+    CHECK(!observerLost.Confirm());
+    CHECK(observerLost.observer.closes == 1);
+    observerLost.observer.visibleThreads = {{103, 63}};
+    CHECK(!observerLost.Confirm());
+}
+}
+
+int main()
+{
+    BindPreconditions();
+    FenceContinuity();
+    std::cout << "MySQL recovery fence: " << checks << " checks, " << failures << " failures\n";
+    return failures ? 1 : 0;
+}

@@ -41,6 +41,11 @@ struct MYSQL
     bool strict = true;
     unsigned closes = 0, starts = 0, commits = 0, pendingRows = 0, durableRows = 0, identityReads = 0;
     unsigned storedGrantChecks = 0;
+    std::uint64_t physicalThread = 0;
+    std::string serverUuid = "e2450afe-08dc-4e40-80e8-e5ac8e731ba9";
+    bool performanceSchema = true;
+    struct VisibleThread { std::uint64_t thread, connection; bool foreground = true; };
+    std::vector<VisibleThread> visibleThreads;
     unsigned journalHeaderReads = 0, journalCountReads = 0, journalMemberReads = 0;
     std::vector<std::string> journalHeader;
     std::vector<std::vector<std::string>> journalMembers;
@@ -218,6 +223,46 @@ inline int mysql_stmt_fetch(MYSQL_STMT* statement)
     {
         auto const different = connection.fault == MYSQL::Fault::ConnectionId && connection.identityReads > 1;
         *static_cast<std::uint64_t*>(statement->result.buffer) = connection.thread + different;
+    }
+    else if (statement->sql.starts_with("SELECT CASE WHEN CAST(@@global.server_uuid AS BINARY)"))
+    {
+        auto const& params = statement->parameters;
+        auto const physical = std::to_string(connection.physicalThread);
+        auto const localId = std::to_string(connection.thread);
+        auto& result = *static_cast<std::uint64_t*>(statement->result.buffer);
+        bool const rightServer = connection.performanceSchema && params[0] == connection.serverUuid &&
+            params[1] == localId;
+        if (params.size() == 2)
+        {
+            *statement->result.is_null = !rightServer || !connection.physicalThread;
+            result = connection.physicalThread;
+        }
+        else
+        {
+            result = 0;
+            auto const& threads = connection.visibleThreads;
+            auto const hasThread = [&](std::string const& thread, std::string const& id)
+            {
+                return std::ranges::any_of(threads, [&](auto const& row)
+                {
+                    return row.foreground && std::to_string(row.thread) == thread &&
+                        std::to_string(row.connection) == id;
+                });
+            };
+            if (rightServer && params.size() == 9 && params[2] == physical && params[3] == physical &&
+                params[4] == localId && params[5] == params[7] && params[6] == params[8] &&
+                hasThread(params[3], params[4]))
+            {
+                auto count = std::ranges::count_if(threads, [&](auto const& row)
+                {
+                    return std::to_string(row.thread) == params[5] || std::to_string(row.connection) == params[6];
+                });
+                if (count == 0)
+                    result = 1;
+                else if (count == 1 && hasThread(params[7], params[8]))
+                    result = 2;
+            }
+        }
     }
     else if (statement->sql.starts_with("SELECT CAST(DATABASE() AS BINARY)"))
     {
