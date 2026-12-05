@@ -145,7 +145,7 @@ Two more cases lose the lease mid-record:
 
 | Case | Holder | Result |
 |---|---|---|
-| metadata_lock_on_journal_bounded | `LOCK TABLES pb59_custody_grant_write_set WRITE` | Unconfirmed after 2.02 s |
+| metadata_lock_on_journal_bounded | `LOCK TABLES pb59_custody_grant_write_set WRITE` | Unconfirmed after 2.01 s |
 | row_lock_on_journal_nowait | Journal header row `FOR UPDATE` | Unconfirmed at once: the journal read is `FOR SHARE NOWAIT` |
 | row_lock_on_store_bounded | Store row `FOR UPDATE`; session `innodb_lock_wait_timeout = 2` | Unconfirmed after 2.00 s, approval unused |
 | row_lock_on_store_not_attested | The same, with session `innodb_lock_wait_timeout = 4` | **Unconfirmed after 4.00 s, past the 2 s bound; the attestation passed.** See finding 1 |
