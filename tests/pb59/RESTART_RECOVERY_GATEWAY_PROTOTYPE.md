@@ -114,6 +114,22 @@ stores for the full admission interval. The ordinary Worldserver
 entry point still needs an authenticated authority and reader to use
 this guarded loader.
 
+`MySqlGatewayStartupSession` supplies the native custody half of that
+decision. It owns a dedicated connection and checks the pinned schema,
+effective account and role, primary UUID and Performance Schema thread.
+It uses one consistent read-only snapshot at REPEATABLE READ, checks
+that the four custody tables are InnoDB base tables, and accepts only
+the three expected statements in order with the exact scope bindings.
+The original authority fence must be current throughout the snapshot.
+The reader ends with rollback and closes on all outcomes.
+
+The trusted startup owner must supply the independent endpoint, full
+schema and effective-grant audit and exclude DDL, restores and writers
+through the admission interval. This reader does not bootstrap that
+trust from SQL. Disposable MySQL must still verify the native result
+and session flags.
+[MySQL consistent read-only transactions](https://dev.mysql.com/doc/refman/8.4/en/commit.html)
+
 ## Signed evidence
 
 `VerifyEvidenceSignature` verifies the SHA-256 audit digest and an Ed25519
