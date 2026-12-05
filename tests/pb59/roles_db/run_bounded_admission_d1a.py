@@ -66,11 +66,13 @@ def main():
 
     def actor(case_name, account, bound=BOUND, fault="", owner=500):
         env = dict(os.environ, PB59_PASSWORD=passwords[account], PB59_BOUND=str(bound), PB59_FAULT=fault)
-        return subprocess.Popen([str(binary), str(server.sock), EXPECTED_VERSION, case_name, account, str(owner)],
+        proc = subprocess.Popen([str(binary), str(server.sock), EXPECTED_VERSION, case_name, account, str(owner)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        proc.started = time.monotonic()     # durations count from the actor's start
+        return proc
 
     def finish(proc, timeout=30):
-        started = time.monotonic()
+        started = getattr(proc, "started", time.monotonic())
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -119,8 +121,9 @@ def main():
         results, err, _ = finish(actor("writer_flow", "pb59_writer"))
         check(case, "writer_completes", all(ok(results, k) for k in written),
               {k: detail(results, k) for k in written})
-        check(case, "writer_attested_each_transaction", detail(results, "attestations").startswith("3 refused 0") or
-              detail(results, "attestations").endswith("refused 0"), detail(results, "attestations"))
+        # One attestation per transaction: AllocateGeneration and InsertForward.
+        check(case, "writer_attested_each_transaction", detail(results, "attestations") == "2 refused 0",
+              detail(results, "attestations"))
         results, err, _ = finish(actor("boot", "pb59_operator"))
         check(case, "boot_completes_unresolved", detail(results, "boot_scan").startswith("Unresolved"),
               detail(results, "boot_scan"))

@@ -134,7 +134,8 @@ void WriterFlow(BoundedSession& session)
     if (!generation)
         return;
     auto reservation = writer.ReserveForwardAttempt();
-    ItemWriteEvidence const evidence{owner, 11, 12, 13, 14, 15, Items()};
+    auto const items = Items();     // ItemWriteEvidence views its items, so they must outlive it
+    ItemWriteEvidence const evidence{owner, 11, 12, 13, 14, 15, items};
     auto const result = reservation ? writer.InsertForward(std::move(*reservation), evidence) : WriteResult{};
     Emit("insert_forward", result.status == WriteStatus::InsertedDurably,
         std::string(Name(result.status)) + " errors " + Errors(session));
