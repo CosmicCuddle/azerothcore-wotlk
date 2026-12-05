@@ -82,6 +82,7 @@ concept LegacyGatewayAuthority = requires(Authority& authority, GatewayRequest c
 {
     { authority.SpendLegacy(request, execution) } -> std::same_as<std::optional<PreSpentLegacyReview>>;
     { authority.VerifyReview(issuer, bytes, bytes, digest) } -> std::same_as<bool>;
+    { authority.ConfirmTerminated(execution) } -> std::same_as<bool>;
 };
 
 namespace LegacyGatewayStatement
@@ -106,7 +107,7 @@ public:
 
     [[nodiscard]] GatewayResult Run(GatewayRequest const& request) noexcept
     {
-        if (std::exchange(_used, true))
+        if (_used.exchange(true, std::memory_order_relaxed) || !_lease.TryClaimOwner())
             return GatewayResult::Refused;
         GatewayDetail::LeaseOwner close{_lease};
         if (!request.target.Valid() || !RestartGrantDetail::Nonzero(request.approval) ||
@@ -129,7 +130,8 @@ public:
                     child->receiptSlot, child->receiptSerial, child->saveSequence}};
             Session session(_lease, *execution, *proof);
             WholeInventoryClearance clear(session, audit.scope);
-            return clear.Clear(apply) == ClearanceStatus::ClearedDurably
+            auto const outcome = clear.Clear(apply);
+            return outcome == ClearanceStatus::ClearedDurably && _authority.ConfirmTerminated(*execution)
                 ? GatewayResult::ClearedDurably : GatewayResult::Unconfirmed;
         }
         catch (...)
@@ -226,7 +228,7 @@ private:
 
     Authority& _authority;
     Lease& _lease;
-    bool _used = false;
+    std::atomic<bool> _used{false};
 };
 
 // The private provider shares the one-use store across both purpose families.
@@ -243,7 +245,7 @@ public:
 
     [[nodiscard]] GatewayResult Run(GatewayRequest const& request) noexcept
     {
-        if (std::exchange(_used, true))
+        if (_used.exchange(true, std::memory_order_relaxed))
             return GatewayResult::Refused;
         if (request.purpose == Purpose::ClearUnchanged || request.purpose == Purpose::ClearRecovered)
         {
@@ -257,6 +259,6 @@ public:
 private:
     Authority& _authority;
     Lease& _lease;
-    bool _used = false;
+    std::atomic<bool> _used{false};
 };
 }

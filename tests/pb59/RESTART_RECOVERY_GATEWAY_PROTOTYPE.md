@@ -12,8 +12,9 @@ Production use requires a separate decision.
 | `RestartRecoveryGateway<Authority, Lease>::Run(GatewayRequest)` | Accepts a typed purpose, exact scope and root, and opaque approval ID. Trusted infrastructure is supplied at construction. Returns `Refused`, `Unconfirmed`, `RecordedDurably` or `ClearedDurably`. |
 | `RestartGatewayAuthority::Spend(request, execution)` | Returns an independently durable, globally once-issued `PreSpentRestartReview`. Authenticate the materialization intent, commit witness and prior marker witness before returning. Bind the receipt to the already attested execution. |
 | `RestartGatewayAuthority::VerifyReview(issuer, canonicalBytes, signature, auditDigest)` | Verify the allowed issuer, key version and signature on exactly these bytes. Verify that SHA-256 of the same bytes equals the audit digest. The mock checks exact approved values. |
-| `RestartGatewayAuthority::PublishMarker(AcknowledgedMarker)` | Publish the exact marker, its spent approval ID and timeline only after the owned marker commit was acknowledged and the lease closed. Publication failure returns `Unconfirmed`. |
-| `RestartGatewayLease` | Attest the dedicated identity before starting a transaction. Derive the live local executor, timeline, connection, operator and trusted time. Recompute the journal digest from exact bytes on the same locked transaction as the inventory collector. Close without retry. |
+| `ConfirmTerminated(ExecutionLease)` | Independent authority check after acknowledged commit. Confirm the exact execution has terminated and is fenced. A local closed flag alone is insufficient. |
+| `RestartGatewayAuthority::PublishMarker(AcknowledgedMarker)` | Publish the exact marker, its spent approval ID and timeline only after acknowledged commit and independent termination proof. Publication failure returns `Unconfirmed`. |
+| `RestartGatewayLease` | `TryClaimOwner` atomically claims the physical lease once for its lifetime. Attest the dedicated identity before starting a transaction. Derive the live local executor, timeline, connection, operator and trusted time. Recompute the journal digest from exact bytes on the same locked transaction as the inventory collector. Close without retry. |
 
 The opaque approval ID addresses the durable spend. The canonical
 review digest becomes the existing Core request approval, marker
@@ -53,6 +54,12 @@ authorizing release. Independent publication can fail after the marker
 has committed. Retain custody in that case and reconcile the exact
 state before issuing any new approval.
 
+Both gateways reject concurrent calls on the same object before opening
+the backend. Two objects that reference the same backend must share
+one lease owner claim. A losing caller leaves the winner's provider
+request and lease alone. The deterministic fixture blocks the winner
+in its first spend to test both cases.
+
 ## Legacy parity
 
 `RecoveryGateway<Authority, Lease>::Run` routes one typed attempt to
@@ -78,8 +85,26 @@ the journal principal alone cannot authorize legacy release. The Core
 verifier still checks the exact seal, whole inventory, references and
 mixed-set rule on the locked lease.
 
-The read-only status reader, real signer and durable spend implementation,
-privileged backend and effective-grant manifest also remain open. The
-standalone fixtures use no database role, network service or production
-activation. Their API-surface check proves the caller has no raw
-mutation method. It does not establish actual MySQL grant isolation.
+## Status and startup
+
+`RecoveryStatusReader::Inspect` returns `MatchingDurableSuccess`,
+`StillHeld` or `ConflictingOrUnknown`. It requires independently
+authenticated attempt evidence and exact terminal fencing before and
+after its one authoritative read-only snapshot. Match the requested
+root and timeline, original membership, relevant immutable journal,
+marker or child, and exact audit and keys. A status observation cannot
+issue an approval or publish a marker witness.
+
+`InspectGatewayStartup` composes the existing custody boot check with
+the independent execution store under a startup-owned fence. Both must
+be reconciled before calling the database updater. In particular, an
+applied clearance with a lost acknowledgement can leave the active
+tables empty. Its unresolved execution still blocks startup. The
+startup owner must hold the fence through the loader callback and
+admission. This draft leaves actual Worldserver wiring for integration.
+
+The real signer and durable spend implementation, privileged backend
+and effective-grant manifest remain open. The standalone fixtures use
+no database role, network service or production activation. Their
+API-surface check proves the caller has no raw mutation method. Actual
+MySQL grant isolation and connection fencing require separate evidence.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PB59RestartReviewEncoding.h"
+#include <atomic>
 
 namespace PB59::Custody::RecoveryProof
 {
@@ -35,7 +36,8 @@ struct PreSpentRestartReview
 // independently, and authenticates the typed intent/witness/prior-marker
 // records. VerifyReview authenticates the exact encoding against an
 // authorized issuer/key and checks the expected SHA-256 audit digest.
-// PublishMarker is called only after definitive commit and closed lease.
+// ConfirmTerminated independently proves the owned execution is fenced
+// and terminal. PublishMarker follows definitive commit and this proof.
 template<class Authority>
 concept RestartGatewayAuthority = requires(Authority& authority, GatewayRequest const& request,
     ExecutionLease const& execution, ReviewIssuer const& issuer, ClearanceDigest const& digest,
@@ -43,11 +45,13 @@ concept RestartGatewayAuthority = requires(Authority& authority, GatewayRequest 
 {
     { authority.Spend(request, execution) } -> std::same_as<std::optional<PreSpentRestartReview>>;
     { authority.VerifyReview(issuer, bytes, bytes, digest) } -> std::same_as<bool>;
+    { authority.ConfirmTerminated(execution) } -> std::same_as<bool>;
     { authority.PublishMarker(marker) } -> std::same_as<bool>;
 };
 
 // The private lease backend chooses the dedicated role for the purpose. It
-// attests a fresh physical connection before BEGIN and derives the live
+// claims one owner for the physical connection for its entire lifetime,
+// attests it before BEGIN and derives the live
 // identity, principal and time locally. Its locked journal read recomputes
 // the canonical digest of the stored bytes. No authority-store call belongs
 // in this backend while the transaction is open. Abandon idempotently
@@ -57,6 +61,7 @@ concept GatewayLease = requires(Lease& lease, RootIdentity const& target, Purpos
     ClearanceTransaction const& transaction, std::uint32_t owner, std::span<std::uint32_t const> keys,
     std::string_view sql, std::span<ClearanceParameter const> parameters)
 {
+    { lease.TryClaimOwner() } noexcept -> std::same_as<bool>;
     { lease.Attest(target, purpose) } noexcept -> std::same_as<std::optional<ExecutionLease>>;
     { lease.CurrentExecution() } noexcept -> std::same_as<std::optional<ExecutionLease>>;
     { lease.Operator() } noexcept -> std::same_as<std::optional<std::string_view>>;
@@ -150,7 +155,7 @@ public:
 
     [[nodiscard]] GatewayResult Run(GatewayRequest const& request) noexcept
     {
-        if (std::exchange(_used, true))
+        if (_used.exchange(true, std::memory_order_relaxed) || !_lease.TryClaimOwner())
             return GatewayResult::Refused;
         GatewayDetail::LeaseOwner close{_lease};
         if (!request.target.Valid() || !RestartGrantDetail::Nonzero(request.approval) ||
@@ -171,7 +176,8 @@ public:
             if (request.purpose == Purpose::ClearRestart)
             {
                 RestartGrantClearance clear(session);
-                return clear.Clear({target.scope, target.root, binding.reviewDigest}) == ClearanceStatus::ClearedDurably
+                auto const outcome = clear.Clear({target.scope, target.root, binding.reviewDigest});
+                return outcome == ClearanceStatus::ClearedDurably && _authority.ConfirmTerminated(*execution)
                     ? GatewayResult::ClearedDurably : GatewayResult::Unconfirmed;
             }
 
@@ -179,7 +185,7 @@ public:
                 preSpent->review.selectionDigest, binding.reviewDigest, binding.operatorId};
             RestartGrantMarker marker(session);
             auto const outcome = marker.Record({target.scope, target.root, binding.reviewDigest});
-            if (outcome != RestartGrantMarkerStatus::RecordedDurably ||
+            if (outcome != RestartGrantMarkerStatus::RecordedDurably || !_authority.ConfirmTerminated(*execution) ||
                 !_authority.PublishMarker({expected, binding.approval, execution->timeline}))
                 return GatewayResult::Unconfirmed;
             return GatewayResult::RecordedDurably;
@@ -316,6 +322,6 @@ private:
 
     Authority& _authority;
     Lease& _lease;
-    bool _used = false;
+    std::atomic<bool> _used{false};
 };
 }

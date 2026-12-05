@@ -1,6 +1,8 @@
 #include "PB59RestartRecoveryGateway.h"
 #include <iostream>
+#include <latch>
 #include <stdexcept>
+#include <thread>
 
 namespace
 {
@@ -521,7 +523,10 @@ struct GatewayLease : Database
     using Database::Database;
     ClearanceDigest timeline = Timeline;
     bool attested = false, allowedToOpen = false;
+    std::atomic<bool> ownerClaimed{false};
     std::uint64_t deadlineClock = 50;
+
+    bool TryClaimOwner() noexcept { return !ownerClaimed.exchange(true, std::memory_order_relaxed); }
 
     std::optional<Proof::ExecutionLease> Attest(Proof::RootIdentity const&, Proof::Purpose) noexcept
     {
@@ -577,7 +582,9 @@ struct AuthorityFixture
     bool const* open = nullptr;
     bool* allowOpen = nullptr;
     unsigned spendCalls = 0, verifications = 0, publications = 0;
-    bool publish = true;
+    bool publish = true, terminated = true;
+    std::latch* spendEntered = nullptr;
+    std::latch* resumeSpend = nullptr;
 
     template<class Lease>
     void Offer(Lease& lease, Proof::GatewayRequest const& request)
@@ -605,6 +612,11 @@ struct AuthorityFixture
     {
         CHECK(open && !*open);
         ++spendCalls;
+        if (spendCalls == 1 && spendEntered && resumeSpend)
+        {
+            spendEntered->count_down();
+            resumeSpend->wait();
+        }
         if (offered && spentIds.insert(request.approval).second)
             return offered;
         return std::nullopt;
@@ -628,6 +640,12 @@ struct AuthorityFixture
         if (publish)
             prior = marker;
         return publish;
+    }
+
+    bool ConfirmTerminated(Proof::ExecutionLease const&)
+    {
+        CHECK(open && !*open);
+        return terminated;
     }
 };
 
@@ -668,6 +686,40 @@ void GatewayCommitAndReplay()
     Proof::RestartRecoveryGateway clear(authority, clearLease);
     CHECK(clear.Run(ClearGateway) == Proof::GatewayResult::ClearedDurably);
     CHECK(storedMarker && !custodyHeld && clearLease.commits == 1 && clearLease.writes == 3);
+}
+
+void GatewayConcurrentOwnership()
+{
+    bool storedMarker = false;
+    MarkLease lease(storedMarker);
+    AuthorityFixture authority;
+    authority.Offer(lease, MarkGateway);
+    std::latch entered(1), resume(1);
+    authority.spendEntered = &entered;
+    authority.resumeSpend = &resume;
+    MarkAdapter first(authority, lease), alias(authority, lease);
+    Proof::GatewayResult winner = Proof::GatewayResult::Refused;
+    std::thread worker([&] { winner = first.Run(MarkGateway); });
+    entered.wait();
+    CHECK(first.Run(MarkGateway) == Proof::GatewayResult::Refused);
+    CHECK(alias.Run(MarkGateway) == Proof::GatewayResult::Refused);
+    CHECK(lease.attested && !lease.opens && !lease.abandons && authority.spendCalls == 1);
+    resume.count_down();
+    worker.join();
+    CHECK(winner == Proof::GatewayResult::RecordedDurably);
+    CHECK(lease.opens == 1 && lease.commits == 1 && authority.spentIds.size() == 1);
+}
+
+void GatewayClosureRequiresIndependentFence()
+{
+    bool stored = false;
+    MarkLease lease(stored);
+    AuthorityFixture authority;
+    authority.Offer(lease, MarkGateway);
+    authority.terminated = false;
+    MarkAdapter gateway(authority, lease);
+    CHECK(gateway.Run(MarkGateway) == Proof::GatewayResult::Unconfirmed);
+    CHECK(stored && lease.commits == 1 && !authority.publications && !authority.prior);
 }
 
 template<class Alter>
@@ -791,6 +843,8 @@ int main()
         failures - markerFailures << " failures\n";
     auto const gatewayChecks = checks, gatewayFailures = failures;
     GatewayCommitAndReplay();
+    GatewayConcurrentOwnership();
+    GatewayClosureRequiresIndependentFence();
     GatewayRefusesUnverifiedEvidence();
     GatewayClearanceOutcomes();
     CanonicalReview();
