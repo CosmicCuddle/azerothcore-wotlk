@@ -35,7 +35,7 @@ def main():
             item, "namespace\n{\nstd::string ItemSaveCharges", "bool Item::AppendItemInstanceSave"
         ),
         "stage_grant.inc": excerpt(
-            storage, "bool Player::StagePB59AttachedGrantSave", "bool Player::AppendPB59InventorySaveBatch"
+            storage, "bool Player::CapturePB59DetachedGrantSave", "bool Player::AppendPB59InventorySaveBatch"
         ),
         "membership.inc": excerpt(enchant, "bool HasItemEnchantMod", "uint32 GetItemEnchantMod"),
         "checked.inc": excerpt(script, "bool ScriptMgr::OnPB59GrantItemCreate", "bool ScriptMgr::CanApplySoulboundFlag"),

@@ -83,10 +83,11 @@ public:
     // No REPLACE and no upsert. A collision on the instance GUID or on the
     // inventory owner/bag/slot causes the entire transaction to be discarded.
     [[nodiscard]] bool InsertGrant(InventoryWriterTransaction const& transaction, GrantSavePermit& permit,
-        GrantStorageRow const& row) noexcept
+        GrantStorageRow row) noexcept
     {
         if (CurrentInventoryWrite() != transaction || !row.owner || !row.item || !row.entry ||
-            row.bag == row.item || row.duration < 0 || row.charges.empty() || row.charges.size() > 255 ||
+            !row.position || static_cast<std::uint8_t>(row.position) != row.slot || row.bag == row.item ||
+            row.duration < 0 || row.charges.empty() || row.charges.size() > 255 ||
             row.enchantments.empty() || row.enchantments.size() > 65535 || row.text.size() > 65535 ||
             !permit.Consume(transaction, row.owner, row.item))
             return FailWrite();
@@ -107,6 +108,7 @@ public:
                 !Insert(transaction, prefix + "character_inventory (guid, bag, slot, item) VALUES (?, ?, ?, ?)", link))
                 return FailWrite();
             _inserted = true;
+            permit._staged.emplace(std::move(row));
             return true;
         }
         catch (...)

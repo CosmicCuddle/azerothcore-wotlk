@@ -253,8 +253,27 @@ public:
     };
 
     [[nodiscard]] static std::optional<PB59Grant> ReservePB59Grant(uint32 entry, int32 randomProperty);
+
+    // Stable slot in the serialized owner context. It also clears if a
+    // native script directly deletes this item during a later callback.
+    class PB59DetachedGrant final
+    {
+    public:
+        PB59DetachedGrant() = default;
+        ~PB59DetachedGrant();
+        PB59DetachedGrant(PB59DetachedGrant const&) = delete;
+        PB59DetachedGrant& operator=(PB59DetachedGrant const&) = delete;
+        [[nodiscard]] Item const* Get() const noexcept { return _item.get(); }
+
+    private:
+        friend class Item;
+        friend class Player;
+        [[nodiscard]] Item* Release() noexcept;
+        std::unique_ptr<Item> _item;
+    };
+
     [[nodiscard]] static bool MaterializePB59Grant(PB59Grant& grant, Player const& owner,
-        PB59::Custody::GrantCreationPermit& permit, std::unique_ptr<Item>& retained) noexcept;
+        PB59::Custody::GrantCreationPermit& permit, PB59DetachedGrant& retained) noexcept;
 
     Item();
     void AddToWorld() override;

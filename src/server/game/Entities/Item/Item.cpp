@@ -1328,8 +1328,8 @@ ItemTemplate const* PB59GrantTemplate(uint32 entry, int32 randomProperty)
     return proto;
 }
 
-// If a native hook deletes the item directly, invalidate the owning slot
-// before either the next hook or the caller can touch or destroy it again.
+// Keep the stable owning slot valid until the item is transferred to inventory.
+// A later native hook can delete an earlier grant before commit.
 class PB59MaterializingItem final : public Item
 {
 public:
@@ -1341,17 +1341,18 @@ public:
     std::unique_ptr<Item>* callbackOwner = nullptr;
 };
 
-struct PB59GrantCallbackLifetime
-{
-    std::unique_ptr<Item>& retained;
-    PB59MaterializingItem* item;
+}
 
-    ~PB59GrantCallbackLifetime()
-    {
-        if (retained.get() == item)
-            item->callbackOwner = nullptr;
-    }
-};
+Item::PB59DetachedGrant::~PB59DetachedGrant()
+{
+    delete Release();
+}
+
+Item* Item::PB59DetachedGrant::Release() noexcept
+{
+    if (auto* item = static_cast<PB59MaterializingItem*>(_item.get()))
+        item->callbackOwner = nullptr;
+    return _item.release();
 }
 
 std::unique_ptr<Item> Item::CreatePB59Detached(uint32 entry, int32 randomProperty)
@@ -1391,9 +1392,9 @@ std::optional<Item::PB59Grant> Item::ReservePB59Grant(uint32 entry, int32 random
 }
 
 bool Item::MaterializePB59Grant(PB59Grant& grant, Player const& owner, PB59::Custody::GrantCreationPermit& permit,
-    std::unique_ptr<Item>& retained) noexcept
+    PB59DetachedGrant& retained) noexcept
 {
-    if (retained || !grant._guid || !permit.Current())
+    if (retained.Get() || !grant._guid || !permit.Current())
         return false;
 
     try
@@ -1415,8 +1416,9 @@ bool Item::MaterializePB59Grant(PB59Grant& grant, Player const& owner, PB59::Cus
         auto const guid = ObjectGuid::Create<HighGuid::Item>(low);
         // Object's native construct hook can run here. All GUID claims,
         // including this object's one-shot permit, are already consumed.
-        retained = std::make_unique<PB59MaterializingItem>();
-        auto* const item = static_cast<PB59MaterializingItem*>(retained.get());
+        retained._item = std::make_unique<PB59MaterializingItem>();
+        auto* const item = static_cast<PB59MaterializingItem*>(retained._item.get());
+        item->callbackOwner = &retained._item;
         if (!permit.Current() || !item->CreateInternal(low, grant._entry, nullptr, false))
             return false;
 
@@ -1433,7 +1435,7 @@ bool Item::MaterializePB59Grant(PB59Grant& grant, Player const& owner, PB59::Cus
         struct Context
         {
             PB59::Custody::GrantCreationPermit const& permit;
-            std::unique_ptr<Item> const& retained;
+            PB59DetachedGrant const& retained;
             Item const* item;
             ItemTemplate const* proto;
             PB59::Recovery::ItemFieldValues values;
@@ -1447,7 +1449,7 @@ bool Item::MaterializePB59Grant(PB59Grant& grant, Player const& owner, PB59::Cus
         auto const stillCurrent = [](void const* raw) noexcept
         {
             auto const& callback = *static_cast<Context const*>(raw);
-            if (!callback.permit.Current() || callback.retained.get() != callback.item)
+            if (!callback.permit.Current() || callback.retained.Get() != callback.item)
                 return false;
 
             auto const& created = *callback.item;
@@ -1462,8 +1464,6 @@ bool Item::MaterializePB59Grant(PB59Grant& grant, Player const& owner, PB59::Cus
                 created.PB59CopyFieldValues(values) && values == callback.values &&
                 created.PB59CopyUpdateMask(mask) && mask == callback.mask;
         };
-        PB59GrantCallbackLifetime lifetime{retained, item};
-        item->callbackOwner = &retained;
         return sScriptMgr->OnPB59GrantItemCreate(item, proto, &owner, stillCurrent, &context) &&
             stillCurrent(&context);
     }
