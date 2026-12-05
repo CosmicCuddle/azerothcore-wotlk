@@ -5457,6 +5457,9 @@ void Spell::SendResurrectRequest(Player* target)
 
 void Spell::TakeCastItem()
 {
+    if (_suppressCastItemConsumption && m_spellInfo->Speed == 0.0f && !m_spellInfo->IsChanneled())
+        return;
+
     Unit* unitCaster = m_caster->ToUnit();
     if (!unitCaster)
         return;
