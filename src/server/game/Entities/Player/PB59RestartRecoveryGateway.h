@@ -53,7 +53,7 @@ concept RestartGatewayAuthority = requires(Authority& authority, GatewayRequest 
 // in this backend while the transaction is open. Abandon idempotently
 // closes without committing; CommitDurably closes the lease on every outcome.
 template<class Lease>
-concept RestartGatewayLease = requires(Lease& lease, RootIdentity const& target, Purpose purpose,
+concept GatewayLease = requires(Lease& lease, RootIdentity const& target, Purpose purpose,
     ClearanceTransaction const& transaction, std::uint32_t owner, std::span<std::uint32_t const> keys,
     std::string_view sql, std::span<ClearanceParameter const> parameters)
 {
@@ -62,16 +62,83 @@ concept RestartGatewayLease = requires(Lease& lease, RootIdentity const& target,
     { lease.Operator() } noexcept -> std::same_as<std::optional<std::string_view>>;
     { lease.Now() } noexcept -> std::same_as<std::uint64_t>;
     { lease.Open(target.scope) } noexcept -> std::same_as<std::optional<ClearanceTransaction>>;
-    { lease.ReadLockedRestartMarker(transaction, target.scope, target.root) }
-        -> std::same_as<std::optional<RecordedRestartGrantMarker>>;
-    { lease.ReadLockedGrantSelection(transaction, target.scope, target.root) }
-        -> std::same_as<std::optional<CommittedGrantSelection>>;
     { lease.ReadInventory(transaction, owner, keys) } -> std::same_as<std::optional<WholeInventoryObservation>>;
     { lease.ReadInteger(transaction, sql, parameters) } noexcept -> std::same_as<std::optional<std::uint64_t>>;
     { lease.Execute(transaction, sql, parameters) } noexcept -> std::same_as<std::optional<std::uint64_t>>;
     { lease.CommitDurably(transaction) } noexcept -> std::same_as<bool>;
     { lease.Abandon() } noexcept -> std::same_as<void>;
 };
+
+template<class Lease>
+concept RestartGatewayLease = GatewayLease<Lease> && requires(Lease& lease, RootIdentity const& target,
+    ClearanceTransaction const& transaction)
+{
+    { lease.ReadLockedRestartMarker(transaction, target.scope, target.root) }
+        -> std::same_as<std::optional<RecordedRestartGrantMarker>>;
+    { lease.ReadLockedGrantSelection(transaction, target.scope, target.root) }
+        -> std::same_as<std::optional<CommittedGrantSelection>>;
+};
+
+namespace GatewayDetail
+{
+template<GatewayLease Lease>
+struct LeaseOwner
+{
+    Lease& lease;
+    ~LeaseOwner() { lease.Abandon(); }
+};
+
+template<GatewayLease Lease>
+class LeaseSession
+{
+public:
+    std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
+    {
+        if (scope != _spent.binding.target.scope || !Current())
+            return std::nullopt;
+        auto opened = _lease.Open(scope);
+        return opened == _execution.transaction && Current() ? opened : std::nullopt;
+    }
+
+    std::optional<ClearanceTransaction> CurrentTransaction() noexcept
+    {
+        return Current() ? std::optional(_execution.transaction) : std::nullopt;
+    }
+
+    std::optional<std::uint64_t> ReadInteger(ClearanceTransaction const& tx, std::string_view sql,
+        std::span<ClearanceParameter const> params) noexcept
+    {
+        return CurrentTransaction() == tx ? _lease.ReadInteger(tx, sql, params) : std::nullopt;
+    }
+
+    void Abandon() noexcept { _lease.Abandon(); }
+
+protected:
+    LeaseSession(Lease& lease, ExecutionLease const& execution, SpentApproval const& spent) noexcept
+        : _lease(lease), _execution(execution), _spent(spent) {}
+
+    bool Current() noexcept
+    {
+        auto const now = _lease.Now();
+        return _lease.CurrentExecution() == _execution && _lease.Operator() == _spent.binding.operatorId &&
+            _spent.spentAt <= now && now < _spent.expiresAt;
+    }
+
+    bool ExactRoot(ClearanceTransaction const& tx, StoreScope const& scope, Attempt root) noexcept
+    {
+        return CurrentTransaction() == tx && _spent.binding.target == RootIdentity{scope, root};
+    }
+
+    bool CommitOwned(ClearanceTransaction const& tx) noexcept
+    {
+        return CurrentTransaction() == tx && _lease.CommitDurably(tx) && !_lease.CurrentExecution();
+    }
+
+    Lease& _lease;
+    ExecutionLease const& _execution;
+    SpentApproval const& _spent;
+};
+}
 
 template<RestartGatewayAuthority Authority, RestartGatewayLease Lease>
 class RestartRecoveryGateway final
@@ -85,7 +152,7 @@ public:
     {
         if (std::exchange(_used, true))
             return GatewayResult::Refused;
-        LeaseOwner close{_lease};
+        GatewayDetail::LeaseOwner close{_lease};
         if (!request.target.Valid() || !RestartGrantDetail::Nonzero(request.approval) ||
             (request.purpose != Purpose::RecordRestartMarker && request.purpose != Purpose::ClearRestart))
             return GatewayResult::Refused;
@@ -124,12 +191,6 @@ public:
     }
 
 private:
-    struct LeaseOwner
-    {
-        Lease& lease;
-        ~LeaseOwner() { lease.Abandon(); }
-    };
-
     [[nodiscard]] bool ValidHandoff(GatewayRequest const& requested, ExecutionLease const& execution,
         PreSpentRestartReview const& proof)
     {
@@ -151,24 +212,19 @@ private:
         return bytes && _authority.VerifyReview(proof.issuer, *bytes, proof.signature, binding.reviewDigest);
     }
 
-    class Session final
+    class Session final : public GatewayDetail::LeaseSession<Lease>
     {
+        using Base = GatewayDetail::LeaseSession<Lease>;
+        using Base::_execution;
+        using Base::_lease;
+        using Base::Current;
+        using Base::ExactRoot;
+
     public:
+        using Base::CurrentTransaction;
+
         Session(Lease& lease, ExecutionLease const& execution, PreSpentRestartReview const& proof) noexcept
-            : _lease(lease), _execution(execution), _proof(proof) {}
-
-        std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
-        {
-            if (scope != _proof.spent.binding.target.scope || !Current())
-                return std::nullopt;
-            auto opened = _lease.Open(scope);
-            return opened == _execution.transaction && Current() ? opened : std::nullopt;
-        }
-
-        std::optional<ClearanceTransaction> CurrentTransaction() noexcept
-        {
-            return Current() ? std::optional(_execution.transaction) : std::nullopt;
-        }
+            : Base(lease, execution, proof.spent), _proof(proof) {}
 
         std::optional<std::string_view> CurrentRecoveryOperator(ClearanceTransaction const& tx) noexcept
         {
@@ -234,12 +290,6 @@ private:
                 ? _lease.ReadInventory(tx, owner, keys) : std::nullopt;
         }
 
-        std::optional<std::uint64_t> ReadInteger(ClearanceTransaction const& tx, std::string_view sql,
-            std::span<ClearanceParameter const> params) noexcept
-        {
-            return CurrentTransaction() == tx ? _lease.ReadInteger(tx, sql, params) : std::nullopt;
-        }
-
         std::optional<std::uint64_t> Execute(ClearanceTransaction const& tx, std::string_view sql,
             std::span<ClearanceParameter const> params) noexcept
         {
@@ -248,25 +298,10 @@ private:
 
         bool CommitDurably(ClearanceTransaction const& tx) noexcept
         {
-            return _journalVerified && CurrentTransaction() == tx && _lease.CommitDurably(tx) &&
-                !_lease.CurrentExecution();
+            return _journalVerified && this->CommitOwned(tx);
         }
-
-        void Abandon() noexcept { _lease.Abandon(); }
 
     private:
-        bool Current() noexcept
-        {
-            auto const now = _lease.Now();
-            return _lease.CurrentExecution() == _execution && _lease.Operator() == _proof.spent.binding.operatorId &&
-                _proof.spent.spentAt <= now && now < _proof.spent.expiresAt;
-        }
-
-        bool ExactRoot(ClearanceTransaction const& tx, StoreScope const& scope, Attempt root) noexcept
-        {
-            return CurrentTransaction() == tx && _proof.spent.binding.target == RootIdentity{scope, root};
-        }
-
         template<class Request>
         bool TakeReview(ClearanceTransaction const& tx, Request const& request, Purpose purpose) noexcept
         {
@@ -275,8 +310,6 @@ private:
                 approval.purpose == purpose && request.approval == approval.reviewDigest;
         }
 
-        Lease& _lease;
-        ExecutionLease const& _execution;
         PreSpentRestartReview const& _proof;
         bool _journalVerified = false, _reviewUsed = false;
     };

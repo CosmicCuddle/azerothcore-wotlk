@@ -53,10 +53,32 @@ authorizing release. Independent publication can fail after the marker
 has committed. Retain custody in that case and reconcile the exact
 state before issuing any new approval.
 
-Neither legacy clearance purpose is admitted by this restart
-prototype. Legacy parity still needs exact child or verified-absent
-proof with an explicit refusal to substitute for a restart grant. The
-read-only status reader, real signer and durable spend implementation,
+## Legacy parity
+
+`RecoveryGateway<Authority, Lease>::Run` routes one typed attempt to
+the same private lease and independent authority interfaces. Both
+legacy purposes use `SpendLegacy` and the distinct
+`EncodeLegacyReview` domain, then run existing
+`WholeInventoryClearance` on the guarded session. The same authority
+store must enforce one-use IDs across `Spend` and `SpendLegacy`.
+
+With the exclusive store gate and existing root and child history checks
+complete, the legacy verifier reads the restart marker, grant journal
+header and grant journal members for the exact root. These three fixed
+queries use shared locking reads. Any row, missing permission, or
+incomplete result refuses the fallback. An old-epoch artifact for the
+same root also blocks it.
+
+`ClearUnchanged` preserves the existing verified-absent and no-child
+rules. For `ClearRecovered`, the pre-spent review also requires an
+independently authenticated `AcknowledgedLegacyChild` with the exact
+root, child, receipt, save sequence, timeline and canonical inventory
+observed after the acknowledged recovery execution. A row written by
+the journal principal alone cannot authorize legacy release. The Core
+verifier still checks the exact seal, whole inventory, references and
+mixed-set rule on the locked lease.
+
+The read-only status reader, real signer and durable spend implementation,
 privileged backend and effective-grant manifest also remain open. The
 standalone fixtures use no database role, network service or production
 activation. Their API-surface check proves the caller has no raw

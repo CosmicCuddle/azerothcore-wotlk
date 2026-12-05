@@ -1,4 +1,4 @@
-#include "PB59WholeInventoryClearance.h"
+#include "PB59LegacyRecoveryGateway.h"
 #include <iostream>
 #include <stdexcept>
 
@@ -448,6 +448,199 @@ void Transactions()
         CHECK(clearance.Clear(transport.request) == ClearanceStatus::Refused && transport.opens == 1);
     }
 }
+
+namespace Proof = PB59::Custody::RecoveryProof;
+constexpr ClearanceDigest Timeline{108}, Executor{109}, Issuer{110}, ApprovalId{111};
+
+struct LegacyLease : Transport
+{
+    using Transport::Transport;
+    bool attested = false, allowedToOpen = false;
+    unsigned artifactReads = 0;
+    std::array<Result, 3> restartArtifacts{0, 0, 0};
+
+    std::optional<Proof::ExecutionLease> Attest(Proof::RootIdentity const& target, Proof::Purpose) noexcept
+    {
+        CHECK(!open && !attested && target == Proof::RootIdentity{Scope, Root});
+        attested = true;
+        return CurrentExecution();
+    }
+
+    std::optional<Proof::ExecutionLease> CurrentExecution() noexcept
+    {
+        return attested ? std::optional(Proof::ExecutionLease{current, Executor, Timeline}) : std::nullopt;
+    }
+
+    std::optional<std::string_view> Operator() noexcept { return request.operatorId; }
+    std::uint64_t Now() noexcept { return 50; }
+
+    std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
+    {
+        CHECK(attested && allowedToOpen);
+        return Transport::Open(scope);
+    }
+
+    Result ReadInteger(ClearanceTransaction const& transaction, std::string_view sql,
+        std::span<ClearanceParameter const> params) noexcept
+    {
+        auto const& artifactSql = Proof::LegacyGatewayStatement::RestartArtifacts;
+        auto const found = std::ranges::find(artifactSql, sql);
+        if (found == artifactSql.end())
+            return Transport::ReadInteger(transaction, sql, params);
+        CheckTransaction(transaction);
+        CHECK((std::ranges::equal(params, std::array{
+            ClearanceParameter(Scope.installation), ClearanceParameter(Scope.realm),
+            ClearanceParameter(Root.generation), ClearanceParameter(Root.ordinal)})));
+        CHECK(reads == (request.recovery ? 15u : 9u));
+        auto const index = static_cast<std::size_t>(found - artifactSql.begin());
+        CHECK(index == artifactReads++);
+        return restartArtifacts[index];
+    }
+
+    // This fixture drives the legacy purpose on the combined API only.
+    std::optional<RecordedRestartGrantMarker> ReadLockedRestartMarker(ClearanceTransaction const&,
+        StoreScope const&, Attempt)
+    {
+        CHECK(false);
+        return std::nullopt;
+    }
+
+    std::optional<CommittedGrantSelection> ReadLockedGrantSelection(ClearanceTransaction const&,
+        StoreScope const&, Attempt)
+    {
+        CHECK(false);
+        return std::nullopt;
+    }
+
+    bool CommitDurably(ClearanceTransaction const& tx) noexcept
+    {
+        auto const result = Transport::CommitDurably(tx);
+        attested = false;
+        return result;
+    }
+
+    void Abandon() noexcept
+    {
+        if (std::exchange(attested, false))
+            Transport::Abandon();
+    }
+};
+
+struct LegacyAuthorityFixture
+{
+    LegacyLease& lease;
+    Proof::PreSpentLegacyReview offered;
+    std::string signedBytes;
+    ClearanceDigest signedDigest;
+    bool spent = false;
+    unsigned spends = 0, verifications = 0;
+
+    LegacyAuthorityFixture(LegacyLease& backend, Proof::GatewayRequest const& request) : lease(backend),
+        offered{{{request.target, request.purpose, backend.review.binding.operatorId, request.approval,
+            backend.review.binding.digest, {}}, {backend.current, Executor, Timeline}, 40, 45, 60},
+            backend.review, {Issuer, 1}, "legacy fixture signature", {}},
+        signedBytes(Proof::EncodeLegacyReview(offered.spent.binding, offered.review, offered.issuer).value_or("")),
+        signedDigest(offered.spent.binding.reviewDigest)
+    {
+        CHECK(!signedBytes.empty());
+        if (offered.review.binding.recovery)
+        {
+            std::string inventory;
+            CHECK(Proof::ReviewEncoding::AppendInventory(inventory, offered.review.expected));
+            offered.child = Proof::AcknowledgedLegacyChild{request.target, *offered.review.binding.recovery,
+                Timeline, std::move(inventory)};
+        }
+    }
+
+    std::optional<Proof::PreSpentLegacyReview> SpendLegacy(Proof::GatewayRequest const&,
+        Proof::ExecutionLease const&)
+    {
+        CHECK(!lease.open);
+        ++spends;
+        if (std::exchange(spent, true))
+            return std::nullopt;
+        return offered;
+    }
+
+    std::optional<Proof::PreSpentRestartReview> Spend(Proof::GatewayRequest const&, Proof::ExecutionLease const&)
+    {
+        CHECK(false);
+        return std::nullopt;
+    }
+
+    bool VerifyReview(Proof::ReviewIssuer const& issuer, std::string_view bytes, std::string_view signature,
+        ClearanceDigest const& digest)
+    {
+        CHECK(!lease.open);
+        ++verifications;
+        lease.allowedToOpen = issuer.issuer == Issuer && issuer.keyVersion == 1 && bytes == signedBytes &&
+            signature == "legacy fixture signature" && digest == signedDigest;
+        return lease.allowedToOpen;
+    }
+
+    bool PublishMarker(Proof::AcknowledgedMarker const&)
+    {
+        CHECK(false);
+        return false;
+    }
+};
+
+constexpr Proof::GatewayRequest Recover{{Scope, Root}, Proof::Purpose::ClearRecovered, ApprovalId};
+constexpr Proof::GatewayRequest Unchanged{{Scope, Root}, Proof::Purpose::ClearUnchanged, ApprovalId};
+
+template<class Change>
+void RejectLegacyGateway(Change change, bool opens, bool scans = false)
+{
+    LegacyLease lease;
+    LegacyAuthorityFixture authority(lease, Recover);
+    change(lease, authority);
+    Proof::RecoveryGateway gateway(authority, lease);
+    CHECK(gateway.Run(Recover) == (opens ? Proof::GatewayResult::Unconfirmed : Proof::GatewayResult::Refused));
+    CHECK(lease.opens == unsigned(opens) && lease.scanned == scans && !lease.writes && !lease.durable);
+    CHECK(gateway.Run(Unchanged) == Proof::GatewayResult::Refused && authority.spends == 1);
+}
+
+void LegacyGatewayParity()
+{
+    for (auto const& request : {Recover, Unchanged})
+    {
+        LegacyLease lease(request.purpose == Proof::Purpose::ClearRecovered);
+        LegacyAuthorityFixture authority(lease, request);
+        Proof::RecoveryGateway gateway(authority, lease);
+        CHECK(gateway.Run(request) == Proof::GatewayResult::ClearedDurably);
+        CHECK(lease.durable && lease.writes == 3 && lease.artifactReads == 3 && lease.commits == 1);
+        CHECK(gateway.Run(request) == Proof::GatewayResult::Refused && authority.spends == 1);
+        Proof::RecoveryGateway second(authority, lease);
+        CHECK(second.Run(request) == Proof::GatewayResult::Refused && authority.spends == 2 && lease.opens == 1);
+    }
+
+    RejectLegacyGateway([](auto&, auto& authority) { authority.offered.child.reset(); }, false);
+    RejectLegacyGateway([](auto&, auto& authority) { ++authority.offered.child->child.saveSequence; }, false);
+    RejectLegacyGateway([](auto&, auto& authority) { ++authority.offered.child->timeline[0]; }, false);
+    RejectLegacyGateway([](auto&, auto& authority) { ++authority.offered.child->target.root.ordinal; }, false);
+    RejectLegacyGateway([](auto&, auto& authority) { authority.offered.child->inventoryBytes.back() ^= 1; }, false);
+    RejectLegacyGateway([](auto&, auto& authority) { ++authority.offered.review.expected.instances[0].count; }, false);
+    for (std::size_t index = 0; index < Proof::LegacyGatewayStatement::RestartArtifacts.size(); ++index)
+    {
+        RejectLegacyGateway([index](auto& lease, auto&) { lease.restartArtifacts[index] = 1; }, true);
+        RejectLegacyGateway([index](auto& lease, auto&) { lease.restartArtifacts[index].reset(); }, true);
+    }
+    RejectLegacyGateway([](auto& lease, auto&) { lease.observation.externalReferences.push_back(201); }, true, true);
+
+    LegacyLease absentLease(false);
+    absentLease.restartArtifacts[1] = 1;
+    LegacyAuthorityFixture absentAuthority(absentLease, Unchanged);
+    Proof::RecoveryGateway absent(absentAuthority, absentLease);
+    CHECK(absent.Run(Unchanged) == Proof::GatewayResult::Unconfirmed);
+    CHECK(absentLease.artifactReads == 2 && !absentLease.scanned && !absentLease.writes);
+
+    LegacyLease lease;
+    lease.fault = Fault::LostCommitAck;
+    LegacyAuthorityFixture authority(lease, Recover);
+    Proof::RecoveryGateway gateway(authority, lease);
+    CHECK(gateway.Run(Recover) == Proof::GatewayResult::Unconfirmed);
+    CHECK(lease.durable && lease.commits == 1 && gateway.Run(Recover) == Proof::GatewayResult::Refused);
+}
 }
 
 int main()
@@ -458,5 +651,9 @@ int main()
     RejectBadRows();
     Transactions();
     std::cout << "whole inventory clearance: " << checks << " checks, " << failures << " failures\n";
+    auto const existingChecks = checks, existingFailures = failures;
+    LegacyGatewayParity();
+    std::cout << "legacy recovery gateway: " << checks - existingChecks << " checks, " <<
+        failures - existingFailures << " failures\n";
     return failures ? 1 : 0;
 }
