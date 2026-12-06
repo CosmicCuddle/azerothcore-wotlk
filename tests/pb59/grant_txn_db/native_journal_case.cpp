@@ -232,7 +232,9 @@ enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAft
     DriftBeforeInsert, EntryPointBinding,
     // #240 status owner
     StatusMatchingRecord, StatusOutcomeVsTermination, StatusCaller, StatusLedgerReceipt, StatusObservers,
-    StatusEvidenceAndTermination };
+    StatusEvidenceAndTermination,
+    // #244 retained terminal status
+    RetainedAfterObserverLoss, RetainedAbsentBeforeRetention, RetainedWitnessForgeries, RetainedRevocationAndLedger };
 
 struct Scenario
 {
@@ -622,6 +624,14 @@ std::map<std::string, Scenario> const Cases{
     {"status240_ledger_receipt_mismatch", {.markers = 1, .fence = Fence::StatusLedgerReceipt}},
     {"status240_observer_loss_closure_sharing", {.markers = 1, .fence = Fence::StatusObservers}},
     {"status240_missing_evidence_live_or_unbound_worker", {.fence = Fence::StatusEvidenceAndTermination}},
+    // #244 retained terminal status (CS01 #80 7458968643): the owner pinned to a terminal signer instead of the live
+    // observer, with a witness signed from the original observer's real absence check.
+    {"status244_retained_witness_after_observer_loss", {.markers = 1, .fence = Fence::RetainedAfterObserverLoss}},
+    {"status244_absent_or_lost_before_retention", {.markers = 1, .fence = Fence::RetainedAbsentBeforeRetention}},
+    {"status244_wrong_signer_stale_timeline_tampered_witness", {.markers = 1,
+        .fence = Fence::RetainedWitnessForgeries}},
+    {"status244_revocation_and_exact_ledger_retained_mode", {.markers = 1,
+        .fence = Fence::RetainedRevocationAndLedger}},
 };
 
 char const* Name(S status)
@@ -3449,10 +3459,25 @@ struct StatusAuthority
     unsigned authorizations = 0, evidenceReads = 0, audits = 0;
     std::string auditDetail;
 
+    // #244 retained mode (HARNESS record store and clock).
+    std::optional<RP::SignedTerminalRecoveryEvidence> terminal, terminalLater;
+    unsigned terminalReads = 0;
+    std::uint64_t statusTime = 1000;
+    RP::StartupFence fence = StatusFence;
+
     [[nodiscard]] std::optional<RP::StartupFence> CurrentStatusFence() noexcept
     {
-        return fenceHeld ? std::optional(StatusFence) : std::nullopt;
+        return fenceHeld ? std::optional(fence) : std::nullopt;
     }
+
+    [[nodiscard]] std::optional<RP::SignedTerminalRecoveryEvidence> ReadRetainedTerminalEvidence(
+        RP::GatewayRequest const&, RP::StartupFence const&)
+    {
+        ++terminalReads;
+        return terminalLater && terminalReads > 1 ? terminalLater : terminal;
+    }
+
+    [[nodiscard]] std::uint64_t StatusTime() noexcept { return statusTime; }
 
     [[nodiscard]] GrantIsolation CheckReadOnlyGrantAndSchema(RP::MySqlCustodyObserverSettings const& settings)
         noexcept
@@ -3504,6 +3529,7 @@ struct StatusAuthority
 };
 
 static_assert(RP::MySqlRecoveryStatusAccess<StatusAuthority>);
+static_assert(RP::MySqlRetainedTerminalStatusAccess<StatusAuthority>);
 
 using StatusResult = RP::ReconciliationResult;
 
@@ -3534,6 +3560,7 @@ struct StatusOptions
     std::optional<std::uint64_t> connectionId;     // the settings' claim (default: the status connection's own)
     RP::DurableApprovalLedger const* ledger = nullptr;
     RP::PinnedEvidenceKey const* reviewKey = nullptr;
+    RP::PinnedEvidenceKey const* terminalKey = nullptr;    // #244: retained mode with this pinned terminal signer
 };
 
 // One owner on a fresh status connection, one Inspect, then the single-use refusal.
@@ -3550,15 +3577,14 @@ Inspected InspectStatus(RP::MySqlRecoveryFence& fence, StatusAuthority authority
         LeaseGone(thread);
     }
     std::uint64_t const claimed = options.connectionId.value_or(thread);
-    RP::MySqlCustodyObserverSettings settings{StatusFence, claimed, Custody, ServerUuid(), StatusAccountId,
+    RP::MySqlCustodyObserverSettings settings{authority.fence, claimed, Custody, ServerUuid(), StatusAccountId,
         StatusRoleId};
     ClearanceTransaction const observer{LeaseAllocator(), claimed, 1};
     auto const ledger = StatusLedger();
     Inspected out{StatusResult::ConflictingOrUnknown, StatusResult::ConflictingOrUnknown, std::move(authority), {},
         {}, {}};
+    auto const inspect = [&](auto& owner)
     {
-        RP::MySqlRecoveryStatusOwner owner(out.authority, fence, std::move(connection), std::move(settings),
-            observer);
         RP::GatewayRequest const request{RP::RootIdentity{Scope(), Root}, RP::Purpose::RecordRestartMarker,
             StatusApproval};
         out.result = owner.Inspect(request, options.ledger ? *options.ledger : ledger,
@@ -3567,6 +3593,18 @@ Inspected InspectStatus(RP::MySqlRecoveryFence& fence, StatusAuthority authority
         out.second = owner.Inspect(request, options.ledger ? *options.ledger : ledger,
             RP::Purpose::RecordRestartMarker, options.reviewKey ? *options.reviewKey : signedBy.reviewKey,
             signedBy.keys);
+    };
+    if (options.terminalKey)
+    {
+        RP::MySqlRecoveryStatusOwner owner(out.authority, *options.terminalKey, std::move(connection),
+            std::move(settings), observer);
+        inspect(owner);
+    }
+    else
+    {
+        RP::MySqlRecoveryStatusOwner owner(out.authority, fence, std::move(connection), std::move(settings),
+            observer);
+        inspect(owner);
     }
     LeaseGone(thread);
     out.sessionsAfter = StatusSessions();
@@ -3585,7 +3623,8 @@ void CheckInspected(std::string const& label, Inspected const& got, StatusResult
     Check(label + "_status_connection_closed", got.sessionsAfter == "0", got.sessionsAfter);
     Emit(label + "_counts", true, "authorizations " + std::to_string(got.authority.authorizations) +
         " evidence " + std::to_string(got.authority.evidenceReads) + " audits " +
-        std::to_string(got.authority.audits) + " audit " + got.authority.auditDetail);
+        std::to_string(got.authority.audits) + " terminal " + std::to_string(got.authority.terminalReads) +
+        " audit " + got.authority.auditDetail);
     Emit(label + "_status_statements", true, std::to_string(got.ran.total) + " " + got.ran.text);
     Emit(label + "_status_server_errors", true, got.errors);
 }
@@ -3898,6 +3937,284 @@ void Status240EvidenceAndTermination(Scenario const& s)
     Check("review_digest_approval_unused", Consumed(signedBy.digest) == "0", Consumed(signedBy.digest));
 }
 
+// ---- #244 retained terminal status (CS01 #80 7458968643) --------------------------------------------------------
+//
+// REAL: everything #240 used, plus MySqlRecoveryFence::ObserveTermination on the original observer (a positive
+// absence check of the worker's thread) and the exact VerifyTerminalRecoveryWitness through the owner's retained mode.
+// SIMULATED (HARNESS): the independent attester that binds and signs the witness (fixture key 25), the retained
+// record store that returns it, and the status clock (StatusTime = 1000), on top of #240's simulated caller,
+// evidence store and topology fence.
+
+RP::Test::Ed25519Fixture const terminalSigner{25}, otherTerminalSigner{26};
+RP::PinnedEvidenceKey const TerminalKey = terminalSigner.Pinned(StatusIssuer).value();
+
+RP::SignedTerminalRecoveryEvidence SignWitness(RP::TerminalRecoveryWitness const& witness,
+    RP::Test::Ed25519Fixture const& key = terminalSigner)
+{
+    auto const bytes = RP::EncodeTerminalRecoveryWitness(witness, StatusIssuer);
+    if (!bytes)
+        return {witness, {StatusIssuer, {}, {}}};
+    return {witness, StatusEvidence::Signed(key, *bytes)};
+}
+
+// The attester's step: bind the original observer's real termination observation to the exact spend, then sign.
+std::optional<RP::SignedTerminalRecoveryEvidence> Attest(RP::PhysicalRecoveryIdentity const& observed,
+    StatusEvidence const& signedBy, std::uint64_t observedAt = 30)
+{
+    auto const witness = RP::BindTerminalRecoveryWitness(observed, signedBy.spend, StatusIssuer, observedAt);
+    if (!witness)
+        return std::nullopt;
+    return SignWitness(*witness);
+}
+
+StatusAuthority Retained(StatusEvidence const& signedBy, std::optional<RP::SignedTerminalRecoveryEvidence> witness)
+{
+    auto authority = Holding(signedBy);
+    authority.terminal = std::move(witness);
+    return authority;
+}
+
+StatusOptions RetainedMode()
+{
+    StatusOptions options;
+    options.terminalKey = &TerminalKey;
+    return options;
+}
+
+std::string StatusCustody()
+{
+    return CustodyFingerprint() + "|" + EvidenceFingerprint();
+}
+
+bool KillFenceObserver()
+{
+    std::string const connection = FenceObserverConnection();
+    bool const killed = connection != "0" && Admin().Raw("KILL CONNECTION " + connection);
+    return killed && LeaseGone(std::strtoul(connection.c_str(), nullptr, 10));
+}
+
+void Status244AfterObserverLoss(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    std::string const custody = StatusCustody();
+    std::string const fenceObserver = FenceObserverConnection();
+    auto const observed = run.fence.ObserveTermination(run.worker.execution, run.primary);
+    Check("original_observer_observed_termination", observed.has_value());
+    if (!observed)
+        return;
+    Check("observed_identity_is_the_bound_execution", observed->Valid() && observed->execution ==
+        run.worker.execution && observed->primary == run.primary &&
+        std::to_string(observed->observerConnection) == fenceObserver,
+        std::to_string(observed->workerThread) + " " + std::to_string(observed->observerConnection) + " " +
+        std::to_string(observed->observerThread));
+    auto const witness = Attest(*observed, run.signedBy);
+    Check("witness_bound_and_signed", witness.has_value());
+
+    Check("original_observer_killed", KillFenceObserver());
+    Check("lost_observer_cannot_observe_again", !run.fence.ObserveTermination(run.worker.execution, run.primary));
+    auto got = InspectStatus(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckInspected("live_mode_after_observer_loss", got, StatusResult::ConflictingOrUnknown);
+
+    got = InspectStatus(run.fence, Retained(run.signedBy, witness), run.signedBy, RetainedMode());
+    CheckInspected("retained_after_observer_loss", got, StatusResult::MatchingDurableSuccess);
+    Check("retained_witness_read_before_and_after_snapshot", got.authority.terminalReads == 2 &&
+        got.authority.audits == 1);
+    Check("retained_snapshot_read_only", got.ran.commits == 0 && got.errors.empty() &&
+        got.ran.text.find("rollback") != std::string::npos, got.ran.text);
+
+    auto options = RetainedMode();
+    options.connectionId = observed->observerConnection;
+    got = InspectStatus(run.fence, Retained(run.signedBy, witness), run.signedBy, options);
+    CheckInspected("status_claims_witness_observer_connection", got, StatusResult::ConflictingOrUnknown);
+    Check("witness_observer_connection_refused_before_audit", got.authority.audits == 0);
+
+    Check("no_custody_mutation", StatusCustody() == custody);
+    Check("ledger_receipt_still_pending", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+}
+
+void Status244AbsentBeforeRetention(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    Check("live_worker_yields_no_observation", !run.fence.ObserveTermination(run.worker.execution, run.primary));
+    auto got = InspectStatus(run.fence, Retained(run.signedBy, std::nullopt), run.signedBy, RetainedMode());
+    CheckInspected("no_witness_retained_live_worker", got, StatusResult::ConflictingOrUnknown);
+    Check("no_witness_one_terminal_read_no_audit", got.authority.terminalReads == 1 && got.authority.audits == 0);
+
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    std::string const custody = StatusCustody();
+    got = InspectStatus(run.fence, Retained(run.signedBy, std::nullopt), run.signedBy, RetainedMode());
+    CheckInspected("terminated_but_never_retained", got, StatusResult::ConflictingOrUnknown);
+
+    // The original observer is lost before any witness was retained: nothing can produce one now.
+    Check("original_observer_killed_before_retention", KillFenceObserver());
+    Check("lost_observer_yields_no_observation", !run.fence.ObserveTermination(run.worker.execution,
+        run.primary));
+    got = InspectStatus(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckInspected("live_mode_after_loss_before_retention", got, StatusResult::ConflictingOrUnknown);
+    got = InspectStatus(run.fence, Retained(run.signedBy, std::nullopt), run.signedBy, RetainedMode());
+    CheckInspected("retained_mode_after_loss_before_retention", got, StatusResult::ConflictingOrUnknown);
+    Check("no_custody_mutation", StatusCustody() == custody);
+    Check("ledger_receipt_still_pending", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+}
+
+void Status244WitnessForgeries(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    std::string const custody = StatusCustody();
+    auto const observed = run.fence.ObserveTermination(run.worker.execution, run.primary);
+    Check("original_observer_observed_termination", observed.has_value());
+    if (!observed)
+        return;
+    auto const exact = Attest(*observed, run.signedBy);
+    Check("witness_bound_and_signed", exact.has_value());
+    if (!exact)
+        return;
+    auto const& signedBy = run.signedBy;
+    auto const refused = [&](std::string const& label, StatusAuthority authority,
+        RP::PinnedEvidenceKey const* key = &TerminalKey)
+    {
+        StatusOptions options;
+        options.terminalKey = key;
+        auto const got = InspectStatus(run.fence, std::move(authority), signedBy, options);
+        CheckInspected(label, got, StatusResult::ConflictingOrUnknown);
+        Check(label + "_refused_before_audit", got.authority.audits == 0);
+    };
+
+    refused("wrong_signer", Retained(signedBy, SignWitness(exact->witness, otherTerminalSigner)));
+    {
+        auto otherVersion = TerminalKey;
+        otherVersion.identity.keyVersion = 2;
+        refused("pinned_key_other_version", Retained(signedBy, exact), &otherVersion);
+    }
+    {
+        auto const reviewAsTerminal = signedBy.reviewKey;
+        refused("review_key_pinned_as_terminal", Retained(signedBy, exact), &reviewAsTerminal);
+    }
+    {
+        // Stale timeline: a witness from another timeline, correctly signed.
+        auto stale = exact->witness;
+        stale.physical.primary.timeline = stale.physical.execution.timeline = Fill(0x7F);
+        refused("witness_stale_timeline", Retained(signedBy, SignWitness(stale)));
+        // The topology moved on: the current fence names a new timeline, the evidence the old one.
+        auto moved = Retained(signedBy, exact);
+        moved.fence = RP::StartupFence{Scope(), Fill(0x7F), 8};
+        refused("current_fence_on_new_timeline", std::move(moved));
+    }
+    {
+        auto otherServer = exact->witness;
+        otherServer.physical.primary.serverUuid = OtherUuid();
+        refused("witness_other_primary", Retained(signedBy, SignWitness(otherServer)));
+    }
+    {
+        auto future = exact->witness;
+        future.observedAt = 2000;
+        refused("witness_observed_in_future", Retained(signedBy, SignWitness(future)));
+        auto early = exact->witness;
+        early.observedAt = 10;
+        refused("witness_observed_before_spend", Retained(signedBy, SignWitness(early)));
+    }
+    {
+        auto tampered = *exact;
+        tampered.signature.bytes[7] ^= 1;
+        refused("witness_signature_tampered", Retained(signedBy, tampered));
+        auto field = *exact;
+        ++field.witness.physical.workerThread;
+        refused("witness_field_changed_unsigned", Retained(signedBy, field));
+        auto otherSpend = signedBy.spend;
+        ++otherSpend.expiresAt;
+        auto const forOther = RP::BindTerminalRecoveryWitness(*observed, otherSpend, StatusIssuer, 30);
+        Check("witness_for_other_spend_bound", forOther.has_value());
+        if (forOther)
+            refused("witness_for_other_spend", Retained(signedBy, SignWitness(*forOther)));
+    }
+    {
+        // A different, validly signed witness on the second read (before vs after the snapshot).
+        auto later = Retained(signedBy, exact);
+        later.terminalLater = Attest(*observed, signedBy, 31);
+        auto const got = InspectStatus(run.fence, std::move(later), signedBy, RetainedMode());
+        CheckInspected("witness_changed_during_snapshot", got, StatusResult::ConflictingOrUnknown);
+        Check("changed_witness_after_full_snapshot", got.authority.terminalReads == 2 && got.authority.audits == 1);
+    }
+    auto const got = InspectStatus(run.fence, Retained(signedBy, exact), signedBy, RetainedMode());
+    CheckInspected("positive_control", got, StatusResult::MatchingDurableSuccess);
+    Check("no_custody_mutation", StatusCustody() == custody);
+    Check("ledger_receipt_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
+}
+
+void Status244RevocationAndLedger(Scenario const& s)
+{
+    StatusRun run(s);
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    std::string const custody = StatusCustody();
+    auto const observed = run.fence.ObserveTermination(run.worker.execution, run.primary);
+    Check("original_observer_observed_termination", observed.has_value());
+    if (!observed)
+        return;
+    auto const& signedBy = run.signedBy;
+    auto const witness = Attest(*observed, signedBy);
+    Check("original_observer_killed", KillFenceObserver());
+
+    // Exact ledger match, retained mode.
+    auto got = InspectStatus(run.fence, Retained(signedBy, witness), signedBy, RetainedMode());
+    CheckInspected("retained_receipt_absent", got, StatusResult::ConflictingOrUnknown);
+    Check("receipt_absent_no_terminal_read", got.authority.terminalReads == 0 && got.authority.audits == 0);
+    run.Spend();
+    {
+        auto changed = signedBy;
+        ++changed.evidence.proof.spent.expiresAt;
+        changed.Resign();
+        changed.spend = changed.evidence.proof.spent;
+        auto const forChanged = RP::BindTerminalRecoveryWitness(*observed, changed.spend, StatusIssuer, 30);
+        got = InspectStatus(run.fence, Retained(changed, forChanged ? std::optional(SignWitness(*forChanged)) :
+            std::nullopt), changed, RetainedMode());
+        CheckInspected("retained_receipt_mismatch", got, StatusResult::ConflictingOrUnknown);
+        Check("receipt_mismatch_no_terminal_read", got.authority.terminalReads == 0);
+    }
+    {
+        auto const otherInstance = StatusLedger(62);
+        auto options = RetainedMode();
+        options.ledger = &otherInstance;
+        got = InspectStatus(run.fence, Retained(signedBy, witness), signedBy, options);
+        CheckInspected("retained_ledger_other_instance", got, StatusResult::ConflictingOrUnknown);
+    }
+
+    // Revocation, retained mode.
+    auto wrong = Retained(signedBy, witness);
+    wrong.callerAuthorized = false;
+    got = InspectStatus(run.fence, std::move(wrong), signedBy, RetainedMode());
+    CheckInspected("retained_wrong_caller", got, StatusResult::ConflictingOrUnknown);
+    Check("wrong_caller_nothing_read", got.authority.evidenceReads == 0 && got.authority.terminalReads == 0 &&
+        got.ran.total == 0, got.ran.text);
+    auto atRead = Retained(signedBy, witness);
+    atRead.revokeCallerAtRead = true;
+    got = InspectStatus(run.fence, std::move(atRead), signedBy, RetainedMode());
+    CheckInspected("retained_revoked_at_evidence_read", got, StatusResult::ConflictingOrUnknown);
+    Check("revoked_at_read_no_terminal_read", got.authority.terminalReads == 0 && got.ran.total == 0);
+    auto atSnapshot = Retained(signedBy, witness);
+    atSnapshot.revokeCallerAtAudit = true;
+    got = InspectStatus(run.fence, std::move(atSnapshot), signedBy, RetainedMode());
+    CheckInspected("retained_revoked_during_snapshot", got, StatusResult::ConflictingOrUnknown);
+    Check("revoked_during_snapshot_witness_read_once", got.authority.terminalReads == 1 && got.authority.audits == 1);
+    auto fenceLost = Retained(signedBy, witness);
+    fenceLost.loseFenceAtAudit = true;
+    got = InspectStatus(run.fence, std::move(fenceLost), signedBy, RetainedMode());
+    CheckInspected("retained_topology_fence_lost_during_snapshot", got, StatusResult::ConflictingOrUnknown);
+
+    got = InspectStatus(run.fence, Retained(signedBy, witness), signedBy, RetainedMode());
+    CheckInspected("positive_control", got, StatusResult::MatchingDurableSuccess);
+    Check("no_custody_mutation", StatusCustody() == custody);
+    Check("ledger_receipt_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
+}
+
 void FencePhase(Scenario const& s)
 {
     {
@@ -3930,6 +4247,10 @@ void FencePhase(Scenario const& s)
         case Fence::StatusLedgerReceipt: Status240LedgerReceipt(s); break;
         case Fence::StatusObservers: Status240Observers(s); break;
         case Fence::StatusEvidenceAndTermination: Status240EvidenceAndTermination(s); break;
+        case Fence::RetainedAfterObserverLoss: Status244AfterObserverLoss(s); break;
+        case Fence::RetainedAbsentBeforeRetention: Status244AbsentBeforeRetention(s); break;
+        case Fence::RetainedWitnessForgeries: Status244WitnessForgeries(s); break;
+        case Fence::RetainedRevocationAndLedger: Status244RevocationAndLedger(s); break;
         case Fence::None: break;
     }
     Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
