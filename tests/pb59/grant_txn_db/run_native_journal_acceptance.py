@@ -39,6 +39,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+from test_approval_ledger import initialize_approval_ledger  # noqa: E402  (Codex #240 ledger schema)
 sys.path.insert(0, str(HERE.parent / "collector_db"))
 sys.path.insert(0, str(HERE.parent / "roles_db"))
 from run_grant_txn_db_acceptance import Proxy, build  # noqa: E402
@@ -65,6 +67,24 @@ INPUTS = ["tests/pb59/grant_txn_db/native_journal_case.cpp", "tests/pb59/grant_t
           "src/server/game/Entities/Player/PB59RestartGrantClearance.h",
           "src/server/game/Entities/Player/PB59RecoveryProofPolicy.h",
           "src/server/game/Entities/Player/PB59MySqlRecoveryFence.h",
+          "src/server/game/Entities/Player/PB59MySqlRecoveryStatusOwner.h",
+          "src/server/game/Entities/Player/PB59MySqlRecoveryStatusSession.h",
+          "src/server/game/Entities/Player/PB59DurableRecoveryStatus.h",
+          "src/server/game/Entities/Player/PB59AuthenticatedRecoveryStatus.h",
+          "src/server/game/Entities/Player/PB59DurableApprovalLedger.h",
+          "src/server/game/Entities/Player/PB59SignedRecoveryEvidence.h",
+          "src/server/game/Entities/Player/PB59GatewayReconciliation.h",
+          "src/server/game/Entities/Player/PB59RestartRecoveryGateway.h",
+          "src/server/game/Entities/Player/PB59RestartReviewEncoding.h",
+          "src/server/game/Entities/Player/PB59RestartRecoverySnapshot.h",
+          "src/server/game/Entities/Player/PB59UnchangedRecoverySnapshot.h",
+          "src/server/game/Entities/Player/PB59MySqlRestartRecoverySnapshot.h",
+          "src/server/game/Entities/Player/PB59MySqlUnchangedRecoverySnapshot.h",
+          "src/server/game/Entities/Player/PB59LegacyRecoveryGateway.h",
+          "src/server/database/Database/Implementation/PB59MySqlCustodyObserver.h",
+          "src/server/database/Database/Implementation/PB59GatewayStartup.h",
+          "tests/pb59/fixtures/PB59Ed25519Fixture.h",
+          "tests/pb59/test_approval_ledger.py",
           "src/server/game/Entities/Player/PB59WholeInventoryClearance.h",
           "src/server/game/Entities/Player/PB59WholeInventoryCollector.h",
           "src/server/game/Entities/Player/PB59MySqlWholeInventoryCollector.h",
@@ -139,9 +159,9 @@ def main():
     root.mkdir(mode=0o700)
     work = root / "build"
     work.mkdir(mode=0o700)
-    for name in ("PB59RestartGrantMarker.h", "PB59MySqlRestartGrantMarker.h", "PB59RestartGrantClearance.h",
-                 "PB59MySqlRestartGrantClearance.h", "PB59RecoveryProofPolicy.h", "PB59MySqlRecoveryFence.h"):
-        shutil.copyfile(PLAYER / name, work / name)
+    # #240: the status owner pulls in most of the PB59 player headers; copy them all (overrides still win).
+    for header in sorted(PLAYER.glob("PB59*.h")):
+        shutil.copyfile(header, work / header.name)
     binary = build(work, args.override, "native_journal_case.cpp")   # an override replaces the copies above
     listed = subprocess.run([str(binary), "--list"], capture_output=True, text=True, check=True).stdout.splitlines()
     cases = [line.split() for line in listed]
@@ -187,6 +207,11 @@ def main():
         server.start()
         for case, setup_mode, record_mode, clear_mode in cases:
             fresh()
+            # #240: a fresh real SQLite approval ledger per case, initialized by Codex's own fixture helper.
+            ledger = root / "run" / "status-ledger.sqlite"
+            ledger.unlink(missing_ok=True)
+            initialize_approval_ledger(ledger)
+            env["PB59_STATUS_LEDGER"] = str(ledger)
             socket_path = root / "run" / "proxy.sock"
             events = {}
             phases = [("setup", setup_mode), ("record", record_mode)]
