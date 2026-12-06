@@ -78,7 +78,8 @@ private:
         "AND CAST(TABLE_NAME AS BINARY) IN ('pb59_custody_store', 'pb59_custody_attempt', "
         "'pb59_custody_active_owner', 'pb59_custody_active_item')";
 
-    MySqlCustodyObserver<Authority, &Authority::CurrentStartupFence> _observer;
+    static constexpr auto ReadFence = [](Authority& authority) noexcept { return authority.CurrentStartupFence(); };
+    MySqlCustodyObserver<Authority, ReadFence> _observer;
     std::size_t _readCount = 0;
 };
 }

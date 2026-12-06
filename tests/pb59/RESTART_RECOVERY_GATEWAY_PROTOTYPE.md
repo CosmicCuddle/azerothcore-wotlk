@@ -149,6 +149,18 @@ requires the same physical observer at rollback and the original fence
 after closure. Caller authorization and independent worker termination
 still come from the trusted runtime owner.
 
+`MySqlRecoveryStatusOwner::Inspect` connects the ledger-backed source,
+the existing `MySqlRecoveryFence` and the separate native status observer.
+The caller-bound authority authorizes the exact request before it releases
+any retained signed evidence. It rechecks access around the terminal
+observations and snapshot. The physical observer must have tracked the
+exact worker before BEGIN and have a different connection ID from the
+status observer. There is no substitute for a missing binding or lost
+terminal observation. The owner's status connection is closed even if
+authorization or ledger verification fails before starting a snapshot.
+The caller-bound authority, independently retained terminal evidence across
+process restarts, and the Worldserver entry point still require integration.
+
 `InspectGatewayStartup` composes the existing custody boot check with
 the independent execution store under a startup-owned fence. Both must
 be reconciled before calling the database updater. In particular, an

@@ -53,9 +53,10 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool ConfirmTerminated(ExecutionLease const& execution, MySqlRecoveryPrimary const& primary) noexcept
+    [[nodiscard]] bool ConfirmTerminated(ExecutionLease const& execution, MySqlRecoveryPrimary const& primary,
+        std::uint64_t snapshotConnection = 0) noexcept
     {
-        return _execution == execution && primary == _primary &&
+        return _execution == execution && primary == _primary && snapshotConnection != _observerConnection &&
             Observe(execution.transaction.connection) == ThreadState::Absent;
     }
 

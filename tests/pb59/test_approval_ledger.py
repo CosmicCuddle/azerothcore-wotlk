@@ -5,6 +5,22 @@ import sqlite3
 import subprocess
 
 
+def initialize_approval_ledger(path, instance=61, version=2, primary_key=True):
+    key = "PRIMARY KEY" if primary_key else ""
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE approval_ledger_identity (instance_id BLOB NOT NULL, format INTEGER NOT NULL)")
+        db.execute("INSERT INTO approval_ledger_identity VALUES (?, ?)", (bytes([instance]) + bytes(31), version))
+        db.execute(f"""CREATE TABLE approval_spend (
+            approval_id BLOB NOT NULL {key} CHECK(length(approval_id) = 32),
+            evidence BLOB NOT NULL
+        ) STRICT""")
+        db.execute("""CREATE TABLE approval_resolution (
+            approval_id BLOB NOT NULL PRIMARY KEY CHECK(length(approval_id) = 32),
+            evidence BLOB NOT NULL,
+            outcome INTEGER NOT NULL CHECK(outcome IN (1, 2))
+        ) STRICT""")
+
+
 def exercise_approval_ledger(binary, work):
     committed, spent, refused, unconfirmed = range(4)
     absent, exact, conflicting, unknown = range(4)
@@ -29,25 +45,10 @@ def exercise_approval_ledger(binary, work):
                                 timeout=10, capture_output=True, text=True)
         return tuple(map(int, result.stdout.split()))
 
-    def initialize(path, instance=61, version=2, primary_key=True):
-        key = "PRIMARY KEY" if primary_key else ""
-        with closing(sqlite3.connect(path)) as db, db:
-            db.execute("CREATE TABLE approval_ledger_identity (instance_id BLOB NOT NULL, format INTEGER NOT NULL)")
-            db.execute("INSERT INTO approval_ledger_identity VALUES (?, ?)", (bytes([instance]) + bytes(31), version))
-            db.execute(f"""CREATE TABLE approval_spend (
-                approval_id BLOB NOT NULL {key} CHECK(length(approval_id) = 32),
-                evidence BLOB NOT NULL
-            ) STRICT""")
-            db.execute("""CREATE TABLE approval_resolution (
-                approval_id BLOB NOT NULL PRIMARY KEY CHECK(length(approval_id) = 32),
-                evidence BLOB NOT NULL,
-                outcome INTEGER NOT NULL CHECK(outcome IN (1, 2))
-            ) STRICT""")
-
     ledger = work / "independent-approval.sqlite"
     check(run("spend", ledger, 1) == unconfirmed, "a missing ledger cannot spend")
     check(run("read", ledger, 1) == unknown and not ledger.exists(), "missing ledger stays missing")
-    initialize(ledger)
+    initialize_approval_ledger(ledger)
 
     check(run("read", ledger, 1) == absent, "fresh approval is absent")
     check(run("spend", ledger, 1) == committed, "first process commits the spend")
@@ -107,18 +108,18 @@ def exercise_approval_ledger(binary, work):
                           ("old-format", {"version": 1}),
                           ("wrong-schema", {"primary_key": False})):
         path = work / f"{name}.sqlite"
-        initialize(path, **options)
+        initialize_approval_ledger(path, **options)
         check(run("spend", path, 7) == unconfirmed, f"{name} did not authorize a spend")
     wrong_instance = work / "wrong-instance.sqlite"
     check(run("read", wrong_instance, 7) == unknown, "wrong instance cannot report absent")
     wal = work / "wal.sqlite"
-    initialize(wal)
+    initialize_approval_ledger(wal)
     with closing(sqlite3.connect(wal)) as db:
         check(db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",), "fixture enabled WAL")
     check(run("spend", wal, 7) == unconfirmed, "an unapproved journal mode cannot authorize a spend")
 
     drift = work / "schema-drift.sqlite"
-    initialize(drift)
+    initialize_approval_ledger(drift)
     with closing(sqlite3.connect(drift)) as db, db:
         db.execute("""CREATE TRIGGER changed_receipt AFTER INSERT ON approval_spend
             BEGIN UPDATE approval_spend SET evidence = X'00' WHERE approval_id = NEW.approval_id; END""")
@@ -129,7 +130,7 @@ def exercise_approval_ledger(binary, work):
               "schema refusal did not insert a receipt")
 
     reconciliation = work / "disposition.sqlite"
-    initialize(reconciliation)
+    initialize_approval_ledger(reconciliation)
     all_reconciled, pending, disposition_unknown = 1, 0, 2
     still_held, success = 4, 5
     startup_held, startup_ready = 1, 2
@@ -168,7 +169,7 @@ def exercise_approval_ledger(binary, work):
     check(run("disposition", reconciliation, 0) == pending, "mismatched disposition cannot admit startup")
 
     signed = work / "signed-status.sqlite"
-    initialize(signed)
+    initialize_approval_ledger(signed)
     denied, held, matched = range(3)
     check(status(signed, 10) == (denied, 1, 0, 0), "valid signatures without a spend cannot query custody")
     check(run("signed-spend", signed, 10) == committed, "signed status spend is durable")
