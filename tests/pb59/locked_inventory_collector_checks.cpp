@@ -1,5 +1,6 @@
 #include "PB59MySqlWholeInventoryCollector.h"
 #include "PB59MySqlUnchangedRecoverySnapshot.h"
+#include "PB59MySqlRestartRecoverySnapshot.h"
 #include <cstring>
 #include <iostream>
 
@@ -9,6 +10,7 @@ using namespace PB59::Custody;
 using namespace InventoryCollector;
 namespace Status = RecoveryProof;
 namespace Snapshot = Status::UnchangedSnapshotDetail;
+namespace Restart = Status::RestartSnapshotDetail;
 
 constexpr ClearanceTransaction Transaction{{17}, 61, 9};
 constexpr std::uint32_t Owner = 45;
@@ -33,6 +35,12 @@ enum class ChildCase
     ActiveOwner, ActiveItem, PartialAudit
 };
 
+enum class RestartCase
+{
+    None, Exact, MissingMarker, WrongMarker, InvalidMarker, WrongEpoch, WrongAllocator, OldFormat, NoPlan,
+    MissingMember, ExtraMember, WrongPosition, AlteredPayload, RehashedPayload, WrongPayloadOwner, OutsideSeal
+};
+
 using WireRow = std::vector<std::optional<std::string>>;
 struct FakeStatement
 {
@@ -53,6 +61,8 @@ FakeStatement* current = nullptr;
 Fault fault = Fault::None;
 StatusCase statusCase = StatusCase::Inventory;
 ChildCase childCase = ChildCase::None;
+RestartCase restartCase = RestartCase::None;
+bool recordingMarker = false;
 unsigned checks = 0, failures = 0, prepared = 0, closed = 0, warning = 0;
 unsigned nOwnerLinks = 0, ownerPages = 0;
 unsigned affectedQuery;
@@ -97,6 +107,8 @@ void Reset(Fault injected = Fault::None, unsigned links = 70)
     fault = injected;
     statusCase = StatusCase::Inventory;
     childCase = ChildCase::None;
+    restartCase = RestartCase::None;
+    recordingMarker = false;
     prepared = closed = warning = ownerPages = 0;
     affectedQuery = 1;
     held = true;
@@ -238,11 +250,84 @@ std::optional<WholeInventoryObservation> Scan(std::span<std::uint32_t const> key
 Status::StartupFence constexpr StatusFence{{5, 2, {225}}, {33}, 44};
 Attempt constexpr StatusRoot{6, 7};
 ClearanceDigest constexpr ReviewDigest{231};
+ClearanceDigest constexpr PreviousReview{232};
+AllocatorIncarnation constexpr RestartAllocator{75};
+std::uint64_t constexpr PlanSerial = 19;
 
 template<std::size_t N>
 std::string Bytes(std::array<std::uint8_t, N> const& data)
 {
     return {reinterpret_cast<char const*>(data.data()), data.size()};
+}
+
+LockedGrantJournal::Member FixtureJournal(RestartCase scenario)
+{
+    GrantStorageRow row;
+    row.owner = scenario == RestartCase::WrongPayloadOwner ? 46 : 45;
+    row.item = 200;
+    row.entry = 25;
+    row.charges = "0";
+    row.enchantments = "0 0";
+    if (scenario == RestartCase::AlteredPayload || scenario == RestartCase::RehashedPayload)
+        row.flags = 1;
+    return {row.item, GrantJournalCodec::Encode(row).value()};
+}
+
+ClearanceDigest FixtureDigest(RestartCase scenario = RestartCase::Exact)
+{
+    auto const member = FixtureJournal(scenario);
+    return GrantJournalCodec::Digest(StatusFence.scope, StatusRoot, RestartAllocator,
+        std::span(&member, 1), GrantJournalFormat, PlanSerial).value();
+}
+
+bool PopulateRestartEvidence(FakeStatement& stmt, std::string_view table)
+{
+    if (table == "pb59_custody_grant_set")
+    {
+        CHECK(stmt.parameters.back() == 2);
+        Project(stmt, Restart::SealColumns);
+        stmt.rows = {{Bytes(RestartAllocator), "2"}};
+    }
+    else if (table == "pb59_custody_grant_candidate")
+    {
+        CHECK(stmt.parameters.back() == 3 && Has(stmt.sql, "ORDER BY pb59_custody_grant_candidate.`position`"));
+        Project(stmt, Restart::CandidateColumns);
+        stmt.rows = restartCase == RestartCase::OutsideSeal
+            ? std::vector<WireRow>{{"0", "201"}, {"1", "202"}}
+            : std::vector<WireRow>{{"0", "200"}, {"1", "201"}};
+    }
+    else if (table == "pb59_custody_grant_write_set")
+    {
+        CHECK(stmt.parameters.back() == 2);
+        Project(stmt, Restart::JournalColumns);
+        stmt.rows = {{Bytes(restartCase == RestartCase::WrongEpoch ? RestoreEpoch{18} : StatusFence.scope.epoch),
+            Bytes(restartCase == RestartCase::WrongAllocator ? AllocatorIncarnation{19} : RestartAllocator),
+            Bytes(FixtureDigest(restartCase == RestartCase::RehashedPayload ? restartCase : RestartCase::Exact)),
+            restartCase == RestartCase::OldFormat ? "1" : "2", "1", restartCase == RestartCase::NoPlan ? "0" : "19"}};
+    }
+    else if (table == "pb59_custody_grant_write_member")
+    {
+        CHECK(stmt.parameters.back() == 2 && Has(stmt.sql, "ORDER BY pb59_custody_grant_write_member.`position`"));
+        Project(stmt, Restart::JournalMemberColumns);
+        if (restartCase != RestartCase::MissingMember)
+            stmt.rows = {{restartCase == RestartCase::WrongPosition ? "1" : "0", "200",
+                FixtureJournal(restartCase).payload}};
+        if (restartCase == RestartCase::ExtraMember)
+            stmt.rows.push_back({"1", "201", FixtureJournal(RestartCase::Exact).payload});
+    }
+    else if (table == "pb59_custody_restart_marker")
+    {
+        CHECK(stmt.parameters.back() == 2);
+        Project(stmt, Restart::MarkerColumns);
+        auto const digest = recordingMarker ? ReviewDigest : PreviousReview;
+        if (restartCase != RestartCase::MissingMarker)
+            stmt.rows = {{Bytes(StatusFence.scope.epoch), Bytes(RestartAllocator), Bytes(FixtureDigest()),
+                Bytes(restartCase == RestartCase::WrongMarker ? ClearanceDigest{99} : digest),
+                restartCase == RestartCase::InvalidMarker ? "" : "fixture-operator"}};
+    }
+    else
+        return false;
+    return true;
 }
 
 void PopulateStatus(FakeStatement& stmt, std::string_view table)
@@ -261,6 +346,8 @@ void PopulateStatus(FakeStatement& stmt, std::string_view table)
     CHECK(stmt.parameters[3] == 7 || (childKeys && childCase != ChildCase::None &&
         (table == "pb59_custody_member" || table == "pb59_custody_active_owner" ||
             table == "pb59_custody_active_item")));
+    if (restartCase != RestartCase::None && PopulateRestartEvidence(stmt, table))
+        return;
     bool const hasAudit = statusCase == StatusCase::Cleared || statusCase == StatusCase::PartialAudit ||
         statusCase == StatusCase::WrongDigest;
     if (table == "pb59_custody_attempt" && !Has(stmt.sql, "AND root_generation = ?"))
@@ -272,7 +359,7 @@ void PopulateStatus(FakeStatement& stmt, std::string_view table)
         {
             root[13] = "2026-12-05 00:00:00.000000";
             root[14] = "fixture-operator";
-            root[15] = childCase != ChildCase::None ? "2" : "1";
+            root[15] = restartCase != RestartCase::None ? "3" : childCase != ChildCase::None ? "2" : "1";
             if (statusCase != StatusCase::PartialAudit)
                 root[16] = statusCase == StatusCase::WrongDigest ? Bytes(ClearanceDigest{192}) : Bytes(ReviewDigest);
         }
@@ -361,9 +448,14 @@ struct StatusSession : Session
     [[nodiscard]] std::optional<Status::CustodyStatusSnapshot> ReadPrimarySnapshot(
         Status::ReconciliationAttempt const& attempt)
     {
-        auto result = attempt.approved.purpose == Status::Purpose::ClearUnchanged
-            ? Status::ReadNativeUnchangedRecoverySnapshot(*this, observer, StatusFence, attempt)
-            : Status::ReadNativeLegacyRecoverySnapshot(*this, observer, StatusFence, attempt);
+        auto const purpose = attempt.approved.purpose;
+        std::optional<Status::CustodyStatusSnapshot> result;
+        if (purpose == Status::Purpose::ClearUnchanged)
+            result = Status::ReadNativeUnchangedRecoverySnapshot(*this, observer, StatusFence, attempt);
+        else if (purpose == Status::Purpose::ClearRecovered)
+            result = Status::ReadNativeLegacyRecoverySnapshot(*this, observer, StatusFence, attempt);
+        else
+            result = Status::ReadNativeRestartRecoverySnapshot(*this, observer, StatusFence, attempt);
         CHECK(!current && prepared == closed);
         return result;
     }
@@ -450,6 +542,55 @@ void CheckRecoveredSnapshot()
     childCase = ChildCase::Exact;
     affectedQuery = 5;
     CHECK(reader.Inspect(query) == Result::ConflictingOrUnknown);
+}
+
+void CheckRestartSnapshot()
+{
+    using Result = Status::ReconciliationResult;
+    StatusSession session;
+    auto const& target = session.expected.approved.target;
+    session.expected.journal = Status::Materialization{target, session.expected.original, RestartAllocator,
+        {200, 201}, {200}, FixtureDigest(), PlanSerial};
+    session.expected.approved.purpose = Status::Purpose::RecordRestartMarker;
+    Status::RecoveryStatusReader reader(session);
+    Status::GatewayRequest request{target, session.expected.approved.purpose, session.expected.approved.approval};
+
+    ResetStatus(StatusCase::Held);
+    restartCase = RestartCase::Exact;
+    recordingMarker = true;
+    CHECK(reader.Inspect(request) == Result::MatchingDurableSuccess && prepared == 11);
+    ResetStatus(StatusCase::Held);
+    restartCase = RestartCase::MissingMarker;
+    recordingMarker = true;
+    CHECK(reader.Inspect(request) == Result::StillHeld && prepared == 11);
+
+    request.purpose = session.expected.approved.purpose = Status::Purpose::ClearRestart;
+    session.expected.approved.marker = RecordedRestartGrantMarker{
+        StatusFence.scope, StatusRoot, RestartAllocator, FixtureDigest(), PreviousReview, "fixture-operator"};
+    ResetStatus(StatusCase::Held);
+    restartCase = RestartCase::Exact;
+    CHECK(reader.Inspect(request) == Result::StillHeld && prepared == 11);
+    ResetStatus(StatusCase::Cleared);
+    restartCase = RestartCase::Exact;
+    CHECK(reader.Inspect(request) == Result::MatchingDurableSuccess && prepared == 11);
+
+    for (auto scenario : {RestartCase::MissingMarker, RestartCase::WrongMarker, RestartCase::InvalidMarker,
+            RestartCase::WrongEpoch, RestartCase::WrongAllocator, RestartCase::OldFormat, RestartCase::NoPlan,
+            RestartCase::MissingMember, RestartCase::ExtraMember, RestartCase::WrongPosition,
+            RestartCase::AlteredPayload, RestartCase::RehashedPayload, RestartCase::WrongPayloadOwner,
+            RestartCase::OutsideSeal})
+    {
+        ResetStatus(StatusCase::Cleared);
+        restartCase = scenario;
+        CHECK(reader.Inspect(request) == Result::ConflictingOrUnknown);
+    }
+    ResetStatus(StatusCase::Child);
+    restartCase = RestartCase::Exact;
+    CHECK(reader.Inspect(request) == Result::ConflictingOrUnknown && prepared == 4);
+    ResetStatus(StatusCase::Cleared, Fault::LostGuard);
+    restartCase = RestartCase::Exact;
+    affectedQuery = 8;
+    CHECK(reader.Inspect(request) == Result::ConflictingOrUnknown);
 }
 }
 
@@ -710,5 +851,9 @@ int main()
     CheckRecoveredSnapshot();
     std::cout << "native recovered custody status: " << checks - unchangedChecks << " checks, "
         << failures - unchangedFailures << " failures\n";
+    auto const recoveredChecks = checks, recoveredFailures = failures;
+    CheckRestartSnapshot();
+    std::cout << "native restart recovery status: " << checks - recoveredChecks << " checks, "
+        << failures - recoveredFailures << " failures\n";
     return failures ? 1 : 0;
 }
