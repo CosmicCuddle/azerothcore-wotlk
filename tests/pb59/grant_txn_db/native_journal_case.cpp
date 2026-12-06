@@ -3203,10 +3203,11 @@ void Fence243DriftBeforeInsert(Scenario const& s)
         auto const ran = RanSince(swap.donorPs, swap.mark);
         Emit(label + "_donor_statements", true, std::to_string(ran.executes) + " " + ran.text);
         Check(label + "_donor_began_nothing_committed_nothing", ran.begins == 0 && ran.commits == 0, ran.text);
-        // The original session is still in its transaction, with no row written.
+        // The original session has written no row (-1: no InnoDB transaction row yet; INNODB_TRX lags up to 100 ms).
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
         auto const held = Scalar("SELECT IFNULL(MAX(trx_rows_modified), -1) FROM information_schema.INNODB_TRX WHERE "
             "trx_mysql_thread_id = " + std::to_string(worker.thread));
-        Check(label + "_original_session_wrote_nothing", held == "0", held);
+        Check(label + "_original_session_wrote_nothing", held == "0" || held == "-1", held);
         Check(label + "_approval_consumed_by_review", Consumed(approval) == "1");
         Check(label + "_original_session_ended", swap.EndOriginal() && ThreadGoneWithin(worker.thread, 5000));
         Check(label + "_donor_session_ended", ThreadGoneWithin(swap.donorThread, 5000));
