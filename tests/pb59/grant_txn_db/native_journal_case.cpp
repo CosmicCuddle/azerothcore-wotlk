@@ -3620,7 +3620,20 @@ void Status240Caller(Scenario const& s)
     got = InspectStatus(run.fence, revoked, signedBy);
     CheckInspected("table_select_revoked_after_audit", got, StatusResult::ConflictingOrUnknown);
     Check("table_select_revoked", got.authority.tableRevoked);
-    Check("table_select_revoked_read_denied_1142", got.errors.find("1142") != std::string::npos, got.errors);
+    // The observer's engine check counts the custody tables the session can see. Without SELECT on one, it sees 9 and
+    // stops right after START TRANSACTION, before any custody read (and so before any 1142).
+    Check("table_revoke_stops_at_engine_check", got.ran.executes == 3 && got.ran.begins == 1 && got.errors.empty(),
+        std::to_string(got.ran.executes) + " " + got.errors);
+    {
+        unsigned long probeThread = 0;
+        auto probe = StatusConnection(probeThread);
+        std::string const visible = RawScalar(probe.get(), "SELECT COUNT(*) FROM information_schema.tables WHERE "
+            "TABLE_SCHEMA = DATABASE() AND CAST(TABLE_NAME AS BINARY) LIKE 'pb59\\_custody\\_%'");
+        Check("status_login_sees_9_custody_tables", visible == "9", visible);
+        unsigned const error = mysql_query(probe.get(), "SELECT COUNT(*) FROM pb59_custody_restart_marker") ?
+            mysql_errno(probe.get()) : 0;
+        Check("status_login_marker_read_denied", error == 1142, std::to_string(error));
+    }
     // The audit now refuses the drifted grants before any snapshot.
     got = InspectStatus(run.fence, Holding(signedBy), signedBy);
     CheckInspected("audit_refuses_missing_select", got, StatusResult::ConflictingOrUnknown);
