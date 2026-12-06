@@ -1,0 +1,3260 @@
+// TEST-ONLY: the exact native selected-set journal writer (format 2, #205), the exact RecordMySqlRestartGrantMarker
+// and the exact ClearMySqlRestartGrant (#206), with #208's required session attestation, on a real disposable MySQL
+// (CS01 #80 7438973679, #68 7438858829, #80 7438642428 and #68 7440166192).
+//
+// Up to three processes per case, as restarts would have them. "setup" writes the root and seal with the exact custody
+// Writer as pb59_writer, then materializes the grants with the exact ProtectedGrantWriter and MySqlGrantTransaction.
+// That transaction now writes the journal itself, in the same transaction as the item inserts. Setup then applies the
+// case's faults and exits. "record" is a new process. It hands a dedicated connection, configured for the case, to
+// the exact RecordMySqlRestartGrantMarker as pb59_restart_operator, whose privileges come only through the role
+// pb59_restart_role. Then it reads the database back. "clear", when the case has one, is a third process. It hands a
+// new connection to the exact ClearMySqlRestartGrant as pb59_restart_clearer, whose privileges come only through the
+// role pb59_restart_clearance_role, with a fresh one-use approval.
+//
+// No journal here is written by this harness except where a case says so: the post-commit tampering a database
+// administrator could do, and the forgeries by the world and writer principals. #201's synthetic forged-journal
+// characterization stays separate.
+//
+// HARNESS ONLY, not Core:
+// - The DDL (native_journal_tables.test.sql) and the principals, role and grants (the runner).
+// - The review sources: an independent lease check against PROCESSLIST, the operator identity, and a fixture review
+//   whose selection digest is computed here from the documented format 2 and plan serial with the exact codec. Each
+//   consumes a one-use approval on its own root connection. The clearance source also states the marker it issued.
+//   All of this stands in for the production approval provider, which is fixture-only here: no selected journal,
+//   marker or approval in these databases is an authentic committed selection.
+// - The connection set-up for each case (timeouts, role, sql_mode, reconnect, faults).
+//
+// usage: native_journal_case <socket> <proxy socket> <version> <case> <setup|record|clear>
+//        native_journal_case --list
+#include "grant_txn_session.h"
+
+#include "PB59MySqlRecoveryFence.h"
+#include <unistd.h>
+#include "PB59MySqlRestartGrantClearance.h"
+
+#include <chrono>
+#include <future>
+#include <random>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+namespace Recovery = PB59::Recovery;
+namespace RP = PB59::Custody::RecoveryProof;
+
+namespace
+{
+bool allOk = true;
+std::string operatorPassword, worldPassword, clearerPassword;
+std::string const OperatorAccount = "pb59_restart_operator", OperatorId = "pb59_restart_operator@localhost";
+std::string const RoleId = "`pb59_restart_role`@`%`";
+std::string const ClearerAccount = "pb59_restart_clearer", ClearerId = "pb59_restart_clearer@localhost";
+std::string const ClearRoleId = "`pb59_restart_clearance_role`@`%`";
+std::string const WriterId = "pb59_writer@localhost", WriterRoleId = "`pb59_writer_role`@`%`";
+MYSQL* leaseHandle = nullptr;     // the latest marker or clearance lease, for faults that drift its own session
+constexpr unsigned Bound = 2;
+
+void Check(std::string const& check, bool ok, std::string const& detail = {})
+{
+    allOk = allOk && ok;
+    Emit(check, ok, detail);
+}
+
+std::string Repeat(char const* unit, int times)
+{
+    std::string text;
+    for (int i = 0; i < times; ++i)
+        text += unit;
+    return text;
+}
+
+std::string const BaseEnchants = Repeat("0 ", 36), GrantEnchants = Repeat("0 ", 40);
+
+struct BaseRow
+{
+    std::uint32_t guid;
+    std::uint8_t slot;
+    std::uint32_t entry;
+};
+std::vector<BaseRow> const Base{{101, 23, 19019}, {102, 24, 19020}, {103, 25, 19021}, {104, 26, 6948}};
+
+Recovery::InventoryReadbackInstance BaseInstance(BaseRow const& row)
+{
+    Recovery::InventoryReadbackInstance instance{};
+    instance.guid = row.guid;
+    instance.entry = row.entry;
+    instance.owner = 500;
+    instance.count = 1;
+    instance.charges = std::string("0 0 0 0 0 ");
+    instance.flags = 1u;
+    instance.enchantments = BaseEnchants;
+    instance.durability = 100;
+    instance.text = std::string();
+    return instance;
+}
+
+// Exactly the row DbSession::StageGrantSave stages for a plan position (grant_txn_session.h).
+GrantStorageRow GrantRow(std::size_t position)
+{
+    GrantStorageRow row;
+    row.owner = 500;
+    row.bag = 0;
+    row.slot = static_cast<std::uint8_t>(slotBase + position);
+    row.item = Candidates[position];
+    row.entry = 2589;
+    row.flags = 1;
+    row.durability = static_cast<std::uint16_t>(40 + position);
+    row.randomProperty = -7;
+    row.playedTime = 3;
+    row.charges = "0 0 0 0 0 ";
+    row.enchantments = GrantEnchants;
+    return row;
+}
+
+Recovery::InventoryReadbackInstance GrantInstance(std::size_t position)
+{
+    auto const row = GrantRow(position);
+    Recovery::InventoryReadbackInstance instance{};
+    instance.guid = row.item;
+    instance.entry = row.entry;
+    instance.owner = row.owner;
+    instance.count = 1;
+    instance.charges = row.charges;
+    instance.flags = row.flags;
+    instance.enchantments = row.enchantments;
+    instance.randomProperty = row.randomProperty;
+    instance.durability = row.durability;
+    instance.playedTime = row.playedTime;
+    instance.text = row.text;
+    return instance;
+}
+
+Recovery::InventoryReadbackLink GrantLink(std::size_t position)
+{
+    return {500, 0, static_cast<std::uint8_t>(slotBase + position), Candidates[position]};
+}
+
+// The format-2 digest over the authenticated plan serial, computed independently of the writer from the rows the
+// review expects. Format 1 (no plan) is only for the legacy-journal cases.
+GrantJournalDigest JournalDigest(std::vector<std::size_t> const& positions, Attempt root = Root,
+    RestoreEpoch epoch = Scope().epoch, std::uint32_t format = GrantJournalFormat, std::uint64_t plan = PlanSerial)
+{
+    std::vector<LockedGrantJournal::Member> members;
+    for (auto p : positions)
+        members.push_back({Candidates[p], GrantJournalCodec::Encode(GrantRow(p)).value()});
+    StoreScope scope = Scope();
+    scope.epoch = epoch;
+    return GrantJournalCodec::Digest(scope, root, Allocator(), members, format,
+        format == GrantJournalFormat ? plan : 0).value();
+}
+
+template<class Bytes>
+std::string Hex(Bytes const& bytes)
+{
+    static char const* digits = "0123456789ABCDEF";
+    std::string out = "0x";
+    for (auto b : bytes)
+    {
+        out += digits[static_cast<std::uint8_t>(b) >> 4];
+        out += digits[static_cast<std::uint8_t>(b) & 15];
+    }
+    return out;
+}
+
+ClearanceDigest Fill(std::uint8_t byte)
+{
+    ClearanceDigest digest{};
+    digest.fill(byte);
+    return digest;
+}
+
+// A and B: marker approvals. C and D: clearance approvals.
+ClearanceDigest const ApprovalA = Fill(0xA1), ApprovalB = Fill(0xB2), ApprovalC = Fill(0xC3), ApprovalD = Fill(0xD4);
+
+RestoreEpoch OtherEpoch()
+{
+    auto epoch = Scope().epoch;
+    epoch[15] ^= 1;
+    return epoch;
+}
+
+// ---- scenarios -------------------------------------------------------------------------------------------------
+
+using S = RestartGrantMarkerStatus;
+using G = GrantMaterializationStatus;
+
+// Faults of the native grant transaction.
+enum class Grant { Exact, AckLostApplied, AckLostNotApplied, PlanFirstOnly, KillBeforeJournal, JournalPreseeded,
+    MemberInsertFails, ItemRowTrigger, PayloadTrigger, NoJournalInsert, JournalMetadataLock, JournalRowLock,
+    HandedInTransaction, HeaderPlanTrigger, HeaderEpochTrigger, HeaderCountTrigger, MemberMovedTrigger,
+    MemberGuidTrigger, ExtraMemberTrigger, NoPayloadRead, NoPlanRead };
+// What happens to the committed state before the restart.
+enum class After { None, FlipPayloadByte, SwapPositions, TruncatePayload, DeleteMember, ChangeEpoch,
+    ChangeAllocator, DigestOtherRoot, DigestOtherEpoch, WorldForgesSecond, WriterForgesSecond };
+// How the dedicated operator connection is set up.
+enum class Session { Exact, LockWaitMismatch, RoleNone, NonStrict, ReconnectOn, WorldPrincipal, CharactersDefault,
+    LeaseIdMismatch, PoolReset, InTransaction, AutocommitOff, SameSchemas, OtherRoleExpected,
+    OtherPrincipalExpected };
+// What happens while Record runs.
+enum class During { None, LeaseRevoked, ConnectionKilled, MetadataLockOnJournal, RowLockOnJournal,
+    RowLockOnStoreUnattested, RowLockOnStoreBounded };
+// What root changes before the record or clear process starts: missing, altered or moved equipment, unselected
+// candidates that reappear, and tampered evidence (as a database administrator could leave them).
+enum class Tamper { None, DeleteSelected, DeleteOriginal, DeleteOtherEquipment, AlterSelected, MailSelected,
+    AuctionSelected, GiftSelected, ForeignUnselected, OrphanUnselected, OtherOwnerUnselected, LegacyJournal,
+    PlanChanged, PlanChangedRedigested, PlanNull, MarkerOperatorChanged, MarkerApprovalChanged,
+    MarkerSelectionChanged, MarkerDeleted, ChildAttempt, AlterOtherEquipment };
+// The clearance process: none, one attempt, one attempt then a fresh session with a fresh approval, or two
+// simultaneous attempts on separate leases.
+enum class Clear { None, Once, ThenFresh, Concurrent };
+// Clearance faults: the lease, the review source and interruptions.
+enum class ClearFault { None, ZeroRowBound, RowWaitMismatch, RoleNone, MarkerPrincipal, ReconnectOn, InTransaction,
+    LeaseRevoked, KillAfterAudit, KillAfterItems, KillBeforeCommit, OwnerReleaseFails, MarkerRowLock, RootRowLock,
+    MarkerTableLock, SameApprovalAsMarker, MarkerApprovalReplayed, ApprovalConsumed, ForgedMarkerApproval,
+    ForgedMarkerOperator, ReviewOperatorMismatch, ForgedPlan, ForgedSelection };
+using CS = ClearanceStatus;
+// #208: a session setting that differs at hand-over (start) or drifts on the lease itself after its writes and before
+// its commit. Principal at start means the settings name another account; drifted, COM_CHANGE_USER to acore_world.
+enum class Drift { None, RowWait, MetadataWait, Role, Strict, Schema, PoolReset, Principal, OtherRole };
+// #213 negative controls: the record phase replaces Record with a direct use of a principal's own login.
+enum class Forge { None, OperatorMarker, WriterChildLegacy, LegacyChildAbsent, ClearerOtherRoot, Grants,
+    GateMatrix };
+// #228 physical fence: the record phase exercises MySqlRecoveryFence on real sessions.
+enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAfterBind, ObserverLost, WrongPrimary,
+    IdentitySpoofed, SessionStates, UncertainCommit, ClientClosedServerRunning,
+    // #232 enforcement
+    GatewayAbsentBind, FailedBindGates, GatewayBoundRecordAndClear, DriftBeforeBegin, DriftBeforeCommit,
+    DriftBeforeCommitUnfenced };
+
+struct Scenario
+{
+    Grant grant = Grant::Exact;
+    G grantStatus = G::Committed;
+    char const* durable = "2";          // grant item_instance rows after setup
+    char const* journal = "1|2";        // write_set rows | write_member rows after setup
+    After after = After::None;
+    std::vector<std::size_t> reviewed = {0, 1};   // the positions the review approves as selected
+    Session session = Session::Exact;
+    During during = During::None;
+    bool reattempt = false;             // a fresh session with approval B afterwards
+    bool revokeMarkerInsert = false;
+    bool approvalConsumed = false;
+    S expect = S::Unconfirmed;
+    S expectSecond = S::Unconfirmed;
+    int markers = 0;
+    bool approvalUnused = false;        // the attempt must fail before the review consumes approval A
+    bool verifiedAbsent = false;        // the exact #197 verified-absent route must still clear afterwards
+    double minSeconds = 0, maxSeconds = 10;
+    char const* setupMode = "none";
+    char const* recordMode = "none";
+    // Restart recovery (#206).
+    Tamper beforeRecord = Tamper::None;
+    bool concurrentRecord = false;      // approvals A and B on two leases at once
+    Clear clear = Clear::None;
+    Tamper beforeClear = Tamper::None;
+    ClearFault clearFault = ClearFault::None;
+    CS clearExpect = CS::Unconfirmed;
+    CS clearSecond = CS::Unconfirmed;
+    bool released = false;              // the root ends cleared and its custody keys released
+    bool clearApprovalUnused = false;   // the attempt must fail before the review consumes approval C
+    double clearMin = 0, clearMax = 10;
+    char const* clearMode = "none";
+    // #208 session bounds and the child-attempt control.
+    Drift grantStart = Drift::None;
+    Drift grantDrift = Drift::None;
+    Drift recordDrift = Drift::None;
+    bool operatorDrift = false;         // the source reports another operator after the marker INSERT
+    Drift clearDrift = Drift::None;
+    bool childByWriter = false;         // the exact Writer records a recovery (child) attempt under the root
+    Forge forge = Forge::None;
+    bool gateProbe = false;             // probe the store gate while the source reads and spends the approval
+    bool reviewFollowsDb = false;       // the clearance source serves the altered inventory under approval C
+    Fence fence = Fence::None;
+    bool fenceCleared = false;          // #232: the fence case ends with the root cleared by a fenced clearance
+};
+
+// A clearance case: the marker records first (approval A), then a new process clears (approval C).
+Scenario Cl(Scenario s)
+{
+    s.expect = S::RecordedDurably;
+    s.markers = 1;
+    if (s.clear == Clear::None)
+        s.clear = Clear::Once;
+    return s;
+}
+
+std::map<std::string, Scenario> const Cases{
+    // The native journal, end to end.
+    {"native_commit_records", {.expect = S::RecordedDurably, .markers = 1}},
+    {"native_subset_plan_records", {.grant = Grant::PlanFirstOnly, .durable = "1", .journal = "1|1",
+        .reviewed = {0}, .expect = S::RecordedDurably, .markers = 1}},
+    {"grant_ack_lost_applied_records", {.grant = Grant::AckLostApplied, .grantStatus = G::Unconfirmed,
+        .expect = S::RecordedDurably, .markers = 1, .setupMode = "applied"}},
+    {"grant_ack_lost_not_applied", {.grant = Grant::AckLostNotApplied, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true, .setupMode = "not_applied"}},
+    // Interrupted or failed journal and item writes: neither an item-only nor a journal-only commit.
+    {"killed_after_items_before_journal", {.grant = Grant::KillBeforeJournal, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_header_insert_collides", {.grant = Grant::JournalPreseeded, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "1|0", .verifiedAbsent = true}},
+    {"journal_member_insert_fails", {.grant = Grant::MemberInsertFails, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"item_row_altered_before_reread", {.grant = Grant::ItemRowTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    // #210: the writer verifies the stored header, the member count and every stored member before commit, so a
+    // journal the server stores differently from the staged one rolls back with the items (#207 finding 3).
+    {"journal_payload_altered_on_insert", {.grant = Grant::PayloadTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_header_plan_altered_on_insert", {.grant = Grant::HeaderPlanTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_header_epoch_altered_on_insert", {.grant = Grant::HeaderEpochTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_header_count_altered_on_insert", {.grant = Grant::HeaderCountTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_member_moved_on_insert", {.grant = Grant::MemberMovedTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_member_guid_altered_on_insert", {.grant = Grant::MemberGuidTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_extra_member_on_insert", {.grant = Grant::ExtraMemberTrigger, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    // The readback fails closed when the role cannot read a compared column.
+    {"journal_readback_payload_denied", {.grant = Grant::NoPayloadRead, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"journal_readback_plan_denied", {.grant = Grant::NoPlanRead, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    {"writer_without_journal_insert", {.grant = Grant::NoJournalInsert, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    // LOCK TABLES on the journal table also locks its foreign-key parent, so the bounded wait ends at the seal read,
+    // before anything is written: Refused.
+    {"grant_metadata_lock_on_journal_bounded", {.grant = Grant::JournalMetadataLock, .grantStatus = G::Refused,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    // An uncommitted header for the same root: the journal INSERT itself waits, after both item inserts.
+    {"grant_row_lock_on_journal_insert_bounded", {.grant = Grant::JournalRowLock, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    // The grant lease is handed over inside a transaction holding unrelated pending work: START TRANSACTION would
+    // commit that work implicitly, so Begin must refuse and the close must roll it back.
+    {"grant_lease_handed_over_in_transaction", {.grant = Grant::HandedInTransaction, .grantStatus = G::Refused,
+        .durable = "0", .journal = "0|0", .verifiedAbsent = true}},
+    // Malformed, reordered or replayed journals after commit (as a database administrator could leave them).
+    {"payload_byte_flipped", {.after = After::FlipPayloadByte}},
+    {"members_reordered", {.after = After::SwapPositions}},
+    {"payload_truncated", {.after = After::TruncatePayload}},
+    {"member_deleted", {.after = After::DeleteMember}},
+    {"header_epoch_changed", {.after = After::ChangeEpoch}},
+    {"header_allocator_changed", {.after = After::ChangeAllocator}},
+    {"digest_replayed_from_other_root", {.after = After::DigestOtherRoot}},
+    {"digest_replayed_from_other_epoch", {.after = After::DigestOtherEpoch}},
+    // Forged subsets after a not-applied grant and an unrelated writer that recreated 778 with the exact values.
+    {"world_cannot_forge_journal", {.grant = Grant::AckLostNotApplied, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .after = After::WorldForgesSecond, .reviewed = {1},
+        .setupMode = "not_applied"}},
+    // CHARACTERIZATION: the writer principal's INSERT is not tied to the grant transaction by the database.
+    {"writer_principal_forges_journal", {.grant = Grant::AckLostNotApplied, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .after = After::WriterForgesSecond, .reviewed = {1},
+        .expect = S::RecordedDurably, .markers = 1, .setupMode = "not_applied"}},
+    // The dedicated lease: identity, role, session attestation.
+    {"session_lock_wait_mismatch", {.session = Session::LockWaitMismatch, .approvalUnused = true}},
+    {"session_role_not_active", {.session = Session::RoleNone, .approvalUnused = true}},
+    {"session_not_strict", {.session = Session::NonStrict, .approvalUnused = true}},
+    {"session_reconnect_enabled", {.session = Session::ReconnectOn, .approvalUnused = true}},
+    {"session_wrong_principal", {.session = Session::WorldPrincipal, .approvalUnused = true}},
+    {"session_wrong_default_schema", {.session = Session::CharactersDefault, .approvalUnused = true}},
+    // The operator is connected with its own privileged role, but the settings name another real principal or
+    // role: only the principal or role attestation refuses it (the compensating-guard controls for those checks).
+    {"session_other_role_expected", {.session = Session::OtherRoleExpected, .approvalUnused = true}},
+    {"session_other_principal_expected", {.session = Session::OtherPrincipalExpected, .approvalUnused = true}},
+    {"session_lease_id_mismatch", {.session = Session::LeaseIdMismatch, .approvalUnused = true}},
+    {"session_pool_reset_before_handoff", {.session = Session::PoolReset, .approvalUnused = true}},
+    {"session_handed_over_in_transaction", {.session = Session::InTransaction, .approvalUnused = true}},
+    {"session_autocommit_off", {.session = Session::AutocommitOff, .approvalUnused = true}},
+    {"settings_same_schemas", {.session = Session::SameSchemas, .approvalUnused = true}},
+    {"lease_revoked_mid_record", {.during = During::LeaseRevoked}},
+    {"lease_killed_mid_record", {.during = During::ConnectionKilled}},
+    // Row and metadata lock waits.
+    {"metadata_lock_on_journal_bounded", {.during = During::MetadataLockOnJournal, .minSeconds = 1.5,
+        .maxSeconds = 4}},
+    {"row_lock_on_journal_nowait", {.during = During::RowLockOnJournal, .maxSeconds = 1}},
+    {"row_lock_on_store_bounded", {.during = During::RowLockOnStoreBounded, .approvalUnused = true,
+        .minSeconds = 1.5, .maxSeconds = 4}},
+    // #208 attests innodb_lock_wait_timeout: a 4 s session against the 2 s bound is refused at Open (was #207's
+    // characterization row_lock_on_store_not_attested, which waited 4 s).
+    {"row_wait_mismatch_refused_at_open", {.during = During::RowLockOnStoreUnattested, .approvalUnused = true,
+        .maxSeconds = 1}},
+    // Lost marker acknowledgements, reconciled by a fresh session with a fresh approval.
+    {"marker_ack_lost_applied", {.reattempt = true, .expect = S::Unconfirmed, .expectSecond = S::Unconfirmed,
+        .markers = 1, .recordMode = "applied"}},
+    {"marker_ack_lost_not_applied", {.reattempt = true, .expect = S::Unconfirmed,
+        .expectSecond = S::RecordedDurably, .markers = 1, .recordMode = "not_applied"}},
+    {"reattempt_after_success", {.reattempt = true, .expect = S::RecordedDurably, .expectSecond = S::Unconfirmed,
+        .markers = 1}},
+    // Authority.
+    {"role_without_marker_insert", {.revokeMarkerInsert = true}},
+    {"approval_already_consumed", {.approvalConsumed = true}},
+    // Format 2: a legacy or re-planned journal cannot authorize a marker.
+    {"marker_journal_legacy_format", {.beforeRecord = Tamper::LegacyJournal}},
+    {"marker_plan_serial_redigested", {.beforeRecord = Tamper::PlanChangedRedigested}},
+    {"marker_plan_serial_null", {.beforeRecord = Tamper::PlanNull}},
+    // Missing, moved or reappearing equipment before the marker.
+    {"marker_selected_item_missing", {.beforeRecord = Tamper::DeleteSelected}},
+    {"marker_original_item_missing", {.beforeRecord = Tamper::DeleteOriginal}},
+    {"marker_selected_item_in_mail", {.beforeRecord = Tamper::MailSelected}},
+    {"marker_selected_item_in_auction", {.beforeRecord = Tamper::AuctionSelected}},
+    {"marker_selected_item_gift_wrapped", {.beforeRecord = Tamper::GiftSelected}},
+    {"marker_subset_unselected_present", {.grant = Grant::PlanFirstOnly, .durable = "1", .journal = "1|1",
+        .reviewed = {0}, .beforeRecord = Tamper::ForeignUnselected}},
+    // Simultaneous markers on two leases (A and B): exactly one records.
+    {"concurrent_markers_one_records", {.expect = S::RecordedDurably, .markers = 1, .concurrentRecord = true}},
+
+    // ---- #206 ClearMySqlRestartGrant, a third process on a new clearance-role lease ----
+    // End to end, then a fresh session with approval D finds nothing left to clear.
+    {"clear_after_marker", Cl({.clear = Clear::ThenFresh, .clearExpect = CS::ClearedDurably, .released = true})},
+    // A legitimate selected subset clears; the unselected candidate must stay absent.
+    {"clear_subset_plan", Cl({.grant = Grant::PlanFirstOnly, .durable = "1", .journal = "1|1", .reviewed = {0},
+        .clearExpect = CS::ClearedDurably, .released = true})},
+    {"clear_after_grant_ack_lost_applied", Cl({.grant = Grant::AckLostApplied, .grantStatus = G::Unconfirmed,
+        .setupMode = "applied", .clearExpect = CS::ClearedDurably, .released = true})},
+    {"clear_after_marker_ack_lost_applied", {.reattempt = true, .expect = S::Unconfirmed,
+        .expectSecond = S::Unconfirmed, .markers = 1, .recordMode = "applied", .clear = Clear::Once,
+        .clearExpect = CS::ClearedDurably, .released = true}},
+    {"clear_after_marker_ack_lost_not_applied", {.reattempt = true, .expect = S::Unconfirmed,
+        .expectSecond = S::RecordedDurably, .markers = 1, .recordMode = "not_applied", .clear = Clear::Once,
+        .clearExpect = CS::ClearedDurably, .released = true}},
+    {"clear_without_marker", {.revokeMarkerInsert = true, .clear = Clear::Once}},
+    // Lost clearance acknowledgements, reconciled by a fresh session with approval D.
+    {"clear_ack_lost_applied", Cl({.clear = Clear::ThenFresh, .released = true, .clearMode = "applied"})},
+    {"clear_ack_lost_not_applied", Cl({.clear = Clear::ThenFresh, .clearSecond = CS::ClearedDurably,
+        .released = true, .clearMode = "not_applied"})},
+    // Interrupted clearance transactions roll back whole; a fresh session with approval D then clears.
+    {"clear_killed_after_audit_update", Cl({.clear = Clear::ThenFresh, .clearFault = ClearFault::KillAfterAudit,
+        .clearSecond = CS::ClearedDurably, .released = true})},
+    {"clear_killed_after_key_release", Cl({.clear = Clear::ThenFresh, .clearFault = ClearFault::KillAfterItems,
+        .clearSecond = CS::ClearedDurably, .released = true})},
+    {"clear_killed_before_commit", Cl({.clear = Clear::ThenFresh, .clearFault = ClearFault::KillBeforeCommit,
+        .clearSecond = CS::ClearedDurably, .released = true})},
+    {"clear_owner_release_fails", Cl({.clear = Clear::ThenFresh, .clearFault = ClearFault::OwnerReleaseFails,
+        .clearSecond = CS::ClearedDurably, .released = true})},
+    {"clear_lease_revoked_mid_clear", Cl({.clear = Clear::ThenFresh, .clearFault = ClearFault::LeaseRevoked,
+        .clearSecond = CS::ClearedDurably, .released = true})},
+    // Simultaneous recovery attempts: exactly one clearance commits.
+    {"concurrent_clears_one_clears", Cl({.clear = Clear::Concurrent, .released = true})},
+    {"concurrent_markers_then_concurrent_clears", {.expect = S::RecordedDurably, .markers = 1,
+        .concurrentRecord = true, .clear = Clear::Concurrent, .released = true}},
+    // Missing, altered or moved equipment after the marker.
+    {"clear_selected_item_missing", Cl({.beforeClear = Tamper::DeleteSelected})},
+    {"clear_original_item_missing", Cl({.beforeClear = Tamper::DeleteOriginal})},
+    {"clear_other_equipment_missing", Cl({.beforeClear = Tamper::DeleteOtherEquipment})},
+    {"clear_selected_item_altered", Cl({.beforeClear = Tamper::AlterSelected})},
+    {"clear_selected_item_in_mail", Cl({.beforeClear = Tamper::MailSelected})},
+    {"clear_selected_item_in_auction", Cl({.beforeClear = Tamper::AuctionSelected})},
+    {"clear_selected_item_gift_wrapped", Cl({.beforeClear = Tamper::GiftSelected})},
+    {"clear_subset_unselected_present", Cl({.grant = Grant::PlanFirstOnly, .durable = "1", .journal = "1|1",
+        .reviewed = {0}, .beforeClear = Tamper::ForeignUnselected})},
+    {"clear_subset_unselected_orphan", Cl({.grant = Grant::PlanFirstOnly, .durable = "1", .journal = "1|1",
+        .reviewed = {0}, .beforeClear = Tamper::OrphanUnselected})},
+    {"clear_subset_unselected_other_owner", Cl({.grant = Grant::PlanFirstOnly, .durable = "1", .journal = "1|1",
+        .reviewed = {0}, .beforeClear = Tamper::OtherOwnerUnselected})},
+    // Missing or altered evidence after the marker.
+    {"clear_marker_deleted", Cl({.beforeClear = Tamper::MarkerDeleted})},
+    {"clear_marker_operator_changed", Cl({.beforeClear = Tamper::MarkerOperatorChanged})},
+    {"clear_marker_approval_changed", Cl({.beforeClear = Tamper::MarkerApprovalChanged})},
+    {"clear_marker_selection_changed", Cl({.beforeClear = Tamper::MarkerSelectionChanged})},
+    {"clear_journal_legacy_format", Cl({.beforeClear = Tamper::LegacyJournal})},
+    {"clear_plan_serial_changed", Cl({.beforeClear = Tamper::PlanChanged})},
+    {"clear_plan_serial_redigested", Cl({.beforeClear = Tamper::PlanChangedRedigested})},
+    {"clear_plan_serial_null", Cl({.beforeClear = Tamper::PlanNull})},
+    // Forged, replayed or consumed approvals and reviews (HARNESS source deliberately serves them).
+    {"clear_same_approval_as_marker", Cl({.clearFault = ClearFault::SameApprovalAsMarker})},
+    {"clear_marker_approval_replayed", Cl({.clearFault = ClearFault::MarkerApprovalReplayed})},
+    {"clear_approval_already_consumed", Cl({.clearFault = ClearFault::ApprovalConsumed})},
+    {"clear_forged_marker_approval", Cl({.clearFault = ClearFault::ForgedMarkerApproval})},
+    {"clear_forged_marker_operator", Cl({.clearFault = ClearFault::ForgedMarkerOperator})},
+    {"clear_review_operator_mismatch", Cl({.clearFault = ClearFault::ReviewOperatorMismatch})},
+    {"clear_forged_plan_serial", Cl({.clearFault = ClearFault::ForgedPlan})},
+    {"clear_forged_selection", Cl({.clearFault = ClearFault::ForgedSelection})},
+    // The clearance lease.
+    {"clear_zero_row_bound_refused", Cl({.clearFault = ClearFault::ZeroRowBound, .clearApprovalUnused = true})},
+    {"clear_row_wait_mismatch", Cl({.clearFault = ClearFault::RowWaitMismatch, .clearApprovalUnused = true})},
+    {"clear_role_not_active", Cl({.clearFault = ClearFault::RoleNone, .clearApprovalUnused = true})},
+    {"clear_reconnect_enabled", Cl({.clearFault = ClearFault::ReconnectOn, .clearApprovalUnused = true})},
+    {"clear_handed_over_in_transaction", Cl({.clearFault = ClearFault::InTransaction,
+        .clearApprovalUnused = true})},
+    // The marker role, attested as itself, lacks the clearance privileges: the audit UPDATE is denied.
+    {"clear_by_marker_principal", Cl({.clearFault = ClearFault::MarkerPrincipal})},
+    // Same-transaction locks.
+    {"clear_marker_row_locked_nowait", Cl({.clearFault = ClearFault::MarkerRowLock, .clearMax = 1})},
+    {"clear_root_row_lock_bounded", Cl({.clearFault = ClearFault::RootRowLock, .clearMin = 1.5,
+        .clearMax = 4})},
+    {"clear_marker_table_lock_bounded", Cl({.clearFault = ClearFault::MarkerTableLock, .clearMin = 1.5,
+        .clearMax = 4})},
+    // ---- #208 exact session bounds ----
+    // A writer lease whose session differs at hand-over is refused before any evidence lock.
+    {"grant_row_wait_mismatch_at_start", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantStart = Drift::RowWait}},
+    {"grant_metadata_wait_mismatch_at_start", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantStart = Drift::MetadataWait}},
+    {"grant_role_inactive_at_start", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantStart = Drift::Role}},
+    {"grant_not_strict_at_start", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantStart = Drift::Strict}},
+    {"grant_wrong_schema_at_start", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantStart = Drift::Schema}},
+    {"grant_wrong_principal_at_start", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantStart = Drift::Principal}},
+    // The writer's own role is active and privileged, but the settings name another real role: only the role
+    // attestation refuses it (the compensating-guard control for the role check).
+    {"grant_other_role_expected_at_start", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantStart = Drift::OtherRole}},
+    {"grant_pool_reset_before_handoff", {.grantStatus = G::Refused, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantStart = Drift::PoolReset}},
+    // A writer lease whose session drifts after the items and journal are staged: nothing commits.
+    {"grant_row_wait_drift_before_commit", {.grantStatus = G::Unconfirmed, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantDrift = Drift::RowWait}},
+    {"grant_metadata_wait_drift_before_commit", {.grantStatus = G::Unconfirmed, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantDrift = Drift::MetadataWait}},
+    {"grant_role_drift_before_commit", {.grantStatus = G::Unconfirmed, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantDrift = Drift::Role}},
+    {"grant_strict_drift_before_commit", {.grantStatus = G::Unconfirmed, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantDrift = Drift::Strict}},
+    {"grant_schema_drift_before_commit", {.grantStatus = G::Unconfirmed, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantDrift = Drift::Schema}},
+    // A pool reset rolls the staged work back and restores autocommit: a bare COMMIT would then succeed on nothing.
+    {"grant_pool_reset_before_commit", {.grantStatus = G::Unconfirmed, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantDrift = Drift::PoolReset}},
+    {"grant_principal_change_before_commit", {.grantStatus = G::Unconfirmed, .durable = "0", .journal = "0|0",
+        .verifiedAbsent = true, .grantDrift = Drift::Principal}},
+    // A marker lease whose session drifts after its INSERT: Unconfirmed, no marker.
+    {"marker_row_wait_drift_before_commit", {.maxSeconds = 30, .recordDrift = Drift::RowWait}},
+    {"marker_metadata_wait_drift_before_commit", {.maxSeconds = 30, .recordDrift = Drift::MetadataWait}},
+    {"marker_role_drift_before_commit", {.maxSeconds = 30, .recordDrift = Drift::Role}},
+    {"marker_strict_drift_before_commit", {.maxSeconds = 30, .recordDrift = Drift::Strict}},
+    {"marker_pool_reset_before_commit", {.maxSeconds = 30, .recordDrift = Drift::PoolReset}},
+    {"marker_operator_drift_before_commit", {.maxSeconds = 30, .operatorDrift = true}},
+    // A clearance lease whose session drifts after all its writes: Unconfirmed, held; a fresh lease then clears.
+    {"clear_row_wait_drift_before_commit", Cl({.clear = Clear::ThenFresh, .clearSecond = CS::ClearedDurably,
+        .released = true, .clearMax = 30, .clearDrift = Drift::RowWait})},
+    {"clear_metadata_wait_drift_before_commit", Cl({.clear = Clear::ThenFresh, .clearSecond = CS::ClearedDurably,
+        .released = true, .clearMax = 30, .clearDrift = Drift::MetadataWait})},
+    {"clear_role_drift_before_commit", Cl({.clear = Clear::ThenFresh, .clearSecond = CS::ClearedDurably,
+        .released = true, .clearMax = 30, .clearDrift = Drift::Role})},
+    {"clear_strict_drift_before_commit", Cl({.clear = Clear::ThenFresh, .clearSecond = CS::ClearedDurably,
+        .released = true, .clearMax = 30, .clearDrift = Drift::Strict})},
+    {"clear_pool_reset_before_commit", Cl({.clear = Clear::ThenFresh, .clearSecond = CS::ClearedDurably,
+        .released = true, .clearMax = 30, .clearDrift = Drift::PoolReset})},
+    // ---- Child-attempt negative control (CS01 #68 7440166192) ----
+    {"marker_child_attempt_by_writer", {.childByWriter = true}},
+    {"clear_child_attempt_present", Cl({.beforeClear = Tamper::ChildAttempt})},
+    // CHARACTERIZATION (documented as outside the assurance): a journal the writer principal forged after a
+    // not-applied grant records a marker, and the clearance then releases the root.
+    {"writer_forged_journal_clears", {.grant = Grant::AckLostNotApplied, .grantStatus = G::Unconfirmed,
+        .durable = "0", .journal = "0|0", .after = After::WriterForgesSecond, .reviewed = {1},
+        .expect = S::RecordedDurably, .markers = 1, .setupMode = "not_applied", .clear = Clear::Once,
+        .clearExpect = CS::ClearedDurably, .released = true}},
+    // ---- #213 negative controls (CS01 #80 7445056183) ----
+    // DEFECT (current code): each case passes while the weakness is present. Under a boundary that implements #213,
+    // each must instead refuse; JOURNAL_BOUNDARY_FIXTURES.md gives the expected outcome per case.
+    // The operator role's table-wide marker INSERT, used directly: no Record proof, approval A never read.
+    {"DEFECT_operator_raw_marker_clears", {.clear = Clear::Once, .clearExpect = CS::ClearedDurably, .released = true,
+        .forge = Forge::OperatorMarker}},
+    // The writer role's table-wide attempt and member INSERT, used directly to forge a recovery child; the legacy
+    // verified-recovered route then releases the restart-granted root.
+    {"DEFECT_writer_raw_child_clears_legacy", {.forge = Forge::WriterChildLegacy}},
+    // Control: the same legacy request without the forged rows.
+    {"legacy_child_claimed_but_absent_refused", {.forge = Forge::LegacyChildAbsent}},
+    // The clearance role's table-wide audit UPDATE and key DELETE, used directly on a second root it has no request
+    // or approval for, and committed.
+    {"DEFECT_clearer_releases_other_root", {.forge = Forge::ClearerOtherRoot}},
+    // Effective grants and the locking-read privilege rule each role depends on.
+    {"effective_grants_and_lock_privileges", {.forge = Forge::Grants}},
+    // ---- CS01 #80 7445324883 / #68 7445324052 ----
+    // Every role x custody table x lock mode, with and without LOCK TABLES, and a dedicated gate column as the
+    // least-privilege exclusive gate.
+    {"gate_privilege_matrix_and_candidate_gate", {.forge = Forge::GateMatrix}},
+    // The marker and clearance sources read and spend their approvals while the lease holds the store gate.
+    {"DEFECT_approval_spent_under_store_gate", Cl({.clearExpect = CS::ClearedDurably, .released = true,
+        .gateProbe = true})},
+    // Equipment changes after the review; the source serves the changed inventory under the same approval C.
+    {"DEFECT_approval_not_bound_to_expected_inventory", Cl({.beforeClear = Tamper::AlterOtherEquipment,
+        .clearExpect = CS::ClearedDurably, .released = true, .reviewFollowsDb = true})},
+    // Control: the same change with the approved review refuses.
+    {"clear_other_equipment_altered_refused", Cl({.beforeClear = Tamper::AlterOtherEquipment})},
+    // ---- #228 physical fence (CS01 #80 7446631156, Codex #81 7446611740) ----
+    // Real sessions and performance_schema answers; the primary attestation is a simulated claim (one server).
+    {"fence_pre_begin_bind_record_after_close_absent", {.markers = 1, .fence = Fence::BindRecordTerminated}},
+    {"fence_observer_without_threads_select", {.fence = Fence::NoThreadsSelect}},
+    {"fence_lookup_revoked_after_bind", {.fence = Fence::LookupRevokedAfterBind}},
+    {"fence_observer_lost", {.fence = Fence::ObserverLost}},
+    {"fence_wrong_primary_timeline_same_connection_id", {.fence = Fence::WrongPrimary}},
+    {"fence_execution_identity_reused_or_spoofed", {.fence = Fence::IdentitySpoofed}},
+    {"fence_lookup_session_states", {.fence = Fence::SessionStates}},
+    // The COMMIT applies and its reply is lost, or it is dropped before the server: terminated either way.
+    {"fence_commit_applied_ack_lost_terminated", {.markers = 1, .recordMode = "applied",
+        .fence = Fence::UncertainCommit}},
+    {"fence_commit_not_applied_terminated", {.recordMode = "not_applied", .fence = Fence::UncertainCommit}},
+    {"fence_client_closed_server_still_running", {.fence = Fence::ClientClosedServerRunning}},
+    // #232 enforcement (CS01 #80 7457273006): admission before BEGIN and physical identity at BEGIN and COMMIT.
+    {"fence232_gateway_absent_bind_refused", {.fence = Fence::GatewayAbsentBind}},
+    {"fence232_failed_bind_gates_admission", {.fence = Fence::FailedBindGates}},
+    {"fence232_gateway_bound_record_and_clear", {.markers = 1, .fence = Fence::GatewayBoundRecordAndClear,
+        .fenceCleared = true}},
+    {"fence232_identity_drift_before_begin", {.markers = 1, .fence = Fence::DriftBeforeBegin}},
+    {"fence232_identity_drift_before_commit", {.fence = Fence::DriftBeforeCommit}},
+    {"DEFECT_unfenced_identity_drift_before_commit_reports_recorded", {.fence = Fence::DriftBeforeCommitUnfenced}},
+};
+
+char const* Name(S status)
+{
+    return status == S::RecordedDurably ? "RecordedDurably" : status == S::Unconfirmed ? "Unconfirmed" : "Refused";
+}
+
+char const* Name(ClearanceStatus status)
+{
+    return status == ClearanceStatus::ClearedDurably ? "ClearedDurably"
+        : status == ClearanceStatus::Unconfirmed ? "Unconfirmed" : "Refused";
+}
+
+std::string Scalar(std::string const& sql)
+{
+    MySqlSession session(socketPath, Custody, Expected());
+    auto value = session.Scalar(sql);
+    return value ? *value : "<error>";
+}
+
+// Waits until the server has ended a closed lease's thread.
+bool LeaseGone(unsigned long thread)
+{
+    std::string left;
+    for (int i = 0; i < 40 && left != "0"; ++i)
+    {
+        if (i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        left = Scalar("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = " + std::to_string(thread));
+    }
+    return left == "0";
+}
+
+// #208: applies a drift on a lease's own connection, between its statements.
+bool ApplyDrift(MYSQL* handle, Drift drift)
+{
+    if (!handle)
+        return false;
+    switch (drift)
+    {
+        case Drift::None: return true;
+        case Drift::RowWait: return !mysql_query(handle, "SET SESSION innodb_lock_wait_timeout = 5");
+        case Drift::MetadataWait: return !mysql_query(handle, "SET SESSION lock_wait_timeout = 5");
+        case Drift::Role: return !mysql_query(handle, "SET ROLE NONE");
+        case Drift::Strict: return !mysql_query(handle, "SET SESSION sql_mode = ''");
+        case Drift::Schema: return !mysql_query(handle, "USE acore_characters");
+        case Drift::PoolReset: return !mysql_reset_connection(handle);
+        case Drift::Principal:
+            return !mysql_change_user(handle, "acore_world", worldPassword.c_str(), Characters.c_str());
+        case Drift::OtherRole: return false;   // a start-only variant: the settings name another role
+    }
+    return false;
+}
+
+// The same setting, already different when the lease is handed over.
+std::string StartStatement(Drift drift)
+{
+    switch (drift)
+    {
+        case Drift::RowWait: return "SET SESSION innodb_lock_wait_timeout = 3";
+        case Drift::MetadataWait: return "SET SESSION lock_wait_timeout = 3";
+        case Drift::Role: return "SET ROLE NONE";
+        case Drift::Strict: return "SET SESSION sql_mode = ''";
+        case Drift::Schema: return "USE acore_characters";
+        default: return {};
+    }
+}
+
+// The recovery (child) attempt the exact Writer records under the root, and its replay for the clearance case.
+std::string const ChildFixture = "1,2,2,1,1,500,11,12,13,14,16,0,1,1,3|101,102,103";
+
+std::string ChildRows()
+{
+    return Scalar("SELECT CONCAT_WS('|', (SELECT CONCAT_WS(',', generation, ordinal, kind, root_generation, "
+        "root_ordinal, owner_guid, owner_incarnation, session_incarnation, operation_ticket, stamp_session, "
+        "stamp_revision, receipt_slot, receipt_serial, save_sequence, item_count) FROM pb59_custody_attempt WHERE "
+        "kind = 2), (SELECT GROUP_CONCAT(item_guid ORDER BY `position`) FROM pb59_custody_member WHERE ordinal = 2))");
+}
+
+std::string const C = "acore_pb59_custody.", K = "acore_characters.";
+
+// ---- setup -----------------------------------------------------------------------------------------------------
+
+bool Provision()
+{
+    std::string links, instances;
+    for (auto const& row : Base)
+    {
+        links += std::string(links.empty() ? "" : ", ") + "(500, 0, " + std::to_string(row.slot) + ", " +
+            std::to_string(row.guid) + ")";
+        instances += std::string(instances.empty() ? "" : ", ") + "(" + std::to_string(row.guid) + ", " +
+            std::to_string(row.entry) + ", 500, 0, 0, 1, 0, '0 0 0 0 0 ', 1, '" + BaseEnchants + "', 0, 100, 0, '')";
+    }
+    bool approvals = true;
+    for (auto const& digest : {ApprovalA, ApprovalB, ApprovalC, ApprovalD})
+        approvals = approvals && Admin().Raw("INSERT INTO " + C + "pb59_test_restart_approval VALUES (" +
+            Hex(digest) + ", 0)");
+    return approvals && Admin().Raw("INSERT INTO " + C + "pb59_custody_store (installation_id, realm_id, "
+            "format_version, restore_epoch, last_generation) VALUES "
+            "(7, 1, 1, 0x0102030405060708090A0B0C0D0E0F10, 0)") &&
+        Admin().Raw("INSERT INTO " + K + "character_inventory (guid, bag, slot, item) VALUES " + links) &&
+        Admin().Raw("INSERT INTO " + K + "item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, "
+            "count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES " +
+            instances);
+}
+
+std::string GrantItemValues(std::size_t position)
+{
+    auto const row = GrantRow(position);
+    return "(" + std::to_string(row.item) + ", 2589, 500, 0, 0, 1, 0, '0 0 0 0 0 ', 1, '" + GrantEnchants + "', -7, " +
+        std::to_string(row.durability) + ", 3, '')";
+}
+
+bool HeaderTrigger(std::string const& body)
+{
+    return Admin().Raw("CREATE TRIGGER " + C + "pb59_test_header_alter BEFORE INSERT ON " + C +
+        "pb59_custody_grant_write_set FOR EACH ROW BEGIN " + body + " END");
+}
+
+bool MemberTrigger(std::string const& body)
+{
+    return Admin().Raw("CREATE TRIGGER " + C + "pb59_test_member_alter BEFORE INSERT ON " + C +
+        "pb59_custody_grant_write_member FOR EACH ROW BEGIN " + body + " END");
+}
+
+// As root, before the grant runs.
+bool PrepareGrantFault(Grant fault)
+{
+    switch (fault)
+    {
+        case Grant::JournalPreseeded:
+            return Admin().Raw("INSERT INTO " + C + "pb59_custody_grant_write_set VALUES (7, 1, 1, 1, "
+                "0x0102030405060708090A0B0C0D0E0F10, " + Hex(Allocator()) + ", " + Hex(Fill(0x11)) + ", 1, 1, NULL)");
+        case Grant::MemberInsertFails:
+            return Admin().Raw("CREATE TRIGGER " + C + "pb59_test_member_fail BEFORE INSERT ON " + C +
+                "pb59_custody_grant_write_member FOR EACH ROW BEGIN IF NEW.`position` = 1 THEN "
+                "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test member failure'; END IF; END");
+        case Grant::ItemRowTrigger:
+            return Admin().Raw("CREATE TRIGGER " + K + "pb59_test_item_alter BEFORE INSERT ON " + K +
+                "item_instance FOR EACH ROW BEGIN IF NEW.guid = 778 THEN SET NEW.durability = 1; END IF; END");
+        case Grant::PayloadTrigger:
+            return Admin().Raw("CREATE TRIGGER " + C + "pb59_test_payload_alter BEFORE INSERT ON " + C +
+                "pb59_custody_grant_write_member FOR EACH ROW BEGIN IF NEW.`position` = 0 THEN "
+                "SET NEW.payload = CONCAT(CHAR(ASCII(NEW.payload) ^ 1 USING binary), SUBSTRING(NEW.payload, 2)); "
+                "END IF; END");
+        case Grant::NoJournalInsert:
+            return Admin().Raw("REVOKE INSERT ON " + C + "pb59_custody_grant_write_set FROM pb59_writer_role");
+        case Grant::HeaderPlanTrigger:
+            return HeaderTrigger("SET NEW.plan_serial = NEW.plan_serial + 1;");
+        case Grant::HeaderEpochTrigger:
+            return HeaderTrigger("SET NEW.restore_epoch = UNHEX(REPEAT('EE', 16));");
+        case Grant::HeaderCountTrigger:
+            return HeaderTrigger("SET NEW.selected_count = NEW.selected_count + 1;");
+        case Grant::MemberMovedTrigger:
+            return MemberTrigger("IF NEW.`position` = 1 THEN SET NEW.`position` = 7; END IF;");
+        case Grant::MemberGuidTrigger:
+            return MemberTrigger("IF NEW.`position` = 1 THEN SET NEW.item_guid = NEW.item_guid + 1000; END IF;");
+        case Grant::ExtraMemberTrigger:
+            // The trigger runs as its definer (root): the writer itself has no second member to insert.
+            return Admin().Raw("CREATE TRIGGER " + C + "pb59_test_extra_member AFTER INSERT ON " + C +
+                "pb59_custody_grant_write_set FOR EACH ROW INSERT INTO " + C + "pb59_custody_grant_write_member "
+                "VALUES (NEW.installation_id, NEW.realm_id, NEW.generation, NEW.ordinal, 9, 999999, 0x00)");
+        case Grant::NoPayloadRead:
+            return Admin().Raw("REVOKE SELECT (payload) ON " + C + "pb59_custody_grant_write_member "
+                "FROM pb59_writer_role");
+        case Grant::NoPlanRead:
+            return Admin().Raw("REVOKE SELECT (plan_serial) ON " + C + "pb59_custody_grant_write_set "
+                "FROM pb59_writer_role");
+        default:
+            return true;
+    }
+}
+
+std::string JournalCounts()
+{
+    return Scalar("SELECT CONCAT((SELECT COUNT(*) FROM pb59_custody_grant_write_set), '|', "
+        "(SELECT COUNT(*) FROM pb59_custody_grant_write_member))");
+}
+
+bool Forge(After after)
+{
+    // The unrelated writer recreates 778 with the exact values the grant would have written.
+    MySqlSession world(socketPath, Characters, Expected(), "acore_world", worldPassword);
+    bool ok = world.Raw("INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, "
+            "duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES " +
+            GrantItemValues(1)) &&
+        world.Raw("INSERT INTO character_inventory (guid, bag, slot, item) VALUES (500, 0, " +
+            std::to_string(slotBase + 1) + ", 778)");
+    Check("unrelated_writer_recreated_778", ok, ok ? std::string() : std::to_string(world.Errors().empty() ? 0u :
+        world.Errors().back()));
+    auto const payload = GrantJournalCodec::Encode(GrantRow(1)).value();
+    std::string const set = "INSERT INTO " + C + "pb59_custody_grant_write_set VALUES (7, 1, 1, 1, "
+        "0x0102030405060708090A0B0C0D0E0F10, " + Hex(Allocator()) + ", " + Hex(JournalDigest({1})) + ", 2, 1, " +
+        std::to_string(PlanSerial) + ")";
+    std::string const member = "INSERT INTO " + C + "pb59_custody_grant_write_member VALUES (7, 1, 1, 1, 0, 778, " +
+        Hex(payload) + ")";
+    if (after == After::WorldForgesSecond)
+    {
+        unsigned const error = Try(world, set);
+        Check("world_journal_insert_denied_1142", error == 1142, std::to_string(error));
+        return ok;
+    }
+    MySqlSession writer(socketPath, Custody, Expected(), account, password);
+    unsigned const a = Try(writer, set), b = Try(writer, member);
+    Check("writer_principal_inserted_forged_journal", a == 0 && b == 0, std::to_string(a) + "/" + std::to_string(b));
+    return ok;
+}
+
+bool ApplyAfter(After after)
+{
+    std::string const member = C + "pb59_custody_grant_write_member", set = C + "pb59_custody_grant_write_set";
+    switch (after)
+    {
+        case After::None: return true;
+        case After::FlipPayloadByte:
+            return Admin().Raw("UPDATE " + member + " SET payload = CONCAT(CHAR(ASCII(payload) ^ 1 USING binary), "
+                "SUBSTRING(payload, 2)) WHERE `position` = 0");
+        case After::SwapPositions:
+            return Admin().Raw("UPDATE " + member + " SET `position` = `position` + 10") &&
+                Admin().Raw("UPDATE " + member + " SET `position` = 11 - `position`");
+        case After::TruncatePayload:
+            return Admin().Raw("UPDATE " + member + " SET payload = SUBSTRING(payload, 1, LENGTH(payload) - 1) "
+                "WHERE `position` = 1");
+        case After::DeleteMember:
+            return Admin().Raw("DELETE FROM " + member + " WHERE `position` = 1");
+        case After::ChangeEpoch:
+            return Admin().Raw("UPDATE " + set + " SET restore_epoch = " + Hex(OtherEpoch()));
+        case After::ChangeAllocator:
+        {
+            AllocatorIncarnation other{};
+            other.fill(0x5B);
+            return Admin().Raw("UPDATE " + set + " SET allocator_incarnation = " + Hex(other));
+        }
+        case After::DigestOtherRoot:
+            return Admin().Raw("UPDATE " + set + " SET selection_digest = " + Hex(JournalDigest({0, 1}, {1, 2})));
+        case After::DigestOtherEpoch:
+            return Admin().Raw("UPDATE " + set + " SET selection_digest = " +
+                Hex(JournalDigest({0, 1}, Root, OtherEpoch())));
+        case After::WorldForgesSecond:
+        case After::WriterForgesSecond:
+            return Forge(after);
+    }
+    return false;
+}
+
+// As root, before the record or clear process starts.
+bool ApplyTamper(Scenario const& s, Tamper tamper)
+{
+    std::string const set = C + "pb59_custody_grant_write_set", marker = C + "pb59_custody_restart_marker";
+    auto remove = [](std::uint32_t guid) {
+        return Admin().Raw("DELETE FROM " + K + "character_inventory WHERE item = " + std::to_string(guid)) &&
+            Admin().Raw("DELETE FROM " + K + "item_instance WHERE guid = " + std::to_string(guid));
+    };
+    std::string const instance = "INSERT INTO " + K + "item_instance (guid, itemEntry, owner_guid, creatorGuid, "
+        "giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, "
+        "text) VALUES ";
+    std::string const link = "INSERT INTO " + K + "character_inventory (guid, bag, slot, item) VALUES ";
+    switch (tamper)
+    {
+        case Tamper::None: return true;
+        case Tamper::DeleteSelected: return remove(778);
+        case Tamper::DeleteOriginal: return remove(103);
+        case Tamper::DeleteOtherEquipment: return remove(104);
+        case Tamper::AlterSelected:
+            return Admin().Raw("UPDATE " + K + "item_instance SET durability = durability - 1 WHERE guid = 777");
+        case Tamper::MailSelected:
+            return Admin().Raw("DELETE FROM " + K + "character_inventory WHERE item = 777") &&
+                Admin().Raw("INSERT INTO " + K + "mail_items (mail_id, item_guid, receiver) VALUES (1, 777, 500)");
+        case Tamper::AuctionSelected:
+            return Admin().Raw("DELETE FROM " + K + "character_inventory WHERE item = 777") &&
+                Admin().Raw("INSERT INTO " + K + "auctionhouse (id, houseid, itemguid, itemowner) VALUES "
+                    "(1, 7, 777, 500)");
+        case Tamper::GiftSelected:
+            return Admin().Raw("INSERT INTO " + K + "character_gifts (guid, item_guid, entry, flags) VALUES "
+                "(500, 777, 2589, 0)");
+        case Tamper::ForeignUnselected:
+            return Admin().Raw(instance + GrantItemValues(1)) &&
+                Admin().Raw(link + "(500, 0, " + std::to_string(slotBase + 1) + ", 778)");
+        case Tamper::OrphanUnselected:
+            return Admin().Raw(instance + GrantItemValues(1));
+        case Tamper::OtherOwnerUnselected:
+            return Admin().Raw(instance + "(778, 2589, 900, 0, 0, 1, 0, '0 0 0 0 0 ', 1, '" + GrantEnchants +
+                    "', -7, 41, 3, '')") &&
+                Admin().Raw(link + "(900, 0, " + std::to_string(slotBase + 1) + ", 778)");
+        case Tamper::LegacyJournal:
+            // A complete, self-consistent format-1 journal for the same rows: it carries no plan authority.
+            return Admin().Raw("UPDATE " + set + " SET format_version = 1, plan_serial = NULL, selection_digest = " +
+                Hex(JournalDigest(s.reviewed, Root, Scope().epoch, LegacyGrantJournalFormat)));
+        case Tamper::PlanChanged:
+            return Admin().Raw("UPDATE " + set + " SET plan_serial = " + std::to_string(PlanSerial + 1));
+        case Tamper::PlanChangedRedigested:
+            return Admin().Raw("UPDATE " + set + " SET plan_serial = " + std::to_string(PlanSerial + 1) +
+                ", selection_digest = " + Hex(JournalDigest(s.reviewed, Root, Scope().epoch, GrantJournalFormat,
+                    PlanSerial + 1)));
+        case Tamper::PlanNull:
+            return Admin().Raw("UPDATE " + set + " SET plan_serial = NULL");
+        case Tamper::MarkerOperatorChanged:
+            return Admin().Raw("UPDATE " + marker + " SET operator_id = 'pb59_other_operator@localhost'");
+        case Tamper::MarkerApprovalChanged:
+            return Admin().Raw("UPDATE " + marker + " SET review_digest = " + Hex(Fill(0xE5)));
+        case Tamper::MarkerSelectionChanged:
+            return Admin().Raw("UPDATE " + marker + " SET selection_digest = " + Hex(JournalDigest({0})));
+        case Tamper::MarkerDeleted:
+            return Admin().Raw("DELETE FROM " + marker);
+        case Tamper::AlterOtherEquipment:
+            return Admin().Raw("UPDATE " + K + "item_instance SET durability = 55 WHERE guid = 104");
+        case Tamper::ChildAttempt:
+            // A root replay of exactly the rows the Writer records in marker_child_attempt_by_writer.
+            return Admin().Raw("INSERT INTO " + C + "pb59_custody_attempt (installation_id, realm_id, generation, "
+                    "ordinal, kind, root_generation, root_ordinal, owner_guid, owner_incarnation, session_incarnation, "
+                    "operation_ticket, stamp_session, stamp_revision, receipt_slot, receipt_serial, save_sequence, "
+                    "item_count) VALUES (7, 1, 1, 2, 2, 1, 1, 500, 11, 12, 13, 14, 16, 0, 1, 1, 3)") &&
+                Admin().Raw("INSERT INTO " + C + "pb59_custody_member (installation_id, realm_id, generation, "
+                    "ordinal, `position`, item_guid) VALUES (7, 1, 1, 2, 0, 101), (7, 1, 1, 2, 1, 102), "
+                    "(7, 1, 1, 2, 2, 103)") && ChildRows() == ChildFixture;
+    }
+    return false;
+}
+
+void Setup(Scenario const& s)
+{
+    Check("provisioned", Provision());
+    // The receipt is move-only and not reassignable, so the sealing session stays open (idle) through the grant.
+    GrantSession session(socketPath, Custody, Expected(), account, password);
+    Writer<GrantSession> writer(session, Scope());
+    bool ok = writer.AllocateGeneration() == Root.generation;
+    auto forward = writer.ReserveForwardAttempt();
+    ok = ok && forward && writer.InsertForward(std::move(*forward), Original()).status == WriteStatus::InsertedDurably;
+    auto sealed = ok ? writer.SealGrants(GrantCaptureRequest{Scope(), Root, Original(), Allocator(), Candidates})
+                     : GrantSealResult{};
+    ok = ok && sealed.status == WriteStatus::InsertedDurably && sealed.receipt;
+    Check("root_and_seal_by_exact_writer", ok);
+    if (!ok)
+        return;
+    Check("grant_fault_prepared", PrepareGrantFault(s.grant));
+
+    // #208: every writer lease is handed over with both positive bounds, which its settings name and it verifies.
+    grantSessionSetup = {"SET SESSION lock_wait_timeout = " + std::to_string(Bound),
+        "SET SESSION innodb_lock_wait_timeout = " + std::to_string(Bound)};
+    grantSettings = MySqlCustodySessionSettings{Custody, Characters,
+        s.grantStart == Drift::Principal ? "pb59_other_writer@localhost" : WriterId,
+        s.grantStart == Drift::OtherRole ? RoleId : WriterRoleId, Bound, Bound};
+    if (auto const statement = StartStatement(s.grantStart); !statement.empty())
+        grantSessionSetup.push_back(statement);
+    grantResetAfterSetup = s.grantStart == Drift::PoolReset;
+    if (s.grant == Grant::HandedInTransaction)
+    {
+        grantSessionSetup.push_back("START TRANSACTION");
+        grantSessionSetup.push_back("INSERT INTO " + K + "item_instance (guid, itemEntry, owner_guid, enchantments) "
+            "VALUES (779, 1, 900, '')");
+    }
+    std::unique_ptr<MySqlSession> holder;
+    bool const locked = s.grant == Grant::JournalMetadataLock || s.grant == Grant::JournalRowLock;
+    if (locked)
+    {
+        holder = std::make_unique<MySqlSession>(socketPath, Custody, Expected());
+        if (s.grant == Grant::JournalMetadataLock)
+            Check("holder_locks_journal_table", holder->Raw("LOCK TABLES pb59_custody_grant_write_set WRITE"));
+        else
+            // foreign_key_checks = 0 in the holder only: otherwise its insert also share-locks the parent seal row,
+            // and the writer would wait at its seal read instead of at the journal INSERT.
+            Check("holder_inserts_uncommitted_header", holder->Raw("SET SESSION foreign_key_checks = 0") &&
+                holder->Raw("START TRANSACTION") &&
+                holder->Raw("INSERT INTO pb59_custody_grant_write_set VALUES (7, 1, 1, 1, "
+                    "0x0102030405060708090A0B0C0D0E0F10, " + Hex(Allocator()) + ", " + Hex(Fill(0x11)) +
+                    ", 1, 1, NULL)"));
+    }
+    {
+        bool const viaProxy = std::string(s.setupMode) != "none";
+        std::string const saved = grantSocket;
+        if (!viaProxy)
+            grantSocket = socketPath;
+        Faults faults;
+        if (s.grantDrift != Drift::None)
+            faults.beforeCommit = [&s] {
+                Check("grant_session_drifted_before_commit", ApplyDrift(grantHandle, s.grantDrift));
+            };
+        if (s.grant == Grant::KillBeforeJournal)
+            faults.beforeJournal = [] {
+                Check("grant_lease_killed_before_journal", Admin().Raw("KILL CONNECTION " +
+                    std::to_string(grantThread)));
+            };
+        DbSession grant(std::move(faults));
+        if (s.grant == Grant::PlanFirstOnly)
+            grant.plan = {Candidates[0]};
+        ProtectedGrantWriter<DbSession> grants(grant);
+        auto const start = std::chrono::steady_clock::now();
+        auto const status = grants.Run({Scope(), Root, Allocator(), Original()}, std::move(*sealed.receipt));
+        double const took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        grantSocket = saved;
+        Check("grant_status", status == s.grantStatus, Name(status));
+        if (holder)
+        {
+            Check("grant_wait_bounded", took >= 1.5 && took <= 3.5, std::to_string(took));
+            Check("holder_released", holder->Raw(s.grant == Grant::JournalMetadataLock ? "UNLOCK TABLES"
+                                                                                         : "ROLLBACK"));
+            holder.reset();
+        }
+    }
+    Check("grant_lease_closed", LeaseGone(grantThread));
+    if (s.childByWriter)
+    {
+        // A recovery (child) attempt under the root, by the exact custody Writer that wrote the root.
+        RecoveryEvidence evidence{Root, ItemWriteEvidence{500, 11, 12, 13, 14, 16, Originals}, 0, 1, 1};
+        auto child = writer.ReserveRecoveryAttempt(Root);
+        Check("child_attempt_by_exact_writer", child &&
+            writer.InsertRecovery(std::move(*child), evidence).status == WriteStatus::InsertedDurably);
+        std::string const rows = ChildRows();
+        Check("child_rows_match_replayed_fixture", rows == ChildFixture, rows);
+    }
+    std::string const durable = Scalar("SELECT COUNT(*) FROM " + K + "item_instance WHERE guid IN (777, 778)");
+    Check("grant_rows_durable", durable == s.durable, durable);
+    std::string const links = Scalar("SELECT COUNT(*) FROM " + K + "character_inventory WHERE item IN (777, 778)");
+    Check("grant_links_match_rows", links == durable, links);
+    if (s.grant == Grant::HandedInTransaction)
+    {
+        std::string const pending = Scalar("SELECT COUNT(*) FROM " + K + "item_instance WHERE guid = 779");
+        Check("pending_work_not_committed", pending == "0", pending);
+    }
+    std::string const journal = JournalCounts();
+    Check("journal_rows", journal == s.journal, journal);
+    if (s.grantStatus == G::Committed || s.grant == Grant::AckLostApplied)
+    {
+        // The stored journal decodes to exactly the staged rows, and its digest is the independently computed one.
+        std::vector<std::size_t> positions = s.grant == Grant::PlanFirstOnly ? std::vector<std::size_t>{0}
+                                                                              : std::vector<std::size_t>{0, 1};
+        std::string expected;
+        for (auto p : positions)
+            expected += std::string(expected.empty() ? "" : ",") + std::to_string(Candidates[p]) + ":" +
+                Hex(GrantJournalCodec::Encode(GrantRow(p)).value()).substr(2);
+        std::string const stored = Scalar("SELECT GROUP_CONCAT(CONCAT(item_guid, ':', HEX(payload)) ORDER BY "
+            "`position`) FROM pb59_custody_grant_write_member");
+        bool const altered = s.grant == Grant::PayloadTrigger;
+        Check(altered ? "stored_payload_differs_from_staged" : "stored_payload_is_codec_encoding",
+            (stored == expected) != altered, stored.substr(0, 80));
+        std::string const digest = Scalar("SELECT HEX(selection_digest) FROM pb59_custody_grant_write_set");
+        Check("stored_digest_matches_independent_format2", digest == Hex(JournalDigest(positions)).substr(2), digest);
+        std::string const plan = Scalar("SELECT CONCAT(format_version, '|', plan_serial) FROM "
+            "pb59_custody_grant_write_set");
+        Check("stored_format2_with_authenticated_plan", plan == "2|" + std::to_string(PlanSerial), plan);
+    }
+    Check("after_commit", ApplyAfter(s.after));
+    if (s.approvalConsumed)
+        Check("approval_a_consumed", Admin().Raw("UPDATE " + C + "pb59_test_restart_approval SET consumed = 1 "
+            "WHERE approval_digest = " + Hex(ApprovalA)));
+    if (s.revokeMarkerInsert)
+        Check("role_marker_insert_revoked", Admin().Raw("REVOKE INSERT ON " + C + "pb59_custody_restart_marker "
+            "FROM pb59_restart_role"));
+    for (auto const& trigger : {C + "pb59_test_member_fail", K + "pb59_test_item_alter",
+             C + "pb59_test_payload_alter", C + "pb59_test_header_alter", C + "pb59_test_member_alter",
+             C + "pb59_test_extra_member"})
+        Check("fixture_trigger_dropped", Admin().Raw("DROP TRIGGER IF EXISTS " + trigger));
+}
+
+// ---- record ----------------------------------------------------------------------------------------------------
+
+AllocatorIncarnation LeaseAllocator()
+{
+    AllocatorIncarnation lease{};
+    lease.fill(0x6E);    // the live operator lease has its own identity, distinct from the seal allocator
+    return lease;
+}
+
+// The server's errno for a statement, including one that fails while its rows are fetched (a row-lock wait on a
+// SELECT), which Try reports only as 1.
+unsigned Errno(MySqlSession& session, std::string const& sql)
+{
+    MYSQL* handle = session.Handle();
+    if (!handle)
+        return 2006;
+    if (mysql_real_query(handle, sql.data(), sql.size()))
+        return mysql_errno(handle);
+    if (MYSQL_RES* result = mysql_store_result(handle))
+        mysql_free_result(result);
+    return mysql_errno(handle);
+}
+
+// What the store gate looked like when a source was about to spend its approval: the lease's own exclusive locks on
+// the store row, and a writer's exclusive read and admission read (FOR SHARE NOWAIT) from another session.
+struct GateAtSpend
+{
+    bool probed = false;
+    std::string held;
+    unsigned update = 0, nowait = 0;
+};
+GateAtSpend gateAtSpend;
+
+void ProbeGate(unsigned long connection)
+{
+    gateAtSpend.probed = true;
+    gateAtSpend.held = Scalar("SELECT COUNT(*) FROM performance_schema.data_locks l JOIN performance_schema.threads t "
+        "USING (THREAD_ID) WHERE t.PROCESSLIST_ID = " + std::to_string(connection) + " AND l.OBJECT_SCHEMA = "
+        "'acore_pb59_custody' AND l.OBJECT_NAME = 'pb59_custody_store' AND l.LOCK_TYPE = 'RECORD' AND "
+        "l.LOCK_MODE LIKE 'X%'");
+    MySqlSession writer(socketPath, Custody, Expected(), account, password);
+    bool const bounded = writer.Raw("SET SESSION innodb_lock_wait_timeout = 1");
+    gateAtSpend.update = bounded ? Errno(writer, "SELECT last_generation FROM pb59_custody_store FOR UPDATE") : 1;
+    gateAtSpend.nowait = Errno(writer, "SELECT last_generation FROM pb59_custody_store FOR SHARE NOWAIT");
+}
+
+void CheckGateAtSpend(std::string const& name)
+{
+    std::string const detail = "held=" + gateAtSpend.held + " writer_update=" + std::to_string(gateAtSpend.update) +
+        " writer_nowait=" + std::to_string(gateAtSpend.nowait);
+    Check("DEFECT_" + name + "_approval_spent_under_store_gate", gateAtSpend.probed && gateAtSpend.held != "0" &&
+        gateAtSpend.held != "<error>" && gateAtSpend.update == 1205 && gateAtSpend.nowait == 3572, detail);
+    gateAtSpend = {};
+}
+
+// Consumes a one-use approval on its own root connection, independently of any lease transaction.
+bool ConsumeApproval(ClearanceDigest const& approval)
+{
+    MySqlSession source(socketPath, Custody, Expected());
+    return source.Raw("UPDATE pb59_test_restart_approval SET consumed = 1 WHERE approval_digest = " + Hex(approval) +
+        " AND consumed = 0") && mysql_affected_rows(source.Handle()) == 1;
+}
+
+// The fixture review both sources serve: the original binding, the old seal, the plan and the reviewed inventory.
+ReviewedRestartGrant FixtureReview(Scenario const& s, RestartGrantMarkerRequest const& request,
+    std::string const& operatorId)
+{
+    ReviewedRestartGrant review;
+    review.binding = InventoryReviewBinding{request.scope, request.root, ReviewedItemWrite::Capture(Original()),
+        std::nullopt, operatorId, Resolution::VerifiedRecovered, request.approval};
+    review.sealAllocator = Allocator();
+    review.sealedCandidates = {Candidates.begin(), Candidates.end()};
+    review.planSerial = PlanSerial;
+    review.selectionDigest = JournalDigest(s.reviewed);
+    // A replayed journal comes with a review that agrees with it; only the transport's recomputation is left.
+    if (s.after == After::DigestOtherRoot)
+        review.selectionDigest = JournalDigest({0, 1}, {1, 2});
+    if (s.after == After::DigestOtherEpoch)
+        review.selectionDigest = JournalDigest({0, 1}, Root, OtherEpoch());
+    for (auto const& row : Base)
+    {
+        review.expectedInventory.links.push_back({500, 0, row.slot, row.guid});
+        review.expectedInventory.instances.push_back(BaseInstance(row));
+    }
+    for (auto p : s.reviewed)
+    {
+        review.expectedInventory.links.push_back(GrantLink(p));
+        review.expectedInventory.instances.push_back(GrantInstance(p));
+    }
+    return review;
+}
+
+bool LeaseLive(MySqlSession& root, ClearanceTransaction const& transaction, std::string const& account)
+{
+    auto const live = root.Scalar("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = " +
+        std::to_string(transaction.connection) + " AND USER = '" + account + "'");
+    return live && *live == "1";
+}
+
+// Whether the lease's open transaction has modified at least `rows` rows. InnoDB refreshes its INFORMATION_SCHEMA
+// transaction cache at most every 100 ms, hence the wait.
+bool RowsModified(MySqlSession& root, ClearanceTransaction const& lease, std::uint64_t rows)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    auto const modified = root.Scalar("SELECT trx_rows_modified FROM information_schema.INNODB_TRX WHERE "
+        "trx_mysql_thread_id = " + std::to_string(lease.connection));
+    return modified && std::strtoull(modified->c_str(), nullptr, 10) >= rows;
+}
+
+// #232: a session swap armed to happen once the lease's transaction has inserted its marker, before COMMIT.
+struct SessionSwap;
+SessionSwap* commitSwap = nullptr;
+void ApplyArmedSwap(MySqlSession& root, ClearanceTransaction const& lease);
+
+// HARNESS review source for the marker. It owns its root connection, so two can run at once.
+struct Source
+{
+    Scenario const& s;
+    ClearanceTransaction lease;
+    std::size_t calls = 0;
+    bool killed = false, reviewServed = false, drifted = false, driftApplied = false;
+    std::shared_ptr<MySqlSession> root = std::make_shared<MySqlSession>(socketPath, Custody, Expected());
+
+    // #208: once the lease's transaction has written the marker row, drift its session (or report another operator).
+    void DriftAfterInsert() noexcept
+    {
+        if (drifted || (s.recordDrift == Drift::None && !s.operatorDrift) || !RowsModified(*root, lease, 1))
+            return;
+        drifted = true;
+        driftApplied = s.recordDrift == Drift::None || ApplyDrift(leaseHandle, s.recordDrift);
+    }
+
+    bool LeaseAttested(ClearanceTransaction const& transaction, StoreScope const& scope) noexcept
+    {
+        ++calls;
+        if (transaction != lease || scope != Scope())
+            return false;
+        if (s.during == During::LeaseRevoked && calls > 6)
+            return false;
+        if (s.during == During::ConnectionKilled && calls == 6 && !killed)
+            killed = root->Raw("KILL CONNECTION " + std::to_string(lease.connection));
+        // A killed lease, and the session faults, deliberately get past the source: the transport must refuse alone.
+        if (killed || s.session != Session::Exact)
+            return true;
+        return LeaseLive(*root, transaction, OperatorAccount);
+    }
+
+    std::optional<std::string_view> CurrentRecoveryOperator(ClearanceTransaction const& transaction) noexcept
+    {
+        if (transaction != lease)
+            return std::nullopt;
+        // The marker core reads the operator again right after its INSERT, before the commit.
+        if (reviewServed)
+        {
+            DriftAfterInsert();
+            if (commitSwap)
+                ApplyArmedSwap(*root, lease);
+        }
+        if (s.operatorDrift && drifted)
+            return std::string_view("pb59_other_operator@localhost");
+        return std::string_view(OperatorId);
+    }
+
+    std::optional<ReviewedRestartGrant> ReadAuthenticatedRestartReview(ClearanceTransaction const& transaction,
+        RestartGrantMarkerRequest const& request)
+    {
+        if (transaction != lease)
+            return std::nullopt;
+        if (s.gateProbe)
+            ProbeGate(lease.connection);
+        if (!ConsumeApproval(request.approval))
+            return std::nullopt;
+        reviewServed = true;
+        return FixtureReview(s, request, OperatorId);
+    }
+};
+
+static_assert(MySqlRestartGrantSource<Source>);
+
+MySqlCustodyConnection::Connection OperatorConnection(Scenario const& s, std::string const& socket,
+    unsigned long& thread)
+{
+    MYSQL* mysql = mysql_init(nullptr);
+    if (!mysql)
+        return MySqlCustodyConnection::Connection(nullptr);
+    unsigned int const timeout = 10, protocol = MYSQL_PROTOCOL_SOCKET, ssl = SSL_MODE_DISABLED;
+    mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_PROTOCOL, &protocol);
+    mysql_options(mysql, MYSQL_OPT_SSL_MODE, &ssl);
+    bool const world = s.session == Session::WorldPrincipal;
+    std::string const user = world ? "acore_world" : OperatorAccount;
+    std::string const secret = world ? worldPassword : operatorPassword;
+    // The world principal has no custody privileges at all, so it can only connect to the Characters schema.
+    std::string const schema = s.session == Session::CharactersDefault || world ? Characters : Custody;
+    if (!mysql_real_connect(mysql, nullptr, user.c_str(), secret.c_str(), schema.c_str(), 0, socket.c_str(), 0))
+    {
+        Check("operator_connection", false, std::to_string(mysql_errno(mysql)));
+        mysql_close(mysql);
+        return MySqlCustodyConnection::Connection(nullptr);
+    }
+    thread = mysql_thread_id(mysql);
+    bool const reconnect = s.session == Session::ReconnectOn;
+    mysql_options(mysql, MYSQL_OPT_RECONNECT, &reconnect);
+    unsigned const lockWait = s.session == Session::LockWaitMismatch ? Bound + 1 : Bound;
+    unsigned const rowWait = s.during == During::RowLockOnStoreUnattested ? 4 : Bound;
+    std::vector<std::string> setup{"SET SESSION lock_wait_timeout = " + std::to_string(lockWait),
+        "SET SESSION innodb_lock_wait_timeout = " + std::to_string(rowWait)};
+    if (s.session == Session::RoleNone)
+        setup.push_back("SET ROLE NONE");
+    if (s.session == Session::NonStrict)
+        setup.push_back("SET SESSION sql_mode = ''");
+    if (s.session == Session::AutocommitOff)
+        setup.push_back("SET autocommit = 0");
+    if (s.session == Session::InTransaction)
+        setup.push_back("START TRANSACTION");
+    for (auto const& statement : setup)
+        if (mysql_query(mysql, statement.c_str()))
+            Check("operator_session_setup", false, statement + " " + std::to_string(mysql_errno(mysql)));
+    if (s.session == Session::PoolReset)
+        Check("pool_reset", mysql_reset_connection(mysql) == 0);
+    leaseHandle = mysql;
+    return MySqlCustodyConnection::Connection(mysql);
+}
+
+struct Attempted
+{
+    S status;
+    double seconds;
+    bool reviewServed;
+};
+
+Attempted RecordOnce(Scenario const& s, std::string const& socket, ClearanceDigest approval)
+{
+    unsigned long thread = 0;
+    auto connection = OperatorConnection(s, socket, thread);
+    MySqlRestartGrantMarkerSettings settings{Scope(), ClearanceTransaction{LeaseAllocator(),
+        s.session == Session::LeaseIdMismatch ? thread + 1000 : thread, 1}, MySqlCustodySessionSettings{Custody,
+        s.session == Session::SameSchemas ? Custody : Characters,
+        s.session == Session::OtherPrincipalExpected ? ClearerId : OperatorId,
+        s.session == Session::OtherRoleExpected ? ClearRoleId : RoleId, Bound, Bound}};
+    Source source{s, settings.lease};
+
+    std::unique_ptr<MySqlSession> holder;
+    if (s.during == During::MetadataLockOnJournal)
+    {
+        holder = std::make_unique<MySqlSession>(socketPath, Custody, Expected());
+        Check("holder_locks_journal_table", holder->Raw("LOCK TABLES pb59_custody_grant_write_set WRITE"));
+    }
+    if (s.during == During::RowLockOnJournal || s.during == During::RowLockOnStoreBounded ||
+        s.during == During::RowLockOnStoreUnattested)
+    {
+        holder = std::make_unique<MySqlSession>(socketPath, Custody, Expected());
+        std::string const table = s.during == During::RowLockOnJournal ? "pb59_custody_grant_write_set"
+                                                                        : "pb59_custody_store";
+        Check("holder_locks_row", holder->Raw("START TRANSACTION") &&
+            holder->Raw("SELECT COUNT(*) FROM " + table + " FOR UPDATE"));
+    }
+    auto const start = std::chrono::steady_clock::now();
+    auto const status = RecordMySqlRestartGrantMarker(std::move(connection), std::move(settings), source,
+        RestartGrantMarkerRequest{Scope(), Root, approval});
+    double const took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (holder)
+        Check("holder_released", holder->Raw(s.during == During::MetadataLockOnJournal ? "UNLOCK TABLES"
+                                                                                       : "ROLLBACK"));
+    // The entry point closes the lease on every outcome (the server ends the thread asynchronously).
+    Check("lease_closed_after_record", LeaseGone(thread));
+    if (s.recordDrift != Drift::None || s.operatorDrift)
+        Check("lease_drifted_after_marker_insert", source.drifted && source.driftApplied);
+    return {status, took, source.reviewServed};
+}
+
+// The exact #197 clearance as the operator would run it next, on a root principal (HARNESS transport).
+class ClearTransport final : public PB59::CustodyDb::MySqlClearanceSession
+{
+public:
+    using MySqlClearanceSession::MySqlClearanceSession;
+    WholeInventoryReview review;
+
+    std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
+    {
+        if (!BeginOperatorReconciliation(scope))
+            return std::nullopt;
+        _transaction = ClearanceTransaction{Allocator(), Thread(), 1};
+        return _transaction;
+    }
+    std::optional<ClearanceTransaction> CurrentTransaction() noexcept
+    {
+        return Handle() && mysql_thread_id(Handle()) == Thread() ? _transaction : std::nullopt;
+    }
+    std::optional<WholeInventoryReview> ReadAuthenticatedReview(ClearanceTransaction const& transaction,
+        InventoryReviewBinding const& binding)
+    {
+        if (transaction != _transaction)
+            return std::nullopt;
+        auto copy = review;
+        copy.binding = binding;
+        return copy;
+    }
+    std::optional<WholeInventoryObservation> ReadInventory(ClearanceTransaction const& transaction,
+        std::uint32_t owner, std::span<std::uint32_t const> keys)
+    {
+        struct Lender
+        {
+            ClearTransport& transport;
+            MYSQL* BorrowLockedPrimary(ClearanceTransaction const& current) noexcept
+            {
+                return transport.CurrentTransaction() == current ? transport.Handle() : nullptr;
+            }
+        } lender{*this};
+        return ReadLockedMySqlInventory(lender, transaction, owner, keys, Characters);
+    }
+    std::optional<std::uint64_t> ReadInteger(ClearanceTransaction const& transaction, std::string_view sql,
+        std::span<ClearanceParameter const> parameters) noexcept
+    {
+        return transaction == _transaction ? MySqlClearanceSession::ReadInteger(sql, parameters) : std::nullopt;
+    }
+    std::optional<std::uint64_t> Execute(ClearanceTransaction const& transaction, std::string_view sql,
+        std::span<ClearanceParameter const> parameters) noexcept
+    {
+        return transaction == _transaction ? MySqlClearanceSession::Execute(sql, parameters) : std::nullopt;
+    }
+    bool CommitDurably(ClearanceTransaction const& transaction) noexcept
+    {
+        return transaction == _transaction && MySqlSession::CommitDurably();
+    }
+    void Abandon() noexcept
+    {
+        _transaction.reset();
+        MySqlSession::Abandon();
+    }
+
+private:
+    std::optional<ClearanceTransaction> _transaction;
+};
+
+ClearanceStatus ExistingClearance(Resolution resolution, GrantDisposition disposition, bool grantRows,
+    std::optional<ClearanceRecovery> recovery = std::nullopt)
+{
+    ClearTransport transport(socketPath, Custody, Expected());
+    transport.review.allocator = Allocator();
+    for (auto const& row : Base)
+    {
+        transport.review.expected.links.push_back({500, 0, row.slot, row.guid});
+        transport.review.expected.instances.push_back(BaseInstance(row));
+    }
+    for (std::size_t p = 0; p < Candidates.size(); ++p)
+    {
+        transport.review.grants.push_back({Candidates[p], disposition});
+        if (grantRows)
+        {
+            transport.review.expected.links.push_back(GrantLink(p));
+            transport.review.expected.instances.push_back(GrantInstance(p));
+        }
+    }
+    ClearanceRequest request{Scope(), Root, Original(), recovery, "operator-1", resolution, Fill(0xEE)};
+    WholeInventoryClearance<ClearTransport> clearance(transport, Scope());
+    return clearance.Clear(request);
+}
+
+// Row counts and an order-independent hash of every column of every inventory, mail, auction and gift row.
+std::string InventoryFingerprint()
+{
+    auto rows = [](std::string const& table, std::string const& columns) {
+        return "(SELECT CONCAT(COUNT(*), ':', COALESCE(HEX(BIT_XOR(CAST(CONV(LEFT(SHA2(CONCAT_WS(',', " + columns +
+            "), 256), 16), 16, 10) AS UNSIGNED))), '0')) FROM " + K + table + ")";
+    };
+    return Scalar("SELECT CONCAT_WS('|', " +
+        rows("character_inventory", "guid, bag, slot, item") + ", " +
+        rows("item_instance", "guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, "
+            "flags, enchantments, randomPropertyId, durability, playedTime, text") + ", " +
+        rows("mail_items", "mail_id, item_guid, receiver") + ", " +
+        rows("auctionhouse", "id, houseid, itemguid, itemowner") + ", " +
+        rows("character_gifts", "guid, item_guid, entry, flags") + ")");
+}
+
+// The root's identity columns, its members, seal and candidates: everything but the clearance columns.
+std::string CustodyFingerprint()
+{
+    return Scalar("SELECT CONCAT_WS('|', (SELECT CONCAT_WS(',', kind, owner_guid, owner_incarnation, "
+        "session_incarnation, operation_ticket, stamp_session, stamp_revision, item_count) FROM "
+        "pb59_custody_attempt WHERE generation = 1 AND ordinal = 1), (SELECT GROUP_CONCAT(item_guid ORDER BY "
+        "`position`) FROM pb59_custody_member WHERE generation = 1 AND ordinal = 1), (SELECT COUNT(*) FROM "
+        "pb59_custody_attempt), (SELECT COUNT(*) FROM pb59_custody_grant_set), (SELECT GROUP_CONCAT(item_guid "
+        "ORDER BY item_guid) FROM pb59_custody_grant_candidate), (SELECT last_generation FROM pb59_custody_store))");
+}
+
+// The journal and marker rows, byte for byte.
+std::string EvidenceFingerprint()
+{
+    return Scalar("SELECT CONCAT_WS('|', (SELECT CONCAT_WS(',', HEX(restore_epoch), HEX(allocator_incarnation), "
+        "HEX(selection_digest), format_version, selected_count, COALESCE(plan_serial, 'NULL')) FROM "
+        "pb59_custody_grant_write_set), (SELECT GROUP_CONCAT(CONCAT(`position`, ':', item_guid, ':', "
+        "SHA2(payload, 256)) ORDER BY `position`) FROM pb59_custody_grant_write_member), (SELECT CONCAT_WS(',', "
+        "HEX(seal_allocator), HEX(selection_digest), HEX(review_digest), operator_id, recorded_at) FROM "
+        "pb59_custody_restart_marker))");
+}
+
+void PrivilegeChecks()
+{
+    auto denied = [](MySqlSession& session, std::string const& who, char const* name, std::string const& sql) {
+        unsigned const error = Try(session, sql);
+        Check(who + "_denied_" + name, error == 1142, std::to_string(error));
+    };
+    std::string const set = C + "pb59_custody_grant_write_set", member = C + "pb59_custody_grant_write_member";
+    MySqlSession op(socketPath, Custody, Expected(), OperatorAccount, operatorPassword);
+    Check("operator_connects", op.Open());
+    auto const role = op.Scalar("SELECT CURRENT_ROLE()");
+    Check("operator_default_role_active", role && *role == RoleId, role.value_or("<error>"));
+    denied(op, "operator", "journal_insert", "INSERT INTO " + set + " (installation_id) VALUES (7)");
+    denied(op, "operator", "journal_update", "UPDATE " + set + " SET selected_count = 1");
+    denied(op, "operator", "journal_delete", "DELETE FROM " + set);
+    denied(op, "operator", "member_insert", "INSERT INTO " + member + " (installation_id) VALUES (7)");
+    denied(op, "operator", "member_update", "UPDATE " + member + " SET payload = 0x00");
+    denied(op, "operator", "member_delete", "DELETE FROM " + member);
+    denied(op, "operator", "marker_update", "UPDATE " + C + "pb59_custody_restart_marker SET operator_id = 'x'");
+    denied(op, "operator", "marker_delete", "DELETE FROM " + C + "pb59_custody_restart_marker");
+    denied(op, "operator", "clear_root", "UPDATE " + C + "pb59_custody_attempt SET cleared_at = NOW(6)");
+    denied(op, "operator", "release_keys", "DELETE FROM " + C + "pb59_custody_active_item");
+    denied(op, "operator", "write_inventory", "UPDATE " + K + "item_instance SET durability = 0");
+    denied(op, "operator", "consume_approval", "UPDATE " + C + "pb59_test_restart_approval SET consumed = 1");
+    MySqlSession writer(socketPath, Custody, Expected(), account, password);
+    Check("writer_connects", writer.Open());
+    denied(writer, "writer", "journal_update", "UPDATE " + set + " SET selected_count = 1");
+    denied(writer, "writer", "journal_delete", "DELETE FROM " + set);
+    denied(writer, "writer", "member_update", "UPDATE " + member + " SET payload = 0x00");
+    denied(writer, "writer", "member_delete", "DELETE FROM " + member);
+    denied(writer, "writer", "marker_insert", "INSERT INTO " + C + "pb59_custody_restart_marker (installation_id) "
+        "VALUES (7)");
+    MySqlSession world(socketPath, Characters, Expected(), "acore_world", worldPassword);
+    Check("world_connects", world.Open());
+    denied(world, "world", "journal_read", "SELECT COUNT(*) FROM " + set);
+    denied(world, "world", "member_insert", "INSERT INTO " + member + " (installation_id) VALUES (7)");
+    denied(world, "world", "marker_insert", "INSERT INTO " + C + "pb59_custody_restart_marker (installation_id) "
+        "VALUES (7)");
+}
+
+void Verify(Scenario const& s, std::string const& inventoryBefore)
+{
+    std::string const markers = Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker WHERE generation = 1 AND "
+        "ordinal = 1");
+    Check("markers_for_root", markers == std::to_string(s.markers), markers);
+    if (s.markers)
+    {
+        std::string const row = Scalar("SELECT CONCAT_WS('|', HEX(m.restore_epoch), HEX(m.seal_allocator), "
+            "m.selection_digest = sw.selection_digest, m.operator_id) FROM pb59_custody_restart_marker m "
+            "JOIN pb59_custody_grant_write_set sw USING (installation_id, realm_id, generation, ordinal) "
+            "WHERE m.generation = 1 AND m.ordinal = 1");
+        Check("marker_row_binds_epoch_seal_selection_operator",
+            row == "0102030405060708090A0B0C0D0E0F10|5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A|1|" + OperatorId, row);
+    }
+    // A marker is evidence only: the root, its owner and its original keys stay held, and nothing in inventory moves.
+    std::string const held = Scalar("SELECT CONCAT_WS('|', (SELECT COUNT(*) FROM pb59_custody_active_owner WHERE "
+        "owner_guid = 500), (SELECT COUNT(*) FROM pb59_custody_active_item), (SELECT cleared_at IS NULL FROM "
+        "pb59_custody_attempt WHERE generation = 1 AND ordinal = 1))");
+    Check("root_owner_and_keys_still_held", held == "1|3|1", held);
+    std::string const after = InventoryFingerprint();
+    Check("inventory_unchanged", after == inventoryBefore, inventoryBefore + " -> " + after);
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_still_unresolved", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    if (s.markers && s.reviewed.size() == 2 && s.after == After::None)
+    {
+        auto const status = ExistingClearance(Resolution::VerifiedRecovered, GrantDisposition::InInventory, true);
+        Check("marker_grants_no_release_authority", status != ClearanceStatus::ClearedDurably, Name(status));
+    }
+    if (s.verifiedAbsent)
+    {
+        auto const status = ExistingClearance(Resolution::VerifiedUnchanged, GrantDisposition::Absent, false);
+        Check("verified_absent_route_still_clears", status == ClearanceStatus::ClearedDurably, Name(status));
+    }
+}
+
+// Runs two attempts on separate threads after both are waiting on the store row a root holder locks, so they
+// overlap for certain. Each thread only calls the entry point; every check runs on this thread afterwards.
+template<class Attempt>
+std::array<std::pair<int, double>, 2> Simultaneously(Attempt&& attempt)
+{
+    MySqlSession holder(socketPath, Custody, Expected());
+    Check("holder_locks_store_row", holder.Raw("START TRANSACTION") &&
+        holder.Raw("SELECT COUNT(*) FROM pb59_custody_store FOR UPDATE"));
+    std::array<std::future<std::pair<int, double>>, 2> runs;
+    for (std::size_t i = 0; i < runs.size(); ++i)
+        runs[i] = std::async(std::launch::async, [&attempt, i] {
+            mysql_thread_init();
+            auto const start = std::chrono::steady_clock::now();
+            int const status = attempt(i);
+            double const took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            mysql_thread_end();
+            return std::pair{status, took};
+        });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    Check("holder_released", holder.Raw("ROLLBACK"));
+    return {runs[0].get(), runs[1].get()};
+}
+
+// Simultaneous markers for the same root with approvals A and B.
+void ConcurrentRecord(Scenario const& s)
+{
+    std::array<unsigned long, 2> threads{};
+    std::array<MySqlCustodyConnection::Connection, 2> connections{MySqlCustodyConnection::Connection(nullptr),
+        MySqlCustodyConnection::Connection(nullptr)};
+    std::vector<MySqlRestartGrantMarkerSettings> settings;
+    std::vector<std::unique_ptr<Source>> sources;
+    for (std::size_t i = 0; i < 2; ++i)
+    {
+        connections[i] = OperatorConnection(s, socketPath, threads[i]);
+        settings.push_back({Scope(), ClearanceTransaction{LeaseAllocator(), threads[i], 1},
+            MySqlCustodySessionSettings{Custody, Characters, OperatorId, RoleId, Bound, Bound}});
+        sources.push_back(std::make_unique<Source>(Source{s, settings.back().lease}));
+    }
+    std::array const approvals{ApprovalA, ApprovalB};
+    auto const results = Simultaneously([&](std::size_t i) {
+        return static_cast<int>(RecordMySqlRestartGrantMarker(std::move(connections[i]), settings[i], *sources[i],
+            RestartGrantMarkerRequest{Scope(), Root, approvals[i]}));
+    });
+    int recorded = 0;
+    for (std::size_t i = 0; i < 2; ++i)
+    {
+        auto const status = static_cast<S>(results[i].first);
+        recorded += status == S::RecordedDurably;
+        Emit("concurrent_marker_" + std::to_string(i), true, std::string(Name(status)) + " " +
+            std::to_string(results[i].second) + "s served=" + std::to_string(sources[i]->reviewServed));
+        Check("lease_closed_after_record", LeaseGone(threads[i]));
+    }
+    Check("exactly_one_concurrent_marker_recorded", recorded == 1, std::to_string(recorded));
+}
+
+void ForgePhase(Scenario const& s);
+void FencePhase(Scenario const& s);
+
+void Record(Scenario const& s)
+{
+    if (s.forge != Forge::None)
+    {
+        ForgePhase(s);
+        return;
+    }
+    if (s.fence != Fence::None)
+    {
+        FencePhase(s);
+        return;
+    }
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_unresolved_after_restart", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    PrivilegeChecks();
+    Check("before_record", ApplyTamper(s, s.beforeRecord));
+    std::string const before = InventoryFingerprint();
+    if (s.concurrentRecord)
+    {
+        ConcurrentRecord(s);
+        Verify(s, before);
+        return;
+    }
+    bool const proxied = std::string(s.recordMode) != "none";
+    auto const first = RecordOnce(s, proxied ? grantSocket : socketPath, ApprovalA);
+    Check("status", first.status == s.expect, Name(first.status));
+    if (s.gateProbe)
+        CheckGateAtSpend("marker");
+    Check("elapsed_within_expectation", first.seconds >= s.minSeconds && first.seconds <= s.maxSeconds,
+        std::to_string(first.seconds));
+    if (s.approvalUnused)
+    {
+        std::string const consumed = Scalar("SELECT consumed FROM pb59_test_restart_approval WHERE approval_digest = " +
+            Hex(ApprovalA));
+        Check("refused_before_consuming_approval", !first.reviewServed && consumed == "0", consumed);
+    }
+    if (s.reattempt)
+    {
+        Scenario fresh = s;
+        fresh.session = Session::Exact;
+        fresh.during = During::None;
+        fresh.recordDrift = Drift::None;
+        fresh.operatorDrift = false;
+        auto const again = RecordOnce(fresh, socketPath, ApprovalB);
+        Check("fresh_session_fresh_approval_status", again.status == s.expectSecond, Name(again.status));
+    }
+    Emit("approvals_consumed_A_B_C", true, Scalar("SELECT GROUP_CONCAT(consumed ORDER BY approval_digest) FROM "
+        "pb59_test_restart_approval"));
+    Verify(s, before);
+}
+
+
+// ---- clear (#206) ----------------------------------------------------------------------------------------------
+
+char const* Name(BootStatus status)
+{
+    return status == BootStatus::Ready ? "Ready" : status == BootStatus::Unresolved ? "Unresolved" : "Unconfirmed";
+}
+
+AllocatorIncarnation ClearLeaseAllocator()
+{
+    AllocatorIncarnation lease{};
+    lease.fill(0x6F);
+    return lease;
+}
+
+// The approval the fixture provider issued for the marker it recorded. After simultaneous markers the provider
+// reconciles which of its two approvals won.
+ClearanceDigest MarkerApprovalFor(Scenario const& s)
+{
+    if (s.concurrentRecord)
+        return Scalar("SELECT HEX(review_digest) FROM pb59_custody_restart_marker") == Hex(ApprovalB).substr(2)
+            ? ApprovalB : ApprovalA;
+    return s.reattempt && s.expectSecond == S::RecordedDurably ? ApprovalB : ApprovalA;
+}
+
+bool SessionFault(ClearFault fault)
+{
+    switch (fault)
+    {
+        case ClearFault::ZeroRowBound: case ClearFault::RowWaitMismatch: case ClearFault::RoleNone:
+        case ClearFault::MarkerPrincipal: case ClearFault::ReconnectOn: case ClearFault::InTransaction:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// HARNESS clearance source: the lease check, the clearance operator, and a fixture review that states the marker
+// this provider issued. Some faults make it serve forged or replayed reviews deliberately; the entry point must
+// refuse them alone. The kill faults end the lease from here once the open transaction has modified rows.
+struct ClearSource
+{
+    Scenario const& s;
+    ClearanceTransaction lease;
+    ClearanceDigest markerApproval;
+    std::size_t calls = 0;
+    bool killed = false, reviewServed = false, drifted = false, driftApplied = false;
+    std::string killedAt{};
+    std::shared_ptr<MySqlSession> root = std::make_shared<MySqlSession>(socketPath, Custody, Expected());
+
+    std::string_view Operator() const noexcept
+    {
+        return s.clearFault == ClearFault::MarkerPrincipal ? OperatorId : ClearerId;
+    }
+
+    bool ClearanceLeaseAttested(ClearanceTransaction const& transaction, StoreScope const& scope) noexcept
+    {
+        ++calls;
+        if (transaction != lease || scope != Scope())
+            return false;
+        if (s.clearFault == ClearFault::LeaseRevoked && reviewServed)
+            return false;
+        if (killed || SessionFault(s.clearFault))
+            return true;
+        return LeaseLive(*root, transaction, ClearerAccount);
+    }
+
+    std::optional<std::string_view> CurrentClearanceOperator(ClearanceTransaction const& transaction) noexcept
+    {
+        if (transaction != lease)
+            return std::nullopt;
+        std::uint64_t const threshold = s.clearFault == ClearFault::KillAfterAudit ? 1
+            : s.clearFault == ClearFault::KillAfterItems ? 4 : s.clearFault == ClearFault::KillBeforeCommit ? 5 : 0;
+        if (s.clearDrift != Drift::None && !drifted && RowsModified(*root, lease, 5))
+        {
+            // #208: every clearance row is written; drift the lease's own session before its commit.
+            drifted = true;
+            driftApplied = ApplyDrift(leaseHandle, s.clearDrift);
+        }
+        if (threshold && !killed)
+        {
+            // InnoDB refreshes its INFORMATION_SCHEMA transaction cache at most every 100 ms.
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            auto const rows = root->Scalar("SELECT trx_rows_modified FROM information_schema.INNODB_TRX WHERE "
+                "trx_mysql_thread_id = " + std::to_string(lease.connection));
+            if (rows && std::strtoull(rows->c_str(), nullptr, 10) >= threshold)
+            {
+                killedAt = *rows;
+                killed = root->Raw("KILL CONNECTION " + std::to_string(lease.connection));
+            }
+        }
+        return Operator();
+    }
+
+    std::optional<ReviewedRestartGrantClearance> ReadAuthenticatedRestartClearance(
+        ClearanceTransaction const& transaction, RestartGrantClearanceRequest const& request)
+    {
+        if (transaction != lease)
+            return std::nullopt;
+        if (s.gateProbe)
+            ProbeGate(lease.connection);
+        // A defective provider serving the marker's own approval again skips its one-use check here.
+        if (s.clearFault != ClearFault::SameApprovalAsMarker && !ConsumeApproval(request.approval))
+            return std::nullopt;
+        reviewServed = true;
+        ReviewedRestartGrantClearance review{FixtureReview(s, {request.scope, request.root, request.approval},
+            std::string(Operator())), {Scope(), Root, Allocator(), JournalDigest(s.reviewed), markerApproval,
+            OperatorId}};
+        switch (s.clearFault)
+        {
+            case ClearFault::ForgedMarkerApproval: review.marker.markerApproval = Fill(0xF6); break;
+            case ClearFault::ForgedMarkerOperator: review.marker.operatorId = "pb59_other_operator@localhost"; break;
+            case ClearFault::ReviewOperatorMismatch: review.inventory.binding.operatorId = OperatorId; break;
+            case ClearFault::ForgedPlan: review.inventory.planSerial = PlanSerial + 1; break;
+            case ClearFault::ForgedSelection:
+                review.inventory.selectionDigest = review.marker.selectionDigest = JournalDigest({0});
+                break;
+            default: break;
+        }
+        if (s.reviewFollowsDb)
+            for (auto& instance : review.inventory.expectedInventory.instances)
+                if (instance.guid == 104)
+                    instance.durability = 55;   // what the DB now holds, not what approval C's review saw
+        return review;
+    }
+};
+
+static_assert(MySqlRestartGrantClearanceSource<ClearSource>);
+
+MySqlCustodyConnection::Connection ClearerConnection(Scenario const& s, std::string const& socket,
+    unsigned long& thread)
+{
+    MYSQL* mysql = mysql_init(nullptr);
+    if (!mysql)
+        return MySqlCustodyConnection::Connection(nullptr);
+    unsigned int const timeout = 10, protocol = MYSQL_PROTOCOL_SOCKET, ssl = SSL_MODE_DISABLED;
+    mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_PROTOCOL, &protocol);
+    mysql_options(mysql, MYSQL_OPT_SSL_MODE, &ssl);
+    bool const marker = s.clearFault == ClearFault::MarkerPrincipal;
+    std::string const user = marker ? OperatorAccount : ClearerAccount;
+    std::string const secret = marker ? operatorPassword : clearerPassword;
+    if (!mysql_real_connect(mysql, nullptr, user.c_str(), secret.c_str(), Custody.c_str(), 0, socket.c_str(), 0))
+    {
+        Check("clearer_connection", false, std::to_string(mysql_errno(mysql)));
+        mysql_close(mysql);
+        return MySqlCustodyConnection::Connection(nullptr);
+    }
+    thread = mysql_thread_id(mysql);
+    bool const reconnect = s.clearFault == ClearFault::ReconnectOn;
+    mysql_options(mysql, MYSQL_OPT_RECONNECT, &reconnect);
+    unsigned const rowWait = s.clearFault == ClearFault::RowWaitMismatch ? Bound + 2 : Bound;
+    std::vector<std::string> setup{"SET SESSION lock_wait_timeout = " + std::to_string(Bound),
+        "SET SESSION innodb_lock_wait_timeout = " + std::to_string(rowWait)};
+    if (s.clearFault == ClearFault::RoleNone)
+        setup.push_back("SET ROLE NONE");
+    if (s.clearFault == ClearFault::InTransaction)
+        setup.push_back("START TRANSACTION");
+    for (auto const& statement : setup)
+        if (mysql_query(mysql, statement.c_str()))
+            Check("clearer_session_setup", false, statement + " " + std::to_string(mysql_errno(mysql)));
+    leaseHandle = mysql;
+    return MySqlCustodyConnection::Connection(mysql);
+}
+
+MySqlRestartGrantClearanceSettings ClearSettings(Scenario const& s, unsigned long thread)
+{
+    bool const marker = s.clearFault == ClearFault::MarkerPrincipal;
+    return {Scope(), ClearanceTransaction{ClearLeaseAllocator(), thread, 1}, MySqlCustodySessionSettings{Custody,
+        Characters, marker ? OperatorId : ClearerId, marker ? RoleId : ClearRoleId, Bound,
+        s.clearFault == ClearFault::ZeroRowBound ? 0u : Bound}};
+}
+
+struct ClearAttempted
+{
+    CS status;
+    double seconds;
+    bool reviewServed;
+    std::string killedAt{};
+};
+
+ClearAttempted ClearOnce(Scenario const& s, std::string const& socket, ClearanceDigest approval,
+    ClearanceDigest markerApproval)
+{
+    unsigned long thread = 0;
+    auto connection = ClearerConnection(s, socket, thread);
+    auto settings = ClearSettings(s, thread);
+    ClearSource source{s, settings.lease, markerApproval};
+
+    std::unique_ptr<MySqlSession> holder;
+    bool const tableLock = s.clearFault == ClearFault::MarkerTableLock;
+    if (tableLock || s.clearFault == ClearFault::MarkerRowLock || s.clearFault == ClearFault::RootRowLock)
+    {
+        holder = std::make_unique<MySqlSession>(socketPath, Custody, Expected());
+        if (tableLock)
+            Check("holder_locks_marker_table", holder->Raw("LOCK TABLES pb59_custody_restart_marker WRITE"));
+        else
+            Check("holder_locks_row", holder->Raw("START TRANSACTION") && holder->Raw(
+                s.clearFault == ClearFault::MarkerRowLock
+                    ? "SELECT COUNT(*) FROM pb59_custody_restart_marker FOR UPDATE"
+                    : "SELECT COUNT(*) FROM pb59_custody_attempt WHERE generation = 1 AND ordinal = 1 FOR UPDATE"));
+    }
+    auto const start = std::chrono::steady_clock::now();
+    auto const status = ClearMySqlRestartGrant(std::move(connection), std::move(settings), source,
+        RestartGrantClearanceRequest{Scope(), Root, approval});
+    double const took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (holder)
+        Check("holder_released", holder->Raw(tableLock ? "UNLOCK TABLES" : "ROLLBACK"));
+    Check("lease_closed_after_clear", LeaseGone(thread));
+    if (s.clearDrift != Drift::None)
+        Check("lease_drifted_after_clearance_writes", source.drifted && source.driftApplied);
+    return {status, took, source.reviewServed, source.killedAt};
+}
+
+// Simultaneous clearances for the same root with approvals C and D, on separate leases.
+void ConcurrentClear(Scenario const& s, ClearanceDigest markerApproval)
+{
+    std::array<unsigned long, 2> threads{};
+    std::array<MySqlCustodyConnection::Connection, 2> connections{MySqlCustodyConnection::Connection(nullptr),
+        MySqlCustodyConnection::Connection(nullptr)};
+    std::vector<MySqlRestartGrantClearanceSettings> settings;
+    std::vector<std::unique_ptr<ClearSource>> sources;
+    for (std::size_t i = 0; i < 2; ++i)
+    {
+        connections[i] = ClearerConnection(s, socketPath, threads[i]);
+        settings.push_back(ClearSettings(s, threads[i]));
+        sources.push_back(std::make_unique<ClearSource>(ClearSource{s, settings.back().lease, markerApproval}));
+    }
+    std::array const approvals{ApprovalC, ApprovalD};
+    auto const results = Simultaneously([&](std::size_t i) {
+        return static_cast<int>(ClearMySqlRestartGrant(std::move(connections[i]), settings[i], *sources[i],
+            RestartGrantClearanceRequest{Scope(), Root, approvals[i]}));
+    });
+    int cleared = 0;
+    for (std::size_t i = 0; i < 2; ++i)
+    {
+        auto const status = static_cast<CS>(results[i].first);
+        cleared += status == CS::ClearedDurably;
+        Check("concurrent_clear_" + std::to_string(i) + "_cleared_or_unconfirmed", status != CS::Refused,
+            std::string(Name(status)) + " " + std::to_string(results[i].second) + "s served=" +
+            std::to_string(sources[i]->reviewServed));
+        Check("lease_closed_after_clear", LeaseGone(threads[i]));
+    }
+    Check("exactly_one_concurrent_clearance_committed", cleared == 1, std::to_string(cleared));
+}
+
+void ClearPrivilegeChecks()
+{
+    auto denied = [](MySqlSession& session, std::string const& who, char const* name, std::string const& sql) {
+        unsigned const error = Try(session, sql);
+        Check(who + "_denied_" + name, error == 1142 || error == 1143, std::to_string(error));
+    };
+    std::string const set = C + "pb59_custody_grant_write_set", member = C + "pb59_custody_grant_write_member";
+    std::string const marker = C + "pb59_custody_restart_marker", attempt = C + "pb59_custody_attempt";
+    MySqlSession clr(socketPath, Custody, Expected(), ClearerAccount, clearerPassword);
+    Check("clearer_connects", clr.Open());
+    auto const role = clr.Scalar("SELECT CURRENT_ROLE()");
+    Check("clearer_default_role_active", role && *role == ClearRoleId, role.value_or("<error>"));
+    denied(clr, "clearer", "journal_insert", "INSERT INTO " + set + " (installation_id) VALUES (7)");
+    denied(clr, "clearer", "journal_update", "UPDATE " + set + " SET selected_count = 1");
+    denied(clr, "clearer", "journal_delete", "DELETE FROM " + set);
+    denied(clr, "clearer", "member_insert", "INSERT INTO " + member + " (installation_id) VALUES (7)");
+    denied(clr, "clearer", "member_update", "UPDATE " + member + " SET payload = 0x00");
+    denied(clr, "clearer", "member_delete", "DELETE FROM " + member);
+    denied(clr, "clearer", "marker_insert", "INSERT INTO " + marker + " (installation_id) VALUES (7)");
+    denied(clr, "clearer", "marker_update", "UPDATE " + marker + " SET operator_id = 'x'");
+    denied(clr, "clearer", "marker_delete", "DELETE FROM " + marker);
+    denied(clr, "clearer", "root_identity_update", "UPDATE " + attempt + " SET owner_guid = 1");
+    denied(clr, "clearer", "root_delete", "DELETE FROM " + attempt);
+    denied(clr, "clearer", "root_insert", "INSERT INTO " + attempt + " (installation_id) VALUES (7)");
+    denied(clr, "clearer", "store_update", "UPDATE " + C + "pb59_custody_store SET last_generation = 9");
+    denied(clr, "clearer", "key_insert", "INSERT INTO " + C + "pb59_custody_active_item (installation_id) VALUES (7)");
+    denied(clr, "clearer", "member_key_delete", "DELETE FROM " + C + "pb59_custody_member");
+    denied(clr, "clearer", "write_inventory", "UPDATE " + K + "item_instance SET durability = 0");
+    denied(clr, "clearer", "delete_inventory", "DELETE FROM " + K + "character_inventory");
+    denied(clr, "clearer", "consume_approval", "UPDATE " + C + "pb59_test_restart_approval SET consumed = 1");
+    // CHARACTERIZATION: table grants are not row-scoped. The clearance principal itself can release a root's keys
+    // with a bare DELETE outside the entry point. Run inside a transaction and rolled back.
+    bool const began = clr.Raw("START TRANSACTION");
+    bool const deleted = began && clr.Raw("DELETE FROM " + C + "pb59_custody_active_item");
+    auto const affected = deleted ? mysql_affected_rows(clr.Handle()) : 0;
+    Check("clearer_bare_delete_rolled_back", began && clr.Raw("ROLLBACK"));
+    Emit("clearer_can_release_keys_outside_entry_point_CHARACTERIZATION", true,
+        std::string(deleted ? "deleted " : "denied ") + std::to_string(affected) + " rolled back");
+    MySqlSession world(socketPath, Characters, Expected(), "acore_world", worldPassword);
+    Check("world_connects", world.Open());
+    denied(world, "world", "root_clear", "UPDATE " + attempt + " SET cleared_at = NOW(6)");
+    denied(world, "world", "key_release", "DELETE FROM " + C + "pb59_custody_active_item");
+}
+
+std::string RootState()
+{
+    return Scalar("SELECT CONCAT_WS('|', cleared_at IS NOT NULL, COALESCE(CAST(resolved_by AS CHAR), '-'), "
+        "COALESCE(resolution_code, '-'), COALESCE(HEX(evidence_digest), '-')) FROM pb59_custody_attempt WHERE "
+        "generation = 1 AND ordinal = 1");
+}
+
+std::string HeldKeys()
+{
+    return Scalar("SELECT CONCAT_WS('|', (SELECT COUNT(*) FROM pb59_custody_active_owner WHERE owner_guid = 500), "
+        "(SELECT COUNT(*) FROM pb59_custody_active_item))");
+}
+
+void VerifyClear(Scenario const& s, std::string const& inventory, std::string const& evidence,
+    std::string const& custody)
+{
+    std::string const root = RootState(), held = HeldKeys();
+    if (s.released)
+    {
+        // The evidence digest is the approval of the attempt that committed: C first time, D for a fresh session.
+        std::string const prefix = "1|" + ClearerId + "|3|";
+        std::string const c = prefix + Hex(ApprovalC).substr(2), d = prefix + Hex(ApprovalD).substr(2);
+        bool const first = s.clearExpect == CS::ClearedDurably || std::string(s.clearMode) == "applied";
+        bool const ok = s.clear == Clear::Concurrent ? root == c || root == d : root == (first ? c : d);
+        Check("root_cleared_by_clearer_as_verified_restart_recovered", ok, root);
+        Check("root_owner_and_keys_released", held == "0|0", held);
+    }
+    else
+    {
+        Check("root_still_uncleared", root == "0|-|-|-", root);
+        Check("root_owner_and_keys_still_held", held == "1|3", held);
+    }
+    std::string const custodyAfter = CustodyFingerprint();
+    Check("root_identity_members_and_seal_unchanged", custodyAfter == custody, custody + " -> " + custodyAfter);
+    std::string const inventoryAfter = InventoryFingerprint();
+    Check("inventory_unchanged_by_clear", inventoryAfter == inventory, inventory + " -> " + inventoryAfter);
+    std::string const evidenceAfter = EvidenceFingerprint();
+    Check("journal_and_marker_unchanged_by_clear", evidenceAfter == evidence, evidence + " -> " + evidenceAfter);
+    BootStatus boot;
+    {
+        MySqlSession session(socketPath, Custody, Expected());
+        boot = InspectBeforeUpdates(session, Scope());
+    }
+    if (s.released)
+        Emit("boot_after_release", true, Name(boot));
+    else
+        Check("boot_still_unresolved", boot == BootStatus::Unresolved, Name(boot));
+    // The #197 partial controls: whole-inventory clearance never treats the in-inventory grants as releasable, and
+    // after a restart clearance there is nothing left for it to clear.
+    if (s.released || (s.beforeClear == Tamper::None && s.reviewed.size() == 2 && s.markers))
+    {
+        auto const status = ExistingClearance(Resolution::VerifiedRecovered, GrantDisposition::InInventory, true);
+        Check(s.released ? "existing_route_finds_nothing_after_restart_clear" : "marker_grants_no_release_authority",
+            status != CS::ClearedDurably, Name(status));
+    }
+    if (s.released)
+    {
+        auto const status = ExistingClearance(Resolution::VerifiedUnchanged, GrantDisposition::Absent, false);
+        Check("verified_absent_route_finds_nothing_after_restart_clear", status != CS::ClearedDurably, Name(status));
+    }
+    Emit("approvals_consumed_A_B_C_D", true, Scalar("SELECT GROUP_CONCAT(consumed ORDER BY approval_digest) FROM "
+        "pb59_test_restart_approval"));
+}
+
+void ClearPhase(Scenario const& s)
+{
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_unresolved_before_clear", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    ClearPrivilegeChecks();
+    auto const markerApproval = MarkerApprovalFor(s);
+    Check("before_clear", ApplyTamper(s, s.beforeClear));
+    if (s.clearFault == ClearFault::ApprovalConsumed)
+        Check("approval_c_consumed", Admin().Raw("UPDATE " + C + "pb59_test_restart_approval SET consumed = 1 "
+            "WHERE approval_digest = " + Hex(ApprovalC)));
+    std::string const trigger = C + "pb59_test_owner_release_fail";
+    if (s.clearFault == ClearFault::OwnerReleaseFails)
+        Check("owner_release_trigger", Admin().Raw("CREATE TRIGGER " + trigger + " BEFORE DELETE ON " + C +
+            "pb59_custody_active_owner FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = "
+            "'test owner release failure'"));
+    std::string const inventory = InventoryFingerprint(), evidence = EvidenceFingerprint();
+    std::string const custody = CustodyFingerprint();
+
+    if (s.clear == Clear::Concurrent)
+        ConcurrentClear(s, markerApproval);
+    else
+    {
+        bool const proxied = std::string(s.clearMode) != "none";
+        ClearanceDigest const approval = s.clearFault == ClearFault::SameApprovalAsMarker ||
+            s.clearFault == ClearFault::MarkerApprovalReplayed ? markerApproval : ApprovalC;
+        auto const first = ClearOnce(s, proxied ? grantSocket : socketPath, approval, markerApproval);
+        Check("clear_status", first.status == s.clearExpect, Name(first.status));
+        if (s.gateProbe)
+            CheckGateAtSpend("clear");
+        Check("clear_elapsed_within_expectation", first.seconds >= s.clearMin && first.seconds <= s.clearMax,
+            std::to_string(first.seconds));
+        if (s.clearFault == ClearFault::KillAfterAudit || s.clearFault == ClearFault::KillAfterItems ||
+            s.clearFault == ClearFault::KillBeforeCommit)
+            Check("lease_killed_mid_clear_at_rows_modified", !first.killedAt.empty(), first.killedAt);
+        if (s.clearApprovalUnused)
+        {
+            std::string const consumed = Scalar("SELECT consumed FROM pb59_test_restart_approval WHERE "
+                "approval_digest = " + Hex(ApprovalC));
+            Check("refused_before_consuming_clear_approval", !first.reviewServed && consumed == "0", consumed);
+        }
+        Check("fixture_trigger_dropped", Admin().Raw("DROP TRIGGER IF EXISTS " + trigger));
+        if (s.clear == Clear::ThenFresh)
+        {
+            bool const applied = s.clearExpect == CS::ClearedDurably || std::string(s.clearMode) == "applied";
+            std::string const state = RootState().substr(0, 1) + "|" + HeldKeys();
+            Check("state_after_first_attempt", state == (applied ? "1|0|0" : "0|1|3"), state);
+            Scenario fresh = s;
+            fresh.clearFault = ClearFault::None;
+            fresh.clearDrift = Drift::None;
+            auto const second = ClearOnce(fresh, socketPath, ApprovalD, markerApproval);
+            Check("fresh_session_fresh_approval_clear_status", second.status == s.clearSecond, Name(second.status));
+        }
+    }
+    VerifyClear(s, inventory, evidence, custody);
+}
+
+// ---- #213 negative controls (CS01 #80 7445056183) ----------------------------------------------------------------
+
+// Every row of a query, columns joined by ',' and rows by "; ".
+std::string Lines(MySqlSession& session, std::string const& sql)
+{
+    if (mysql_query(session.Handle(), sql.c_str()))
+        return "<error " + std::to_string(mysql_errno(session.Handle())) + ">";
+    MYSQL_RES* result = mysql_store_result(session.Handle());
+    if (!result)
+        return "<no result>";
+    std::string out;
+    unsigned const columns = mysql_num_fields(result);
+    while (MYSQL_ROW row = mysql_fetch_row(result))
+    {
+        out += out.empty() ? "" : "; ";
+        for (unsigned i = 0; i < columns; ++i)
+            out += std::string(i ? "," : "") + (row[i] ? row[i] : "NULL");
+    }
+    mysql_free_result(result);
+    return out;
+}
+
+std::string RootStateOf(int generation)
+{
+    return Scalar("SELECT CONCAT_WS('|', cleared_at IS NOT NULL, COALESCE(CAST(resolved_by AS CHAR), '-'), "
+        "COALESCE(resolution_code, '-')) FROM pb59_custody_attempt WHERE generation = " + std::to_string(generation) +
+        " AND ordinal = 1");
+}
+
+std::string HeldKeysOf(int generation)
+{
+    std::string const where = " WHERE generation = " + std::to_string(generation) + " AND ordinal = 1";
+    return Scalar("SELECT CONCAT_WS('|', (SELECT COUNT(*) FROM pb59_custody_active_owner" + where + "), "
+        "(SELECT COUNT(*) FROM pb59_custody_active_item" + where + "))");
+}
+
+std::string const ChildAttemptInsert = "INSERT INTO " + C + "pb59_custody_attempt (installation_id, realm_id, "
+    "generation, ordinal, kind, root_generation, root_ordinal, owner_guid, owner_incarnation, session_incarnation, "
+    "operation_ticket, stamp_session, stamp_revision, receipt_slot, receipt_serial, save_sequence, item_count) VALUES "
+    "(7, 1, 1, 2, 2, 1, 1, 500, 11, 12, 13, 14, 16, 0, 1, 1, 3)";
+std::string const ChildMemberInsert = "INSERT INTO " + C + "pb59_custody_member (installation_id, realm_id, "
+    "generation, ordinal, `position`, item_guid) VALUES (7, 1, 1, 2, 0, 101), (7, 1, 1, 2, 1, 102), "
+    "(7, 1, 1, 2, 2, 103)";
+
+// The legacy #197 whole-inventory route, as a recovery of root (1,1) by child (1,2) with the grants in inventory.
+ClearanceStatus LegacyRecoveredClear()
+{
+    RecoveryEvidence evidence{Root, ItemWriteEvidence{500, 11, 12, 13, 14, 16, Originals}, 0, 1, 1};
+    return ExistingClearance(Resolution::VerifiedRecovered, GrantDisposition::InInventory, true,
+        ClearanceRecovery{Attempt{1, 2}, evidence});
+}
+
+// The operator principal inserts a marker for the root with approval A's values, without Record.
+void ForgeOperatorMarker()
+{
+    MySqlSession op(socketPath, Custody, Expected(), OperatorAccount, operatorPassword);
+    Check("operator_connects", op.Open());
+    std::string const values = "(7, 1, 1, 1, 0x0102030405060708090A0B0C0D0E0F10, " + Hex(Allocator()) + ", " +
+        Hex(JournalDigest({0, 1})) + ", ";
+    std::string const insert = "INSERT INTO pb59_custody_restart_marker (installation_id, realm_id, generation, "
+        "ordinal, restore_epoch, seal_allocator, selection_digest, review_digest, operator_id) VALUES " + values;
+    // The marker's operator_id is free text: the operator can name any operator. Rolled back.
+    bool const began = op.Raw("START TRANSACTION");
+    unsigned const other = Try(op, insert + Hex(Fill(0x99)) + ", 'pb59_other_operator@localhost')");
+    Check("operator_names_other_operator_rolled_back", began && op.Raw("ROLLBACK"));
+    Emit("DEFECT_operator_marker_names_any_operator", other == 0, std::to_string(other));
+    unsigned const error = Try(op, insert + Hex(ApprovalA) + ", '" + OperatorId + "')");
+    Check("DEFECT_operator_raw_marker_inserted", error == 0, std::to_string(error));
+    std::string const consumed = Scalar("SELECT consumed FROM pb59_test_restart_approval WHERE approval_digest = " +
+        Hex(ApprovalA));
+    Check("approval_a_never_read_or_consumed", consumed == "0", consumed);
+    std::string const row = Scalar("SELECT CONCAT_WS('|', HEX(m.seal_allocator), m.selection_digest = "
+        "sw.selection_digest, m.operator_id) FROM pb59_custody_restart_marker m JOIN pb59_custody_grant_write_set sw "
+        "USING (installation_id, realm_id, generation, ordinal)");
+    Check("raw_marker_indistinguishable_from_record",
+        row == "5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A|1|" + OperatorId, row);
+}
+
+// The writer principal inserts a recovery child under the root, and the legacy route releases the root.
+void ForgeWriterChild(bool forged)
+{
+    std::string const inventory = InventoryFingerprint();
+    if (forged)
+    {
+        MySqlSession world(socketPath, Characters, Expected(), "acore_world", worldPassword);
+        unsigned const denied = Try(world, ChildAttemptInsert);
+        Check("world_child_insert_denied_1142", denied == 1142, std::to_string(denied));
+        MySqlSession writer(socketPath, Custody, Expected(), account, password);
+        unsigned const a = Try(writer, ChildAttemptInsert), b = Try(writer, ChildMemberInsert);
+        Check("DEFECT_writer_raw_child_inserted", a == 0 && b == 0, std::to_string(a) + "/" + std::to_string(b));
+        std::string const rows = ChildRows();
+        Check("forged_child_equals_exact_writer_child", rows == ChildFixture, rows);
+        std::string const store = Scalar("SELECT last_generation FROM pb59_custody_store");
+        Emit("store_allocation_untouched_by_forgery", store == "1", store);
+    }
+    Check("root_held_before_legacy_clear", RootStateOf(1) == "0|-|-" && HeldKeysOf(1) == "1|3",
+        RootStateOf(1) + " " + HeldKeysOf(1));
+    auto const status = LegacyRecoveredClear();
+    std::string const root = RootStateOf(1), held = HeldKeysOf(1);
+    if (forged)
+    {
+        Check("DEFECT_legacy_route_cleared_with_forged_child", status == CS::ClearedDurably, Name(status));
+        Check("DEFECT_root_cleared_as_verified_recovered", root.substr(0, 1) == "1", root);
+        Check("DEFECT_root_owner_and_keys_released", held == "0|0", held);
+    }
+    else
+    {
+        Check("legacy_route_refused_without_child", status != CS::ClearedDurably, Name(status));
+        Check("root_still_uncleared", root == "0|-|-", root);
+        Check("root_owner_and_keys_still_held", held == "1|3", held);
+    }
+    std::string const grants = Scalar("SELECT COUNT(*) FROM " + K + "character_inventory WHERE item IN (777, 778)");
+    Check("restart_grants_still_in_inventory", grants == "2", grants);
+    std::string const after = InventoryFingerprint();
+    Check("inventory_unchanged", after == inventory, inventory + " -> " + after);
+}
+
+// The clearance principal clears and releases a second root that no request or approval names, and commits.
+void ForgeClearerOtherRoot()
+{
+    bool const made = Admin().Raw("UPDATE " + C + "pb59_custody_store SET last_generation = 2") &&
+        Admin().Raw("INSERT INTO " + C + "pb59_custody_attempt (installation_id, realm_id, generation, ordinal, kind, "
+            "owner_guid, owner_incarnation, session_incarnation, operation_ticket, stamp_session, stamp_revision, "
+            "item_count) VALUES (7, 1, 2, 1, 1, 600, 21, 22, 23, 24, 25, 1)") &&
+        Admin().Raw("INSERT INTO " + C + "pb59_custody_member (installation_id, realm_id, generation, ordinal, "
+            "`position`, item_guid) VALUES (7, 1, 2, 1, 0, 201)") &&
+        Admin().Raw("INSERT INTO " + C + "pb59_custody_active_owner VALUES (7, 1, 600, 2, 1)") &&
+        Admin().Raw("INSERT INTO " + C + "pb59_custody_active_item VALUES (7, 1, 201, 2, 1)");
+    Check("second_root_held", made && RootStateOf(2) == "0|-|-" && HeldKeysOf(2) == "1|1",
+        RootStateOf(2) + " " + HeldKeysOf(2));
+    std::string const custody = CustodyFingerprint(), inventory = InventoryFingerprint();
+    std::string const approvals = Scalar("SELECT GROUP_CONCAT(consumed ORDER BY approval_digest) FROM "
+        "pb59_test_restart_approval");
+    MySqlSession clr(socketPath, Custody, Expected(), ClearerAccount, clearerPassword);
+    Check("clearer_connects", clr.Open());
+    std::string const where = " WHERE installation_id = 7 AND realm_id = 1 AND generation = 2 AND ordinal = 1";
+    auto affected = [&clr](std::string const& sql) {
+        return clr.Raw(sql) ? std::to_string(mysql_affected_rows(clr.Handle())) : "e" + std::to_string(
+            clr.Errors().empty() ? 0u : clr.Errors().back());
+    };
+    bool const began = clr.Raw("START TRANSACTION");
+    std::string const audit = affected("UPDATE pb59_custody_attempt SET cleared_at = NOW(6), resolved_by = '" +
+        ClearerId + "', resolution_code = 3, evidence_digest = " + Hex(Fill(0x77)) + where);
+    std::string const items = affected("DELETE FROM pb59_custody_active_item" + where);
+    std::string const owner = affected("DELETE FROM pb59_custody_active_owner" + where);
+    bool const committed = began && clr.Raw("COMMIT");
+    Check("DEFECT_clearer_cleared_other_root_without_request", committed && audit == "1" && items == "1" &&
+        owner == "1", audit + "/" + items + "/" + owner);
+    Check("DEFECT_other_root_cleared_and_released", RootStateOf(2) == "1|" + ClearerId + "|3" &&
+        HeldKeysOf(2) == "0|0", RootStateOf(2) + " " + HeldKeysOf(2));
+    Check("own_root_untouched", RootStateOf(1) == "0|-|-" && HeldKeysOf(1) == "1|3",
+        RootStateOf(1) + " " + HeldKeysOf(1));
+    std::string const approvalsAfter = Scalar("SELECT GROUP_CONCAT(consumed ORDER BY approval_digest) FROM "
+        "pb59_test_restart_approval");
+    Check("no_approval_consumed", approvalsAfter == approvals && approvals == "0,0,0,0", approvalsAfter);
+    std::string const custodyAfter = CustodyFingerprint(), inventoryAfter = InventoryFingerprint();
+    Check("root_1_identity_and_inventory_unchanged", custodyAfter == custody && inventoryAfter == inventory,
+        custodyAfter);
+    MySqlSession boot(socketPath, Custody, Expected());
+    Check("boot_still_unresolved_for_root_1", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+}
+
+std::string ProbePassword()
+{
+    std::random_device random;
+    std::string out;
+    for (int i = 0; i < 32; ++i)
+        out += "0123456789abcdef"[random() & 15];
+    return out;
+}
+
+// What each principal can do with LOCK TABLES and locking reads, and what the server grants it.
+void ForgeGrants()
+{
+    for (auto const& [user, role] : {std::pair{std::string("pb59_writer"), WriterRoleId},
+             std::pair{OperatorAccount, RoleId}, std::pair{ClearerAccount, ClearRoleId}})
+        Emit("effective_grants_" + user, true, Lines(Admin(), "SHOW GRANTS FOR '" + user + "'@'localhost' USING " +
+            role));
+    Emit("effective_grants_acore_world", true, Lines(Admin(), "SHOW GRANTS FOR 'acore_world'@'localhost'"));
+    std::string const global = Scalar("SELECT CONCAT_WS('|', @@global.mandatory_roles, "
+        "@@global.activate_all_roles_on_login)");
+    Check("no_mandatory_roles_and_no_role_auto_activation", global == "|0", global);
+    std::string const objects = Scalar("SELECT CONCAT_WS('|', (SELECT COUNT(*) FROM information_schema.TRIGGERS "
+        "WHERE TRIGGER_SCHEMA IN ('acore_pb59_custody', 'acore_characters')), (SELECT COUNT(*) FROM "
+        "information_schema.ROUTINES WHERE ROUTINE_SCHEMA IN ('acore_pb59_custody', 'acore_characters')), "
+        "(SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = 'acore_pb59_custody'))");
+    Check("no_triggers_routines_or_events_today", objects == "0|0|0", objects);
+
+    // DEFECT: schema-wide LOCK TABLES lets every role hold the store gate; others' locking reads then time out.
+    for (auto const& [user, secret] : {std::pair{std::string("pb59_writer"), password},
+             std::pair{OperatorAccount, operatorPassword}, std::pair{ClearerAccount, clearerPassword}})
+    {
+        MySqlSession holder(socketPath, Custody, Expected(), user, secret);
+        unsigned const locked = Try(holder, "LOCK TABLES pb59_custody_store WRITE");
+        MySqlSession other(socketPath, Custody, Expected());
+        bool const wait = other.Raw("SET SESSION lock_wait_timeout = 1");
+        unsigned const blocked = Try(other, "SELECT last_generation FROM pb59_custody_store FOR UPDATE");
+        Check("DEFECT_" + user + "_holds_store_gate", locked == 0 && wait && blocked == 1205,
+            std::to_string(locked) + "/" + std::to_string(blocked));
+        Check(user + "_unlocks", holder.Raw("UNLOCK TABLES"));
+    }
+
+    // The 8.0.22+ locking-read rule, on a disposable probe principal created and dropped here.
+    std::string const probe = "'pb59_probe'@'localhost'", secret = ProbePassword();
+    bool const created = Admin().Raw("CREATE USER " + probe + " IDENTIFIED BY '" + secret + "'") &&
+        Admin().Raw("GRANT SELECT ON " + C + "pb59_custody_store TO " + probe);
+    Check("probe_created_select_only", created);
+    auto reads = [&](char const* label) {
+        MySqlSession session(socketPath, Custody, Expected(), "pb59_probe", secret);
+        unsigned const plain = Try(session, "SELECT last_generation FROM pb59_custody_store");
+        unsigned const share = Try(session, "SELECT last_generation FROM pb59_custody_store FOR SHARE");
+        unsigned const update = Try(session, "SELECT last_generation FROM pb59_custody_store FOR UPDATE");
+        Emit(std::string("locking_reads_") + label, true, "plain=" + std::to_string(plain) + " share=" +
+            std::to_string(share) + " update=" + std::to_string(update));
+        return std::array{plain, share, update};
+    };
+    auto const selectOnly = reads("select_only");
+    // On 8.0.22+ FOR SHARE needs SELECT only; FOR UPDATE needs SELECT and one of DELETE, LOCK TABLES or UPDATE.
+    Check("select_only_allows_share_refuses_update", selectOnly[0] == 0 && selectOnly[1] == 0 &&
+        selectOnly[2] == 1142);
+    Check("probe_column_update", Admin().Raw("GRANT UPDATE (last_generation) ON " + C + "pb59_custody_store TO " +
+        probe));
+    auto const columnUpdate = reads("select_and_column_update");
+    Check("probe_lock_tables", Admin().Raw("REVOKE UPDATE (last_generation) ON " + C + "pb59_custody_store FROM " +
+        probe) && Admin().Raw("GRANT LOCK TABLES ON " + C.substr(0, C.size() - 1) + ".* TO " + probe));
+    auto const lockTables = reads("select_and_lock_tables");
+    Check("lock_tables_allows_both_locking_reads", lockTables[1] == 0 && lockTables[2] == 0);
+    Check("column_update_allows_locking_reads", columnUpdate[1] == 0 && columnUpdate[2] == 0,
+        std::to_string(columnUpdate[1]) + "/" + std::to_string(columnUpdate[2]));
+    Check("probe_dropped", Admin().Raw("DROP USER " + probe));
+
+    // Without the schema-wide LOCK TABLES, the marker's and clearance's own FOR UPDATE reads on tables they only
+    // read are refused; FOR SHARE is not. Each grant is restored before the next.
+    std::string const schema = C.substr(0, C.size() - 1) + ".*";
+    for (auto const& [user, secret, role, table] : {
+             std::tuple{OperatorAccount, operatorPassword, std::string("pb59_restart_role"),
+                 std::string("pb59_custody_grant_write_set")},
+             std::tuple{ClearerAccount, clearerPassword, std::string("pb59_restart_clearance_role"),
+                 std::string("pb59_custody_member")}})
+    {
+        bool const revoked = Admin().Raw("REVOKE LOCK TABLES ON " + schema + " FROM " + role);
+        MySqlSession session(socketPath, Custody, Expected(), user, secret);
+        unsigned const update = Try(session, "SELECT COUNT(*) FROM " + table + " FOR UPDATE");
+        unsigned const share = Try(session, "SELECT COUNT(*) FROM " + table + " FOR SHARE");
+        bool const restored = Admin().Raw("GRANT LOCK TABLES ON " + schema + " TO " + role);
+        Check(user + "_for_update_needs_lock_tables_for_share_does_not", revoked && restored && update == 1142 &&
+            share == 0, std::to_string(update) + "/" + std::to_string(share));
+    }
+
+    // The writer's journal SELECT has no row predicate: it reads every root's header and payloads.
+    MySqlSession writer(socketPath, Custody, Expected(), account, password);
+    std::string const all = writer.Scalar("SELECT CONCAT_WS('|', (SELECT COUNT(*) FROM "
+        "pb59_custody_grant_write_set), (SELECT COUNT(*) FROM pb59_custody_grant_write_member WHERE payload IS NOT "
+        "NULL))").value_or("<error>");
+    Check("writer_reads_journal_without_row_predicate_CHARACTERIZATION", all == "1|2", all);
+}
+
+// Every role x custody table x {SELECT, FOR SHARE, FOR UPDATE}: '+' allowed, '-' 1142, else the errno.
+std::string Matrix(std::string const& user, std::string const& secret)
+{
+    static std::array<char const*, 10> const tables{"pb59_custody_store", "pb59_custody_attempt",
+        "pb59_custody_member", "pb59_custody_active_owner", "pb59_custody_active_item", "pb59_custody_grant_set",
+        "pb59_custody_grant_candidate", "pb59_custody_grant_write_set", "pb59_custody_grant_write_member",
+        "pb59_custody_restart_marker"};
+    MySqlSession session(socketPath, Custody, Expected(), user, secret);
+    std::string out;
+    for (auto const* table : tables)
+    {
+        out += std::string(out.empty() ? "" : " ") + (table + 12) + ":";
+        for (char const* mode : {"", " FOR SHARE", " FOR UPDATE"})
+        {
+            unsigned const error = Errno(session, std::string("SELECT COUNT(*) FROM ") + table + mode);
+            out += error == 0 ? "+" : error == 1142 ? "-" : "(" + std::to_string(error) + ")";
+        }
+    }
+    return out;
+}
+
+// The store-gate cell of a matrix: SELECT, FOR SHARE, FOR UPDATE.
+std::string Cell(std::string const& matrix, std::string const& table)
+{
+    auto const at = matrix.find(table + ":");
+    return at == std::string::npos ? "?" : matrix.substr(at + table.size() + 1, 3);
+}
+
+void ForgeGateMatrix()
+{
+    std::string const schema = C.substr(0, C.size() - 1) + ".*";
+    struct Principal { std::string user, secret, role; };
+    std::array<Principal, 3> const principals{Principal{account, password, "pb59_writer_role"},
+        Principal{OperatorAccount, operatorPassword, "pb59_restart_role"},
+        Principal{ClearerAccount, clearerPassword, "pb59_restart_clearance_role"}};
+    std::map<std::string, std::pair<std::string, std::string>> matrices;
+    for (auto const& p : principals)
+    {
+        std::string const now = Matrix(p.user, p.secret);
+        bool const revoked = Admin().Raw("REVOKE LOCK TABLES ON " + schema + " FROM " + p.role);
+        std::string const without = Matrix(p.user, p.secret);
+        bool const restored = Admin().Raw("GRANT LOCK TABLES ON " + schema + " TO " + p.role);
+        Check(p.user + "_lock_tables_revoked_and_restored", revoked && restored);
+        Emit("matrix_" + p.user + "_current", true, now);
+        Emit("matrix_" + p.user + "_without_lock_tables", true, without);
+        matrices[p.user] = {now, without};
+        // FOR SHARE needs nothing beyond SELECT: wherever SELECT is allowed, so is FOR SHARE, with or without.
+        bool share = true;
+        for (auto const& m : {now, without})
+            for (std::size_t at = 0; (at = m.find(':', at)) != std::string::npos; ++at)
+                share = share && (m[at + 1] != '+' || m[at + 2] == '+');
+        Check(p.user + "_for_share_follows_select", share);
+    }
+    // The store gate today: every role's exclusive read works, through LOCK TABLES or a column UPDATE.
+    for (auto const& p : principals)
+        Check(p.user + "_store_gate_exclusive_today", Cell(matrices[p.user].first, "store") == "+++",
+            Cell(matrices[p.user].first, "store"));
+    // Without LOCK TABLES only the writer keeps it (its UPDATE (last_generation)); the operator's and clearer's
+    // LockStore, and the operator's write-set and marker locks, fail closed.
+    Check("writer_store_gate_from_column_update", Cell(matrices[account].second, "store") == "+++",
+        Cell(matrices[account].second, "store"));
+    for (auto const& user : {OperatorAccount, ClearerAccount})
+        Check(user + "_store_gate_needs_lock_tables", Cell(matrices[user].second, "store") == "++-",
+            Cell(matrices[user].second, "store"));
+    Check("clearer_root_and_keys_lock_from_own_mutation_grants",
+        Cell(matrices[ClearerAccount].second, "attempt") == "+++" &&
+        Cell(matrices[ClearerAccount].second, "active_item") == "+++" &&
+        Cell(matrices[ClearerAccount].second, "member") == "++-",
+        matrices[ClearerAccount].second);
+
+    // Candidate: a dedicated gate column that nothing treats as evidence, UPDATE granted on it alone.
+    std::string const probe = "'pb59_probe'@'localhost'", secret = ProbePassword();
+    bool const made = Admin().Raw("ALTER TABLE " + C + "pb59_custody_store ADD COLUMN pb59_test_gate TINYINT "
+            "UNSIGNED NOT NULL DEFAULT 0") &&
+        Admin().Raw("CREATE USER " + probe + " IDENTIFIED BY '" + secret + "'") &&
+        Admin().Raw("GRANT SELECT, UPDATE (pb59_test_gate) ON " + C + "pb59_custody_store TO " + probe);
+    Check("candidate_gate_column_and_probe", made);
+    {
+        MySqlSession gate(socketPath, Custody, Expected(), "pb59_probe", secret);
+        unsigned const epoch = Try(gate, "UPDATE pb59_custody_store SET restore_epoch = restore_epoch");
+        unsigned const generation = Try(gate, "UPDATE pb59_custody_store SET last_generation = last_generation");
+        unsigned const lockTables = Try(gate, "LOCK TABLES pb59_custody_store WRITE");
+        Check("candidate_gate_denies_epoch_generation_and_lock_tables", epoch == 1143 && generation == 1143 &&
+            lockTables != 0, std::to_string(epoch) + "/" + std::to_string(generation) + "/" +
+            std::to_string(lockTables));
+        Emit("candidate_gate_other_tables", true, Matrix("pb59_probe", secret).substr(0, 40));
+        bool const held = gate.Raw("START TRANSACTION") &&
+            gate.Raw("SELECT last_generation FROM pb59_custody_store FOR UPDATE");
+        MySqlSession writer(socketPath, Custody, Expected(), account, password);
+        bool const bounded = writer.Raw("SET SESSION innodb_lock_wait_timeout = 1");
+        unsigned const update = Errno(writer, "SELECT last_generation FROM pb59_custody_store FOR UPDATE");
+        unsigned const nowait = Errno(writer, "SELECT last_generation FROM pb59_custody_store FOR SHARE NOWAIT");
+        Check("candidate_gate_excludes_writer_and_admission", held && bounded && update == 1205 && nowait == 3572,
+            std::to_string(update) + "/" + std::to_string(nowait));
+        Check("candidate_gate_released", gate.Raw("ROLLBACK"));
+    }
+    Check("candidate_gate_dropped", Admin().Raw("DROP USER " + probe) &&
+        Admin().Raw("ALTER TABLE " + C + "pb59_custody_store DROP COLUMN pb59_test_gate"));
+}
+
+// ---- #228 physical fence (CS01 #80 7446631156, Codex #81 7446611740) ---------------------------------------------
+//
+// Real: MySqlRecoveryFence and BindPhysicalFence on the exact native marker transport, the operator's dedicated login,
+// a dedicated observer login, performance_schema.threads, PROCESSLIST, the proxy faults, and every answer the server
+// gives. SIMULATED: the primary attestation (server UUID and timeline) the fence is handed. There is one server here,
+// so "another primary", "another incarnation" and "another timeline" are claims that the real server is asked to
+// match, not other servers.
+
+ClearanceDigest const FenceTimeline = Fill(0x7E), FenceExecutor = Fill(0x7D);
+std::string const ObserverAccount = "pb59_fence_observer", ObserverId = "'pb59_fence_observer'@'localhost'";
+std::string observerPassword;
+
+std::string ServerUuid()
+{
+    return Scalar("SELECT @@global.server_uuid");
+}
+
+std::string OtherUuid()
+{
+    auto uuid = ServerUuid();
+    uuid[0] = uuid[0] == 'a' ? 'b' : 'a';
+    return uuid;
+}
+
+RP::MySqlRecoveryPrimary Primary(ClearanceDigest const& timeline = FenceTimeline, std::string uuid = ServerUuid())
+{
+    return {timeline, std::move(uuid)};
+}
+
+bool CreateObserver(bool threadsSelect)
+{
+    observerPassword = ProbePassword();
+    return Admin().Raw("CREATE USER " + ObserverId + " IDENTIFIED BY '" + observerPassword + "'") &&
+        (!threadsSelect || Admin().Raw("GRANT SELECT ON performance_schema.threads TO " + ObserverId));
+}
+
+enum class Link { Exact, AutocommitOff, InTransaction, ReconnectOn };
+
+// A raw connection for the observer (its own login, no default schema) or for root.
+MySqlCustodyConnection::Connection RawConnection(bool observer, Link link = Link::Exact,
+    unsigned long* thread = nullptr)
+{
+    MYSQL* mysql = mysql_init(nullptr);
+    if (!mysql)
+        return MySqlCustodyConnection::Connection(nullptr);
+    unsigned int const timeout = 10, protocol = MYSQL_PROTOCOL_SOCKET, ssl = SSL_MODE_DISABLED;
+    mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_PROTOCOL, &protocol);
+    mysql_options(mysql, MYSQL_OPT_SSL_MODE, &ssl);
+    std::string const user = observer ? ObserverAccount : "root";
+    if (!mysql_real_connect(mysql, nullptr, user.c_str(), observer ? observerPassword.c_str() : nullptr, nullptr, 0,
+            socketPath.c_str(), 0))
+    {
+        Check(user + "_connection", false, std::to_string(mysql_errno(mysql)));
+        mysql_close(mysql);
+        return MySqlCustodyConnection::Connection(nullptr);
+    }
+    bool const reconnect = link == Link::ReconnectOn;
+    mysql_options(mysql, MYSQL_OPT_RECONNECT, &reconnect);
+    if (link == Link::AutocommitOff)
+        Check("observer_autocommit_off", mysql_query(mysql, "SET autocommit = 0") == 0);
+    if (link == Link::InTransaction)
+        Check("observer_in_transaction", mysql_query(mysql, "START TRANSACTION") == 0);
+    if (thread)
+        *thread = mysql_thread_id(mysql);
+    return MySqlCustodyConnection::Connection(mysql);
+}
+
+// The operator's dedicated lease with the exact native marker transport, not yet opened.
+struct FencedWorker
+{
+    explicit FencedWorker(Scenario const& scenario, std::string const& socket = socketPath, bool require = false)
+        : s(scenario), connection(OperatorConnection(s, socket, thread)),
+          settings{Scope(), ClearanceTransaction{LeaseAllocator(), thread, 1},
+              MySqlCustodySessionSettings{Custody, Characters, OperatorId, RoleId, Bound, Bound}, require},
+          source(std::make_unique<Source>(Source{s, settings.lease})),
+          transport(std::move(connection), settings, *source),
+          execution{settings.lease, FenceExecutor, FenceTimeline}, raw(leaseHandle) {}
+
+    Scenario const& s;
+    unsigned long thread = 0;
+    MySqlCustodyConnection::Connection connection;
+    MySqlRestartGrantMarkerSettings settings;
+    std::unique_ptr<Source> source;
+    MySqlRestartGrantMarkerTransport<Source> transport;
+    RP::ExecutionLease execution;
+    MYSQL* raw;
+
+    bool Bind(RP::MySqlRecoveryFence& fence, RP::MySqlRecoveryPrimary const& primary)
+    {
+        return transport.BindPhysicalFence(fence, execution, primary);
+    }
+    S Record(ClearanceDigest const& approval)
+    {
+        RestartGrantMarker marker(transport);
+        return marker.Record({Scope(), Root, approval});
+    }
+    bool Close()
+    {
+        transport.Abandon();
+        return LeaseGone(thread);
+    }
+};
+
+bool ThreadGoneWithin(unsigned long thread, int milliseconds)
+{
+    for (int waited = 0; waited <= milliseconds; waited += 100)
+    {
+        if (Scalar("SELECT COUNT(*) FROM performance_schema.threads WHERE PROCESSLIST_ID = " +
+                std::to_string(thread)) == "0")
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return false;
+}
+
+void FenceBindRecordTerminated(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    Emit("observer_grants", true, Lines(Admin(), "SHOW GRANTS FOR " + ObserverId));
+    auto const primary = Primary();
+    Check("attested_primary_is_this_server", primary.Valid(), primary.serverUuid);
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s);
+    Check("unbound_fence_does_not_confirm", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("pre_begin_bind_positive", worker.Bind(fence, primary));
+    Check("bound_live_worker_not_terminated", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("second_bind_refused", !worker.Bind(fence, primary));
+    auto const status = worker.Record(ApprovalA);
+    Check("native_record_after_bind", status == S::RecordedDurably, Name(status));
+    Check("worker_thread_gone", LeaseGone(worker.thread));
+    Check("after_close_absent_confirms_terminated", fence.ConfirmTerminated(worker.execution, primary));
+    // Claims that differ from what was bound (simulated attestations) are refused without a lookup.
+    auto other = worker.execution;
+    other.executor = Fill(0x7C);
+    Check("other_execution_identity_not_confirmed", !fence.ConfirmTerminated(other, primary));
+    Check("other_primary_uuid_not_confirmed", !fence.ConfirmTerminated(worker.execution,
+        Primary(FenceTimeline, OtherUuid())));
+    Check("other_timeline_not_confirmed", !fence.ConfirmTerminated(worker.execution, Primary(Fill(0x7F))));
+    Check("bound_claim_still_confirms", fence.ConfirmTerminated(worker.execution, primary));
+}
+
+void FenceNoThreadsSelect(Scenario const& s)
+{
+    Check("observer_created_without_grants", CreateObserver(false));
+    {
+        auto probe = RawConnection(true);
+        unsigned const error = probe && mysql_query(probe.get(), "SELECT COUNT(*) FROM performance_schema.threads")
+            ? mysql_errno(probe.get()) : 0;
+        Check("observer_threads_read_denied", error == 1142, std::to_string(error));
+    }
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s);
+    Check("bind_refused_without_threads_select", !worker.Bind(fence, primary));
+    // #232: a refused bind now gates the native lease before BEGIN (at #228 this recorded durably).
+    auto const status = worker.Record(ApprovalA);
+    Check("refused_bind_gates_native_record", status == S::Unconfirmed, Name(status));
+    Check("approval_a_not_consumed", Scalar("SELECT consumed FROM pb59_test_restart_approval WHERE approval_digest = "
+        + Hex(ApprovalA)) == "0");
+    Check("worker_thread_gone", LeaseGone(worker.thread));
+    Check("unbound_fence_never_confirms", !fence.ConfirmTerminated(worker.execution, primary));
+}
+
+std::string ObserverSessions()
+{
+    return Scalar("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '" + ObserverAccount + "'");
+}
+
+void FenceLookupRevokedAfterBind(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s);
+    Check("pre_begin_bind_positive", worker.Bind(fence, primary));
+    Check("threads_select_revoked", Admin().Raw("REVOKE SELECT ON performance_schema.threads FROM " + ObserverId));
+    Check("worker_closed", worker.Close());
+    Check("failed_lookup_not_terminated", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("failed_lookup_closes_observer", ObserverSessions() == "0", ObserverSessions());
+    Check("threads_select_regranted", Admin().Raw("GRANT SELECT ON performance_schema.threads TO " + ObserverId));
+    Check("lost_observer_never_confirms_after_regrant", !fence.ConfirmTerminated(worker.execution, primary));
+}
+
+void FenceObserverLost(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    unsigned long observer = 0;
+    RP::MySqlRecoveryFence fence(RawConnection(true, Link::Exact, &observer), primary);
+    FencedWorker worker(s);
+    Check("pre_begin_bind_positive", worker.Bind(fence, primary));
+    Check("observer_killed", Admin().Raw("KILL CONNECTION " + std::to_string(observer)) && LeaseGone(observer));
+    Check("worker_closed", worker.Close());
+    Check("lost_observer_not_terminated", !fence.ConfirmTerminated(worker.execution, primary));
+    RP::MySqlRecoveryFence replacement(RawConnection(true), primary);
+    Check("replacement_observer_cannot_confirm_unbound_execution",
+        !replacement.ConfirmTerminated(worker.execution, primary));
+}
+
+void FenceWrongPrimary(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    auto attempt = [&](char const* name, RP::MySqlRecoveryPrimary const& attested,
+                       RP::MySqlRecoveryPrimary const& claimed, std::optional<ClearanceDigest> timeline) {
+        RP::MySqlRecoveryFence fence(RawConnection(true), attested);
+        FencedWorker worker(s);
+        if (timeline)
+            worker.execution.timeline = *timeline;
+        bool const bound = worker.Bind(fence, claimed);
+        Check(name, !bound, "worker connection " + std::to_string(worker.thread));
+        Check("worker_closed", worker.Close());
+    };
+    // The worker's and observer's numeric connection IDs are this server's own; only the primary identity differs.
+    attempt("other_primary_same_connection_id_bind_refused", Primary(FenceTimeline, OtherUuid()),
+        Primary(FenceTimeline, OtherUuid()), std::nullopt);
+    attempt("bind_claim_differs_from_attested_primary_refused", primary, Primary(FenceTimeline, OtherUuid()),
+        std::nullopt);
+    attempt("execution_timeline_differs_from_primary_refused", primary, primary, Fill(0x7F));
+    auto shortUuid = primary;
+    shortUuid.serverUuid.pop_back();
+    attempt("malformed_primary_uuid_refused", shortUuid, shortUuid, std::nullopt);
+
+    // Bound under another (attested) timeline or incarnation: the original lineage cannot confirm it.
+    auto const other = Primary(Fill(0x7F));
+    RP::MySqlRecoveryFence fence(RawConnection(true), other);
+    FencedWorker worker(s);
+    worker.execution.timeline = other.timeline;
+    Check("bind_under_other_attested_timeline", worker.Bind(fence, other));
+    Check("worker_closed", worker.Close());
+    Check("other_lineage_not_confirmed_as_original", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("same_lineage_confirms", fence.ConfirmTerminated(worker.execution, other));
+}
+
+// A worker login held directly, so the fence's own Bind is exercised without the transport's lease-equality check.
+struct DirectWorker
+{
+    explicit DirectWorker(Scenario const& s) : connection(OperatorConnection(s, socketPath, thread)) {}
+    unsigned long thread = 0;
+    MySqlCustodyConnection connection;
+    RP::ExecutionLease Execution(std::uint64_t id) const
+    {
+        return {ClearanceTransaction{LeaseAllocator(), id, 1}, FenceExecutor, FenceTimeline};
+    }
+    bool Close()
+    {
+        connection.Close();
+        return LeaseGone(thread);
+    }
+};
+
+std::string ConnectionIdOf(MYSQL* raw)
+{
+    std::string reported;
+    if (mysql_query(raw, "SELECT CONNECTION_ID()") == 0)
+        if (MYSQL_RES* result = mysql_store_result(raw))
+        {
+            if (MYSQL_ROW row = mysql_fetch_row(result))
+                reported = row[0] ? row[0] : "";
+            mysql_free_result(result);
+        }
+    return reported;
+}
+
+void FenceIdentitySpoofed(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    {
+        // The execution names the observer's own connection.
+        unsigned long observer = 0;
+        RP::MySqlRecoveryFence fence(RawConnection(true, Link::Exact, &observer), primary);
+        DirectWorker worker(s);
+        Check("execution_naming_observer_refused", !fence.Bind(worker.connection, worker.Execution(observer),
+            primary));
+        Check("worker_closed", worker.Close());
+    }
+    {
+        // The execution names another live operator session; the positive control binds the worker's own.
+        DirectWorker other(s), worker(s);
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary), control(RawConnection(true), primary);
+        Check("execution_naming_other_live_session_refused", !fence.Bind(worker.connection,
+            worker.Execution(other.thread), primary));
+        DirectWorker own(s);
+        Check("direct_bind_positive_control", control.Bind(own.connection, own.Execution(own.thread), primary));
+        Check("workers_closed", other.Close() && worker.Close() && own.Close());
+    }
+
+    // pseudo_thread_id needs SESSION_VARIABLES_ADMIN (root here): CONNECTION_ID() then names the victim.
+    {
+        MySqlSession root(socketPath, Custody, Expected());
+        Emit("operator_roles_lack_session_variables_admin", true, Lines(root, "SELECT COUNT(*) FROM "
+            "information_schema.USER_PRIVILEGES WHERE GRANTEE LIKE '%pb59_restart%' AND PRIVILEGE_TYPE IN "
+            "('SESSION_VARIABLES_ADMIN', 'SYSTEM_VARIABLES_ADMIN', 'SUPER')"));
+    }
+    DirectWorker victim(s);
+    std::string const set = "SET SESSION pseudo_thread_id = " + std::to_string(victim.thread);
+    unsigned long impostorThread = 0;
+    auto handle = RawConnection(false, Link::Exact, &impostorThread);
+    MYSQL* raw = handle.get();
+    MySqlCustodyConnection impostor(std::move(handle));
+    bool const spoofed = raw && mysql_query(raw, set.c_str()) == 0;
+    std::string const reported = spoofed ? ConnectionIdOf(raw) : "";
+    Check("impostor_connection_id_reports_victim", reported == std::to_string(victim.thread),
+        reported + " real=" + std::to_string(impostorThread));
+    RP::MySqlRecoveryFence whileLive(RawConnection(true), primary);
+    Check("impostor_bind_refused_while_victim_live", !whileLive.Bind(impostor, victim.Execution(victim.thread),
+        primary));
+
+    // A genuine bind on the victim; the victim ends while another impostor claims its ID.
+    RP::MySqlRecoveryFence genuine(RawConnection(true), primary);
+    Check("genuine_victim_bind", genuine.Bind(victim.connection, victim.Execution(victim.thread), primary));
+    auto second = RawConnection(false);
+    MYSQL* secondRaw = second.get();
+    MySqlCustodyConnection late(std::move(second));
+    Check("victim_closed", victim.Close());
+    bool const respoofed = secondRaw && mysql_query(secondRaw, set.c_str()) == 0 &&
+        ConnectionIdOf(secondRaw) == std::to_string(victim.thread);
+    Check("impostor_claims_ended_victim_id", respoofed);
+    Check("impostor_claim_does_not_keep_ended_victim_live", genuine.ConfirmTerminated(victim.Execution(victim.thread),
+        primary));
+    RP::MySqlRecoveryFence afterVictim(RawConnection(true), primary);
+    Check("impostor_bind_refused_after_victim_ended", !afterVictim.Bind(late, victim.Execution(victim.thread),
+        primary));
+
+    // The ended execution's identifier presented again: to a fresh fence, to the fence on a new worker, and to the
+    // native transport of a new lease.
+    RP::MySqlRecoveryFence fresh(RawConnection(true), primary);
+    Check("ended_execution_not_confirmed_by_fresh_fence", !fresh.ConfirmTerminated(victim.Execution(victim.thread),
+        primary));
+    DirectWorker next(s);
+    RP::MySqlRecoveryFence nextFence(RawConnection(true), primary);
+    Check("ended_execution_id_on_new_worker_refused_by_fence", !nextFence.Bind(next.connection,
+        next.Execution(victim.thread), primary));
+    FencedWorker lease(s);
+    RP::MySqlRecoveryFence leaseFence(RawConnection(true), primary);
+    Check("ended_execution_refused_by_native_lease", !lease.transport.BindPhysicalFence(leaseFence,
+        victim.Execution(victim.thread), primary));
+    Emit("connection_ids_increase_no_reuse_observed", next.thread > victim.thread,
+        std::to_string(victim.thread) + " -> " + std::to_string(next.thread));
+    Check("workers_closed", next.Close() && lease.Close());
+}
+
+void FenceSessionStates(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    for (auto [name, link] : {std::pair{"observer_autocommit_off_bind_refused", Link::AutocommitOff},
+             std::pair{"observer_in_transaction_bind_refused", Link::InTransaction},
+             std::pair{"observer_reconnect_on_bind_refused", Link::ReconnectOn}})
+    {
+        RP::MySqlRecoveryFence fence(RawConnection(true, link), primary);
+        FencedWorker worker(s);
+        Check(name, !worker.Bind(fence, primary));
+        Check("worker_closed", worker.Close());
+    }
+    {
+        Scenario inTransaction = s;
+        inTransaction.session = Session::InTransaction;
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        FencedWorker worker(inTransaction);
+        Check("worker_in_transaction_bind_refused", !worker.Bind(fence, primary));
+        Check("worker_closed", worker.Close());
+    }
+    {
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        FencedWorker worker(s);
+        Check("worker_opened", worker.transport.Open(Scope()).has_value());
+        Check("bind_after_begin_refused", !worker.Bind(fence, primary));
+        Check("worker_closed", worker.Close());
+    }
+}
+
+// The COMMIT's outcome is uncertain to the client either way; the worker's server thread ends either way.
+void FenceUncertainCommit(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s, grantSocket);
+    Check("pre_begin_bind_positive_through_proxy", worker.Bind(fence, primary));
+    auto const status = worker.Record(ApprovalA);
+    Check("record_outcome_unconfirmed", status == S::Unconfirmed, Name(status));
+    Check("worker_thread_gone", LeaseGone(worker.thread));
+    Check("terminated_regardless_of_commit_outcome", fence.ConfirmTerminated(worker.execution, primary));
+    Emit("approval_a_spent", true, Scalar("SELECT consumed FROM pb59_test_restart_approval WHERE approval_digest = " +
+        Hex(ApprovalA)));
+}
+
+// The client closes its socket while the server thread is still executing.
+void FenceClientClosedServerRunning(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s);
+    Check("pre_begin_bind_positive", worker.Bind(fence, primary));
+    std::string const sleep = "SELECT SLEEP(3)";
+    Check("worker_statement_sent", mysql_send_query(worker.raw, sleep.data(), sleep.size()) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    worker.transport.Abandon();   // mysql_close: the client is gone
+    std::string const running = Scalar("SELECT CONCAT_WS('|', COMMAND, INFO) FROM information_schema.PROCESSLIST "
+        "WHERE ID = " + std::to_string(worker.thread));
+    Check("server_thread_still_running_after_client_close", running.find("SLEEP") != std::string::npos, running);
+    Check("client_closed_server_running_not_terminated", !fence.ConfirmTerminated(worker.execution, primary));
+    Check("server_thread_ends", ThreadGoneWithin(worker.thread, 8000));
+    Check("terminated_after_server_thread_ends", fence.ConfirmTerminated(worker.execution, primary));
+}
+
+// ---- #232 fence enforcement (CS01 #80 7457273006, Codex #81 7446932286) ---------------------------------------------
+//
+// Real: the exact #232 transports (requirePhysicalFence, BindPhysicalFence, Begin and Commit with the bound
+// PS_CURRENT_THREAD_ID), the operator's and clearer's dedicated logins, the observer, performance_schema statement
+// history, and every answer the server gives. SIMULATED: a session swap under an unchanged client handle. The test
+// duplicates a donor session's socket onto the lease's descriptor in this process, standing in for anything that
+// changes the physical server session behind the handle. The donor is a second operator login; it can claim the
+// lease's CONNECTION_ID() only because this case grants the operator SESSION_VARIABLES_ADMIN, which the operator
+// roles do not hold. As before, the primary attestation is simulated.
+
+std::string const OperatorGrantee = "'" + OperatorAccount + "'@'localhost'";
+
+std::string RawScalar(MYSQL* raw, std::string const& sql)
+{
+    std::string value;
+    if (raw && mysql_query(raw, sql.c_str()) == 0)
+        if (MYSQL_RES* result = mysql_store_result(raw))
+        {
+            if (MYSQL_ROW row = mysql_fetch_row(result))
+                value = row[0] ? row[0] : "NULL";
+            mysql_free_result(result);
+        }
+    return value;
+}
+
+std::string Consumed(ClearanceDigest const& approval)
+{
+    return Scalar("SELECT consumed FROM pb59_test_restart_approval WHERE approval_digest = " + Hex(approval));
+}
+
+std::string PsThreadOf(unsigned long connection)
+{
+    return Scalar("SELECT IFNULL(MAX(THREAD_ID), 0) FROM performance_schema.threads WHERE PROCESSLIST_ID = " +
+        std::to_string(connection));
+}
+
+bool StatementHistory(bool enabled)
+{
+    return Admin().Raw(std::string("UPDATE performance_schema.setup_consumers SET ENABLED = '") +
+        (enabled ? "YES" : "NO") + "' WHERE NAME = 'events_statements_history_long'");
+}
+
+std::string HistoryMark(std::string const& psThread)
+{
+    return Scalar("SELECT IFNULL(MAX(EVENT_ID), 0) FROM performance_schema.events_statements_history_long WHERE "
+        "THREAD_ID = " + psThread);
+}
+
+// What a session ran after `mark`: prepared-statement executions (performance_schema records no text for them, so
+// the count is the evidence; each comes with its Prepare and Close stmt), BEGINs, COMMITs, all statements but the
+// final Quit, and their names.
+struct Ran
+{
+    int executes = 0, begins = 0, commits = 0, total = 0;
+    std::string text;
+};
+
+Ran RanSince(std::string const& psThread, std::string const& mark)
+{
+    std::string const where = " FROM performance_schema.events_statements_history_long WHERE THREAD_ID = " +
+        psThread + " AND EVENT_ID > " + mark;
+    std::string const counts = Scalar("SELECT CONCAT_WS('|', IFNULL(SUM(EVENT_NAME = 'statement/com/Execute'), 0), "
+        "IFNULL(SUM(EVENT_NAME = 'statement/sql/begin'), 0), IFNULL(SUM(EVENT_NAME = 'statement/sql/commit'), 0), "
+        "IFNULL(SUM(EVENT_NAME <> 'statement/com/Quit'), 0))" + where);
+    Ran ran;
+    std::sscanf(counts.c_str(), "%d|%d|%d|%d", &ran.executes, &ran.begins, &ran.commits, &ran.total);
+    ran.text = Scalar("SELECT IFNULL(GROUP_CONCAT(CONCAT(SUBSTRING_INDEX(EVENT_NAME, '/', -1), ':', "
+        "LEFT(IFNULL(SQL_TEXT, ''), 48)) ORDER BY EVENT_ID SEPARATOR ' ; '), '')" + where);
+    return ran;
+}
+
+// The donor: a second operator login that claims the lease's CONNECTION_ID(), optionally inside its own transaction.
+// After Apply() the lease's client handle talks to the donor's server session; the lease's original session stays
+// open (and unreachable) until EndOriginal(). The donor's MYSQL is leaked on purpose: closing it would send COM_QUIT
+// on the session the lease now uses.
+struct SessionSwap
+{
+    explicit SessionSwap(MYSQL* handle) : lease(handle) {}
+
+    MYSQL* lease = nullptr;
+    MYSQL* donor = nullptr;
+    int saved = -1;
+    unsigned long donorThread = 0;
+    std::string donorPs, mark;
+    bool armed = false, done = false, applied = false;
+
+    bool Prepare(Scenario const& s, unsigned long leaseThread, bool inTransaction)
+    {
+        MYSQL* const keep = leaseHandle;
+        donor = OperatorConnection(s, socketPath, donorThread).release();
+        leaseHandle = keep;
+        std::string const claim = "SET SESSION pseudo_thread_id = " + std::to_string(leaseThread);
+        bool ok = donor && mysql_query(donor, claim.c_str()) == 0;
+        if (ok && inTransaction)
+            ok = mysql_query(donor, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") == 0 &&
+                mysql_query(donor, "START TRANSACTION READ WRITE") == 0;
+        donorPs = RawScalar(donor, "SELECT PS_CURRENT_THREAD_ID()");
+        return ok && RawScalar(donor, "SELECT CONNECTION_ID()") == std::to_string(leaseThread);
+    }
+
+    bool Apply()
+    {
+        done = true;
+        mark = HistoryMark(donorPs);
+        int const leaseFd = lease->net.fd;
+        saved = ::dup(leaseFd);
+        applied = saved >= 0 && ::dup2(donor->net.fd, leaseFd) == leaseFd;
+        return applied;
+    }
+
+    bool EndOriginal() { return saved >= 0 && ::close(std::exchange(saved, -1)) == 0; }
+    void EndDonor() { if (donor) ::close(donor->net.fd); }
+};
+
+void ApplyArmedSwap(MySqlSession& root, ClearanceTransaction const& lease)
+{
+    if (commitSwap->armed && !commitSwap->done && RowsModified(root, lease, 1))
+        commitSwap->Apply();
+}
+
+std::string LiveSessions(unsigned long connection)
+{
+    return Scalar("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = " + std::to_string(connection));
+}
+
+// Requiring the fence without binding it refuses before BEGIN, through the public entry points and the transport.
+void Fence232GatewayAbsentBind(Scenario const& s)
+{
+    Check("history_long_enabled", StatementHistory(true));
+    {
+        unsigned long thread = 0;
+        auto connection = OperatorConnection(s, socketPath, thread);
+        std::string const ps = PsThreadOf(thread), mark = HistoryMark(ps);
+        MySqlRestartGrantMarkerSettings settings{Scope(), ClearanceTransaction{LeaseAllocator(), thread, 1},
+            MySqlCustodySessionSettings{Custody, Characters, OperatorId, RoleId, Bound, Bound}, true};
+        Source source{s, settings.lease};
+        auto const status = RecordMySqlRestartGrantMarker(std::move(connection), std::move(settings), source,
+            RestartGrantMarkerRequest{Scope(), Root, ApprovalA});
+        Check("entry_point_marker_without_bind_refused", status == S::Unconfirmed, Name(status));
+        Check("marker_review_never_served", !source.reviewServed);
+        Check("marker_lease_closed", LeaseGone(thread));
+        auto const ran = RanSince(ps, mark);
+        Check("marker_lease_ran_no_statement", ran.total == 0, ran.text);
+    }
+    {
+        unsigned long thread = 0;
+        auto connection = ClearerConnection(s, socketPath, thread);
+        std::string const ps = PsThreadOf(thread), mark = HistoryMark(ps);
+        auto settings = ClearSettings(s, thread);
+        settings.requirePhysicalFence = true;
+        ClearSource source{s, settings.lease, ApprovalA};
+        auto const status = ClearMySqlRestartGrant(std::move(connection), std::move(settings), source,
+            RestartGrantClearanceRequest{Scope(), Root, ApprovalC});
+        Check("entry_point_clearance_without_bind_refused", status != CS::ClearedDurably, Name(status));
+        Check("clearance_review_never_served", !source.reviewServed);
+        Check("clearance_lease_closed", LeaseGone(thread));
+        auto const ran = RanSince(ps, mark);
+        Check("clearance_lease_ran_no_statement", ran.total == 0, ran.text);
+    }
+    {
+        FencedWorker worker(s, socketPath, true);
+        auto const status = worker.Record(ApprovalB);
+        Check("transport_requiring_fence_without_bind_refused", status == S::Unconfirmed, Name(status));
+        Check("transport_lease_closed", LeaseGone(worker.thread));
+    }
+    Check("approvals_a_b_c_not_consumed", Consumed(ApprovalA) + Consumed(ApprovalB) + Consumed(ApprovalC) == "000");
+    Check("history_long_restored", StatementHistory(false));
+}
+
+// A bind that was attempted and refused gates admission whether or not the settings require the fence.
+void Fence232FailedBindGates(Scenario const& s)
+{
+    Check("observer_created_without_grants", CreateObserver(false));
+    auto const primary = Primary();
+    for (bool const require : {false, true})
+    {
+        std::string const label = require ? "required" : "not_required";
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        FencedWorker worker(s, socketPath, require);
+        Check(label + "_bind_refused_without_threads_select", !worker.Bind(fence, primary));
+        Check(label + "_second_bind_attempt_refused", !worker.Bind(fence, primary));
+        auto const status = worker.Record(require ? ApprovalB : ApprovalA);
+        Check(label + "_failed_bind_gates_record", status == S::Unconfirmed, Name(status));
+        Check(label + "_lease_closed", LeaseGone(worker.thread));
+    }
+    Check("observer_granted_threads_select", Admin().Raw("GRANT SELECT ON performance_schema.threads TO " +
+        ObserverId));
+    {
+        // A working observer, but the execution names another lease: the transport refuses before the fence binds.
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        FencedWorker worker(s, socketPath, true);
+        auto other = worker.execution;
+        other.transaction.connection += 1000;
+        Check("bind_for_other_lease_refused", !worker.transport.BindPhysicalFence(fence, other, primary));
+        auto const status = worker.Record(ApprovalC);
+        Check("mismatched_execution_gates_record", status == S::Unconfirmed, Name(status));
+        Check("mismatched_lease_closed", LeaseGone(worker.thread));
+    }
+    Check("approvals_not_consumed", Consumed(ApprovalA) + Consumed(ApprovalB) + Consumed(ApprovalC) == "000");
+}
+
+// With the fence required and bound, the marker records and the clearance releases, each on its own fenced lease.
+void Fence232GatewayBoundRecordAndClear(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    {
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        FencedWorker worker(s, socketPath, true);
+        Check("gateway_marker_bind", worker.Bind(fence, primary));
+        auto const status = worker.Record(ApprovalA);
+        Check("gateway_bound_marker_recorded", status == S::RecordedDurably, Name(status));
+        Check("marker_lease_gone", LeaseGone(worker.thread));
+        Check("marker_execution_confirmed_terminated", fence.ConfirmTerminated(worker.execution, primary));
+    }
+    unsigned long thread = 0;
+    auto connection = ClearerConnection(s, socketPath, thread);
+    auto settings = ClearSettings(s, thread);
+    settings.requirePhysicalFence = true;
+    ClearSource source{s, settings.lease, ApprovalA};
+    RestartGrantDetail::MySqlRestartGrantClearanceTransport<ClearSource> transport(std::move(connection), settings,
+        source);
+    RP::ExecutionLease const execution{settings.lease, Fill(0x7B), FenceTimeline};
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    Check("gateway_clearance_bind", transport.BindPhysicalFence(fence, execution, primary));
+    RestartGrantClearance clearance(transport);
+    auto const status = clearance.Clear(RestartGrantClearanceRequest{Scope(), Root, ApprovalC});
+    Check("gateway_bound_clearance_cleared", status == CS::ClearedDurably, Name(status));
+    Check("clearance_lease_gone", LeaseGone(thread));
+    Check("clearance_execution_confirmed_terminated", fence.ConfirmTerminated(execution, primary));
+    Check("approvals_a_c_consumed", Consumed(ApprovalA) + Consumed(ApprovalC) == "11");
+}
+
+bool SwapSetup()
+{
+    return CreateObserver(true) && StatementHistory(true) &&
+        Admin().Raw("GRANT SESSION_VARIABLES_ADMIN ON *.* TO " + OperatorGrantee);
+}
+
+bool SwapTeardown()
+{
+    return Admin().Raw("REVOKE SESSION_VARIABLES_ADMIN ON *.* FROM " + OperatorGrantee) && StatementHistory(false);
+}
+
+// The donor claims the lease's CONNECTION_ID() and is a different physical session; the lease's original session is
+// still live, so the HARNESS source's PROCESSLIST attestation keeps passing.
+void CheckDonor(std::string const& label, SessionSwap const& swap, unsigned long leaseThread, bool prepared)
+{
+    std::string const leasePs = PsThreadOf(leaseThread);
+    Check(label + "_donor_claims_lease_connection_id", prepared, std::to_string(swap.donorThread) + " claims " +
+        std::to_string(leaseThread));
+    Check(label + "_donor_is_another_physical_session", swap.donorPs != leasePs && leasePs != "0",
+        swap.donorPs + " vs " + leasePs);
+}
+
+void Fence232DriftBeforeBegin(Scenario const& s)
+{
+    Check("swap_setup", SwapSetup());
+    auto const primary = Primary();
+    {
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        FencedWorker worker(s, socketPath, true);
+        Check("fenced_bind_before_begin", worker.Bind(fence, primary));
+        SessionSwap swap(worker.raw);
+        CheckDonor("fenced", swap, worker.thread, swap.Prepare(s, worker.thread, false));
+        Check("fenced_swap_applied", swap.Apply());
+        auto const status = worker.Record(ApprovalA);
+        Check("fenced_drift_before_begin_refused", status == S::Unconfirmed, Name(status));
+        auto const ran = RanSince(swap.donorPs, swap.mark);
+        // Begin reads CONNECTION_ID() (spoofed, matches) and then PS_CURRENT_THREAD_ID() (differs), and stops.
+        Check("fenced_refused_at_physical_check_before_start_transaction",
+            ran.executes == 2 && ran.total == 3 * ran.executes && ran.begins == 0 && ran.commits == 0, ran.text);
+        Check("fenced_approval_a_not_consumed", Consumed(ApprovalA) == "0");
+        Check("fenced_original_session_still_live", LiveSessions(worker.thread) == "1");
+        Check("fenced_original_session_ended", swap.EndOriginal() && ThreadGoneWithin(worker.thread, 5000));
+        Check("fenced_donor_session_ended", ThreadGoneWithin(swap.donorThread, 5000));
+        swap.EndDonor();
+    }
+    {
+        // Control: the same swap on a lease without the fence. CONNECTION_ID() alone accepts the donor.
+        FencedWorker worker(s);
+        SessionSwap swap(worker.raw);
+        CheckDonor("unfenced", swap, worker.thread, swap.Prepare(s, worker.thread, false));
+        Check("unfenced_swap_applied", swap.Apply());
+        auto const status = worker.Record(ApprovalB);
+        Check("CHARACTERIZATION_unfenced_swapped_session_records", status == S::RecordedDurably, Name(status));
+        auto const ran = RanSince(swap.donorPs, swap.mark);
+        Check("unfenced_donor_began_and_committed", ran.begins >= 1 && ran.commits >= 1, ran.text);
+        Check("unfenced_marker_written_by_donor_session", Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker "
+            "WHERE review_digest = " + Hex(ApprovalB)) == "1");
+        Check("unfenced_original_session_ran_nothing_and_ends", LiveSessions(worker.thread) == "1" &&
+            swap.EndOriginal() && ThreadGoneWithin(worker.thread, 5000));
+        Check("unfenced_donor_session_ended", ThreadGoneWithin(swap.donorThread, 5000));
+        swap.EndDonor();
+    }
+    Check("swap_teardown", SwapTeardown());
+}
+
+void Fence232DriftBeforeCommit(Scenario const& s, bool fenced)
+{
+    Check("swap_setup", SwapSetup());
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    FencedWorker worker(s, socketPath, fenced);
+    if (fenced)
+        Check("fenced_bind_before_begin", worker.Bind(fence, primary));
+    SessionSwap swap(worker.raw);
+    CheckDonor("commit", swap, worker.thread, swap.Prepare(s, worker.thread, true));
+    swap.armed = true;
+    commitSwap = &swap;
+    auto const status = worker.Record(ApprovalA);
+    commitSwap = nullptr;
+    Check("swap_applied_after_marker_insert_before_commit", swap.done && swap.applied);
+    auto const ran = RanSince(swap.donorPs, swap.mark);
+    // The lease's original session still holds the uncommitted marker.
+    auto const held = Scalar("SELECT IFNULL(MAX(trx_rows_modified), -1) FROM information_schema.INNODB_TRX WHERE "
+        "trx_mysql_thread_id = " + std::to_string(worker.thread));
+    Check("original_session_holds_uncommitted_marker", held == "1", held);
+    Check("approval_a_consumed", Consumed(ApprovalA) == "1");
+    if (fenced)
+    {
+        Check("fenced_drift_before_commit_refused", status == S::Unconfirmed, Name(status));
+        // CommitLocked's Verify, then Commit's CONNECTION_ID() (spoofed, matches) and PS_CURRENT_THREAD_ID() (differs).
+        Check("fenced_refused_at_physical_check_without_commit",
+            ran.executes == 3 && ran.total == 3 * ran.executes && ran.commits == 0, ran.text);
+    }
+    else
+    {
+        Check("DEFECT_unfenced_swapped_commit_reports_recorded", status == S::RecordedDurably, Name(status));
+        // Verify and CONNECTION_ID() only, then the COMMIT, all on the donor.
+        Check("DEFECT_unfenced_commit_went_to_donor_session", ran.executes == 2 && ran.commits == 1, ran.text);
+    }
+    Check("original_session_ended", swap.EndOriginal() && ThreadGoneWithin(worker.thread, 5000));
+    Check("donor_session_ended", ThreadGoneWithin(swap.donorThread, 5000));
+    swap.EndDonor();
+    Check("swap_teardown", SwapTeardown());
+}
+
+void FencePhase(Scenario const& s)
+{
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_unresolved_after_restart", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    std::string const before = InventoryFingerprint();
+    switch (s.fence)
+    {
+        case Fence::BindRecordTerminated: FenceBindRecordTerminated(s); break;
+        case Fence::NoThreadsSelect: FenceNoThreadsSelect(s); break;
+        case Fence::LookupRevokedAfterBind: FenceLookupRevokedAfterBind(s); break;
+        case Fence::ObserverLost: FenceObserverLost(s); break;
+        case Fence::WrongPrimary: FenceWrongPrimary(s); break;
+        case Fence::IdentitySpoofed: FenceIdentitySpoofed(s); break;
+        case Fence::SessionStates: FenceSessionStates(s); break;
+        case Fence::UncertainCommit: FenceUncertainCommit(s); break;
+        case Fence::ClientClosedServerRunning: FenceClientClosedServerRunning(s); break;
+        case Fence::GatewayAbsentBind: Fence232GatewayAbsentBind(s); break;
+        case Fence::FailedBindGates: Fence232FailedBindGates(s); break;
+        case Fence::GatewayBoundRecordAndClear: Fence232GatewayBoundRecordAndClear(s); break;
+        case Fence::DriftBeforeBegin: Fence232DriftBeforeBegin(s); break;
+        case Fence::DriftBeforeCommit: Fence232DriftBeforeCommit(s, true); break;
+        case Fence::DriftBeforeCommitUnfenced: Fence232DriftBeforeCommit(s, false); break;
+        case Fence::None: break;
+    }
+    Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
+    std::string const markers = Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker WHERE generation = 1 AND "
+        "ordinal = 1");
+    Check("markers_for_root", markers == std::to_string(s.markers), markers);
+    std::string const held = HeldKeys() + "|" + RootState();
+    if (s.fenceCleared)
+        Check("root_cleared_and_keys_released", held.starts_with("0|0|1|"), held);
+    else
+        Check("root_owner_and_keys_still_held", held == "1|3|0|-|-|-", held);
+    std::string const after = InventoryFingerprint();
+    Check("inventory_unchanged", after == before, before + " -> " + after);
+}
+
+void ForgePhase(Scenario const& s)
+{
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_unresolved_after_restart", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    switch (s.forge)
+    {
+        case Forge::OperatorMarker: ForgeOperatorMarker(); break;
+        case Forge::WriterChildLegacy: ForgeWriterChild(true); break;
+        case Forge::LegacyChildAbsent: ForgeWriterChild(false); break;
+        case Forge::ClearerOtherRoot: ForgeClearerOtherRoot(); break;
+        case Forge::Grants: ForgeGrants(); break;
+        case Forge::GateMatrix: ForgeGateMatrix(); break;
+        case Forge::None: break;
+    }
+}
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 2 && std::string(argv[1]) == "--list")
+    {
+        for (auto const& [name, s] : Cases)
+            std::cout << name << ' ' << s.setupMode << ' ' << s.recordMode << ' '
+                      << (s.clear == Clear::None ? "skip" : s.clearMode) << '\n';
+        return 0;
+    }
+    if (argc != 6)
+        return 64;
+    socketPath = argv[1];
+    grantSocket = argv[2];
+    serverVersion = argv[3];
+    caseName = argv[4];
+    account = "pb59_writer";
+    slotBase = 30;
+    std::string const phase = argv[5];
+    auto const found = Cases.find(caseName);
+    if (found == Cases.end() || (phase != "setup" && phase != "record" && phase != "clear"))
+        return 64;
+    for (auto [name, target] : {std::pair{"PB59_PASSWORD", &password}, std::pair{"PB59_OPERATOR_PASSWORD",
+             &operatorPassword}, std::pair{"PB59_WORLD_PASSWORD", &worldPassword},
+             std::pair{"PB59_CLEARER_PASSWORD", &clearerPassword}})
+    {
+        char const* secret = std::getenv(name);
+        if (!secret || !*secret)
+            return 65;
+        *target = secret;
+    }
+    if (mysql_library_init(0, nullptr, nullptr))
+        return 66;
+    if (phase == "setup")
+        Setup(found->second);
+    else if (phase == "record")
+        Record(found->second);
+    else
+        ClearPhase(found->second);
+    return allOk ? 0 : 1;
+}
