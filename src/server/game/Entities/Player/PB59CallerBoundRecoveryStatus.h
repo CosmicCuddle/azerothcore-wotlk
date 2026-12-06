@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PB59DurableRecoveryStatus.h"
+#include "PB59SignedTerminalRecovery.h"
 
 namespace PB59::Custody::RecoveryProof
 {
@@ -47,6 +48,13 @@ concept RecoveryStatusRecordSource = requires(Records& records, RecoveryStatusCa
     { records.CheckReadOnlyGrantAndSchema(settings) } noexcept -> std::same_as<GrantIsolation>;
 };
 
+template<class Records>
+concept TerminalStatusRecordSource = requires(Records& records, RecoveryStatusReadGrant const& grant,
+    StartupFence const& fence)
+{
+    { records.ReadSignedTerminalEvidence(grant, fence) } -> std::same_as<std::optional<SignedTerminalRecoveryEvidence>>;
+};
+
 template<RecoveryStatusRecordSource Records>
 class CallerBoundRecoveryStatusProvider final
 {
@@ -55,6 +63,7 @@ public:
         : _records(records), _caller(records.CurrentStatusCaller()), _fence(records.CurrentStatusFence()) {}
 
     [[nodiscard]] std::optional<StartupFence> CurrentStatusFence() noexcept { return _records.CurrentStatusFence(); }
+    [[nodiscard]] std::uint64_t StatusTime() noexcept { return _records.StatusTime(); }
 
     [[nodiscard]] GrantIsolation CheckReadOnlyGrantAndSchema(MySqlCustodyObserverSettings const& settings) noexcept
     {
@@ -95,6 +104,20 @@ public:
                 bundle.proof.spent.lease.timeline == fence.timeline;
         }, *evidence);
         if (!matches)
+        {
+            _refused = true;
+            return std::nullopt;
+        }
+        return evidence;
+    }
+
+    [[nodiscard]] std::optional<SignedTerminalRecoveryEvidence> ReadRetainedTerminalEvidence(
+        GatewayRequest const& request, StartupFence const& fence) requires TerminalStatusRecordSource<Records>
+    {
+        if (!AuthorizeRecoveryStatus(request, fence))
+            return std::nullopt;
+        auto evidence = _records.ReadSignedTerminalEvidence(*_grant, fence);
+        if (!AuthorizeRecoveryStatus(request, fence) || !evidence)
         {
             _refused = true;
             return std::nullopt;

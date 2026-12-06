@@ -87,7 +87,7 @@ struct SignedStatusOwner
         return variant == "unauthorized" ? std::nullopt : std::optional(evidence);
     }
 
-    bool ConfirmStatusExecutionTerminated(ExecutionLease const&, StartupFence const&)
+    bool ConfirmStatusExecutionTerminated(SpentApproval const&, ReviewIssuer const&, StartupFence const&)
     {
         ++terminalChecks;
         if (variant == "fence-after-snapshot" && terminalChecks == 2)

@@ -23,11 +23,11 @@ using SignedStatusEvidence = std::variant<SignedRestartStatusEvidence, SignedLeg
 
 template<class Owner>
 concept DurableStatusOwner = requires(Owner& owner, GatewayRequest const& request, StartupFence const& fence,
-    ReconciliationAttempt const& attempt)
+    ReconciliationAttempt const& attempt, SpentApproval const& spent, ReviewIssuer const& spendIssuer)
 {
     { owner.CurrentStatusFence() } noexcept -> std::same_as<std::optional<StartupFence>>;
     { owner.ReadAuthorizedStatusEvidence(request, fence) } -> std::same_as<std::optional<SignedStatusEvidence>>;
-    { owner.ConfirmStatusExecutionTerminated(attempt.execution, fence) } -> std::same_as<bool>;
+    { owner.ConfirmStatusExecutionTerminated(spent, spendIssuer, fence) } -> std::same_as<bool>;
     { owner.ReadPrimaryStatusSnapshot(attempt, fence) } -> std::same_as<std::optional<CustodyStatusSnapshot>>;
 };
 
@@ -62,6 +62,7 @@ public:
             if ((receipt != ApprovalSpendStatus::ExactPendingSpend && receipt != ApprovalSpendStatus::ExactSuccess &&
                 receipt != ApprovalSpendStatus::ExactStillHeld) || !FenceCurrent())
                 return std::nullopt;
+            _spent = evidence.proof.spent;
             return attempt;
         }, *signedEvidence);
         return _attempt;
@@ -69,8 +70,8 @@ public:
 
     [[nodiscard]] bool ExecutionFencedAndTerminal(ReconciliationAttempt const& attempt)
     {
-        return _attempt == attempt && FenceCurrent() &&
-            _owner.ConfirmStatusExecutionTerminated(attempt.execution, _fence) && FenceCurrent();
+        return _attempt == attempt && _spent && FenceCurrent() &&
+            _owner.ConfirmStatusExecutionTerminated(*_spent, _keys.spentApproval.identity, _fence) && FenceCurrent();
     }
 
     [[nodiscard]] std::optional<CustodyStatusSnapshot> ReadPrimarySnapshot(ReconciliationAttempt const& attempt)
@@ -91,6 +92,7 @@ private:
     PinnedEvidenceKey const _reviewKey;
     AuthorityEvidenceKeys const _keys;
     std::optional<ReconciliationAttempt> _attempt;
+    std::optional<SpentApproval> _spent;
     std::atomic_flag _used{};
 };
 }

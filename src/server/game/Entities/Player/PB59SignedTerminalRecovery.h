@@ -12,6 +12,12 @@ struct TerminalRecoveryWitness
     std::uint64_t observedAt;
 };
 
+struct SignedTerminalRecoveryEvidence
+{
+    TerminalRecoveryWitness witness;
+    AuthorityEvidenceSignature signature;
+};
+
 [[nodiscard]] inline std::optional<std::string> EncodeTerminalRecoveryWitness(TerminalRecoveryWitness const& record,
     ReviewIssuer const& issuer)
 {

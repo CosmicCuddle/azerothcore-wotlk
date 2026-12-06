@@ -191,10 +191,21 @@ inspection. The approval may have expired in the meantime.
 
 The format preserves a previously recorded positive observation across
 gateway process loss. When the observer was lost before the absence
-check, the outcome remains unknown. A runtime owner must authorize the caller, read
-the exact durable receipt and witness from trusted storage, and hold the
-current topology fence. The owner supplies the signer, authority and
-store. Custody settlement still requires a separate authoritative readback.
+check, the outcome remains unknown. A runtime owner must authorize the
+caller, read the exact durable receipt and witness from trusted storage,
+and hold the current topology fence. The owner supplies the signer,
+authority and store. Custody settlement still requires a separate
+authoritative readback.
+
+The read-only status owner can use a live physical observer or an
+explicitly configured retained-witness mode. The retained mode reads
+the witness through the same current caller grant and verifies it
+against the signed spend already matched to the durable ledger. It
+requires the currently attested primary and timeline, a separate status
+observer, and the same signed witness before and after readback.
+Missing proof, a changed record or lost authorization leaves the
+outcome unresolved. The live path continues to require its original
+observer. The result is a read-only observation for the settlement flow.
 
 `InspectGatewayStartup` composes the existing custody boot check with
 the independent execution store under a startup-owned fence. Both must
@@ -332,5 +343,57 @@ disposable primary still require MySQL acceptance.
 [MySQL thread visibility and lifetime](https://dev.mysql.com/doc/refman/8.4/en/performance-schema-threads-table.html)
 [MySQL current thread function](https://dev.mysql.com/doc/refman/8.0/en/performance-schema-functions.html)
 
-The signer service, authenticated native status source,
-effective-grant manifest and Worldserver runtime integration remain open.
+## Worldserver runtime ownership
+
+The Core authentication path already supplies a server-resolved account
+and a process-local session incarnation. The independent recovery
+authority must supply the current per-request read grant, signed recovery
+records and topology fence. The ledger and MySQL custody rows cover
+different parts of that contract.
+
+| Seam | Runtime integration |
+| --- | --- |
+| [WorldSocket authentication](../../src/server/game/Server/WorldSocket.cpp) and [WorldSession](../../src/server/game/Server/WorldSession.h) | `HandleAuthSessionCallback` validates the login and constructs `WorldSession` with the server-resolved account ID and account security. `GetAccountId` and `GetPB59SessionIncarnation` provide the account and session inputs without using the character GUID or submitted operator name. |
+| [PB59 session identity](../../src/server/game/Server/PB59SessionIdentity.h) and [WorldSessionMgr](../../src/server/game/Server/WorldSessionMgr.cpp) | The counter starts at zero each process. A caller binding must include a trusted server process incarnation as well as the account and nonzero session incarnation. Resolve the active session on the world thread when admitting a request and delivering its result. A reconnect creates a different session, and an old quarantined session can remain in the offline set. |
+| [ChatCommand permission check](../../src/server/game/Chat/ChatCommands/ChatCommand.cpp), [ChatHandler](../../src/server/game/Chat/Chat.cpp) and [WorldSession RBAC](../../src/server/game/Server/WorldSession.cpp) | A session-backed `ChatHandler` is the candidate operator entry. Command visibility and cached RBAC provide the existing command gate. Recovery additionally requires the live, independently revocable grant for the same account, session, root, purpose and approval. The operation should run off the world thread with owned values and check the active session again before replying. |
+| [Console dispatch](../../src/server/game/World/World.cpp), [RA](../../src/server/apps/worldserver/RemoteAccess/RASession.cpp) and [SOAP](../../src/server/apps/worldserver/ACSoap/ACSoap.cpp) | These routes deliver a command and callbacks to `ProcessCliCommands`. The resulting `CliHandler` has no `WorldSession` caller binding. The proposed session-backed entry uses `Console::No` and verifies the session inside the handler. |
+| [Worldserver startup](../../src/server/apps/worldserver/Main.cpp), [DatabaseLoader](../../src/server/database/Database/DatabaseLoader.cpp) and [guarded loader](../../src/server/database/Database/Implementation/PB59GatewayDatabaseAdmission.h) | `StartDB` currently constructs the ordinary loader and reads `RealmID` after `Load`. A reviewed recovery-enabled startup must resolve installation, realm and epoch and acquire the authority fence before loading. The guarded loader's check runs after pool open and before populate, update and statement preparation. `OnModuleDatabasesLoading` runs after `Load`; the pre-update gate belongs in the loader. Missing authority or a lost fence produces unconfirmed admission in the guarded flow. |
+
+The [SQLite ledger](../../src/server/game/Entities/Player/PB59DurableApprovalLedger.h)
+opens an existing independently identified store and compares the exact
+canonical spend. The [fixture schema](test_approval_ledger.py) contains
+an identity, a spend and its disposition. It holds canonical receipt
+bytes for comparison against a supplied signed receipt. The signed
+reviews, provenance bundles, current caller grants and terminal
+signatures require an independently retained record source. The
+Characters custody and inventory rows can establish observed effects
+and provide the separate primary snapshot.
+
+1. The authority retains the signed review and its provenance for the
+   exact request. It binds the original worker and observer and makes
+   the exact signed spend available for later lookup before allowing the
+   worker to begin. A failed durable handoff closes the worker and leaves
+   any acknowledged spend unresolved.
+2. When the original observer positively confirms absence, the terminal
+   authority records a signature over that observation and the exact
+   spend digest. If the process or observer is lost before capture or
+   durable retention, the attempt remains unresolved.
+3. The status owner reads the current caller grant, the retained signed
+   bundle and the exact ledger receipt. It checks terminal evidence
+   around the authoritative MySQL snapshot. The separate settlement
+   path can append the disposition only for the same spend under its
+   own authorization. The spend remains recorded in every outcome.
+
+The Core tree has the transport and the candidate WorldSession entry
+seam. Runtime activation requires reviewed answers for these ownership
+decisions.
+
+- Which authority supplies the authenticated process incarnation and
+  issues and revokes the scoped operator read grants.
+- Which independent signer and durable store own signed bundles and
+  terminal records, including retention, coordinated restore and key
+  rotation.
+- Which startup owner supplies the installation and epoch, holds the
+  topology fence across admission, and provisions the bounded status
+  and terminal observers. The build integration must also supply the
+  reviewed SQLite dependency if the runtime uses the current ledger.
