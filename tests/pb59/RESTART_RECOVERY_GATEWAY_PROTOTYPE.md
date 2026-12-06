@@ -95,6 +95,17 @@ root and timeline, original membership, relevant immutable journal,
 marker or child, and exact audit and keys. A status observation cannot
 issue an approval or publish a marker witness.
 
+`AuthenticateRecoveryStatusAttempt` reconstructs the expected attempt from
+retained signed records for all four purposes. It checks the requested
+root, purpose and opaque approval ID against the signed spend, verifies the
+operator review under a separately pinned key, and checks the review
+against the signed journal or legacy child evidence. The legacy child
+check includes the exact canonical inventory. The spend's historical time
+window stays signed, so a valid past spend can be inspected after expiry.
+The status owner must still authorize the caller, confirm the independent
+ledger contains the exact spend, and prove the execution terminal under
+the current fence.
+
 `ReadNativeLegacyRecoverySnapshot` supplies the native consistent
 snapshot for `ClearUnchanged` and `ClearRecovered`. It reads the exact custody store epoch,
 original root and ordered members, separate active keys and the

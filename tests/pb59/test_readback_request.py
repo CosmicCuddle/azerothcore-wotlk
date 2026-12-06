@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59CharacterSaveEvidence.h", "PB59RestartGrantMarker.h", "PB59RestartGrantClearance.h",
                  "PB59RecoveryProofPolicy.h", "PB59RestartReviewEncoding.h", "PB59RestartRecoveryGateway.h",
                  "PB59LegacyRecoveryGateway.h",
-                 "PB59GatewayReconciliation.h",
+                 "PB59GatewayReconciliation.h", "PB59AuthenticatedRecoveryStatus.h",
                  "PB59WholeInventoryCollector.h", "PB59CompleteReadbackResult.h", "PB59ReadbackQueryPlan.h",
                  "PB59ReadbackRowDecoder.h", "PB59ReadbackWireValues.h"):
         shutil.copyfile(player / name, work / name)
