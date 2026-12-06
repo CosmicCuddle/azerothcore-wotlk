@@ -54,4 +54,14 @@ case:
 python3 tests/pb59/grant_txn_db/run_native_journal_acceptance.py --root /root/pb59-custody-db-evidence/<new> --approval owner-approved:#80-7422774902 --allow-root-daemon --only fence243_unfenced_identity_drift_before_commit_refused,fence243_identity_drift_after_begin_before_insert,fence243_entry_point_binding_record_and_clear
 ```
 
-RUNS_TABLE
+| Run | Result | Report sha256 | Head |
+| --- | --- | --- | --- |
+| c243p | Unchanged #241 suite: 21 cases, 927 checks, 3 failed (the flipped DEFECT) | `8d6e5247b76109c5a3136584a11fb3b2b33e5516cf645e62354fb5d7d595d1a3` | `d0ae0f66` |
+| c243a | 23 cases, 10 failed: a harness bug (a second observer creation replaced its password) | `acaf1dbb1bd0a3a7abd1503e5e89884067b4e3d95a3910046f652d85c1ba40f2` | `5df7b7fa` |
+| c243b | 23 cases, 2 failed: `INNODB_TRX` read before its 100 ms refresh (`-1`) | `0e5ae7c5db63e29bd5cc23b845cc2f1019fd33989b8fbb89c0a14ab05724b00c` | `4f73a3cb` |
+| c243c | **23 cases, 1013 checks, 0 failed** | `d23a48e4a63c1dfe653150796d69096ac010974260a5327eb3f88a0b4ff9dbfc` | `53db0d21` |
+| c243s | Smoke: `native_commit_records`, `writer_forged_journal_clears`, `clear_marker_approval_changed`, `clear_ack_lost_applied`. 4 cases, 352 checks, 0 failed | `9e3eba364a6f378b7dd3dc5b9505601ccdd3c5eec62602984c20dacddc028788` | `53db0d21` |
+
+c243c contains the 10 #228 fence cases, the 5 remaining #232 cases, the 3 #243 cases and the 5 #219 DEFECT controls.
+`src/` at `53db0d21` is identical to `b9e2cd67`. Case source blob `6c6fcfc8`. Exact blobs: connection `e0c625c0`,
+marker transport `1e70f641`, clearance transport `3ba3c7f7`, fence `cda0c61b`.
