@@ -80,15 +80,18 @@ static_assert(RecoveryProof::GatewayBootReader<RecoveryProof::MySqlGatewayStartu
 }
 
 [[maybe_unused]] RestartGrantMarkerStatus Record(MYSQL* handle, MySqlRestartGrantMarkerSettings settings,
-    TestSource& source, RestartGrantMarkerRequest request)
+    TestSource& source, RestartGrantMarkerRequest request, MySqlRestartFenceBinding binding)
 {
+    settings.requirePhysicalFence = true;
     return RecordMySqlRestartGrantMarker(MySqlCustodyConnection::Connection(handle),
-        std::move(settings), source, request);
+        std::move(settings), source, request, binding);
 }
 
 [[maybe_unused]] ClearanceStatus Clear(MYSQL* handle, MySqlRestartGrantClearanceSettings settings,
-    TestClearanceSource& source, RestartGrantClearanceRequest request)
+    TestClearanceSource& source, RestartGrantClearanceRequest request, MySqlRestartFenceBinding binding)
 {
-    return ClearMySqlRestartGrant(MySqlCustodyConnection::Connection(handle), std::move(settings), source, request);
+    settings.requirePhysicalFence = true;
+    return ClearMySqlRestartGrant(MySqlCustodyConnection::Connection(handle), std::move(settings), source, request,
+        binding);
 }
 }

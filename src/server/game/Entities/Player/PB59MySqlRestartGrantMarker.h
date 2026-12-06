@@ -16,6 +16,13 @@ struct MySqlRestartGrantMarkerSettings
     bool requirePhysicalFence = false;
 };
 
+struct MySqlRestartFenceBinding
+{
+    RecoveryProof::MySqlRecoveryFence& fence;
+    RecoveryProof::ExecutionLease const& execution;
+    RecoveryProof::MySqlRecoveryPrimary const& primary;
+};
+
 // The review source consumes the exact one-use operator approval. It receives
 // values only. The transport owns MySQL and decodes the durable journal.
 // LeaseAttested represents the separately verified endpoint, grant, schema
@@ -55,7 +62,7 @@ public:
         }
         auto const id = ValidSettings(scope) && (_source.*Attest)(_settings.lease, scope)
             ? _settings.lease.connection : 0;
-        if (_connection.Begin(id, true) && _settings.mysql.Verify(_connection) && CurrentTransaction())
+        if (_connection.BeginRestartRecovery(id) && _settings.mysql.Verify(_connection) && CurrentTransaction())
             return _settings.lease;
         Abandon();
         return std::nullopt;
@@ -311,9 +318,12 @@ private:
 // every outcome and has no inventory or custody-release statement.
 template<MySqlRestartGrantSource Source>
 [[nodiscard]] RestartGrantMarkerStatus RecordMySqlRestartGrantMarker(MySqlCustodyConnection::Connection connection,
-    MySqlRestartGrantMarkerSettings settings, Source& source, RestartGrantMarkerRequest request) noexcept
+    MySqlRestartGrantMarkerSettings settings, Source& source, RestartGrantMarkerRequest request,
+    std::optional<MySqlRestartFenceBinding> binding = std::nullopt) noexcept
 {
     MySqlRestartGrantMarkerTransport<Source> transport(std::move(connection), std::move(settings), source);
+    if (binding && !transport.BindPhysicalFence(binding->fence, binding->execution, binding->primary))
+        return RestartGrantMarkerStatus::Unconfirmed;
     RestartGrantMarker marker(transport);
     return marker.Record(request);
 }

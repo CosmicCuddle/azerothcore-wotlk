@@ -45,26 +45,14 @@ public:
 
     [[nodiscard]] bool Begin(std::uint64_t connectionId, bool repeatableRead = false) noexcept
     {
-        if (std::exchange(_attempted, true))
-            return false;
+        return BeginTransaction(connectionId, repeatableRead, false);
+    }
 
-        _connectionId = connectionId;
-        auto* const connection = _connection.get();
-        using ClientBool = decltype(mysql_more_results(connection));
-        ClientBool reconnect = true;
-        if (!Healthy() || (connection->server_status & SERVER_STATUS_IN_TRANS) ||
-            !(connection->server_status & SERVER_STATUS_AUTOCOMMIT) ||
-            mysql_get_option(connection, MYSQL_OPT_RECONNECT, &reconnect) || reconnect ||
-            ReadOne("SELECT CONNECTION_ID()", {}) != connectionId ||
-            !MatchesPhysicalFence() ||
-            (repeatableRead && mysql_query(connection, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")) ||
-            !Healthy() || mysql_query(connection, "START TRANSACTION READ WRITE") || !InTransaction() || !Healthy())
-        {
-            Close();
-            return false;
-        }
-        _active = true;
-        return true;
+    // Restart marker and clearance leases pin a worker thread even on
+    // direct calls. Independent termination still needs the separate fence.
+    [[nodiscard]] bool BeginRestartRecovery(std::uint64_t connectionId) noexcept
+    {
+        return BeginTransaction(connectionId, true, true);
     }
 
     [[nodiscard]] bool Current() const noexcept
@@ -82,9 +70,11 @@ public:
     [[nodiscard]] bool Commit() noexcept
     {
         bool const ready = Current() && ReadOne("SELECT CONNECTION_ID()", {}) == _connectionId &&
-            MatchesPhysicalFence() && Current();
-        bool const committed = ready && mysql_commit(_connection.get()) == 0 && Healthy() &&
-            !(_connection->server_status & SERVER_STATUS_IN_TRANS);
+            MatchesPhysicalThread() && Current();
+        bool const acknowledged = ready && mysql_commit(_connection.get()) == 0;
+        Invalidate();
+        bool const committed = acknowledged && Healthy() && !(_connection->server_status & SERVER_STATUS_IN_TRANS) &&
+            MatchesPhysicalThread();
         Close();
         return committed;
     }
@@ -122,12 +112,12 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> ExecuteMutation(std::string_view sql,
         std::span<MYSQL_BIND> inputs) noexcept
     {
-        auto statement = Current() ? Execute(sql, inputs) : Statement{};
+        auto statement = Current() && MatchesPhysicalThread() ? Execute(sql, inputs) : Statement{};
         if (statement && !mysql_stmt_field_count(statement.get()))
         {
             auto const affected = mysql_stmt_affected_rows(statement.get());
             if (affected != static_cast<decltype(mysql_stmt_affected_rows(statement.get()))>(-1) &&
-                mysql_stmt_close(statement.release()) == 0 && Current())
+                mysql_stmt_close(statement.release()) == 0 && Current() && MatchesPhysicalThread())
                 return affected;
         }
         Invalidate();
@@ -204,10 +194,45 @@ private:
     friend class RecoveryProof::MySqlRecoveryFence;
     template<class Authority, auto CurrentFence> friend class RecoveryProof::MySqlCustodyObserver;
 
-    [[nodiscard]] bool MatchesPhysicalFence() noexcept
+    [[nodiscard]] bool BeginTransaction(std::uint64_t connectionId, bool repeatableRead,
+        bool capturePhysicalThread) noexcept
     {
-        return !_physicalFenceRequested ||
-            (_physicalThread && ReadOne("SELECT PS_CURRENT_THREAD_ID()", {}) == _physicalThread);
+        if (std::exchange(_attempted, true))
+            return false;
+
+        _connectionId = connectionId;
+        auto* const connection = _connection.get();
+        using ClientBool = decltype(mysql_more_results(connection));
+        ClientBool reconnect = true;
+        if (!Healthy() || (connection->server_status & SERVER_STATUS_IN_TRANS) ||
+            !(connection->server_status & SERVER_STATUS_AUTOCOMMIT) ||
+            mysql_get_option(connection, MYSQL_OPT_RECONNECT, &reconnect) || reconnect ||
+            ReadOne("SELECT CONNECTION_ID()", {}) != connectionId || !PreparePhysicalThread(capturePhysicalThread) ||
+            (repeatableRead && (mysql_query(connection, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") ||
+                !MatchesPhysicalThread())) ||
+            !Healthy() || mysql_query(connection, "START TRANSACTION READ WRITE") || !InTransaction() || !Healthy() ||
+            !MatchesPhysicalThread())
+        {
+            Close();
+            return false;
+        }
+        _active = true;
+        return true;
+    }
+
+    [[nodiscard]] bool PreparePhysicalThread(bool capture) noexcept
+    {
+        if (!capture || _physicalThread || _physicalFenceRequested)
+            return MatchesPhysicalThread();
+        _physicalThread = ReadOne("SELECT PS_CURRENT_THREAD_ID()", {}).value_or(0);
+        return _physicalThread != 0;
+    }
+
+    [[nodiscard]] bool MatchesPhysicalThread() noexcept
+    {
+        if (_physicalThread)
+            return ReadOne("SELECT PS_CURRENT_THREAD_ID()", {}) == _physicalThread;
+        return !_physicalFenceRequested;
     }
 
     [[nodiscard]] std::optional<std::uint64_t> ReadIdleFenceScalar(std::uint64_t connectionId, std::string_view sql,

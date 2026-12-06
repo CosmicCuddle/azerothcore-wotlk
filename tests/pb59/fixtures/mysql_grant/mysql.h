@@ -42,6 +42,7 @@ struct MYSQL
     unsigned closes = 0, starts = 0, commits = 0, pendingRows = 0, durableRows = 0, identityReads = 0;
     unsigned storedGrantChecks = 0;
     std::uint64_t physicalThread = 0;
+    std::uint64_t physicalThreadOnBegin = 0, physicalThreadOnCommit = 0;
     std::string serverUuid = "e2450afe-08dc-4e40-80e8-e5ac8e731ba9";
     bool performanceSchema = true;
     bool startupReader = false, missingReadOnlyFlag = false, rollbackFails = false;
@@ -102,9 +103,13 @@ inline int mysql_query(MYSQL* connection, char const* sql)
         }
         return 1;
     }
+    if (std::string_view(sql) == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        return 0;
     if (std::string_view(sql) != "START TRANSACTION READ WRITE" || connection->fault == MYSQL::Fault::Begin)
         return 1;
     connection->server_status |= SERVER_STATUS_IN_TRANS;
+    if (connection->physicalThreadOnBegin)
+        connection->physicalThread = connection->physicalThreadOnBegin;
     return 0;
 }
 inline bool mysql_commit(MYSQL* connection)
@@ -113,6 +118,8 @@ inline bool mysql_commit(MYSQL* connection)
     connection->durableRows = connection->pendingRows;
     connection->pendingRows = 0;
     connection->server_status &= ~SERVER_STATUS_IN_TRANS;
+    if (connection->physicalThreadOnCommit)
+        connection->physicalThread = connection->physicalThreadOnCommit;
     return connection->fault == MYSQL::Fault::CommitLost;
 }
 
