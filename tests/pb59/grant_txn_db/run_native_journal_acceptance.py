@@ -139,9 +139,9 @@ def main():
     root.mkdir(mode=0o700)
     work = root / "build"
     work.mkdir(mode=0o700)
-    for name in ("PB59RestartGrantMarker.h", "PB59MySqlRestartGrantMarker.h", "PB59RestartGrantClearance.h",
-                 "PB59MySqlRestartGrantClearance.h", "PB59RecoveryProofPolicy.h", "PB59MySqlRecoveryFence.h"):
-        shutil.copyfile(PLAYER / name, work / name)
+    # #243: the transports pull in more PB59 player headers; copy them all (overrides still win).
+    for header in sorted(PLAYER.glob("PB59*.h")):
+        shutil.copyfile(header, work / header.name)
     binary = build(work, args.override, "native_journal_case.cpp")   # an override replaces the copies above
     listed = subprocess.run([str(binary), "--list"], capture_output=True, text=True, check=True).stdout.splitlines()
     cases = [line.split() for line in listed]
