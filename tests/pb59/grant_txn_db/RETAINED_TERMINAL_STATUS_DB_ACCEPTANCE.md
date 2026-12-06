@@ -89,3 +89,9 @@ python3 tests/pb59/grant_txn_db/run_native_journal_acceptance.py --root /root/pb
 | Run | Result | Report sha256 | Head |
 | --- | --- | --- | --- |
 | c244t | The 4 #244 cases: 362 checks, 0 failed (first pass) | `ddd1142cf6a0a298c92a3046a71f58e857874df3b999033f88d3eadafc449187` | `dac74105` |
+| c244a | **34 cases, 1852 checks, 0 failed**: every `fence*`, `fence232_*`, `fence243_*`, `DEFECT_*` (the 5 #219 controls), `status240_*` and `status244_*` case | `5e75cb3d9ae6f608d3b19b8304876d426e5614ecbd1ea7a6d5d834eb327e016e` | `5a15a2ec` |
+| c244s | Smoke: `native_commit_records`, `writer_forged_journal_clears`, `clear_marker_approval_changed`, `clear_ack_lost_applied`. 4 cases, 352 checks, 0 failed | `c111ee20357385a6577440188ce0f1e5ec33a0e282ad920b7f39159bdeab3d1d` | `5a15a2ec` |
+
+`src/` at `5a15a2ec` is identical to `8c8cf0ef`. Case source blob `154381af`. Exact blobs: status owner `752331bf`,
+signed terminal recovery `1e90ebdc`, durable status `2594cb3d`, status session `6335d2a4`, fence `cda0c61b`,
+approval ledger `acf3bb61`.
