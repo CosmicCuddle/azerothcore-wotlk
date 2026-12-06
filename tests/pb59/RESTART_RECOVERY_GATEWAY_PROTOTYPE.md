@@ -397,3 +397,103 @@ decisions.
   topology fence across admission, and provisions the bounded status
   and terminal observers. The build integration must also supply the
   reviewed SQLite dependency if the runtime uses the current ledger.
+
+## Operator entry when startup is blocked
+
+A failed guarded startup occurs before a `WorldSession` can authenticate
+an operator. The online session-backed command and a maintenance entry
+outside Worldserver therefore have separate caller identities. Both
+use an exact request grant, independent evidence and an authoritative
+topology fence.
+[Maintenance decision](https://github.com/CosmicCuddle/Naxxramas-Server-Coordination/issues/81#issuecomment-7458969135)
+
+### Existing tools
+
+- [Startup scripts](../../apps/startup-scripts/README.md) start and
+  restart server processes. Recovery still needs independent custody evidence.
+- The [database exporter](../../apps/DatabaseSquash/DatabaseExporter/databaseexporter.md)
+  and [config merger](../../apps/config-merger/README.md) handle exports
+  and configuration. The scoped recovery grant, signer and terminal
+  records belong to the separate authority.
+- [Remote access](../../src/server/apps/worldserver/RemoteAccess/RASession.cpp)
+  and [SOAP](../../src/server/apps/worldserver/ACSoap/ACSoap.cpp) run
+  inside Worldserver and dispatch through the CLI queue after startup.
+- The [identity diagnostic](test_recovery_identity_diagnostic.py),
+  [ledger fixture](test_approval_ledger.py) and
+  [native snapshot fixture](test_real_gate_snapshot.py) exercise custody
+  contracts against fixture records.
+
+The distributed [Worldserver config](../../src/server/apps/worldserver/worldserver.conf.dist)
+contains the PB59 character-save evidence diagnostic switch. The Core
+tree and the coordination records reviewed here identify no standalone
+operator, runtime grant source, signed bundle store, terminal signer or
+during-startup topology authority. An existing host-managed equivalent
+can satisfy a boundary once its owner and exact interface are confirmed.
+
+### One-shot maintenance option
+
+Use a local one-shot runner on an approved maintenance host. A trusted
+host login and command broker admit a named maintainer and provide a
+short-lived authenticated operator session to the runner. The broker owns
+the operation allowlist and the runner uses a dedicated identity.
+Operator inputs select the exact case and the requested operation.
+The authority resolves installation, realm, restore epoch, root,
+purpose and approval from its trusted records. It checks a current grant
+for that caller and session and approves the exact operation. The runner
+uses the configured database endpoints, trust pins and ledger instance.
+Its configuration and credentials belong to the reviewed host service
+identity. The authority receives the caller assertion from the broker
+and records the operation, exact request and outcome with the
+maintenance audit. Operator output can use the approval ID and status
+without including signed payloads or credential material.
+
+- **Inspect status** requires a current read grant, exact signed bundle
+  and spend, valid terminal evidence, and one authoritative read-only
+  custody snapshot. Report matching success, still held or unresolved.
+- **Reconcile a spent attempt** requires a distinct settlement grant and
+  a current topology fence consistent with the terminal proof. Run the
+  same status checks and recheck the exact receipt before the ledger
+  appends its disposition.
+- **Recover an unresolved custody root** requires a fresh, purpose-bound
+  approval for the existing fenced recovery gateway when active custody
+  still blocks startup. The gateway checks the independent evidence and
+  binds the physical worker before executing.
+
+The record authority keeps the current grants, signed bundles and
+terminal witnesses in an independently managed store. A separate,
+versioned SQLite evidence store alongside the existing approval ledger is
+the proposed minimum for a single maintenance host. The broker and
+read-only runner use read access for their lookups. The signing
+identities and separately authorized ledger writer own publication and
+settlement. The runner admits an execution only after its exact signed
+bundle and spend are durably available and its worker is fenced. A
+committed spend with an incomplete bundle stays unresolved. Retain
+signed records and ledger dispositions with custody backups. A restore
+requires a newly attested restore epoch and coordinated verification of
+the authority records before recovery admission.
+
+### Fail-closed cases
+
+- **Wrong caller or grant.** Refuse before reading evidence when the
+  maintainer, session or root differs, or the grant has expired or been
+  revoked. Recheck before returning status or persisting a disposition.
+- **Caller-controlled inputs.** The runner accepts a typed case
+  reference and operation. Trusted configuration and retained records
+  supply every connection, key and evidence input.
+- **Changed trust or storage.** Refuse a wrong signer, ledger instance,
+  signed spend, bundle, timeline or witness. The independent authority
+  owns the trust path outside the Characters database login.
+- **Missing terminal proof.** Require the independently signed terminal
+  witness for the exact positive observation and spend. Its absence
+  keeps the attempt unresolved through process or observer loss.
+- **Startup still blocked.** Report the outstanding gate. The loader
+  requires reconciled execution state and a clear custody snapshot
+  under its fence. A settled still-held spend can coexist with active
+  custody and leave startup blocked.
+
+The owner decision is to approve or name the host authentication broker,
+the scoped grant and signing authority, the two stores and their restore
+owner, and the topology fence owner. Implementation review should pin
+those identities and verify session revocation, forbidden operations and
+loss of each proof dependency on disposable infrastructure before any
+runtime entry or production privileges are provisioned.
