@@ -224,7 +224,9 @@ enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAft
     IdentitySpoofed, SessionStates, UncertainCommit, ClientClosedServerRunning,
     // #232 enforcement
     GatewayAbsentBind, FailedBindGates, GatewayBoundRecordAndClear, DriftBeforeBegin, DriftBeforeCommit,
-    DriftBeforeCommitUnfenced };
+    DriftBeforeCommitUnfenced,
+    // #243 pinned transport identity
+    DriftBeforeInsert, EntryPointBinding };
 
 struct Scenario
 {
@@ -598,7 +600,11 @@ std::map<std::string, Scenario> const Cases{
         .fenceCleared = true}},
     {"fence232_identity_drift_before_begin", {.markers = 1, .fence = Fence::DriftBeforeBegin}},
     {"fence232_identity_drift_before_commit", {.fence = Fence::DriftBeforeCommit}},
-    {"DEFECT_unfenced_identity_drift_before_commit_reports_recorded", {.fence = Fence::DriftBeforeCommitUnfenced}},
+    // #243 (CS01 #80 7457976636): the #241 DEFECT flips. The case keeps its #241 setup under a new name.
+    {"fence243_unfenced_identity_drift_before_commit_refused", {.fence = Fence::DriftBeforeCommitUnfenced}},
+    {"fence243_identity_drift_after_begin_before_insert", {.fence = Fence::DriftBeforeInsert}},
+    {"fence243_entry_point_binding_record_and_clear", {.markers = 1, .fence = Fence::EntryPointBinding,
+        .fenceCleared = true}},
 };
 
 char const* Name(S status)
@@ -1165,6 +1171,8 @@ bool RowsModified(MySqlSession& root, ClearanceTransaction const& lease, std::ui
 // #232: a session swap armed to happen once the lease's transaction has inserted its marker, before COMMIT.
 struct SessionSwap;
 SessionSwap* commitSwap = nullptr;
+SessionSwap* reviewSwap = nullptr;     // #243: swapped once the review is served, after BEGIN and before the INSERT
+bool ApplyReviewSwap();
 void ApplyArmedSwap(MySqlSession& root, ClearanceTransaction const& lease);
 
 // HARNESS review source for the marker. It owns its root connection, so two can run at once.
@@ -1226,6 +1234,8 @@ struct Source
         if (!ConsumeApproval(request.approval))
             return std::nullopt;
         reviewServed = true;
+        if (reviewSwap)
+            ApplyReviewSwap();
         return FixtureReview(s, request, OperatorId);
     }
 };
@@ -3150,14 +3160,115 @@ void Fence232DriftBeforeCommit(Scenario const& s, bool fenced)
     }
     else
     {
-        Check("DEFECT_unfenced_swapped_commit_reports_recorded", status == S::RecordedDurably, Name(status));
-        // Verify and CONNECTION_ID() only, then the COMMIT, all on the donor.
-        Check("DEFECT_unfenced_commit_went_to_donor_session", ran.executes == 2 && ran.commits == 1, ran.text);
+        // #241 DEFECT (RecordedDurably, COMMIT on the donor) flipped by #243: the unfenced lease pinned its thread at
+        // BEGIN, so Commit's PS_CURRENT_THREAD_ID() differs and nothing is committed.
+        Check("FLIPPED_unfenced_swapped_commit_refused", status == S::Unconfirmed, Name(status));
+        Check("FLIPPED_unfenced_refused_at_physical_check_without_commit",
+            ran.executes == 3 && ran.total == 3 * ran.executes && ran.commits == 0, ran.text);
     }
     Check("original_session_ended", swap.EndOriginal() && ThreadGoneWithin(worker.thread, 5000));
     Check("donor_session_ended", ThreadGoneWithin(swap.donorThread, 5000));
     swap.EndDonor();
     Check("swap_teardown", SwapTeardown());
+}
+
+// ---- #243 pinned transport identity (CS01 #80 7457976636) -----------------------------------------------------
+
+bool ApplyReviewSwap()
+{
+    return reviewSwap->armed && !reviewSwap->done && reviewSwap->Apply();
+}
+
+// The swap happens after START TRANSACTION, once the review has consumed the approval, before the marker INSERT.
+void Fence243DriftBeforeInsert(Scenario const& s)
+{
+    Check("swap_setup", SwapSetup());
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    for (bool const fenced : {false, true})
+    {
+        std::string const label = fenced ? "fenced" : "unfenced";
+        ClearanceDigest const approval = fenced ? ApprovalB : ApprovalA;
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        FencedWorker worker(s, socketPath, fenced);
+        if (fenced)
+            Check(label + "_bind_before_begin", worker.Bind(fence, primary));
+        SessionSwap swap(worker.raw);
+        CheckDonor(label, swap, worker.thread, swap.Prepare(s, worker.thread, false));
+        swap.armed = true;
+        reviewSwap = &swap;
+        auto const status = worker.Record(approval);
+        reviewSwap = nullptr;
+        Check(label + "_swap_applied_after_begin", swap.done && swap.applied);
+        Check(label + "_drift_before_insert_refused", status == S::Unconfirmed, Name(status));
+        auto const ran = RanSince(swap.donorPs, swap.mark);
+        Emit(label + "_donor_statements", true, std::to_string(ran.executes) + " " + ran.text);
+        Check(label + "_donor_began_nothing_committed_nothing", ran.begins == 0 && ran.commits == 0, ran.text);
+        // The original session is still in its transaction, with no row written.
+        auto const held = Scalar("SELECT IFNULL(MAX(trx_rows_modified), -1) FROM information_schema.INNODB_TRX WHERE "
+            "trx_mysql_thread_id = " + std::to_string(worker.thread));
+        Check(label + "_original_session_wrote_nothing", held == "0", held);
+        Check(label + "_approval_consumed_by_review", Consumed(approval) == "1");
+        Check(label + "_original_session_ended", swap.EndOriginal() && ThreadGoneWithin(worker.thread, 5000));
+        Check(label + "_donor_session_ended", ThreadGoneWithin(swap.donorThread, 5000));
+        swap.EndDonor();
+    }
+    Check("swap_teardown", SwapTeardown());
+}
+
+// The public entry points with a trusted pre-BEGIN binding (new in #243).
+void Fence243EntryPointBinding(Scenario const& s)
+{
+    Check("observer_created_threads_select_only", CreateObserver(true));
+    auto const primary = Primary();
+    auto const markerSettings = [&](unsigned long thread) {
+        return MySqlRestartGrantMarkerSettings{Scope(), ClearanceTransaction{LeaseAllocator(), thread, 1},
+            MySqlCustodySessionSettings{Custody, Characters, OperatorId, RoleId, Bound, Bound}, true};
+    };
+    {
+        // A binding whose execution names another lease: the entry point refuses before any statement.
+        unsigned long thread = 0;
+        auto connection = OperatorConnection(s, socketPath, thread);
+        auto settings = markerSettings(thread);
+        Source source{s, settings.lease};
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        RP::ExecutionLease other{settings.lease, FenceExecutor, FenceTimeline};
+        other.transaction.connection += 1000;
+        auto const status = RecordMySqlRestartGrantMarker(std::move(connection), settings, source,
+            RestartGrantMarkerRequest{Scope(), Root, ApprovalB}, MySqlRestartFenceBinding{fence, other, primary});
+        Check("entry_point_refused_binding_unconfirmed", status == S::Unconfirmed, Name(status));
+        Check("entry_point_refused_binding_lease_closed", LeaseGone(thread));
+        Check("entry_point_refused_binding_approval_b_unconsumed", Consumed(ApprovalB) == "0");
+    }
+    {
+        unsigned long thread = 0;
+        auto connection = OperatorConnection(s, socketPath, thread);
+        auto settings = markerSettings(thread);
+        Source source{s, settings.lease};
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        RP::ExecutionLease const execution{settings.lease, FenceExecutor, FenceTimeline};
+        auto const status = RecordMySqlRestartGrantMarker(std::move(connection), settings, source,
+            RestartGrantMarkerRequest{Scope(), Root, ApprovalA}, MySqlRestartFenceBinding{fence, execution, primary});
+        Check("entry_point_bound_marker_recorded", status == S::RecordedDurably, Name(status));
+        Check("entry_point_marker_lease_gone", LeaseGone(thread));
+        Check("entry_point_marker_execution_terminated", fence.ConfirmTerminated(execution, primary));
+    }
+    {
+        unsigned long thread = 0;
+        auto connection = ClearerConnection(s, socketPath, thread);
+        auto settings = ClearSettings(s, thread);
+        settings.requirePhysicalFence = true;
+        ClearSource source{s, settings.lease, ApprovalA};
+        RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+        RP::ExecutionLease const execution{settings.lease, Fill(0x7B), FenceTimeline};
+        auto const status = ClearMySqlRestartGrant(std::move(connection), settings, source,
+            RestartGrantClearanceRequest{Scope(), Root, ApprovalC},
+            MySqlRestartFenceBinding{fence, execution, primary});
+        Check("entry_point_bound_clearance_cleared", status == CS::ClearedDurably, Name(status));
+        Check("entry_point_clearance_lease_gone", LeaseGone(thread));
+        Check("entry_point_clearance_execution_terminated", fence.ConfirmTerminated(execution, primary));
+    }
+    Check("approvals_a_c_consumed_b_not", Consumed(ApprovalA) + Consumed(ApprovalB) + Consumed(ApprovalC) == "101");
 }
 
 void FencePhase(Scenario const& s)
@@ -3184,6 +3295,8 @@ void FencePhase(Scenario const& s)
         case Fence::DriftBeforeBegin: Fence232DriftBeforeBegin(s); break;
         case Fence::DriftBeforeCommit: Fence232DriftBeforeCommit(s, true); break;
         case Fence::DriftBeforeCommitUnfenced: Fence232DriftBeforeCommit(s, false); break;
+        case Fence::DriftBeforeInsert: Fence243DriftBeforeInsert(s); break;
+        case Fence::EntryPointBinding: Fence243EntryPointBinding(s); break;
         case Fence::None: break;
     }
     Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
