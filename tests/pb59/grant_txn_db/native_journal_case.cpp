@@ -3182,8 +3182,7 @@ bool ApplyReviewSwap()
 // The swap happens after START TRANSACTION, once the review has consumed the approval, before the marker INSERT.
 void Fence243DriftBeforeInsert(Scenario const& s)
 {
-    Check("swap_setup", SwapSetup());
-    Check("observer_created_threads_select_only", CreateObserver(true));
+    Check("swap_setup", SwapSetup());    // also creates the fence observer
     auto const primary = Primary();
     for (bool const fenced : {false, true})
     {
