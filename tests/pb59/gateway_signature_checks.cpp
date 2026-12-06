@@ -1,4 +1,4 @@
-#include "PB59SignedRecoveryEvidence.h"
+#include "PB59AuthenticatedRecoveryStatus.h"
 #include <iostream>
 #include <memory>
 
@@ -276,6 +276,141 @@ void ProviderHandoffs()
     CHECK(VerifyLegacyEvidence(keys, legacy, legacySignatures));
     CHECK(!VerifyLegacyEvidence(keys, legacy, {signatures.spentApproval, std::nullopt}));
 }
+
+template<class Proof, class Encode>
+void SignReview(FixtureSigner const& signer, Proof& proof, Encode encode)
+{
+    auto const signedReview = SignRecord(signer, encode(proof.spent.binding, proof.review, proof.issuer));
+    proof.spent.binding.reviewDigest = proof.review.binding.digest = signedReview.digest;
+    proof.signature = signedReview.bytes;
+}
+
+void AuthenticateStatus()
+{
+    FixtureSigner reviewer(11), spender(12), owner(13), observer(14), markerWriter(15), legacyObserver(16);
+    auto const key = reviewer.Pinned();
+    AuthorityEvidenceKeys const keys{
+        spender.Pinned(), owner.Pinned(), observer.Pinned(), markerWriter.Pinned(), legacyObserver.Pinned()};
+    Materialization const grant{Root, {43, 45, 47, 49, 51, 53, {71}}, {55}, {101, 102}, {101}, {57}, 59};
+    ClaimedIntent const intent{grant, IntentId, ExecutionId, Timeline, 10, 20, 30};
+    CommitWitness const witness{grant, IntentId, ExecutionId, Timeline, CommitOutcome::Acknowledged, 25};
+    ExecutionLease const lease{{{69}, 71, 73}, {75}, Timeline};
+    RecordedRestartGrantMarker const marker{Root.scope, Root.root, grant.sealAllocator, grant.journalDigest,
+        {63}, "earlier-operator"};
+    std::string const operatorId = "reviewed-operator";
+    InventoryReviewBinding const bound{Root.scope, Root.root, grant.original, {},
+        operatorId, Resolution::VerifiedRecovered, {67}};
+
+    for (auto const purpose : {Purpose::RecordRestartMarker, Purpose::ClearRestart})
+    {
+        GatewayRequest const request{Root, purpose, ApprovalId};
+        PreSpentRestartReview proof{
+            {{Root, purpose, operatorId, ApprovalId, bound.digest, {}}, lease, 31, 32, 40},
+            {bound, grant.sealAllocator, grant.sealed, grant.journalDigest, {}, grant.planSerial},
+            Issuer, {}, intent, witness, {}};
+        if (purpose == Purpose::ClearRestart)
+        {
+            proof.spent.binding.marker = marker;
+            proof.prior = AcknowledgedMarker{marker, {64}, Timeline};
+        }
+        auto const sign = [&](PreSpentRestartReview& bundle)
+        {
+            SignReview(reviewer, bundle, EncodeRestartReview);
+            RestartEvidenceSignatures result{
+                SignRecord(spender, EncodeSpentApproval(bundle.spent, Issuer)),
+                SignRecord(owner, EncodeClaimedIntent(*bundle.intent, Issuer)),
+                SignRecord(observer, EncodeCommitWitness(*bundle.witness, Issuer)), {}};
+            if (bundle.prior)
+                result.markerWitness = SignRecord(markerWriter, EncodeMarkerWitness(*bundle.prior, Issuer));
+            return result;
+        };
+        auto const signatures = sign(proof);
+        auto const expected = AuthenticateRecoveryStatusAttempt(request, key, keys, proof, signatures);
+        CHECK(expected && expected->approved == proof.spent.binding && expected->execution == lease &&
+            expected->original == grant.original && expected->journal == grant && !expected->child);
+        CHECK(!AuthenticateRecoveryStatusAttempt(request, spender.Pinned(), keys, proof, signatures));
+        auto wrongRequest = request;
+        wrongRequest.purpose = Purpose::ClearRecovered;
+        CHECK(!AuthenticateRecoveryStatusAttempt(wrongRequest, key, keys, proof, signatures));
+        wrongRequest = request;
+        ++wrongRequest.approval[0];
+        CHECK(!AuthenticateRecoveryStatusAttempt(wrongRequest, key, keys, proof, signatures));
+        wrongRequest = request;
+        ++wrongRequest.target.scope.epoch[0];
+        CHECK(!AuthenticateRecoveryStatusAttempt(wrongRequest, key, keys, proof, signatures));
+        auto changed = proof;
+        ++changed.spent.lease.transaction.serial;
+        CHECK(!AuthenticateRecoveryStatusAttempt(request, key, keys, changed, signatures));
+        changed = proof;
+        changed.signature.clear();
+        CHECK(!AuthenticateRecoveryStatusAttempt(request, key, keys, changed, signatures));
+
+        changed = proof;
+        ++changed.review.binding.original.stampRevision;
+        auto changedSignatures = sign(changed);
+        CHECK(!AuthenticateRecoveryStatusAttempt(request, key, keys, changed, changedSignatures));
+        changed = proof;
+        ++changed.review.planSerial;
+        changedSignatures = sign(changed);
+        CHECK(!AuthenticateRecoveryStatusAttempt(request, key, keys, changed, changedSignatures));
+        if (changed.prior)
+        {
+            changed = proof;
+            ++changed.prior->marker.selectionDigest[0];
+            changed.spent.binding.marker = changed.prior->marker;
+            changedSignatures = sign(changed);
+            CHECK(!AuthenticateRecoveryStatusAttempt(request, key, keys, changed, changedSignatures));
+        }
+    }
+
+    for (auto const purpose : {Purpose::ClearUnchanged, Purpose::ClearRecovered})
+    {
+        GatewayRequest const request{Root, purpose, ApprovalId};
+        PreSpentLegacyReview proof{
+            {{Root, purpose, operatorId, ApprovalId, bound.digest, {}}, lease, 31, 32, 40},
+            {bound, grant.sealAllocator, {}, {}}, Issuer, {}, {}};
+        if (purpose == Purpose::ClearRecovered)
+        {
+            proof.review.binding.recovery = InventoryReviewBinding::Child{
+                {7, 14}, Root.root, grant.original, 1, 85, 87};
+            std::string inventory;
+            CHECK(ReviewEncoding::AppendInventory(inventory, proof.review.expected));
+            proof.child = AcknowledgedLegacyChild{Root, *proof.review.binding.recovery, Timeline, inventory};
+        }
+        else
+            proof.review.binding.resolution = Resolution::VerifiedUnchanged;
+        auto const sign = [&](PreSpentLegacyReview& bundle)
+        {
+            SignReview(reviewer, bundle, EncodeLegacyReview);
+            LegacyEvidenceSignatures result{SignRecord(spender, EncodeSpentApproval(bundle.spent, Issuer)), {}};
+            if (bundle.child)
+                result.childWitness = SignRecord(legacyObserver, EncodeLegacyChildWitness(*bundle.child, Issuer));
+            return result;
+        };
+        auto const signatures = sign(proof);
+        auto const expected = AuthenticateRecoveryStatusAttempt(request, key, keys, proof, signatures);
+        CHECK(expected && expected->approved == proof.spent.binding && expected->execution == lease &&
+            expected->original == grant.original && expected->child == proof.review.binding.recovery &&
+            !expected->journal);
+        auto changed = proof;
+        ++changed.review.binding.original.stampRevision;
+        CHECK(!AuthenticateRecoveryStatusAttempt(request, key, keys, changed, signatures));
+        changed = proof;
+        ++changed.spent.expiresAt;
+        CHECK(!AuthenticateRecoveryStatusAttempt(request, key, keys, changed, signatures));
+        if (changed.child)
+        {
+            changed = proof;
+            ++changed.child->child.receiptSerial;
+            auto const mismatchedChild = sign(changed);
+            CHECK(!AuthenticateRecoveryStatusAttempt(request, key, keys, changed, mismatchedChild));
+            changed = proof;
+            changed.child->inventoryBytes.push_back('x');
+            auto const mismatchedInventory = sign(changed);
+            CHECK(!AuthenticateRecoveryStatusAttempt(request, key, keys, changed, mismatchedInventory));
+        }
+    }
+}
 }
 
 int main()
@@ -283,6 +418,7 @@ int main()
     ReviewBytes();
     AuthorityRecords();
     ProviderHandoffs();
+    AuthenticateStatus();
     std::cout << "gateway signature verification: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

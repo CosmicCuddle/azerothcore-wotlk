@@ -85,6 +85,24 @@ concept LegacyGatewayAuthority = requires(Authority& authority, GatewayRequest c
     { authority.ConfirmTerminated(execution) } -> std::same_as<bool>;
 };
 
+namespace LegacyGatewayDetail
+{
+[[nodiscard]] inline bool MatchesChildReview(PreSpentLegacyReview const& proof)
+{
+    auto const& child = proof.child;
+    auto const& spent = proof.spent;
+    if (child.has_value() != (spent.binding.purpose == Purpose::ClearRecovered))
+        return false;
+    if (!child)
+        return true;
+    std::string reviewedInventory;
+    return child->target == spent.binding.target && child->child == proof.review.binding.recovery &&
+        child->timeline == spent.lease.timeline &&
+        ReviewEncoding::AppendInventory(reviewedInventory, proof.review.expected) &&
+        child->inventoryBytes == reviewedInventory;
+}
+}
+
 namespace LegacyGatewayStatement
 {
     // Search the exact root even when an artifact has a foreign epoch.
@@ -151,21 +169,11 @@ private:
         PreSpentLegacyReview const& proof)
     {
         auto const& binding = proof.spent.binding;
-        bool const recovered = requested.purpose == Purpose::ClearRecovered;
         if (binding.target != requested.target || binding.purpose != requested.purpose ||
             binding.approval != requested.approval || _lease.Operator() != binding.operatorId ||
             !MatchesSpentApproval(binding, execution, _lease.Now(), std::nullopt, proof.spent) ||
-            proof.signature.empty() || proof.signature.size() > 512 || proof.child.has_value() != recovered)
+            proof.signature.empty() || proof.signature.size() > 512 || !LegacyGatewayDetail::MatchesChildReview(proof))
             return false;
-        if (auto const& child = proof.child)
-        {
-            std::string reviewedInventory;
-            if (child->target != requested.target || child->child != proof.review.binding.recovery ||
-                child->timeline != execution.timeline ||
-                !ReviewEncoding::AppendInventory(reviewedInventory, proof.review.expected) ||
-                child->inventoryBytes != reviewedInventory)
-                return false;
-        }
         auto bytes = EncodeLegacyReview(binding, proof.review, proof.issuer);
         return bytes && _authority.VerifyReview(proof.issuer, *bytes, proof.signature, binding.reviewDigest);
     }
