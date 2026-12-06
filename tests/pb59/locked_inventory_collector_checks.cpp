@@ -27,15 +27,21 @@ enum class StatusCase
     ExtraItem, Child, Marker, JournalHeader, JournalMember, ReadWrite, Reconnect
 };
 
+enum class ChildCase
+{
+    None, Exact, Missing, Extra, WrongRoot, WrongAttempt, WrongOwner, WrongReceipt, WrongSave, OutOfOrder, WrongMember,
+    ActiveOwner, ActiveItem, PartialAudit
+};
+
 using WireRow = std::vector<std::optional<std::string>>;
 struct FakeStatement
 {
     std::string sql;
     std::vector<std::uint64_t> parameters;
     std::vector<WireRow> rows;
-    std::array<MYSQL_FIELD, Snapshot::RootColumns.size()> fields{};
-    std::array<std::string, Snapshot::RootColumns.size()> names;
-    std::array<MYSQL_BIND, Snapshot::RootColumns.size()> bindings{};
+    std::array<MYSQL_FIELD, Snapshot::ChildColumns.size()> fields{};
+    std::array<std::string, Snapshot::ChildColumns.size()> names;
+    std::array<MYSQL_BIND, Snapshot::ChildColumns.size()> bindings{};
     unsigned width = 0;
     std::size_t cursor = 0;
     bool affected = false;
@@ -46,6 +52,7 @@ MYSQL_RES metadata{};
 FakeStatement* current = nullptr;
 Fault fault = Fault::None;
 StatusCase statusCase = StatusCase::Inventory;
+ChildCase childCase = ChildCase::None;
 unsigned checks = 0, failures = 0, prepared = 0, closed = 0, warning = 0;
 unsigned nOwnerLinks = 0, ownerPages = 0;
 unsigned affectedQuery;
@@ -89,6 +96,7 @@ void Reset(Fault injected = Fault::None, unsigned links = 70)
     CHECK(!current);
     fault = injected;
     statusCase = StatusCase::Inventory;
+    childCase = ChildCase::None;
     prepared = closed = warning = ownerPages = 0;
     affectedQuery = 1;
     held = true;
@@ -248,7 +256,11 @@ void PopulateStatus(FakeStatement& stmt, std::string_view table)
         return;
     }
     CHECK(stmt.parameters.size() == 5 && stmt.parameters[0] == 5 && stmt.parameters[1] == 2 &&
-        stmt.parameters[2] == 6 && stmt.parameters[3] == 7);
+        stmt.parameters[2] == 6);
+    bool const childKeys = stmt.parameters[3] == 8;
+    CHECK(stmt.parameters[3] == 7 || (childKeys && childCase != ChildCase::None &&
+        (table == "pb59_custody_member" || table == "pb59_custody_active_owner" ||
+            table == "pb59_custody_active_item")));
     bool const hasAudit = statusCase == StatusCase::Cleared || statusCase == StatusCase::PartialAudit ||
         statusCase == StatusCase::WrongDigest;
     if (table == "pb59_custody_attempt" && !Has(stmt.sql, "AND root_generation = ?"))
@@ -260,33 +272,57 @@ void PopulateStatus(FakeStatement& stmt, std::string_view table)
         {
             root[13] = "2026-12-05 00:00:00.000000";
             root[14] = "fixture-operator";
-            root[15] = "1";
+            root[15] = childCase != ChildCase::None ? "2" : "1";
             if (statusCase != StatusCase::PartialAudit)
                 root[16] = statusCase == StatusCase::WrongDigest ? Bytes(ClearanceDigest{192}) : Bytes(ReviewDigest);
         }
         stmt.rows.push_back(std::move(root));
     }
+    else if (table == "pb59_custody_attempt" && childCase != ChildCase::None)
+    {
+        CHECK(stmt.parameters.back() == 2 && Has(stmt.sql, "AND root_generation = ? AND root_ordinal = ?"));
+        Project(stmt, Snapshot::ChildColumns);
+        WireRow child{"2", "6", childCase == ChildCase::WrongRoot ? "9" : "7",
+            childCase == ChildCase::WrongOwner ? "46" : "45", "44", "43", "52", "51", "50", "2",
+            "4", childCase == ChildCase::WrongReceipt ? "13" : "12", childCase == ChildCase::WrongSave ? "87" : "89",
+            {}, {}, {}, {}, "6", childCase == ChildCase::WrongAttempt ? "7" : "8"};
+        if (childCase == ChildCase::PartialAudit)
+            child[14] = "fixture-operator";
+        if (childCase != ChildCase::Missing)
+            stmt.rows.push_back(child);
+        if (childCase == ChildCase::Extra)
+        {
+            child.back() = "9";
+            stmt.rows.push_back(std::move(child));
+        }
+    }
     else if (table == "pb59_custody_member")
     {
         CHECK(stmt.parameters.back() == 3 && Has(stmt.sql, "ORDER BY pb59_custody_member.`position`"));
         Project(stmt, Snapshot::MemberColumns);
-        stmt.rows = {{statusCase == StatusCase::WrongPosition ? "1" : "0", "100"},
-            {"1", statusCase == StatusCase::WrongItems ? "202" : "101"}};
+        if (childKeys)
+            stmt.rows = {{childCase == ChildCase::OutOfOrder ? "1" : "0",
+                childCase == ChildCase::WrongMember ? "202" : "101"}, {"1", "100"}};
+        else
+            stmt.rows = {{statusCase == StatusCase::WrongPosition ? "1" : "0", "100"},
+                {"1", statusCase == StatusCase::WrongItems ? "202" : "101"}};
         if (statusCase == StatusCase::ExtraItem)
             stmt.rows.push_back({"2", "102"});
     }
     else if (table == "pb59_custody_active_owner")
     {
-        CHECK(stmt.parameters.back() == 2);
+        CHECK(stmt.parameters.back() == (childKeys ? 1u : 2u));
         Project(stmt, Snapshot::OwnerColumn);
-        if (!hasAudit)
+        if (childKeys ? childCase == ChildCase::ActiveOwner : !hasAudit)
             stmt.rows.push_back({"45"});
     }
     else if (table == "pb59_custody_active_item")
     {
-        CHECK(stmt.parameters.back() == MaximumMembers + 1);
+        CHECK(stmt.parameters.back() == (childKeys ? 1 : MaximumMembers + 1));
         Project(stmt, Snapshot::ItemColumn);
-        if (!hasAudit)
+        if (childKeys && childCase == ChildCase::ActiveItem)
+            stmt.rows.push_back({"101"});
+        if (!childKeys && !hasAudit)
             stmt.rows = {{"101"}, {"100"}};
     }
     else
@@ -325,7 +361,9 @@ struct StatusSession : Session
     [[nodiscard]] std::optional<Status::CustodyStatusSnapshot> ReadPrimarySnapshot(
         Status::ReconciliationAttempt const& attempt)
     {
-        auto result = Status::ReadNativeUnchangedRecoverySnapshot(*this, observer, StatusFence, attempt);
+        auto result = attempt.approved.purpose == Status::Purpose::ClearUnchanged
+            ? Status::ReadNativeUnchangedRecoverySnapshot(*this, observer, StatusFence, attempt)
+            : Status::ReadNativeLegacyRecoverySnapshot(*this, observer, StatusFence, attempt);
         CHECK(!current && prepared == closed);
         return result;
     }
@@ -375,6 +413,43 @@ void CheckRecoverySnapshot()
     auto wrong = session.expected;
     wrong.approved.purpose = Status::Purpose::ClearRecovered;
     CHECK(!session.ReadPrimarySnapshot(wrong) && prepared == 0);
+}
+
+void CheckRecoveredSnapshot()
+{
+    using Result = Status::ReconciliationResult;
+    StatusSession session;
+    session.expected.approved.purpose = Status::Purpose::ClearRecovered;
+    session.expected.child = InventoryReviewBinding::Child{{6, 8}, StatusRoot,
+        {45, 44, 43, 52, 51, 50, {101, 100}}, 4, 12, 89};
+    Status::RecoveryStatusReader reader(session);
+    Status::GatewayRequest const query{session.expected.approved.target, session.expected.approved.purpose,
+        session.expected.approved.approval};
+
+    ResetStatus(StatusCase::Held);
+    childCase = ChildCase::Exact;
+    CHECK(reader.Inspect(query) == Result::StillHeld && prepared == 12);
+    ResetStatus(StatusCase::Cleared);
+    childCase = ChildCase::Exact;
+    CHECK(reader.Inspect(query) == Result::MatchingDurableSuccess && prepared == 12);
+    for (auto scenario : {ChildCase::Missing, ChildCase::Extra, ChildCase::WrongRoot, ChildCase::WrongAttempt,
+            ChildCase::WrongOwner, ChildCase::WrongReceipt, ChildCase::WrongSave, ChildCase::OutOfOrder,
+            ChildCase::WrongMember, ChildCase::ActiveOwner, ChildCase::ActiveItem, ChildCase::PartialAudit})
+    {
+        ResetStatus(StatusCase::Cleared);
+        childCase = scenario;
+        CHECK(reader.Inspect(query) == Result::ConflictingOrUnknown);
+    }
+    for (auto artifact : {StatusCase::Marker, StatusCase::JournalHeader, StatusCase::JournalMember})
+    {
+        ResetStatus(artifact);
+        childCase = ChildCase::Exact;
+        CHECK(reader.Inspect(query) == Result::ConflictingOrUnknown);
+    }
+    ResetStatus(StatusCase::Cleared, Fault::LostGuard);
+    childCase = ChildCase::Exact;
+    affectedQuery = 5;
+    CHECK(reader.Inspect(query) == Result::ConflictingOrUnknown);
 }
 }
 
@@ -631,5 +706,9 @@ int main()
     CheckRecoverySnapshot();
     std::cout << "native unchanged recovery status: " << checks - inventoryChecks << " checks, "
         << failures - inventoryFailures << " failures\n";
+    auto const unchangedChecks = checks, unchangedFailures = failures;
+    CheckRecoveredSnapshot();
+    std::cout << "native recovered custody status: " << checks - unchangedChecks << " checks, "
+        << failures - unchangedFailures << " failures\n";
     return failures ? 1 : 0;
 }

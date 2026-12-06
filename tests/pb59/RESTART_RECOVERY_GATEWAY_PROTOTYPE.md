@@ -95,15 +95,18 @@ root and timeline, original membership, relevant immutable journal,
 marker or child, and exact audit and keys. A status observation cannot
 issue an approval or publish a marker witness.
 
-`ReadNativeUnchangedRecoverySnapshot` supplies the native consistent
-snapshot for `ClearUnchanged`. It reads the exact custody store epoch,
+`ReadNativeLegacyRecoverySnapshot` supplies the native consistent
+snapshot for `ClearUnchanged` and `ClearRecovered`. It reads the exact custody store epoch,
 original root and ordered members, separate active keys and the
-clearance audit. It requires observed absence of a recovery child,
-restart marker and both grant-journal tables' rows for that root.
+clearance audit. It requires absence of restart marker and both
+grant-journal tables' rows for that root. Unchanged requires absence of
+any child. Recovered requires one exact linked child with the observed
+receipt, save sequence and ordered members, with no child audit or
+active custody keys.
 It borrows one authenticated read-only observer under the original
 status fence. The trusted owner must finish that snapshot before
-handing off the observation. Other recovery purposes still require
-their purpose-specific child, marker and journal readers.
+handing off the observation. Restart status still requires native
+marker and journal readers.
 
 `InspectGatewayStartup` composes the existing custody boot check with
 the independent execution store under a startup-owned fence. Both must

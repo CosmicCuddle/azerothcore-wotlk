@@ -25,6 +25,14 @@ inline constexpr std::array RootColumns{QueryColumn{"kind", 3},
     QueryColumn{"receipt_slot", 3}, QueryColumn{"receipt_serial", 20}, QueryColumn{"save_sequence", 20},
     QueryColumn{"cleared_at", 26}, QueryColumn{"resolved_by", 128}, QueryColumn{"resolution_code", 3},
     QueryColumn{"evidence_digest", 32}};
+inline constexpr auto ChildColumns = []
+{
+    std::array<QueryColumn, RootColumns.size() + 2> columns{};
+    std::ranges::copy(RootColumns, columns.begin());
+    columns[RootColumns.size()] = {"generation", 20};
+    columns[RootColumns.size() + 1] = {"ordinal", 20};
+    return columns;
+}();
 inline constexpr std::array MemberColumns{QueryColumn{"position", 3}, QueryColumn{"item_guid", 10}};
 inline constexpr std::array OwnerColumn{QueryColumn{"owner_guid", 10}};
 inline constexpr std::array ItemColumn{QueryColumn{"item_guid", 10}};
@@ -44,21 +52,30 @@ auto ReadRows(Reader& reader, std::array<QueryColumn, N> const& columns, std::st
     return rows;
 }
 
+inline bool ReadWrites(std::span<Cell const> cells, ReviewedItemWrite& writes, std::uint32_t& itemCount)
+{
+    return Integer(cells[3], writes.owner) && Integer(cells[4], writes.ownerIncarnation) &&
+        Integer(cells[5], writes.sessionIncarnation) && Integer(cells[6], writes.ticket) &&
+        Integer(cells[7], writes.stampSession) && Integer(cells[8], writes.stampRevision) &&
+        Integer(cells[9], itemCount) && itemCount <= MaximumMembers;
+}
+
+inline bool HasNoAudit(std::span<Cell const> cells)
+{
+    return !cells[13] && !cells[14] && !cells[15] && !cells[16];
+}
+
 inline bool ReadRoot(CompleteReadbackResult<RootColumns.size()>::OwnedRow const& row,
     CustodyStatusSnapshot& snapshot, std::uint32_t& itemCount)
 {
     auto const cells = Views<RootColumns.size()>(row);
     unsigned kind = 0;
-    auto& original = snapshot.original;
     if (!Integer(cells[0], kind) || kind != 1 || cells[1] || cells[2] ||
-        !Integer(cells[3], original.owner) || !Integer(cells[4], original.ownerIncarnation) ||
-        !Integer(cells[5], original.sessionIncarnation) || !Integer(cells[6], original.ticket) ||
-        !Integer(cells[7], original.stampSession) || !Integer(cells[8], original.stampRevision) ||
-        !Integer(cells[9], itemCount) || itemCount > MaximumMembers || cells[10] || cells[11] || cells[12])
+        !ReadWrites(cells, snapshot.original, itemCount) || cells[10] || cells[11] || cells[12])
         return false;
 
     auto& audit = snapshot.audit;
-    if (!cells[13] && !cells[14] && !cells[15] && !cells[16])
+    if (HasNoAudit(cells))
     {
         audit = {AuditState::Unresolved, {}, {}, {}};
         return true;
@@ -105,21 +122,64 @@ inline bool ReadActive(CompleteReadbackResult<1>::Rows const& rows, std::vector<
     }
     return true;
 }
+
+template<class Reader, std::size_t Keys>
+bool NoRows(Reader& reader, std::string_view table, std::string_view predicate,
+    std::array<std::uint64_t, Keys> const& keys)
+{
+    auto const rows = ReadRows(reader, ArtifactColumn, table, predicate, keys, 0);
+    return rows && rows->empty();
 }
 
-// Read the exact unchanged-clearance evidence from a single attested
+template<class Reader>
+std::optional<InventoryReviewBinding::Child> ReadChild(Reader& reader, CustodyStatusSnapshot const& root,
+    std::array<std::uint64_t, 4> const& rootKey)
+{
+    auto const rows = ReadRows(reader, ChildColumns, "pb59_custody_attempt", ChildKey, rootKey, 1);
+    if (!rows || rows->size() != 1)
+        return std::nullopt;
+    auto const cells = Views<ChildColumns.size()>(rows->front());
+    InventoryReviewBinding::Child child{};
+    std::uint32_t count = 0;
+    unsigned kind = 0;
+    if (!Integer(cells[0], kind) || kind != 2 ||
+        !Integer(cells[1], child.root.generation) || !Integer(cells[2], child.root.ordinal) ||
+        child.root != root.target.root || !ReadWrites(cells, child.writes, count) ||
+        child.writes.owner != root.original.owner || child.writes.ownerIncarnation != root.original.ownerIncarnation ||
+        child.writes.sessionIncarnation != root.original.sessionIncarnation ||
+        !Integer(cells[10], child.receiptSlot) || child.receiptSlot >= 256 ||
+        !Integer(cells[11], child.receiptSerial) || !child.receiptSerial ||
+        !Integer(cells[12], child.saveSequence) || !child.saveSequence || !HasNoAudit(cells) ||
+        !Integer(cells[17], child.attempt.generation) || !Integer(cells[18], child.attempt.ordinal) ||
+        child.attempt.generation != child.root.generation || child.attempt.ordinal <= child.root.ordinal)
+        return std::nullopt;
+
+    std::array<std::uint64_t, 4> const key{rootKey[0], rootKey[1], child.attempt.generation, child.attempt.ordinal};
+    auto const members = ReadRows(reader, MemberColumns, "pb59_custody_member", MemberKey, key, count);
+    auto const owners = ReadRows(reader, OwnerColumn, "pb59_custody_active_owner", RootKey, key, 0);
+    auto const items = ReadRows(reader, ItemColumn, "pb59_custody_active_item", RootKey, key, 0);
+    if (!members || members->size() != count || !ReadOriginals(*members, child.writes) ||
+        !owners || !owners->empty() || !items || !items->empty())
+        return std::nullopt;
+    return child;
+}
+}
+
+// Read the exact legacy clearance evidence from a single attested
 // snapshot. Unsupported purposes fail before touching the database.
 // Authentication, physical termination and classification stay with
 // the enclosing RecoveryStatusReader.
 template<class Reader>
-[[nodiscard]] std::optional<CustodyStatusSnapshot> ReadUnchangedRecoverySnapshot(Reader& reader,
+[[nodiscard]] std::optional<CustodyStatusSnapshot> ReadLegacyRecoverySnapshot(Reader& reader,
     ReconciliationAttempt const& expected, ClearanceDigest const& timeline)
 {
     using namespace UnchangedSnapshotDetail;
     auto const& target = expected.approved.target;
     auto const& scope = target.scope;
-    if (!expected.approved.Valid() || expected.approved.purpose != Purpose::ClearUnchanged ||
-        expected.approved.marker || expected.child || expected.journal || !expected.execution.Valid() ||
+    bool const recovered = expected.approved.purpose == Purpose::ClearRecovered;
+    if (!expected.approved.Valid() || (!recovered && expected.approved.purpose != Purpose::ClearUnchanged) ||
+        expected.approved.marker || expected.child.has_value() != recovered || expected.journal ||
+        !expected.execution.Valid() ||
         timeline != expected.execution.timeline)
         return std::nullopt;
 
@@ -145,13 +205,17 @@ template<class Reader>
     if (!originals || originals->size() != count || !ReadOriginals(*originals, result.original))
         return std::nullopt;
 
-    auto noRows = [&](std::string_view table, std::string_view key)
+    if (recovered)
     {
-        auto const rows = ReadRows(reader, ArtifactColumn, table, key, rootKey, 0);
-        return rows && rows->empty();
-    };
-    if (!noRows("pb59_custody_attempt", ChildKey) || !noRows("pb59_custody_restart_marker", RootKey) ||
-        !noRows("pb59_custody_grant_write_set", RootKey) || !noRows("pb59_custody_grant_write_member", RootKey))
+        result.child = ReadChild(reader, result, rootKey);
+        if (!result.child)
+            return std::nullopt;
+    }
+    else if (!NoRows(reader, "pb59_custody_attempt", ChildKey, rootKey))
+        return std::nullopt;
+    if (!NoRows(reader, "pb59_custody_restart_marker", RootKey, rootKey) ||
+        !NoRows(reader, "pb59_custody_grant_write_set", RootKey, rootKey) ||
+        !NoRows(reader, "pb59_custody_grant_write_member", RootKey, rootKey))
         return std::nullopt;
     auto const owners = ReadRows(reader, OwnerColumn, "pb59_custody_active_owner", RootKey, rootKey, 1);
     auto const items = ReadRows(reader, ItemColumn, "pb59_custody_active_item", RootKey, rootKey, MaximumMembers);
