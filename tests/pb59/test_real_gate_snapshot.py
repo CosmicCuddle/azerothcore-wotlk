@@ -13,6 +13,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--compiler", nargs="+", required=True)
 parser.add_argument("--ndebug", action="store_true")
 parser.add_argument("--client-include", action="append", help="Repeat to add multiple client header directories")
+parser.add_argument("--crypto-library", default="-lcrypto", help="Link real SHA-256 for the recovery journal fixture")
 parser.add_argument("--test", choices=(*fixtures, compile_fixture), action="append", help="Run only the selected fixture")
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
@@ -50,7 +51,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59RestartGrantClearance.h", "PB59MySqlRestartGrantClearance.h",
                  "PB59MySqlRecoveryFence.h", "PB59RecoveryProofPolicy.h", "PB59RestartReviewEncoding.h",
                  "PB59RestartRecoveryGateway.h", "PB59GatewayReconciliation.h",
-                 "PB59UnchangedRecoverySnapshot.h", "PB59MySqlUnchangedRecoverySnapshot.h"):
+                 "PB59UnchangedRecoverySnapshot.h", "PB59MySqlUnchangedRecoverySnapshot.h",
+                 "PB59RestartRecoverySnapshot.h", "PB59MySqlRestartRecoverySnapshot.h"):
         shutil.copyfile(player / name, work / name)
     shutil.copyfile(database / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
@@ -65,7 +67,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
             print("grant writer, restart marker and clearance MySQL entry points compiled")
             continue
         binary = work / (Path(test).stem + ".exe")
+        libraries = [args.crypto_library] if test == "locked_inventory_collector_checks.cpp" else []
         subprocess.run(args.compiler + flags + ["-I", str(work), "-I", str(database / "Implementation"),
-            str(Path(__file__).with_name(test)), "-o", str(binary)],
+            str(Path(__file__).with_name(test)), "-o", str(binary)] + libraries,
             check=True, timeout=90)
         subprocess.run([str(binary)], check=True, timeout=30)

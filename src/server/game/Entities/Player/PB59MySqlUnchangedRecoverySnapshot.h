@@ -34,25 +34,37 @@ struct ReadOnlyPrimary
         return connection;
     }
 };
-}
 
 // The authenticated owner keeps this separate observer in one attested
 // read-only snapshot. The caller finishes or closes it before handing
 // off this observation. No transaction or topology authority is created.
+template<MySqlReadOnlyRecoverySession Session, class ReadSnapshot>
+std::optional<CustodyStatusSnapshot> ReadNativeSnapshot(Session& session, ClearanceTransaction const& observer,
+    StartupFence const& fence, ReconciliationAttempt const& expected, ReadSnapshot read)
+{
+    if (!observer.Valid() || !fence.token ||
+        fence.scope != expected.approved.target.scope || fence.timeline != expected.execution.timeline ||
+        observer.connection == expected.execution.transaction.connection)
+        return std::nullopt;
+    ReadOnlyPrimary<Session> primary{session, fence};
+    InventoryCollector::MySqlReader<decltype(primary), &decltype(primary)::Borrow> reader(primary, observer);
+    auto result = read(reader, expected, fence.timeline);
+    return result && reader.Current() ? std::move(result) : std::nullopt;
+}
+}
+
 template<MySqlReadOnlyRecoverySession Session>
 [[nodiscard]] std::optional<CustodyStatusSnapshot> ReadNativeLegacyRecoverySnapshot(Session& session,
     ClearanceTransaction const& observer, StartupFence const& fence, ReconciliationAttempt const& expected)
 {
     auto const purpose = expected.approved.purpose;
-    if ((purpose != Purpose::ClearUnchanged && purpose != Purpose::ClearRecovered) ||
-        !observer.Valid() || !fence.token ||
-        fence.scope != expected.approved.target.scope || fence.timeline != expected.execution.timeline ||
-        observer.connection == expected.execution.transaction.connection)
+    if (purpose != Purpose::ClearUnchanged && purpose != Purpose::ClearRecovered)
         return std::nullopt;
-    UnchangedSnapshotDetail::ReadOnlyPrimary<Session> primary{session, fence};
-    InventoryCollector::MySqlReader<decltype(primary), &decltype(primary)::Borrow> reader(primary, observer);
-    auto result = ReadLegacyRecoverySnapshot(reader, expected, fence.timeline);
-    return result && reader.Current() ? std::move(result) : std::nullopt;
+    return UnchangedSnapshotDetail::ReadNativeSnapshot(session, observer, fence, expected,
+        [](auto& reader, auto const& attempt, auto const& timeline)
+        {
+            return ReadLegacyRecoverySnapshot(reader, attempt, timeline);
+        });
 }
 
 template<MySqlReadOnlyRecoverySession Session>

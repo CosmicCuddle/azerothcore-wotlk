@@ -105,8 +105,17 @@ receipt, save sequence and ordered members, with no child audit or
 active custody keys.
 It borrows one authenticated read-only observer under the original
 status fence. The trusted owner must finish that snapshot before
-handing off the observation. Restart status still requires native
-marker and journal readers.
+handing off the observation.
+
+`ReadNativeRestartRecoverySnapshot` uses that same observer for
+`RecordRestartMarker` and `ClearRestart`. It requires no recovery
+child and reads the sealed candidates, exact format-2 header and
+ordered journal payloads from the original root. It recomputes
+SHA-256 over those bytes. A matching stored digest still needs to
+match the independent materialization record. The reader observes
+the marker or confirms its absence. The classifier decides whether
+absence means an unrecorded marker or conflicts with an approved
+clearance. This observation has no marker publication authority.
 
 `InspectGatewayStartup` composes the existing custody boot check with
 the independent execution store under a startup-owned fence. Both must

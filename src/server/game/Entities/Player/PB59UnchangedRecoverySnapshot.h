@@ -38,6 +38,12 @@ inline constexpr std::array OwnerColumn{QueryColumn{"owner_guid", 10}};
 inline constexpr std::array ItemColumn{QueryColumn{"item_guid", 10}};
 inline constexpr std::array ArtifactColumn{QueryColumn{"ordinal", 20}};
 
+inline auto RootParameters(RootIdentity const& target)
+{
+    return std::array<std::uint64_t, 4>{
+        target.scope.installation, target.scope.realm, target.root.generation, target.root.ordinal};
+}
+
 template<std::size_t N, std::size_t Keys, class Reader>
 auto ReadRows(Reader& reader, std::array<QueryColumn, N> const& columns, std::string_view table,
     std::string_view predicate, std::array<std::uint64_t, Keys> const& keys, std::size_t maxRows)
@@ -163,26 +169,11 @@ std::optional<InventoryReviewBinding::Child> ReadChild(Reader& reader, CustodySt
         return std::nullopt;
     return child;
 }
-}
-
-// Read the exact legacy clearance evidence from a single attested
-// snapshot. Unsupported purposes fail before touching the database.
-// Authentication, physical termination and classification stay with
-// the enclosing RecoveryStatusReader.
 template<class Reader>
-[[nodiscard]] std::optional<CustodyStatusSnapshot> ReadLegacyRecoverySnapshot(Reader& reader,
-    ReconciliationAttempt const& expected, ClearanceDigest const& timeline)
+std::optional<CustodyStatusSnapshot> ReadRootSnapshot(Reader& reader, RootIdentity const& target,
+    ClearanceDigest const& timeline)
 {
-    using namespace UnchangedSnapshotDetail;
-    auto const& target = expected.approved.target;
     auto const& scope = target.scope;
-    bool const recovered = expected.approved.purpose == Purpose::ClearRecovered;
-    if (!expected.approved.Valid() || (!recovered && expected.approved.purpose != Purpose::ClearUnchanged) ||
-        expected.approved.marker || expected.child.has_value() != recovered || expected.journal ||
-        !expected.execution.Valid() ||
-        timeline != expected.execution.timeline)
-        return std::nullopt;
-
     auto const store = ReadRows(reader, StoreColumns, "pb59_custody_store", StoreKey,
         std::array<std::uint64_t, 2>{scope.installation, scope.realm}, 1);
     if (!store || store->size() != 1)
@@ -194,8 +185,7 @@ template<class Reader>
         !std::ranges::equal(*state[2], scope.epoch, {}, [](char byte) { return static_cast<std::uint8_t>(byte); }))
         return std::nullopt;
 
-    std::array<std::uint64_t, 4> const rootKey{
-        scope.installation, scope.realm, target.root.generation, target.root.ordinal};
+    auto const rootKey = RootParameters(target);
     auto const root = ReadRows(reader, RootColumns, "pb59_custody_attempt", RootKey, rootKey, 1);
     CustodyStatusSnapshot result{target, timeline, {}, {}, {}, {}, {}, {}, {}};
     std::uint32_t count = 0;
@@ -204,11 +194,41 @@ template<class Reader>
     auto const originals = ReadRows(reader, MemberColumns, "pb59_custody_member", MemberKey, rootKey, count);
     if (!originals || originals->size() != count || !ReadOriginals(*originals, result.original))
         return std::nullopt;
+    return result;
+}
 
+template<class Reader>
+bool ReadActiveKeys(Reader& reader, std::array<std::uint64_t, 4> const& rootKey, CustodyStatusSnapshot& result)
+{
+    auto const owners = ReadRows(reader, OwnerColumn, "pb59_custody_active_owner", RootKey, rootKey, 1);
+    auto const items = ReadRows(reader, ItemColumn, "pb59_custody_active_item", RootKey, rootKey, MaximumMembers);
+    return owners && items && ReadActive(*owners, result.activeOwners) && ReadActive(*items, result.activeItems);
+}
+}
+
+// Read the exact legacy clearance evidence from a single attested
+// snapshot. Unsupported purposes fail before touching the database.
+// Authentication, physical termination and classification stay with
+// the enclosing RecoveryStatusReader.
+template<class Reader>
+[[nodiscard]] std::optional<CustodyStatusSnapshot> ReadLegacyRecoverySnapshot(Reader& reader,
+    ReconciliationAttempt const& expected, ClearanceDigest const& timeline)
+{
+    using namespace UnchangedSnapshotDetail;
+    bool const recovered = expected.approved.purpose == Purpose::ClearRecovered;
+    if (!expected.approved.Valid() || (!recovered && expected.approved.purpose != Purpose::ClearUnchanged) ||
+        expected.approved.marker || expected.child.has_value() != recovered || expected.journal ||
+        !expected.execution.Valid() || timeline != expected.execution.timeline)
+        return std::nullopt;
+
+    auto result = ReadRootSnapshot(reader, expected.approved.target, timeline);
+    if (!result)
+        return std::nullopt;
+    auto const rootKey = RootParameters(expected.approved.target);
     if (recovered)
     {
-        result.child = ReadChild(reader, result, rootKey);
-        if (!result.child)
+        result->child = ReadChild(reader, *result, rootKey);
+        if (!result->child)
             return std::nullopt;
     }
     else if (!NoRows(reader, "pb59_custody_attempt", ChildKey, rootKey))
@@ -217,9 +237,7 @@ template<class Reader>
         !NoRows(reader, "pb59_custody_grant_write_set", RootKey, rootKey) ||
         !NoRows(reader, "pb59_custody_grant_write_member", RootKey, rootKey))
         return std::nullopt;
-    auto const owners = ReadRows(reader, OwnerColumn, "pb59_custody_active_owner", RootKey, rootKey, 1);
-    auto const items = ReadRows(reader, ItemColumn, "pb59_custody_active_item", RootKey, rootKey, MaximumMembers);
-    if (!owners || !items || !ReadActive(*owners, result.activeOwners) || !ReadActive(*items, result.activeItems))
+    if (!ReadActiveKeys(reader, rootKey, *result))
         return std::nullopt;
     return result;
 }
