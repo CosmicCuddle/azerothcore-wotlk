@@ -54,8 +54,11 @@ public:
         return std::nullopt;
     }
 
+    void Abandon() noexcept { _observer.Abandon(); }
+
 private:
-    using Observer = MySqlCustodyObserver<Authority, &Authority::CurrentStatusFence>;
+    static constexpr auto ReadFence = [](Authority& authority) noexcept { return authority.CurrentStatusFence(); };
+    using Observer = MySqlCustodyObserver<Authority, ReadFence>;
 
     struct Snapshot
     {

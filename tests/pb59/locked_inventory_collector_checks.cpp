@@ -1,4 +1,5 @@
-#include "PB59MySqlRecoveryStatusSession.h"
+#include "PB59MySqlRecoveryStatusOwner.h"
+#include "fixtures/PB59Ed25519Fixture.h"
 #include <cstring>
 #include <iostream>
 
@@ -11,6 +12,7 @@ namespace Snapshot = Status::UnchangedSnapshotDetail;
 namespace Restart = Status::RestartSnapshotDetail;
 
 constexpr ClearanceTransaction Transaction{{17}, 61, 9};
+constexpr std::string_view PrimaryUuid = "555555555555555555555555555555555555";
 constexpr std::uint32_t Owner = 45;
 constexpr std::uint32_t ForeignItem = 200, OrphanItem = 201, MissingItem = 202;
 
@@ -47,6 +49,7 @@ enum class ObserverFault
 using WireRow = std::vector<std::optional<std::string>>;
 struct FakeStatement
 {
+    MYSQL* handle = nullptr;
     std::string sql;
     std::vector<std::uint64_t> parameters;
     std::vector<std::string> identity;
@@ -60,7 +63,7 @@ struct FakeStatement
     bool scalar = false;
 };
 
-MYSQL connection{}, replacement{};
+MYSQL connection{}, replacement{}, worker{}, terminalObserver{};
 MYSQL_RES metadata{};
 FakeStatement* current = nullptr;
 Fault fault = Fault::None;
@@ -71,6 +74,8 @@ ObserverFault observerFault = ObserverFault::None;
 bool recordingMarker = false;
 unsigned checks = 0, failures = 0, prepared = 0, closed = 0, warning = 0;
 unsigned observerCloses = 0, commands = 0, identityReads = 0;
+unsigned terminalReads = 0;
+bool workerPresent = true, terminalIncomplete = false, terminalLostAfterSnapshot = false;
 unsigned nOwnerLinks = 0, ownerPages = 0;
 unsigned affectedQuery;
 unsigned long threadId;
@@ -119,10 +124,14 @@ void Reset(Fault injected = Fault::None, unsigned links = 70)
     recordingMarker = false;
     prepared = closed = warning = ownerPages = 0;
     observerCloses = commands = identityReads = 0;
+    terminalReads = 0;
+    workerPresent = true;
+    terminalIncomplete = terminalLostAfterSnapshot = false;
     affectedQuery = 1;
     held = true;
     switched = false;
     connection.server_status = 0;
+    worker.server_status = terminalObserver.server_status = SERVER_STATUS_AUTOCOMMIT;
     nOwnerLinks = links;
     threadId = Transaction.connection;
     if (fault == Fault::WrongThread)
@@ -635,7 +644,7 @@ void CheckOwnedStatusSnapshot()
         ObserverAuthority authority;
         connection.server_status = SERVER_STATUS_AUTOCOMMIT;
         Status::MySqlRecoveryStatusSession session{MySqlCustodyConnection::Connection(&connection),
-            {StatusFence, Transaction.connection, "test_custody", std::string(36, '5'),
+            {StatusFence, Transaction.connection, "test_custody", std::string(PrimaryUuid),
                 "observer@local", "status_role"},
             Transaction, authority};
         auto const snapshot = session.ReadPrimaryStatusSnapshot(attempt, StatusFence);
@@ -678,11 +687,113 @@ void CheckOwnedStatusSnapshot()
     sameConnection.execution.transaction.connection = Transaction.connection;
     read(sameConnection, false, 0, 0);
 }
+
+enum class StatusOwnerCase
+{
+    Success, WrongCaller, RevokedCaller, NoReceipt, WrongReceipt, NoBind, LiveWorker, Incomplete,
+    SharedObserver, StaleObserver, LostTerminal
+};
+
+struct StatusAccess : ObserverAuthority
+{
+    Status::SignedStatusEvidence evidence;
+    StatusOwnerCase scenario;
+    unsigned evidenceReads = 0;
+
+    [[nodiscard]] bool AuthorizeRecoveryStatus(Status::GatewayRequest const&, Status::StartupFence const&) noexcept
+    {
+        return scenario != StatusOwnerCase::WrongCaller &&
+            (scenario != StatusOwnerCase::RevokedCaller || !observerCloses);
+    }
+
+    [[nodiscard]] std::optional<Status::SignedStatusEvidence> ReadRetainedRecoveryStatus(Status::GatewayRequest const&,
+        Status::StartupFence const&)
+    {
+        ++evidenceReads;
+        return evidence;
+    }
+};
+
+void CheckNativeStatusOwner(char const* ledgerPath)
+{
+    using namespace Status;
+    DurableApprovalLedger const ledger(ledgerPath, {61});
+    ReviewIssuer const issuer{{71}, 1};
+    Test::Ed25519Fixture const reviewer(18), spender(19);
+    auto const reviewKey = reviewer.Pinned(issuer).value_or(PinnedEvidenceKey{});
+    AuthorityEvidenceKeys const keys{spender.Pinned(issuer).value_or(PinnedEvidenceKey{}), {}, {}, {}, {}};
+    StatusSession fixture;
+    auto const& original = fixture.expected.original;
+    auto const& target = fixture.expected.approved.target;
+    auto const& execution = fixture.expected.execution;
+    std::string const operatorId = "fixture-operator";
+
+    for (auto const scenario : {StatusOwnerCase::Success, StatusOwnerCase::WrongCaller, StatusOwnerCase::RevokedCaller,
+            StatusOwnerCase::NoReceipt, StatusOwnerCase::WrongReceipt, StatusOwnerCase::NoBind,
+            StatusOwnerCase::LiveWorker, StatusOwnerCase::Incomplete, StatusOwnerCase::SharedObserver,
+            StatusOwnerCase::StaleObserver, StatusOwnerCase::LostTerminal})
+    {
+        ResetStatus(StatusCase::Held);
+        auto const purpose = Purpose::ClearUnchanged;
+        GatewayRequest const request{target, purpose, {1, static_cast<std::uint8_t>(scenario)}};
+        SpentApproval spend{{target, purpose, operatorId, request.approval, {4}, {}}, execution, 31, 32, 40};
+        WholeInventoryReview review{{target.scope, target.root, original, {}, operatorId,
+            Resolution::VerifiedUnchanged, spend.binding.reviewDigest}, {}, {}, {}};
+        auto const reviewed = EncodeLegacyReview(spend.binding, review, issuer).value_or("");
+        spend.binding.reviewDigest = review.binding.digest = EvidenceDigest(reviewed).value_or(ClearanceDigest{});
+        if (scenario != StatusOwnerCase::NoReceipt)
+            CHECK(ledger.TrySpend(spend, issuer) == ApprovalSpend::Committed);
+        if (scenario == StatusOwnerCase::WrongReceipt)
+            ++spend.expiresAt;
+        auto const spentBytes = EncodeSpentApproval(spend, issuer).value_or("");
+        SignedLegacyStatusEvidence evidence{{spend, std::move(review), issuer, reviewer.Sign(reviewed), {}},
+            {{issuer, spender.Sign(spentBytes), EvidenceDigest(spentBytes).value_or(ClearanceDigest{})}, {}}};
+        StatusAccess authority{{}, std::move(evidence), scenario};
+        auto const primary = MySqlRecoveryPrimary{StatusFence.timeline, std::string(PrimaryUuid)};
+        MySqlCustodyConnection executor(MySqlCustodyConnection::Connection{&worker});
+        MySqlRecoveryFence physical(MySqlCustodyConnection::Connection{&terminalObserver}, primary);
+        if (scenario != StatusOwnerCase::NoBind)
+            CHECK(physical.Bind(executor, execution, primary));
+        workerPresent = scenario == StatusOwnerCase::LiveWorker;
+        terminalIncomplete = scenario == StatusOwnerCase::Incomplete;
+        terminalLostAfterSnapshot = scenario == StatusOwnerCase::LostTerminal;
+        if (!workerPresent)
+            executor.Close();
+
+        connection.server_status = SERVER_STATUS_AUTOCOMMIT;
+        auto observer = Transaction;
+        if (scenario == StatusOwnerCase::SharedObserver)
+            observer.connection = 63;
+        if (scenario == StatusOwnerCase::StaleObserver)
+            observerFault = ObserverFault::FinalIdentity;
+        MySqlRecoveryStatusOwner owner(authority, physical, MySqlCustodyConnection::Connection(&connection),
+            {StatusFence, observer.connection, "test_custody", primary.serverUuid, "observer@local", "status_role"},
+            observer);
+        auto const result = owner.Inspect(request, ledger, purpose, reviewKey, keys);
+        CHECK(result == (scenario == StatusOwnerCase::Success ? ReconciliationResult::StillHeld :
+            ReconciliationResult::ConflictingOrUnknown));
+        CHECK(observerCloses == 1 && !current);
+        auto const snapshotExpected = scenario == StatusOwnerCase::Success ||
+            scenario == StatusOwnerCase::StaleObserver || scenario == StatusOwnerCase::LostTerminal ||
+            scenario == StatusOwnerCase::RevokedCaller;
+        CHECK(authority.audits == (snapshotExpected ? 1u : 0u));
+        CHECK(authority.evidenceReads == (scenario == StatusOwnerCase::WrongCaller ? 0u : 1u));
+        CHECK(owner.Inspect(request, ledger, purpose, reviewKey, keys) == ReconciliationResult::ConflictingOrUnknown);
+        CHECK(observerCloses == 1 && (scenario != StatusOwnerCase::Success || terminalReads == 3));
+    }
+}
 }
 
 extern "C"
 {
-unsigned long STDCALL mysql_thread_id(MYSQL*) { return threadId; }
+unsigned long STDCALL mysql_thread_id(MYSQL* db)
+{
+    if (db == &worker)
+        return 62;
+    if (db == &terminalObserver)
+        return 63;
+    return threadId;
+}
 unsigned int STDCALL mysql_errno(MYSQL*) { return 0; }
 unsigned int STDCALL mysql_warning_count(MYSQL*) { return warning; }
 auto STDCALL mysql_more_results(MYSQL*) -> decltype(mysql_more_results(nullptr)) { return false; }
@@ -696,7 +807,9 @@ int STDCALL mysql_get_option(MYSQL*, mysql_option option, void const* value)
 
 void STDCALL mysql_close(MYSQL* db)
 {
-    CHECK(db == &connection && !current);
+    CHECK((db == &connection || db == &worker || db == &terminalObserver) && !current);
+    if (db != &connection)
+        return;
     ++observerCloses;
     if (observerFault == ObserverFault::FenceAtClose)
         held = false;
@@ -730,8 +843,9 @@ auto STDCALL mysql_affected_rows(MYSQL*) -> decltype(mysql_affected_rows(nullptr
 
 MYSQL_STMT* STDCALL mysql_stmt_init(MYSQL* db)
 {
-    CHECK(db == &connection && !current);
+    CHECK((db == &connection || db == &worker || db == &terminalObserver) && !current);
     current = new FakeStatement;
+    current->handle = db;
     ++prepared;
     current->affected = prepared == affectedQuery;
     return reinterpret_cast<MYSQL_STMT*>(current);
@@ -743,7 +857,8 @@ int STDCALL mysql_stmt_prepare(MYSQL_STMT* statement, char const* sql, unsigned 
     current->sql.assign(sql, length);
     CHECK(current->sql.starts_with("SELECT "));
     if (current->sql.starts_with("SELECT CASE WHEN CAST(DATABASE() AS BINARY)") ||
-        current->sql.starts_with("SELECT COUNT(*) FROM information_schema.tables"))
+        current->sql.starts_with("SELECT COUNT(*) FROM information_schema.tables") ||
+        current->sql.starts_with("SELECT CASE WHEN CAST(@@global.server_uuid AS BINARY)"))
     {
         current->scalar = true;
         return 0;
@@ -771,9 +886,11 @@ auto STDCALL mysql_stmt_bind_param(MYSQL_STMT* statement, MYSQL_BIND* binds)
     auto const count = mysql_stmt_param_count(statement);
     for (unsigned long i = 0; i < count; ++i)
     {
-        if (current->scalar && i < 4)
+        bool const identity = current->scalar && (current->handle == &connection ? i < 4 : i == 0);
+        if (identity)
         {
-            CHECK(binds[i].buffer_type == MYSQL_TYPE_BLOB && binds[i].buffer);
+            CHECK(binds[i].buffer_type == (current->handle == &connection ? MYSQL_TYPE_BLOB : MYSQL_TYPE_STRING) &&
+                binds[i].buffer);
             current->identity.emplace_back(static_cast<char const*>(binds[i].buffer), binds[i].buffer_length);
             continue;
         }
@@ -802,10 +919,27 @@ int STDCALL mysql_stmt_execute(MYSQL_STMT*)
     if (stmt.scalar)
     {
         stmt.width = 1;
-        if (stmt.sql.starts_with("SELECT CASE WHEN"))
+        if (stmt.handle != &connection)
+        {
+            CHECK(stmt.identity.size() == 1 && stmt.identity.front() == PrimaryUuid);
+            if (Has(stmt.sql, "performance_schema.threads"))
+            {
+                CHECK(stmt.handle == &terminalObserver && stmt.parameters.size() == 8);
+                ++terminalReads;
+                bool const unknown = terminalIncomplete || (terminalLostAfterSnapshot && observerCloses);
+                std::optional<std::string> value = unknown ? "0" : workerPresent ? "2" : "1";
+                stmt.rows = {{value}};
+            }
+            else
+            {
+                CHECK(stmt.parameters == std::vector<std::uint64_t>{mysql_thread_id(stmt.handle)});
+                stmt.rows = {{stmt.handle == &worker ? "102" : "103"}};
+            }
+        }
+        else if (stmt.sql.starts_with("SELECT CASE WHEN"))
         {
             CHECK((stmt.identity == std::vector<std::string>{
-                "test_custody", std::string(36, '5'), "observer@local", "status_role"}));
+                "test_custody", std::string(PrimaryUuid), "observer@local", "status_role"}));
             CHECK(stmt.parameters == std::vector<std::uint64_t>{Transaction.connection});
             ++identityReads;
             std::optional<std::string> value = "37";
@@ -922,8 +1056,10 @@ auto STDCALL mysql_stmt_close(MYSQL_STMT* statement) -> decltype(mysql_stmt_clos
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc != 2)
+        return 1;
     Reset();
     auto result = Scan(std::array{ForeignItem, OrphanItem, MissingItem});
     CHECK(ownerPages == 2 && ownerParameters[1] == std::vector<std::uint64_t>({Owner, 64, 64}));
@@ -1021,5 +1157,9 @@ int main()
     CheckOwnedStatusSnapshot();
     std::cout << "owned native status snapshot: " << checks - restartChecks << " checks, "
         << failures - restartFailures << " failures\n";
+    auto const snapshotChecks = checks, snapshotFailures = failures;
+    CheckNativeStatusOwner(argv[1]);
+    std::cout << "native recovery status owner: " << checks - snapshotChecks << " checks, "
+        << failures - snapshotFailures << " failures\n";
     return failures ? 1 : 0;
 }

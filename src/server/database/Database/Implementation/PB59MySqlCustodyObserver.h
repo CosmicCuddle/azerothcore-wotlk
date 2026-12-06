@@ -134,7 +134,7 @@ private:
             MySqlCustodyConnection::Param(_settings.connectionId)};
     }
 
-    [[nodiscard]] bool FenceCurrent() noexcept { return (_authority.*CurrentFence)() == _settings.fence; }
+    [[nodiscard]] bool FenceCurrent() noexcept { return CurrentFence(_authority) == _settings.fence; }
 
     [[nodiscard]] bool Healthy() const noexcept
     {
