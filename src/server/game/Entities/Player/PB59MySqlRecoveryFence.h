@@ -1,24 +1,10 @@
 #pragma once
 
 #include "PB59MySqlCustodyConnection.h"
-#include "PB59RecoveryProofPolicy.h"
+#include "PB59PhysicalRecoveryIdentity.h"
 
 namespace PB59::Custody::RecoveryProof
 {
-struct MySqlRecoveryPrimary
-{
-    ClearanceDigest timeline;
-    std::string serverUuid;
-
-    bool operator==(MySqlRecoveryPrimary const&) const = default;
-
-    [[nodiscard]] bool Valid() const noexcept
-    {
-        return RestartGrantDetail::Nonzero(timeline) && serverUuid.size() == 36 &&
-            serverUuid.find('\0') == std::string::npos;
-    }
-};
-
 // Owns a dedicated read-only observer. The trusted authority supplies a
 // fresh primary attestation while holding its topology fence. Never replace
 // a lost observer with a new session, even on the same MySQL server UUID.
@@ -58,6 +44,16 @@ public:
     {
         return _execution == execution && primary == _primary && snapshotConnection != _observerConnection &&
             Observe(execution.transaction.connection) == ThreadState::Absent;
+    }
+
+    // For the independent attester. Read the original observer again and
+    // return the pre-BEGIN identities only after a positive absence check.
+    [[nodiscard]] std::optional<PhysicalRecoveryIdentity> ObserveTermination(ExecutionLease const& execution,
+        MySqlRecoveryPrimary const& primary, std::uint64_t snapshotConnection = 0)
+    {
+        if (!ConfirmTerminated(execution, primary, snapshotConnection))
+            return std::nullopt;
+        return PhysicalRecoveryIdentity{execution, _primary, _workerThread, _observerConnection, _observerThread};
     }
 
 private:

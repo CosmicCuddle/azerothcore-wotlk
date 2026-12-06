@@ -52,7 +52,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59InventoryReadbackRequest.h", "PB59RetainedInventoryReadback.h", "PB59RecoveryEvidence.h",
                  "PB59InventoryBatchPlan.h", "PB59InventorySlotFacts.h", "PB59WholeInventoryClearance.h",
                  "PB59CharacterSaveEvidence.h", "PB59RestartGrantMarker.h", "PB59RestartGrantClearance.h",
-                 "PB59RecoveryProofPolicy.h", "PB59RestartReviewEncoding.h", "PB59RestartRecoveryGateway.h",
+                 "PB59RecoveryProofPolicy.h", "PB59PhysicalRecoveryIdentity.h",
+                 "PB59RestartReviewEncoding.h", "PB59RestartRecoveryGateway.h",
                  "PB59LegacyRecoveryGateway.h",
                  "PB59GatewayReconciliation.h", "PB59AuthenticatedRecoveryStatus.h",
                  "PB59WholeInventoryCollector.h", "PB59CompleteReadbackResult.h", "PB59ReadbackQueryPlan.h",
@@ -72,6 +73,9 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
             for include in ("review_crypto", "mysql_grant"):
                 command += ["-I", str(Path(__file__).with_name("fixtures") / include)]
             libraries.append(args.crypto_library)
+        if test == crypto_fixture:
+            name = "PB59SignedTerminalRecovery.h"
+            shutil.copyfile(player / name, work / name)
         if test == ledger_fixture:
             for name in ("PB59DurableApprovalLedger.h", "PB59DurableRecoveryStatus.h"):
                 shutil.copyfile(player / name, work / name)
