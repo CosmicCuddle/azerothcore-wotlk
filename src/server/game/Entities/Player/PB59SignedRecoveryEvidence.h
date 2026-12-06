@@ -79,6 +79,15 @@ inline void AppendMarker(std::string& bytes, RecordedRestartGrantMarker const& m
     Append(bytes, marker.operatorId);
 }
 
+inline void AppendExecution(std::string& bytes, ExecutionLease const& execution)
+{
+    Append(bytes, execution.transaction.allocator);
+    Append(bytes, execution.transaction.connection);
+    Append(bytes, execution.transaction.serial);
+    Append(bytes, execution.executor);
+    Append(bytes, execution.timeline);
+}
+
 inline bool ValidMarker(RecordedRestartGrantMarker const& marker) noexcept
 {
     return RootIdentity{marker.scope, marker.root}.Valid() && Nonzero(marker.markerApproval) &&
@@ -146,11 +155,7 @@ inline bool ValidMarker(RecordedRestartGrantMarker const& marker) noexcept
             return std::nullopt;
         AppendMarker(*bytes, marker);
     }
-    Append(*bytes, record.lease.transaction.allocator);
-    Append(*bytes, record.lease.transaction.connection);
-    Append(*bytes, record.lease.transaction.serial);
-    Append(*bytes, record.lease.executor);
-    Append(*bytes, record.lease.timeline);
+    AppendExecution(*bytes, record.lease);
     Append(*bytes, record.issuedAt);
     Append(*bytes, record.spentAt);
     Append(*bytes, record.expiresAt);

@@ -1,4 +1,5 @@
 #include "PB59AuthenticatedRecoveryStatus.h"
+#include "PB59SignedTerminalRecovery.h"
 #include "fixtures/PB59Ed25519Fixture.h"
 #include <iostream>
 
@@ -387,6 +388,72 @@ void AuthenticateStatus()
         }
     }
 }
+
+void RetainedTermination()
+{
+    FixtureSigner terminalSigner(21), spendSigner(22);
+    auto const terminalKey = terminalSigner.Pinned();
+    auto const wrongKey = spendSigner.Pinned();
+    ReviewIssuer const spendIssuer{{52}, 2};
+    ExecutionLease const lease{{{69}, 71, 73}, {75}, Timeline};
+    MySqlRecoveryPrimary const primary{Timeline, "d8685f46-ac73-45af-807f-090e2e24055d"};
+    PhysicalRecoveryIdentity const observation{lease, primary, 81, 83, 85};
+    SpentApproval const spend{{Root, Purpose::ClearUnchanged, "reviewed-operator", ApprovalId, {67}, {}},
+        lease, 31, 32, 40};
+    auto const witness = BindTerminalRecoveryWitness(observation, spend, spendIssuer, 41);
+    CHECK(witness.has_value());
+    if (!witness)
+        return;
+    auto const bytes = EncodeTerminalRecoveryWitness(*witness, Issuer);
+    auto const signature = SignRecord(terminalSigner, bytes);
+    CHECK(VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, spend, spendIssuer, primary, 41));
+    CHECK(VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, spend, spendIssuer, primary, 1000));
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, spend, spendIssuer, primary, 40));
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, signature, wrongKey, spend, spendIssuer, primary, 41));
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, spend, Issuer, primary, 41));
+    CHECK(!BindTerminalRecoveryWitness(observation, spend, spendIssuer, spend.spentAt - 1));
+
+    auto const wrongDomain = SignRecord(terminalSigner, EncodeSpentApproval(spend, Issuer));
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, wrongDomain, terminalKey, spend, spendIssuer, primary, 41));
+    auto changedPrimary = primary;
+    changedPrimary.serverUuid[0] = 'f';
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, spend, spendIssuer, changedPrimary, 41));
+    changedPrimary = primary;
+    ++changedPrimary.timeline[0];
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, spend, spendIssuer, changedPrimary, 41));
+    for (auto const& changedThread : {&PhysicalRecoveryIdentity::workerThread,
+            &PhysicalRecoveryIdentity::observerThread, &PhysicalRecoveryIdentity::observerConnection})
+    {
+        auto changedWitness = *witness;
+        ++(changedWitness.physical.*changedThread);
+        CHECK(!VerifyTerminalRecoveryWitness(changedWitness, signature, terminalKey, spend, spendIssuer, primary, 41));
+    }
+
+    auto changedSpend = spend;
+    ++changedSpend.binding.target.root.ordinal;
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, changedSpend, spendIssuer, primary, 41));
+    changedSpend = spend;
+    changedSpend.binding.purpose = Purpose::ClearRecovered;
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, changedSpend, spendIssuer, primary, 41));
+    changedSpend = spend;
+    ++changedSpend.expiresAt;
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, changedSpend, spendIssuer, primary, 41));
+    changedSpend = spend;
+    ++changedSpend.lease.transaction.serial;
+    CHECK(!BindTerminalRecoveryWitness(observation, changedSpend, spendIssuer, 41));
+    changedSpend = spend;
+    ++changedSpend.lease.executor[0];
+    CHECK(!VerifyTerminalRecoveryWitness(*witness, signature, terminalKey, changedSpend, spendIssuer, primary, 41));
+    auto invalid = observation;
+    invalid.observerConnection = lease.transaction.connection;
+    CHECK(!BindTerminalRecoveryWitness(invalid, spend, spendIssuer, 41));
+    invalid = observation;
+    invalid.observerThread = invalid.workerThread;
+    CHECK(!BindTerminalRecoveryWitness(invalid, spend, spendIssuer, 41));
+    invalid = observation;
+    invalid.workerThread = 0;
+    CHECK(!BindTerminalRecoveryWitness(invalid, spend, spendIssuer, 41));
+}
 }
 
 int main()
@@ -395,6 +462,7 @@ int main()
     AuthorityRecords();
     ProviderHandoffs();
     AuthenticateStatus();
+    RetainedTermination();
     std::cout << "gateway signature verification: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

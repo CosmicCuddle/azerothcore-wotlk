@@ -160,6 +160,33 @@ void WorkerContinuity()
     CHECK(!uninstrumented.connection.Commit());
     CHECK(uninstrumented.worker.commits == 0);
 }
+
+void TerminalObservation()
+{
+    Fixture fixture;
+    CHECK(!fixture.fence.ObserveTermination(Execution, Primary));
+    CHECK(fixture.Bind());
+    CHECK(!fixture.fence.ObserveTermination(Execution, Primary));
+    fixture.WorkerGone();
+    CHECK(!fixture.fence.ObserveTermination(Execution, Primary, fixture.observer.thread));
+
+    auto const expected = PhysicalRecoveryIdentity{Execution, Primary, 101, 63, 103};
+    auto const observed = fixture.fence.ObserveTermination(Execution, Primary);
+    CHECK(observed == expected && observed->Valid());
+
+    fixture.observer.visibleThreads.push_back({104, 61});
+    CHECK(!fixture.fence.ObserveTermination(Execution, Primary));
+    fixture.observer.visibleThreads = {{103, 63}};
+    fixture.observer.fault = MYSQL::Fault::ReadNull;
+    CHECK(!fixture.fence.ObserveTermination(Execution, Primary));
+    fixture.observer.fault = MYSQL::Fault::None;
+    CHECK(!fixture.fence.ObserveTermination(Execution, Primary));
+    CHECK(fixture.observer.closes == 1);
+
+    Fixture replacement;
+    replacement.WorkerGone();
+    CHECK(!replacement.fence.ObserveTermination(Execution, Primary));
+}
 }
 
 int main()
@@ -167,6 +194,7 @@ int main()
     BindPreconditions();
     FenceContinuity();
     WorkerContinuity();
+    TerminalObservation();
     std::cout << "MySQL recovery fence: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

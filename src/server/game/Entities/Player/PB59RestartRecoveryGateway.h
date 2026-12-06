@@ -10,6 +10,8 @@ struct GatewayRequest
     RootIdentity target;
     Purpose purpose;
     ClearanceDigest approval;
+
+    bool operator==(GatewayRequest const&) const = default;
 };
 
 enum class GatewayResult { Refused, Unconfirmed, RecordedDurably, ClearedDurably };

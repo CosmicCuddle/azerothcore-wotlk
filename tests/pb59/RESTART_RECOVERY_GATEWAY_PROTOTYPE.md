@@ -149,6 +149,25 @@ requires the same physical observer at rollback and the original fence
 after closure. Caller authorization and independent worker termination
 still come from the trusted runtime owner.
 
+`CallerBoundRecoveryStatusProvider` takes the caller identity from its
+trusted authenticated session source. The request contains the original
+root, purpose and opaque approval ID. The independently held read grant
+binds those fields to the caller principal and session, a revision, and
+an exclusive expiry. The provider requires the current caller, original
+fence and exact unexpired grant before and after retrieving retained
+evidence. An absent grant, changed record or denied read shuts that
+provider for the rest of the inspection. A current read grant can
+authorize inspection of a valid historical spend whose approval expired.
+
+The retained bundle is the signed review and spent receipt, with the
+legacy child witness or restart intent, materialization and marker
+witness where applicable. The existing verifier checks those signatures
+and the independent immutable receipt in the approval ledger. The caller
+identity is separate from the operator ID in that historical record.
+The repository contains the ledger, record encodings and gateway
+verifiers. Worldserver still needs a trusted caller session source,
+current grant source and retained evidence reader.
+
 `MySqlRecoveryStatusOwner::Inspect` connects the ledger-backed source,
 the existing `MySqlRecoveryFence` and the separate native status observer.
 The caller-bound authority authorizes the exact request before it releases
@@ -160,6 +179,22 @@ terminal observation. The owner's status connection is closed even if
 authorization or ledger verification fails before starting a snapshot.
 The caller-bound authority, independently retained terminal evidence across
 process restarts, and the Worldserver entry point still require integration.
+
+`MySqlRecoveryFence::ObserveTermination` exports the captured worker and
+observer identities only when its original pre-BEGIN observer positively
+confirms that the worker is absent. The attester can bind this observation
+to the SHA-256 digest of the exact canonical spent receipt and sign the
+versioned `TerminalRecoveryWitness` with its separately pinned key.
+`VerifyTerminalRecoveryWitness` requires the same lease, receipt, primary
+UUID and timeline, plus an observation made between the spend and the
+inspection. The approval may have expired in the meantime.
+
+The format preserves a previously recorded positive observation across
+gateway process loss. When the observer was lost before the absence
+check, the outcome remains unknown. A runtime owner must authorize the caller, read
+the exact durable receipt and witness from trusted storage, and hold the
+current topology fence. The owner supplies the signer, authority and
+store. Custody settlement still requires a separate authoritative readback.
 
 `InspectGatewayStartup` composes the existing custody boot check with
 the independent execution store under a startup-owned fence. Both must

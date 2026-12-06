@@ -1,4 +1,6 @@
 #include "PB59MySqlRecoveryStatusOwner.h"
+#include "PB59CallerBoundRecoveryStatus.h"
+#include "PB59SignedTerminalRecovery.h"
 #include "fixtures/PB59Ed25519Fixture.h"
 #include <cstring>
 #include <iostream>
@@ -691,25 +693,46 @@ void CheckOwnedStatusSnapshot()
 enum class StatusOwnerCase
 {
     Success, WrongCaller, RevokedCaller, NoReceipt, WrongReceipt, NoBind, LiveWorker, Incomplete,
-    SharedObserver, StaleObserver, LostTerminal
+    SharedObserver, StaleObserver, LostTerminal, ExpiredGrant, FutureGrant, ChangedGrant, ChangedSession,
+    WrongGrant, WrongBundle
 };
 
-struct StatusAccess : ObserverAuthority
+struct StatusRecords : ObserverAuthority
 {
     Status::SignedStatusEvidence evidence;
+    Status::RecoveryStatusReadGrant grant;
     StatusOwnerCase scenario;
     unsigned evidenceReads = 0;
 
-    [[nodiscard]] bool AuthorizeRecoveryStatus(Status::GatewayRequest const&, Status::StartupFence const&) noexcept
+    [[nodiscard]] std::optional<Status::RecoveryStatusCaller> CurrentStatusCaller() noexcept
     {
-        return scenario != StatusOwnerCase::WrongCaller &&
-            (scenario != StatusOwnerCase::RevokedCaller || !observerCloses);
+        auto caller = grant.caller;
+        if (scenario == StatusOwnerCase::WrongCaller)
+            ++caller.principal[0];
+        if (scenario == StatusOwnerCase::ChangedSession && evidenceReads)
+            ++caller.session[0];
+        return caller;
     }
 
-    [[nodiscard]] std::optional<Status::SignedStatusEvidence> ReadRetainedRecoveryStatus(Status::GatewayRequest const&,
+    [[nodiscard]] std::uint64_t StatusTime() noexcept { return 50; }
+
+    [[nodiscard]] std::optional<Status::RecoveryStatusReadGrant> ReadCurrentStatusGrant(
+        Status::RecoveryStatusCaller const&, Status::GatewayRequest const&, Status::StartupFence const&) noexcept
+    {
+        if (scenario == StatusOwnerCase::RevokedCaller && observerCloses)
+            return std::nullopt;
+        auto current = grant;
+        if (scenario == StatusOwnerCase::ChangedGrant && evidenceReads)
+            ++current.revision[0];
+        return current;
+    }
+
+    [[nodiscard]] std::optional<Status::SignedStatusEvidence> ReadSignedStatusEvidence(
+        Status::RecoveryStatusReadGrant const& presented,
         Status::StartupFence const&)
     {
         ++evidenceReads;
+        CHECK(presented == grant);
         return evidence;
     }
 };
@@ -731,7 +754,9 @@ void CheckNativeStatusOwner(char const* ledgerPath)
     for (auto const scenario : {StatusOwnerCase::Success, StatusOwnerCase::WrongCaller, StatusOwnerCase::RevokedCaller,
             StatusOwnerCase::NoReceipt, StatusOwnerCase::WrongReceipt, StatusOwnerCase::NoBind,
             StatusOwnerCase::LiveWorker, StatusOwnerCase::Incomplete, StatusOwnerCase::SharedObserver,
-            StatusOwnerCase::StaleObserver, StatusOwnerCase::LostTerminal})
+            StatusOwnerCase::StaleObserver, StatusOwnerCase::LostTerminal, StatusOwnerCase::ExpiredGrant,
+            StatusOwnerCase::FutureGrant, StatusOwnerCase::ChangedGrant, StatusOwnerCase::ChangedSession,
+            StatusOwnerCase::WrongGrant, StatusOwnerCase::WrongBundle})
     {
         ResetStatus(StatusCase::Held);
         auto const purpose = Purpose::ClearUnchanged;
@@ -745,10 +770,20 @@ void CheckNativeStatusOwner(char const* ledgerPath)
             CHECK(ledger.TrySpend(spend, issuer) == ApprovalSpend::Committed);
         if (scenario == StatusOwnerCase::WrongReceipt)
             ++spend.expiresAt;
+        if (scenario == StatusOwnerCase::WrongBundle)
+            ++spend.binding.target.root.ordinal;
         auto const spentBytes = EncodeSpentApproval(spend, issuer).value_or("");
         SignedLegacyStatusEvidence evidence{{spend, std::move(review), issuer, reviewer.Sign(reviewed), {}},
             {{issuer, spender.Sign(spentBytes), EvidenceDigest(spentBytes).value_or(ClearanceDigest{})}, {}}};
-        StatusAccess authority{{}, std::move(evidence), scenario};
+        RecoveryStatusReadGrant grant{{{13}, {15}}, request, {17}, 49, 51};
+        if (scenario == StatusOwnerCase::ExpiredGrant)
+            grant.validUntil = 50;
+        if (scenario == StatusOwnerCase::FutureGrant)
+            grant.validFrom = 51;
+        if (scenario == StatusOwnerCase::WrongGrant)
+            ++grant.request.approval[0];
+        StatusRecords records{{}, std::move(evidence), grant, scenario};
+        CallerBoundRecoveryStatusProvider authority(records);
         auto const primary = MySqlRecoveryPrimary{StatusFence.timeline, std::string(PrimaryUuid)};
         MySqlCustodyConnection executor(MySqlCustodyConnection::Connection{&worker});
         MySqlRecoveryFence physical(MySqlCustodyConnection::Connection{&terminalObserver}, primary);
@@ -776,10 +811,31 @@ void CheckNativeStatusOwner(char const* ledgerPath)
         auto const snapshotExpected = scenario == StatusOwnerCase::Success ||
             scenario == StatusOwnerCase::StaleObserver || scenario == StatusOwnerCase::LostTerminal ||
             scenario == StatusOwnerCase::RevokedCaller;
-        CHECK(authority.audits == (snapshotExpected ? 1u : 0u));
-        CHECK(authority.evidenceReads == (scenario == StatusOwnerCase::WrongCaller ? 0u : 1u));
+        CHECK(records.audits == (snapshotExpected ? 1u : 0u));
+        auto const lookupExpected = scenario != StatusOwnerCase::WrongCaller &&
+            scenario != StatusOwnerCase::ExpiredGrant && scenario != StatusOwnerCase::FutureGrant &&
+            scenario != StatusOwnerCase::WrongGrant;
+        CHECK(records.evidenceReads == (lookupExpected ? 1u : 0u));
         CHECK(owner.Inspect(request, ledger, purpose, reviewKey, keys) == ReconciliationResult::ConflictingOrUnknown);
         CHECK(observerCloses == 1 && (scenario != StatusOwnerCase::Success || terminalReads == 3));
+        if (scenario == StatusOwnerCase::Success)
+        {
+            auto const observed = physical.ObserveTermination(execution, primary, observer.connection);
+            auto const witness = observed ? BindTerminalRecoveryWitness(*observed, spend, issuer, 41) : std::nullopt;
+            auto const bytes = witness ? EncodeTerminalRecoveryWitness(*witness, issuer) : std::nullopt;
+            CHECK(observed && witness && bytes);
+            if (witness && bytes)
+            {
+                Test::Ed25519Fixture const terminalSigner(23);
+                auto const terminalKey = terminalSigner.Pinned(issuer);
+                AuthorityEvidenceSignature const signature{
+                    issuer, terminalSigner.Sign(*bytes), EvidenceDigest(*bytes).value_or(ClearanceDigest{})};
+                terminalIncomplete = true;
+                CHECK(!physical.ObserveTermination(execution, primary, observer.connection));
+                CHECK(terminalKey &&
+                    VerifyTerminalRecoveryWitness(*witness, signature, *terminalKey, spend, issuer, primary, 50));
+            }
+        }
     }
 }
 }
