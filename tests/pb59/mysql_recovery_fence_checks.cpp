@@ -187,6 +187,43 @@ void TerminalObservation()
     replacement.WorkerGone();
     CHECK(!replacement.fence.ObserveTermination(Execution, Primary));
 }
+
+void RestartWorkerContinuity()
+{
+    Fixture stable;
+    CHECK(stable.connection.BeginRestartRecovery(Execution.transaction.connection));
+    CHECK(stable.connection.Commit());
+    CHECK(stable.worker.commits == 1 && stable.worker.closes == 1);
+
+    Fixture missingThread;
+    missingThread.worker.performanceSchema = false;
+    CHECK(!missingThread.connection.BeginRestartRecovery(Execution.transaction.connection));
+    CHECK(missingThread.worker.starts == 0 && missingThread.worker.closes == 1);
+
+    Fixture changedAtBegin;
+    changedAtBegin.worker.physicalThreadOnBegin = 104;
+    CHECK(!changedAtBegin.connection.BeginRestartRecovery(Execution.transaction.connection));
+    CHECK(changedAtBegin.worker.starts == 2 && changedAtBegin.worker.commits == 0 && changedAtBegin.worker.closes == 1);
+
+    Fixture changedBeforeMutation;
+    CHECK(changedBeforeMutation.connection.BeginRestartRecovery(Execution.transaction.connection));
+    ++changedBeforeMutation.worker.physicalThread;
+    CHECK(!changedBeforeMutation.connection.ExecuteMutation("DELETE FROM fixture_custody WHERE root = 19", {}));
+    CHECK(changedBeforeMutation.worker.inserts.empty() && !changedBeforeMutation.connection.Current());
+    CHECK(!changedBeforeMutation.connection.Commit() && changedBeforeMutation.worker.commits == 0);
+
+    Fixture changedBeforeCommit;
+    CHECK(changedBeforeCommit.connection.BeginRestartRecovery(Execution.transaction.connection));
+    ++changedBeforeCommit.worker.physicalThread;
+    CHECK(!changedBeforeCommit.connection.Commit());
+    CHECK(changedBeforeCommit.worker.commits == 0 && changedBeforeCommit.worker.closes == 1);
+
+    Fixture changedAfterCommit;
+    CHECK(changedAfterCommit.connection.BeginRestartRecovery(Execution.transaction.connection));
+    changedAfterCommit.worker.physicalThreadOnCommit = 104;
+    CHECK(!changedAfterCommit.connection.Commit());
+    CHECK(changedAfterCommit.worker.commits == 1 && changedAfterCommit.worker.closes == 1);
+}
 }
 
 int main()
@@ -195,6 +232,7 @@ int main()
     FenceContinuity();
     WorkerContinuity();
     TerminalObservation();
+    RestartWorkerContinuity();
     std::cout << "MySQL recovery fence: " << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

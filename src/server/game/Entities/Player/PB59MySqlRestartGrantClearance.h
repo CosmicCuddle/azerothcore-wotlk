@@ -141,10 +141,13 @@ private:
 // reconciled. Close it on every outcome, including an unknown commit.
 template<MySqlRestartGrantClearanceSource Source>
 [[nodiscard]] ClearanceStatus ClearMySqlRestartGrant(MySqlCustodyConnection::Connection connection,
-    MySqlRestartGrantClearanceSettings settings, Source& source, RestartGrantClearanceRequest request) noexcept
+    MySqlRestartGrantClearanceSettings settings, Source& source, RestartGrantClearanceRequest request,
+    std::optional<MySqlRestartFenceBinding> binding = std::nullopt) noexcept
 {
     RestartGrantDetail::MySqlRestartGrantClearanceTransport<Source> transport(
         std::move(connection), std::move(settings), source);
+    if (binding && !transport.BindPhysicalFence(binding->fence, binding->execution, binding->primary))
+        return ClearanceStatus::Unconfirmed;
     RestartGrantClearance clearance(transport);
     return clearance.Clear(request);
 }
