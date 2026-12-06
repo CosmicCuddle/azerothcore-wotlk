@@ -138,6 +138,17 @@ the marker or confirms its absence. The classifier decides whether
 absence means an unrecorded marker or conflicts with an approved
 clearance. This observation has no marker publication authority.
 
+`MySqlRecoveryStatusSession` owns the dedicated observer for either
+native snapshot. It shares connection attestation and rollback with
+startup. The session pins the schema, server UUID, effective account and
+role, connection and Performance Schema thread, and rejects a connection
+ID that matches the worker. It checks all ten custody tables are InnoDB
+base tables and reads the chosen status path at REPEATABLE READ in one
+read-only transaction. It closes on every outcome. A complete observation
+requires the same physical observer at rollback and the original fence
+after closure. Caller authorization and independent worker termination
+still come from the trusted runtime owner.
+
 `InspectGatewayStartup` composes the existing custody boot check with
 the independent execution store under a startup-owned fence. Both must
 be reconciled before calling the database updater. In particular, an

@@ -52,7 +52,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59MySqlRecoveryFence.h", "PB59RecoveryProofPolicy.h", "PB59RestartReviewEncoding.h",
                  "PB59RestartRecoveryGateway.h", "PB59GatewayReconciliation.h",
                  "PB59UnchangedRecoverySnapshot.h", "PB59MySqlUnchangedRecoverySnapshot.h",
-                 "PB59RestartRecoverySnapshot.h", "PB59MySqlRestartRecoverySnapshot.h"):
+                 "PB59RestartRecoverySnapshot.h", "PB59MySqlRestartRecoverySnapshot.h",
+                 "PB59MySqlRecoveryStatusSession.h"):
         shutil.copyfile(player / name, work / name)
     shutil.copyfile(database / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]
@@ -64,11 +65,12 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
         if test == compile_fixture:
             subprocess.run(args.compiler + flags + ["-fsyntax-only", "-I", str(work), "-I", str(database),
                 "-I", str(database / "Implementation"), str(Path(__file__).with_name(test))], check=True, timeout=90)
-            print("grant writer, restart marker and clearance MySQL entry points compiled")
+            print("grant writer, restart marker, clearance and recovery status MySQL entry points compiled")
             continue
         binary = work / (Path(test).stem + ".exe")
         libraries = [args.crypto_library] if test == "locked_inventory_collector_checks.cpp" else []
-        subprocess.run(args.compiler + flags + ["-I", str(work), "-I", str(database / "Implementation"),
+        subprocess.run(args.compiler + flags + ["-I", str(work), "-I", str(database),
+            "-I", str(database / "Implementation"),
             str(Path(__file__).with_name(test)), "-o", str(binary)] + libraries,
             check=True, timeout=90)
         subprocess.run([str(binary)], check=True, timeout=30)

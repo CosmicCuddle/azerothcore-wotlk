@@ -1,6 +1,4 @@
-#include "PB59MySqlWholeInventoryCollector.h"
-#include "PB59MySqlUnchangedRecoverySnapshot.h"
-#include "PB59MySqlRestartRecoverySnapshot.h"
+#include "PB59MySqlRecoveryStatusSession.h"
 #include <cstring>
 #include <iostream>
 
@@ -41,11 +39,17 @@ enum class RestartCase
     MissingMember, ExtraMember, WrongPosition, AlteredPayload, RehashedPayload, WrongPayloadOwner, OutsideSeal
 };
 
+enum class ObserverFault
+{
+    None, Grant, FenceAtGrant, Identity, Engine, NoReadOnly, FinalIdentity, Rollback, FenceAtRollback, FenceAtClose
+};
+
 using WireRow = std::vector<std::optional<std::string>>;
 struct FakeStatement
 {
     std::string sql;
     std::vector<std::uint64_t> parameters;
+    std::vector<std::string> identity;
     std::vector<WireRow> rows;
     std::array<MYSQL_FIELD, Snapshot::ChildColumns.size()> fields{};
     std::array<std::string, Snapshot::ChildColumns.size()> names;
@@ -53,6 +57,7 @@ struct FakeStatement
     unsigned width = 0;
     std::size_t cursor = 0;
     bool affected = false;
+    bool scalar = false;
 };
 
 MYSQL connection{}, replacement{};
@@ -62,8 +67,10 @@ Fault fault = Fault::None;
 StatusCase statusCase = StatusCase::Inventory;
 ChildCase childCase = ChildCase::None;
 RestartCase restartCase = RestartCase::None;
+ObserverFault observerFault = ObserverFault::None;
 bool recordingMarker = false;
 unsigned checks = 0, failures = 0, prepared = 0, closed = 0, warning = 0;
+unsigned observerCloses = 0, commands = 0, identityReads = 0;
 unsigned nOwnerLinks = 0, ownerPages = 0;
 unsigned affectedQuery;
 unsigned long threadId;
@@ -108,8 +115,10 @@ void Reset(Fault injected = Fault::None, unsigned links = 70)
     statusCase = StatusCase::Inventory;
     childCase = ChildCase::None;
     restartCase = RestartCase::None;
+    observerFault = ObserverFault::None;
     recordingMarker = false;
     prepared = closed = warning = ownerPages = 0;
+    observerCloses = commands = identityReads = 0;
     affectedQuery = 1;
     held = true;
     switched = false;
@@ -592,6 +601,83 @@ void CheckRestartSnapshot()
     affectedQuery = 8;
     CHECK(reader.Inspect(request) == Result::ConflictingOrUnknown);
 }
+
+struct ObserverAuthority
+{
+    unsigned audits = 0;
+
+    [[nodiscard]] std::optional<Status::StartupFence> CurrentStatusFence() noexcept
+    {
+        return held ? std::optional(StatusFence) : std::nullopt;
+    }
+
+    [[nodiscard]] GrantIsolation CheckReadOnlyGrantAndSchema(Status::MySqlCustodyObserverSettings const& settings)
+        noexcept
+    {
+        ++audits;
+        CHECK(settings.fence == StatusFence && settings.connectionId == Transaction.connection);
+        if (observerFault == ObserverFault::FenceAtGrant)
+            held = false;
+        return observerFault == ObserverFault::Grant ? GrantIsolation::Refused : GrantIsolation::Accepted;
+    }
+};
+
+void CheckOwnedStatusSnapshot()
+{
+    StatusSession legacy;
+    auto restart = legacy.expected;
+    restart.approved.purpose = Status::Purpose::RecordRestartMarker;
+    restart.journal = Status::Materialization{restart.approved.target, restart.original, RestartAllocator,
+        {200, 201}, {200}, FixtureDigest(), PlanSerial};
+    auto const read = [&](Status::ReconciliationAttempt const& attempt, bool expect, unsigned expectedCommands,
+        unsigned expectedAudits = 1)
+    {
+        ObserverAuthority authority;
+        connection.server_status = SERVER_STATUS_AUTOCOMMIT;
+        Status::MySqlRecoveryStatusSession session{MySqlCustodyConnection::Connection(&connection),
+            {StatusFence, Transaction.connection, "test_custody", std::string(36, '5'),
+                "observer@local", "status_role"},
+            Transaction, authority};
+        auto const snapshot = session.ReadPrimaryStatusSnapshot(attempt, StatusFence);
+        CHECK(snapshot.has_value() == expect);
+        if (snapshot)
+            CHECK(snapshot->target == attempt.approved.target && snapshot->journal == attempt.journal);
+        CHECK(authority.audits == expectedAudits && commands == expectedCommands);
+        CHECK(observerCloses == 1 && prepared == closed && !current);
+        auto const statementCount = prepared;
+        CHECK(!session.ReadPrimaryStatusSnapshot(attempt, StatusFence));
+        CHECK(observerCloses == 1 && prepared == statementCount);
+    };
+    ResetStatus(StatusCase::Held);
+    read(legacy.expected, true, 3);
+    CHECK(identityReads == 3);
+    ResetStatus(StatusCase::Held);
+    restartCase = RestartCase::Exact;
+    recordingMarker = true;
+    read(restart, true, 3);
+    CHECK(identityReads == 3);
+
+    for (auto const& [scenario, expectedCommands] : {std::pair{ObserverFault::Grant, 0u},
+            std::pair{ObserverFault::FenceAtGrant, 0u}, std::pair{ObserverFault::Identity, 0u},
+            std::pair{ObserverFault::Engine, 2u},
+            std::pair{ObserverFault::NoReadOnly, 2u}, std::pair{ObserverFault::FinalIdentity, 2u},
+            std::pair{ObserverFault::Rollback, 3u}, std::pair{ObserverFault::FenceAtRollback, 3u},
+            std::pair{ObserverFault::FenceAtClose, 3u}})
+    {
+        ResetStatus(StatusCase::Held);
+        observerFault = scenario;
+        read(legacy.expected, false, expectedCommands);
+    }
+    ResetStatus(StatusCase::Held, Fault::LostGuard);
+    affectedQuery = 4;
+    read(legacy.expected, false, 2);
+    ResetStatus(StatusCase::Reconnect);
+    read(legacy.expected, false, 0);
+    ResetStatus(StatusCase::Held);
+    auto sameConnection = legacy.expected;
+    sameConnection.execution.transaction.connection = Transaction.connection;
+    read(sameConnection, false, 0, 0);
+}
 }
 
 extern "C"
@@ -608,6 +694,40 @@ int STDCALL mysql_get_option(MYSQL*, mysql_option option, void const* value)
     return 0;
 }
 
+void STDCALL mysql_close(MYSQL* db)
+{
+    CHECK(db == &connection && !current);
+    ++observerCloses;
+    if (observerFault == ObserverFault::FenceAtClose)
+        held = false;
+}
+
+int STDCALL mysql_query(MYSQL* db, char const* sql)
+{
+    CHECK(db == &connection && !current);
+    ++commands;
+    std::string_view const command(sql);
+    if (command == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        return 0;
+    if (command == "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+    {
+        db->server_status |= SERVER_STATUS_IN_TRANS;
+        if (observerFault != ObserverFault::NoReadOnly)
+            db->server_status |= SERVER_STATUS_IN_TRANS_READONLY;
+        return 0;
+    }
+    CHECK(command == "ROLLBACK");
+    if (observerFault == ObserverFault::Rollback)
+        return 1;
+    db->server_status &= ~(SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY);
+    if (observerFault == ObserverFault::FenceAtRollback)
+        held = false;
+    return 0;
+}
+
+unsigned int STDCALL mysql_field_count(MYSQL*) { return 0; }
+auto STDCALL mysql_affected_rows(MYSQL*) -> decltype(mysql_affected_rows(nullptr)) { return 0; }
+
 MYSQL_STMT* STDCALL mysql_stmt_init(MYSQL* db)
 {
     CHECK(db == &connection && !current);
@@ -622,6 +742,12 @@ int STDCALL mysql_stmt_prepare(MYSQL_STMT* statement, char const* sql, unsigned 
     CHECK(reinterpret_cast<FakeStatement*>(statement) == current);
     current->sql.assign(sql, length);
     CHECK(current->sql.starts_with("SELECT "));
+    if (current->sql.starts_with("SELECT CASE WHEN CAST(DATABASE() AS BINARY)") ||
+        current->sql.starts_with("SELECT COUNT(*) FROM information_schema.tables"))
+    {
+        current->scalar = true;
+        return 0;
+    }
     CHECK(statusCase == StatusCase::Inventory
         ? current->sql.ends_with("LIMIT ? FOR SHARE NOWAIT")
         : current->sql.ends_with("LIMIT ?") && !Has(current->sql, "FOR SHARE") && !Has(current->sql, "FOR UPDATE"));
@@ -645,6 +771,12 @@ auto STDCALL mysql_stmt_bind_param(MYSQL_STMT* statement, MYSQL_BIND* binds)
     auto const count = mysql_stmt_param_count(statement);
     for (unsigned long i = 0; i < count; ++i)
     {
+        if (current->scalar && i < 4)
+        {
+            CHECK(binds[i].buffer_type == MYSQL_TYPE_BLOB && binds[i].buffer);
+            current->identity.emplace_back(static_cast<char const*>(binds[i].buffer), binds[i].buffer_length);
+            continue;
+        }
         CHECK(binds[i].buffer_type == MYSQL_TYPE_LONGLONG && binds[i].is_unsigned && binds[i].buffer);
         current->parameters.push_back(*static_cast<std::uint64_t const*>(binds[i].buffer));
     }
@@ -667,6 +799,26 @@ int STDCALL mysql_stmt_execute(MYSQL_STMT*)
         warning = 1;
 
     auto& stmt = *current;
+    if (stmt.scalar)
+    {
+        stmt.width = 1;
+        if (stmt.sql.starts_with("SELECT CASE WHEN"))
+        {
+            CHECK((stmt.identity == std::vector<std::string>{
+                "test_custody", std::string(36, '5'), "observer@local", "status_role"}));
+            CHECK(stmt.parameters == std::vector<std::uint64_t>{Transaction.connection});
+            ++identityReads;
+            std::optional<std::string> value = "37";
+            if (observerFault == ObserverFault::Identity)
+                value.reset();
+            if (observerFault == ObserverFault::FinalIdentity && identityReads == 3)
+                value = "38";
+            stmt.rows = {{value}};
+        }
+        else
+            stmt.rows = {{observerFault == ObserverFault::Engine ? "9" : "10"}};
+        return 0;
+    }
     if (statusCase != StatusCase::Inventory)
     {
         auto const begin = stmt.sql.find(" FROM ") + 6;
@@ -735,6 +887,16 @@ int STDCALL mysql_stmt_fetch(MYSQL_STMT*)
 
     auto const& row = stmt.rows[stmt.cursor++];
     CHECK(row.size() == stmt.width && stmt.bindings.front().buffer);
+    if (stmt.scalar)
+    {
+        auto& cell = stmt.bindings.front();
+        CHECK(cell.buffer_type == MYSQL_TYPE_LONGLONG && cell.is_unsigned);
+        *cell.error = false;
+        *cell.is_null = !row.front();
+        if (row.front())
+            *static_cast<std::uint64_t*>(cell.buffer) = std::stoull(*row.front());
+        return 0;
+    }
     for (std::size_t index = 0; index < row.size(); ++index)
     {
         auto& cell = stmt.bindings[index];
@@ -855,5 +1017,9 @@ int main()
     CheckRestartSnapshot();
     std::cout << "native restart recovery status: " << checks - recoveredChecks << " checks, "
         << failures - recoveredFailures << " failures\n";
+    auto const restartChecks = checks, restartFailures = failures;
+    CheckOwnedStatusSnapshot();
+    std::cout << "owned native status snapshot: " << checks - restartChecks << " checks, "
+        << failures - restartFailures << " failures\n";
     return failures ? 1 : 0;
 }
