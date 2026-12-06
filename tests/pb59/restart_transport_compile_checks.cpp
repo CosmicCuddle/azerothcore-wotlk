@@ -1,6 +1,7 @@
 #include "PB59MySqlRestartGrantClearance.h"
 #include "PB59MySqlGrantTransaction.h"
 #include "PB59MySqlGatewayStartup.h"
+#include "PB59MySqlRecoveryStatusSession.h"
 
 namespace
 {
@@ -30,6 +31,12 @@ struct TestStartupAuthority
         RecoveryProof::StartupFence const&) noexcept;
 };
 
+struct TestStatusAuthority
+{
+    std::optional<RecoveryProof::StartupFence> CurrentStatusFence() noexcept;
+    GrantIsolation CheckReadOnlyGrantAndSchema(RecoveryProof::MySqlCustodyObserverSettings const&) noexcept;
+};
+
 static_assert(RestartGrantMarkerTransport<MySqlRestartGrantMarkerTransport<TestSource>>);
 static_assert(RestartGrantClearanceTransport<RestartGrantDetail::MySqlRestartGrantClearanceTransport<TestClearanceSource>>);
 static_assert(!MySqlRestartGrantClearanceSource<TestSource>);
@@ -43,6 +50,16 @@ static_assert(RecoveryProof::GatewayBootReader<RecoveryProof::MySqlGatewayStartu
     RecoveryProof::MySqlGatewayStartupSession reader(MySqlCustodyConnection::Connection(handle),
         std::move(settings), authority);
     return RecoveryProof::InspectGatewayStartup(reader, authority, scope);
+}
+
+[[maybe_unused]] std::optional<RecoveryProof::CustodyStatusSnapshot> ReadStatus(MYSQL* handle,
+    RecoveryProof::MySqlCustodyObserverSettings settings, ClearanceTransaction const& observer,
+    TestStatusAuthority& authority, RecoveryProof::ReconciliationAttempt const& attempt)
+{
+    auto const fence = settings.fence;
+    RecoveryProof::MySqlRecoveryStatusSession reader(MySqlCustodyConnection::Connection(handle),
+        std::move(settings), observer, authority);
+    return reader.ReadPrimaryStatusSnapshot(attempt, fence);
 }
 
 [[maybe_unused]] bool BindFencedMarker(MYSQL* handle, MySqlRestartGrantMarkerSettings settings,

@@ -19,7 +19,7 @@ namespace PB59::Custody
 namespace RecoveryProof
 {
 class MySqlRecoveryFence;
-template<class Authority> class MySqlGatewayStartupSession;
+template<class Authority, auto CurrentFence> class MySqlCustodyObserver;
 }
 
 // Physical lease for the typed grant and restart-marker adapters. The
@@ -202,7 +202,7 @@ public:
 
 private:
     friend class RecoveryProof::MySqlRecoveryFence;
-    template<class Authority> friend class RecoveryProof::MySqlGatewayStartupSession;
+    template<class Authority, auto CurrentFence> friend class RecoveryProof::MySqlCustodyObserver;
 
     [[nodiscard]] bool MatchesPhysicalFence() noexcept
     {
