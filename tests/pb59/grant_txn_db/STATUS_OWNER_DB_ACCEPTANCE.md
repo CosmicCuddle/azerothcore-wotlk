@@ -76,5 +76,6 @@ c240a ran every `fence*`, `fence232_*`, `DEFECT_*` and `status240_*` case.
 | c240b | 28 cases, 1404 checks, 0 failed | `98caf748b1db4be6a16b425f8f321c6ac9546e84c9711dd233c2b9ef50717c86` | `6023a902` |
 | c240s | Smoke: `native_commit_records`, `writer_forged_journal_clears`, `clear_marker_approval_changed`, `clear_ack_lost_applied`. 4 cases, 352 checks, 0 failed | `531dd36ab45780b1df39a8fbce6ccf87ab72d2235101b8bdbab3fbaeaa2a945b` | `6023a902` |
 
-`src/` at `6023a902` is identical to `8c81b942`. Case source blob `ea924f17`. Exact blobs: status owner `fc30c33c`, durable
-status `bc1939ca`, status session `6335d2a4`, custody observer `12855db5`, approval ledger `acf3bb61`.
+`src/` at `6023a902` is identical to `8c81b942`. Case source blob `ea924f17`. Exact blobs: status owner
+`fc30c33c`, durable status `bc1939ca`, status session `6335d2a4`, custody observer `12855db5`, approval ledger
+`acf3bb61`.
