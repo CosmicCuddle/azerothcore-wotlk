@@ -40,16 +40,27 @@ struct ReadOnlyPrimary
 // read-only snapshot. The caller finishes or closes it before handing
 // off this observation. No transaction or topology authority is created.
 template<MySqlReadOnlyRecoverySession Session>
-[[nodiscard]] std::optional<CustodyStatusSnapshot> ReadNativeUnchangedRecoverySnapshot(Session& session,
+[[nodiscard]] std::optional<CustodyStatusSnapshot> ReadNativeLegacyRecoverySnapshot(Session& session,
     ClearanceTransaction const& observer, StartupFence const& fence, ReconciliationAttempt const& expected)
 {
-    if (expected.approved.purpose != Purpose::ClearUnchanged || !observer.Valid() || !fence.token ||
+    auto const purpose = expected.approved.purpose;
+    if ((purpose != Purpose::ClearUnchanged && purpose != Purpose::ClearRecovered) ||
+        !observer.Valid() || !fence.token ||
         fence.scope != expected.approved.target.scope || fence.timeline != expected.execution.timeline ||
         observer.connection == expected.execution.transaction.connection)
         return std::nullopt;
     UnchangedSnapshotDetail::ReadOnlyPrimary<Session> primary{session, fence};
     InventoryCollector::MySqlReader<decltype(primary), &decltype(primary)::Borrow> reader(primary, observer);
-    auto result = ReadUnchangedRecoverySnapshot(reader, expected, fence.timeline);
+    auto result = ReadLegacyRecoverySnapshot(reader, expected, fence.timeline);
     return result && reader.Current() ? std::move(result) : std::nullopt;
+}
+
+template<MySqlReadOnlyRecoverySession Session>
+[[nodiscard]] std::optional<CustodyStatusSnapshot> ReadNativeUnchangedRecoverySnapshot(Session& session,
+    ClearanceTransaction const& observer, StartupFence const& fence, ReconciliationAttempt const& expected)
+{
+    if (expected.approved.purpose != Purpose::ClearUnchanged)
+        return std::nullopt;
+    return ReadNativeLegacyRecoverySnapshot(session, observer, fence, expected);
 }
 }
