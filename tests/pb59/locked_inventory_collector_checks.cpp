@@ -703,6 +703,8 @@ struct StatusRecords : ObserverAuthority
     Status::RecoveryStatusReadGrant grant;
     StatusOwnerCase scenario;
     unsigned evidenceReads = 0;
+    std::array<std::optional<Status::SignedTerminalRecoveryEvidence>, 2> terminalEvidence{};
+    unsigned terminalEvidenceReads = 0;
 
     [[nodiscard]] std::optional<Status::RecoveryStatusCaller> CurrentStatusCaller() noexcept
     {
@@ -735,7 +737,92 @@ struct StatusRecords : ObserverAuthority
         CHECK(presented == grant);
         return evidence;
     }
+
+    [[nodiscard]] std::optional<Status::SignedTerminalRecoveryEvidence> ReadSignedTerminalEvidence(
+        Status::RecoveryStatusReadGrant const& presented, Status::StartupFence const&)
+    {
+        CHECK(presented == grant);
+        auto const index = terminalEvidenceReads++;
+        return index < terminalEvidence.size() ? terminalEvidence[index] : std::nullopt;
+    }
 };
+
+void CheckRetainedStatusOwner(StatusRecords const& baseRecords, Status::SpentApproval const& spend,
+    Status::DurableApprovalLedger const& ledger, Status::MySqlRecoveryPrimary const& primary,
+    Status::PinnedEvidenceKey const& reviewKey, Status::AuthorityEvidenceKeys const& keys,
+    Status::TerminalRecoveryWitness const& witness)
+{
+    using namespace Status;
+    auto const& request = baseRecords.grant.request;
+    Test::Ed25519Fixture const terminalSigner(23);
+    auto const issuer = keys.spentApproval.identity;
+    auto const terminalKey = terminalSigner.Pinned(issuer);
+    CHECK(terminalKey.has_value());
+    if (!terminalKey)
+        return;
+    auto const sign = [&](TerminalRecoveryWitness const& proof)
+    {
+        auto const bytes = EncodeTerminalRecoveryWitness(proof, issuer);
+        CHECK(bytes.has_value());
+        auto const payload = bytes.value_or("");
+        return SignedTerminalRecoveryEvidence{
+            proof, {issuer, terminalSigner.Sign(payload), EvidenceDigest(payload).value_or(ClearanceDigest{})}};
+    };
+    auto const exact = sign(witness);
+    auto const run = [&](std::optional<SignedTerminalRecoveryEvidence> first,
+        std::optional<SignedTerminalRecoveryEvidence> second, DurableApprovalLedger const& store,
+        ReconciliationResult result, unsigned expectedReads, unsigned expectedSnapshots,
+        StatusOwnerCase scenario = StatusOwnerCase::Success)
+    {
+        ResetStatus(StatusCase::Held);
+        connection.server_status = SERVER_STATUS_AUTOCOMMIT;
+        terminalIncomplete = true;
+        StatusRecords records{{}, baseRecords.evidence, baseRecords.grant, scenario};
+        records.terminalEvidence = {std::move(first), std::move(second)};
+        CallerBoundRecoveryStatusProvider authority(records);
+        MySqlRecoveryStatusOwner owner(authority, *terminalKey, MySqlCustodyConnection::Connection(&connection),
+            {StatusFence, Transaction.connection, "test_custody", primary.serverUuid, "observer@local", "status_role"},
+            Transaction);
+        CHECK(owner.Inspect(request, store, request.purpose, reviewKey, keys) == result);
+        CHECK(records.terminalEvidenceReads == expectedReads && records.audits == expectedSnapshots);
+        CHECK(observerCloses == 1 && terminalReads == 0 && !current);
+        CHECK(owner.Inspect(request, store, request.purpose, reviewKey, keys) ==
+            ReconciliationResult::ConflictingOrUnknown);
+        CHECK(observerCloses == 1 && records.terminalEvidenceReads == expectedReads);
+    };
+
+    constexpr auto unknown = ReconciliationResult::ConflictingOrUnknown;
+    run(exact, exact, ledger, ReconciliationResult::StillHeld, 2, 1);
+    run(std::nullopt, exact, ledger, unknown, 1, 0);
+    run(exact, std::nullopt, ledger, unknown, 2, 1);
+    run(exact, exact, ledger, unknown, 1, 1, StatusOwnerCase::RevokedCaller);
+
+    auto changed = witness;
+    ++changed.observedAt;
+    run(exact, sign(changed), ledger, unknown, 2, 1);
+    changed = witness;
+    changed.observedAt = 51;
+    run(sign(changed), exact, ledger, unknown, 1, 0);
+    changed = witness;
+    changed.physical.observerConnection = Transaction.connection;
+    run(sign(changed), exact, ledger, unknown, 1, 0);
+    changed = witness;
+    changed.physical.primary.serverUuid[0] = '8';
+    run(sign(changed), exact, ledger, unknown, 1, 0);
+
+    auto otherSpend = spend;
+    ++otherSpend.expiresAt;
+    auto const otherWitness = BindTerminalRecoveryWitness(witness.physical, otherSpend, issuer, witness.observedAt);
+    CHECK(otherWitness.has_value());
+    if (otherWitness)
+        run(sign(*otherWitness), exact, ledger, unknown, 1, 0);
+    auto badSignature = exact;
+    badSignature.signature.bytes.clear();
+    run(std::move(badSignature), exact, ledger, unknown, 1, 0);
+
+    DurableApprovalLedger const noReceipt("", {61});
+    run(exact, exact, noReceipt, unknown, 0, 0);
+}
 
 void CheckNativeStatusOwner(char const* ledgerPath)
 {
@@ -834,6 +921,7 @@ void CheckNativeStatusOwner(char const* ledgerPath)
                 CHECK(!physical.ObserveTermination(execution, primary, observer.connection));
                 CHECK(terminalKey &&
                     VerifyTerminalRecoveryWitness(*witness, signature, *terminalKey, spend, issuer, primary, 50));
+                CheckRetainedStatusOwner(records, spend, ledger, primary, reviewKey, keys, *witness);
             }
         }
     }
