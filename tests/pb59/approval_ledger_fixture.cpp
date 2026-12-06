@@ -1,4 +1,5 @@
-#include "PB59DurableApprovalLedger.h"
+#include "PB59DurableRecoveryStatus.h"
+#include "fixtures/PB59Ed25519Fixture.h"
 #include <charconv>
 #include <cstdlib>
 #include <iostream>
@@ -28,6 +29,141 @@ constexpr SpentApproval MakeCandidate(std::uint8_t id, std::string_view variant)
 }
 
 ReviewedItemWrite const Original{43, 45, 47, 49, 51, 53, {71}};
+
+AuthorityEvidenceSignature SignStatusRecord(Test::Ed25519Fixture const& signer,
+    std::optional<std::string> const& bytes)
+{
+    if (!bytes)
+        return {};
+    return {Issuer, signer.Sign(*bytes), EvidenceDigest(*bytes).value_or(ClearanceDigest{})};
+}
+
+SignedStatusEvidence MakeSignedEvidence(SpentApproval& spent, Test::Ed25519Fixture const& reviewer,
+    Test::Ed25519Fixture const& spender, Test::Ed25519Fixture const& materializer, bool restart)
+{
+    auto const& target = spent.binding.target;
+    InventoryReviewBinding bound{target.scope, target.root, Original, {}, spent.binding.operatorId,
+        Resolution::VerifiedUnchanged, spent.binding.reviewDigest};
+    if (restart)
+    {
+        spent.binding.purpose = Purpose::RecordRestartMarker;
+        bound.resolution = Resolution::VerifiedRecovered;
+        Materialization const grant{target, Original, {55}, {101, 102}, {101}, {57}, 59};
+        ReviewedRestartGrant review{bound, grant.sealAllocator, grant.sealed,
+            grant.journalDigest, {}, grant.planSerial};
+        auto const signature = SignStatusRecord(reviewer, EncodeRestartReview(spent.binding, review, Issuer));
+        review.binding.digest = spent.binding.reviewDigest = signature.digest;
+        auto const& timeline = spent.lease.timeline;
+        ClaimedIntent const intent{grant, {21}, {23}, timeline, 10, 20, 30};
+        CommitWitness const witness{grant, {21}, {23}, timeline, CommitOutcome::Acknowledged, 25};
+        return SignedRestartStatusEvidence{
+            {spent, std::move(review), Issuer, signature.bytes, intent, witness, {}},
+            {SignStatusRecord(spender, EncodeSpentApproval(spent, Issuer)),
+                SignStatusRecord(materializer, EncodeClaimedIntent(intent, Issuer)),
+                SignStatusRecord(materializer, EncodeCommitWitness(witness, Issuer)), {}}};
+    }
+
+    WholeInventoryReview review{bound, {}, {}, {}};
+    auto const signature = SignStatusRecord(reviewer, EncodeLegacyReview(spent.binding, review, Issuer));
+    review.binding.digest = spent.binding.reviewDigest = signature.digest;
+    return SignedLegacyStatusEvidence{{spent, std::move(review), Issuer, signature.bytes, {}},
+        {SignStatusRecord(spender, EncodeSpentApproval(spent, Issuer)), {}}};
+}
+
+struct SignedStatusOwner
+{
+    std::optional<StartupFence> fence;
+    SignedStatusEvidence evidence;
+    std::string_view variant;
+    unsigned evidenceReads = 0, terminalChecks = 0, snapshotReads = 0;
+
+    std::optional<StartupFence> CurrentStatusFence() noexcept { return fence; }
+
+    std::optional<SignedStatusEvidence> ReadAuthorizedStatusEvidence(GatewayRequest const&, StartupFence const&)
+    {
+        ++evidenceReads;
+        if (variant == "fence-at-evidence")
+            ++fence->token;
+        return variant == "unauthorized" ? std::nullopt : std::optional(evidence);
+    }
+
+    bool ConfirmStatusExecutionTerminated(ExecutionLease const&, StartupFence const&)
+    {
+        ++terminalChecks;
+        if (variant == "fence-after-snapshot" && terminalChecks == 2)
+            ++fence->token;
+        return variant != "live-execution" && (variant != "terminal-lost" || terminalChecks == 1);
+    }
+
+    std::optional<CustodyStatusSnapshot> ReadPrimaryStatusSnapshot(ReconciliationAttempt const& attempt,
+        StartupFence const&)
+    {
+        ++snapshotReads;
+        if (variant == "fence-at-snapshot")
+            ++fence->token;
+        auto const& approval = attempt.approved;
+        CustodyStatusSnapshot snapshot{approval.target, attempt.execution.timeline, Original, {}, attempt.journal, {},
+            {AuditState::Unresolved, {}, {}, {}}, {Original.owner}, Original.items};
+        if (variant == "legacy-applied")
+        {
+            snapshot.audit = {AuditState::Complete, Resolution::VerifiedUnchanged,
+                approval.operatorId, approval.reviewDigest};
+            snapshot.activeOwners.clear();
+            snapshot.activeItems.clear();
+        }
+        if (attempt.journal)
+        {
+            snapshot.marker = RecordedRestartGrantMarker{approval.target.scope, approval.target.root,
+                attempt.journal->sealAllocator, attempt.journal->journalDigest, approval.reviewDigest,
+                approval.operatorId};
+        }
+        return snapshot;
+    }
+};
+
+int SignedStatus(DurableApprovalLedger const& ledger, SpentApproval candidate, std::string_view action,
+    std::string_view variant)
+{
+    Test::Ed25519Fixture const reviewer(21), spender(22), materializer(23);
+    auto const reviewKey = reviewer.Pinned(Issuer);
+    auto const spendKey = spender.Pinned(Issuer);
+    auto const materializationKey = materializer.Pinned(Issuer);
+    if (!reviewKey || !spendKey || !materializationKey)
+        return 1;
+    AuthorityEvidenceKeys const keys{*spendKey, *materializationKey, *materializationKey, {}, {}};
+    if (variant == "different-signed-time")
+        ++candidate.expiresAt;
+    auto evidence = MakeSignedEvidence(candidate, reviewer, spender, materializer, variant == "restart");
+    if (action == "signed-spend")
+    {
+        std::cout << static_cast<int>(ledger.TrySpend(candidate, Issuer)) << '\n';
+        return 0;
+    }
+
+    if (variant == "bad-signature")
+        std::visit([](auto& bundle) { bundle.signatures.spentApproval.bytes.clear(); }, evidence);
+    auto const& binding = candidate.binding;
+    StartupFence fence{binding.target.scope, candidate.lease.timeline, 42};
+    if (variant == "wrong-timeline")
+        ++fence.timeline[0];
+    SignedStatusOwner owner{fence, std::move(evidence), variant};
+    auto const purpose = variant == "wrong-purpose" ? Purpose::ClearRestart : binding.purpose;
+    DurableRecoveryStatusSource source(owner, ledger, fence, purpose, *reviewKey, keys);
+    RecoveryStatusReader reader(source);
+    if (action == "signed-reconcile")
+    {
+        std::cout << static_cast<int>(ledger.Reconcile(candidate, Issuer, reader)) << '\n';
+        return 0;
+    }
+
+    GatewayRequest const request{binding.target, binding.purpose, binding.approval};
+    auto const result = reader.Inspect(request);
+    if (variant == "reuse" && reader.Inspect(request) != ReconciliationResult::ConflictingOrUnknown)
+        return 1;
+    std::cout << static_cast<unsigned>(result) << ' ' << owner.evidenceReads << ' ' << owner.terminalChecks <<
+        ' ' << owner.snapshotReads << '\n';
+    return 0;
+}
 
 struct StatusSource
 {
@@ -101,6 +237,8 @@ int main(int argc, char** argv)
         return 1;
     DurableApprovalLedger const ledger(argv[2], {61});
     auto const candidate = MakeCandidate(static_cast<std::uint8_t>(id), variant);
+    if (action.starts_with("signed-"))
+        return SignedStatus(ledger, candidate, action, variant);
     if (action == "disposition" || action == "admit" || action == "admit-held")
     {
         StartupFence const fence{candidate.binding.target.scope, candidate.lease.timeline, 42};

@@ -23,6 +23,8 @@ struct ReconciliationAttempt
     std::optional<InventoryReviewBinding::Child> child;
     std::optional<Materialization> journal;
     ExecutionLease execution;
+
+    bool operator==(ReconciliationAttempt const&) const = default;
 };
 
 struct CustodyStatusSnapshot

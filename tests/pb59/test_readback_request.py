@@ -73,8 +73,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                 command += ["-I", str(Path(__file__).with_name("fixtures") / include)]
             libraries.append(args.crypto_library)
         if test == ledger_fixture:
-            name = "PB59DurableApprovalLedger.h"
-            shutil.copyfile(player / name, work / name)
+            for name in ("PB59DurableApprovalLedger.h", "PB59DurableRecoveryStatus.h"):
+                shutil.copyfile(player / name, work / name)
             command += ["-I", str(Path(__file__).with_name("fixtures") / "approval_ledger")]
             libraries.append(args.sqlite_library)
         if test == fence_fixture:

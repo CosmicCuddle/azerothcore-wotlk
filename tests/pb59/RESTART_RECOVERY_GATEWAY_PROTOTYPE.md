@@ -102,9 +102,19 @@ operator review under a separately pinned key, and checks the review
 against the signed journal or legacy child evidence. The legacy child
 check includes the exact canonical inventory. The spend's historical time
 window stays signed, so a valid past spend can be inspected after expiry.
-The status owner must still authorize the caller, confirm the independent
-ledger contains the exact spend, and prove the execution terminal under
-the current fence.
+The status owner must still authorize the caller and prove the execution
+terminal under the current fence.
+
+`DurableRecoveryStatusSource` connects that verifier to the exact spend
+read in `DurableApprovalLedger` and to `RecoveryStatusReader`. A source
+accepts one request under its configured purpose, pinned keys and fence.
+It rejects a missing, conflicting or unreadable receipt before opening
+the primary snapshot. An exact pending or settled receipt can be
+inspected. The source verifies the original fence around evidence
+retrieval, the ledger read, both terminal checks and snapshot handoff.
+The trusted owner still provides caller authorization, immutable
+evidence retrieval and the native read-only observer. It keeps the
+original fence held through durable reconciliation.
 
 `ReadNativeLegacyRecoverySnapshot` supplies the native consistent
 snapshot for `ClearUnchanged` and `ClearRecovered`. It reads the exact custody store epoch,
