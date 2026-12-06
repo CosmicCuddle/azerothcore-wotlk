@@ -57,7 +57,8 @@ public:
     {
         auto const evidence = EncodeSpentApproval(expected, issuer);
         auto db = Open(SQLITE_OPEN_READONLY);
-        if (!evidence || !db || !Execute(db.get(), "BEGIN") || !MatchesInstance(db.get()))
+        if (!evidence || !db || !Execute(db.get(), "BEGIN") || !MatchesInstance(db.get()) ||
+            HasTriggersOrUnknownSchema(db.get()))
             return ApprovalSpendStatus::Unknown;
 
         return ReadEvidence(db.get(), expected.binding.approval, *evidence);
@@ -178,17 +179,17 @@ private:
             SQLITE_OK;
     }
 
-    static bool SameBlob(sqlite3_stmt* statement, void const* expected, std::size_t size) noexcept
+    static bool SameBlob(sqlite3_stmt* statement, void const* expected, std::size_t size, int column = 0) noexcept
     {
-        auto const data = sqlite3_column_blob(statement, 0);
-        return data && sqlite3_column_bytes(statement, 0) == static_cast<int>(size) &&
+        auto const data = sqlite3_column_blob(statement, column);
+        return data && sqlite3_column_bytes(statement, column) == static_cast<int>(size) &&
             std::memcmp(data, expected, size) == 0;
     }
 
     static ApprovalSpendStatus ReadEvidence(sqlite3* db, ClearanceDigest const& approval,
         std::string_view expected) noexcept
     {
-        auto select = Prepare(db, "SELECT s.evidence, r.outcome, r.evidence = s.evidence FROM approval_spend AS s "
+        auto select = Prepare(db, "SELECT s.evidence, r.approval_id, r.outcome, r.evidence FROM approval_spend AS s "
             "LEFT JOIN approval_resolution AS r ON s.approval_id = r.approval_id WHERE s.approval_id = ?1");
         if (!select || !Bind(select.get(), 1, approval))
             return ApprovalSpendStatus::Unknown;
@@ -200,11 +201,13 @@ private:
 
         bool const exact = SameBlob(select.get(), expected.data(), expected.size());
         auto state = ApprovalSpendStatus::Unknown;
-        if (sqlite3_column_type(select.get(), 2) == SQLITE_NULL)
+        if (sqlite3_column_type(select.get(), 1) == SQLITE_NULL)
             state = ApprovalSpendStatus::ExactPendingSpend;
-        else if (sqlite3_column_int(select.get(), 2) == 1 && sqlite3_column_type(select.get(), 1) == SQLITE_INTEGER)
+        else if (sqlite3_column_type(select.get(), 2) == SQLITE_INTEGER &&
+            sqlite3_column_type(select.get(), 3) == SQLITE_BLOB &&
+            SameBlob(select.get(), expected.data(), expected.size(), 3))
         {
-            switch (sqlite3_column_int64(select.get(), 1))
+            switch (sqlite3_column_int64(select.get(), 2))
             {
                 case static_cast<int>(ReconciliationResult::StillHeld):
                     state = ApprovalSpendStatus::ExactStillHeld;

@@ -24,6 +24,11 @@ def exercise_approval_ledger(binary, work):
                                 timeout=10, capture_output=True, text=True)
         return int(result.stdout)
 
+    def status(path, approval, variant="exact"):
+        result = subprocess.run(command("signed-read", path, approval, variant), check=True,
+                                timeout=10, capture_output=True, text=True)
+        return tuple(map(int, result.stdout.split()))
+
     def initialize(path, instance=61, version=2, primary_key=True):
         key = "PRIMARY KEY" if primary_key else ""
         with closing(sqlite3.connect(path)) as db, db:
@@ -118,7 +123,10 @@ def exercise_approval_ledger(binary, work):
         db.execute("""CREATE TRIGGER changed_receipt AFTER INSERT ON approval_spend
             BEGIN UPDATE approval_spend SET evidence = X'00' WHERE approval_id = NEW.approval_id; END""")
     check(run("spend", drift, 8) == unconfirmed, "a schema with triggers cannot acknowledge a spend")
-    check(run("read", drift, 8) == absent, "schema refusal did not insert a receipt")
+    check(run("read", drift, 8) == unknown, "a schema with triggers cannot report a receipt")
+    with closing(sqlite3.connect(drift)) as db:
+        check(db.execute("SELECT COUNT(*) FROM approval_spend").fetchone() == (0,),
+              "schema refusal did not insert a receipt")
 
     reconciliation = work / "disposition.sqlite"
     initialize(reconciliation)
@@ -158,4 +166,37 @@ def exercise_approval_ledger(binary, work):
         db.execute("UPDATE approval_resolution SET evidence = X'00' WHERE outcome = 2")
     check(run("read", reconciliation, 1) == unknown, "mismatched durable bytes invalidate exact status")
     check(run("disposition", reconciliation, 0) == pending, "mismatched disposition cannot admit startup")
+
+    signed = work / "signed-status.sqlite"
+    initialize(signed)
+    denied, held, matched = range(3)
+    check(status(signed, 10) == (denied, 1, 0, 0), "valid signatures without a spend cannot query custody")
+    check(run("signed-spend", signed, 10) == committed, "signed status spend is durable")
+    check(status(signed, 10) == (held, 1, 2, 1), "exact signed spend reads one snapshot with two terminal checks")
+    check(status(signed, 10, "reuse") == (held, 1, 2, 1), "a source instance accepts one status request")
+    for variant in ("unauthorized", "bad-signature", "fence-at-evidence", "different-signed-time", "wrong-timeline"):
+        check(status(signed, 10, variant) == (denied, 1, 0, 0), f"{variant} bars all native observations")
+    check(status(signed, 10, "wrong-purpose") == (denied, 0, 0, 0), "wrong purpose fails before evidence lookup")
+    check(status(signed, 10, "live-execution") == (denied, 1, 1, 0), "a live worker bars snapshot admission")
+    check(status(signed, 10, "terminal-lost") == (denied, 1, 2, 1), "termination cannot be lost after snapshot")
+    check(status(signed, 10, "fence-at-snapshot") == (denied, 1, 1, 1), "lost snapshot fence bars handoff")
+    check(status(signed, 10, "fence-after-snapshot") == (denied, 1, 2, 1), "lost terminal fence bars handoff")
+    check(status(signed, 10, "legacy-applied") == (matched, 1, 2, 1), "exact legacy applied status is recognized")
+    check(run("signed-reconcile", signed, 10, "terminal-lost") == refused, "terminal loss cannot resolve the spend")
+    check(run("disposition", signed, 10) == pending, "refused status leaves the spend pending")
+    check(run("signed-reconcile", signed, 10, "legacy-applied") == committed,
+          "signed evidence and terminal observation durably resolve the exact spend")
+    check(status(signed, 10, "legacy-applied") == (matched, 1, 2, 1), "an exact settled spend stays inspectable")
+    check(run("signed-spend", signed, 11, "restart") == committed, "signed restart receipt is durable")
+    check(status(signed, 11, "restart") == (matched, 1, 2, 1), "signed restart status selects the restart evidence")
+    check(run("signed-reconcile", signed, 11, "restart") == committed, "exact restart status reconciles")
+    check(run("disposition", signed, 10) == all_reconciled, "signed legacy and restart statuses are settled")
+    with closing(sqlite3.connect(signed)) as db, db:
+        db.execute("DROP TABLE approval_resolution")
+        db.execute("CREATE TABLE approval_resolution (approval_id BLOB NOT NULL, evidence BLOB, outcome INTEGER)")
+        db.execute("INSERT INTO approval_resolution VALUES (?, NULL, 2)", (bytes([10]) + bytes(31),))
+    check(status(signed, 10) == (denied, 1, 0, 0), "a malformed disposition cannot masquerade as a pending receipt")
+    check(not (work / "missing-signed.sqlite").exists() and
+          status(work / "missing-signed.sqlite", 10) == (denied, 1, 0, 0) and
+          not (work / "missing-signed.sqlite").exists(), "signed status cannot open or create a missing receipt store")
     print(f"durable approval ledger: {count} checks, 0 failures")

@@ -1,6 +1,6 @@
 #include "PB59AuthenticatedRecoveryStatus.h"
+#include "fixtures/PB59Ed25519Fixture.h"
 #include <iostream>
-#include <memory>
 
 namespace
 {
@@ -25,44 +25,20 @@ void Check(bool passed, char const* expression, int line)
 
 class FixtureSigner
 {
-    using PrivateKey = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
-    using Context = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
-
 public:
-    explicit FixtureSigner(std::uint8_t testByte) : _key(CreateFixtureKey(testByte)) {}
+    explicit FixtureSigner(std::uint8_t testByte) : _key(testByte) {}
 
     [[nodiscard]] PinnedEvidenceKey Pinned() const
     {
-        PinnedEvidenceKey key{Issuer, {}};
-        auto size = key.publicKey.size();
-        CHECK(_key && EVP_PKEY_get_raw_public_key(_key.get(), key.publicKey.data(), &size) == 1);
-        CHECK(size == key.publicKey.size());
-        return key;
+        auto const key = _key.Pinned(Issuer);
+        CHECK(key.has_value());
+        return key.value_or(PinnedEvidenceKey{});
     }
 
-    [[nodiscard]] std::string Sign(std::string_view message) const
-    {
-        Context context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-        std::array<unsigned char, 64> signature{};
-        auto size = signature.size();
-        if (!_key || !context || EVP_DigestSignInit(context.get(), nullptr, nullptr, nullptr, _key.get()) != 1 ||
-            EVP_DigestSign(context.get(), signature.data(), &size,
-                reinterpret_cast<unsigned char const*>(message.data()), message.size()) != 1 ||
-            size != signature.size())
-            return {};
-        return {reinterpret_cast<char const*>(signature.data()), size};
-    }
+    [[nodiscard]] std::string Sign(std::string_view message) const { return _key.Sign(message); }
 
 private:
-    static PrivateKey CreateFixtureKey(std::uint8_t testByte)
-    {
-        // Public deterministic fixture seeds. The runtime verifier has no signing path.
-        std::array<unsigned char, 32> seed{};
-        seed.fill(testByte);
-        return PrivateKey(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed.data(), seed.size()),
-            EVP_PKEY_free);
-    }
-    PrivateKey _key;
+    Test::Ed25519Fixture _key;
 };
 
 AuthorityEvidenceSignature SignRecord(FixtureSigner const& signer, std::optional<std::string> const& bytes)
