@@ -173,7 +173,7 @@ def build(work, override=None, source="grant_txn_db_case.cpp"):
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O1", "-I", str(work),
                     "-I", str(DATABASE / "Implementation"), "-I", str(DATABASE),
                     "-I", str(SOURCE / "tests/pb59/custody_db"), *cflags, str(HERE / source),
-                    "-o", str(binary), *libs], check=True)
+                    "-o", str(binary), *libs, "-lsqlite3"], check=True)
     return binary
 
 

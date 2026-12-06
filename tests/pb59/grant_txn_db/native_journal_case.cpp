@@ -29,6 +29,9 @@
 #include "grant_txn_session.h"
 
 #include "PB59MySqlRecoveryFence.h"
+#include "PB59MySqlRecoveryStatusOwner.h"
+#include "../fixtures/PB59Ed25519Fixture.h"
+#include <filesystem>
 #include <unistd.h>
 #include "PB59MySqlRestartGrantClearance.h"
 
@@ -226,7 +229,10 @@ enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAft
     GatewayAbsentBind, FailedBindGates, GatewayBoundRecordAndClear, DriftBeforeBegin, DriftBeforeCommit,
     DriftBeforeCommitUnfenced,
     // #243 pinned transport identity
-    DriftBeforeInsert, EntryPointBinding };
+    DriftBeforeInsert, EntryPointBinding,
+    // #240 status owner
+    StatusMatchingRecord, StatusOutcomeVsTermination, StatusCaller, StatusLedgerReceipt, StatusObservers,
+    StatusEvidenceAndTermination };
 
 struct Scenario
 {
@@ -605,6 +611,17 @@ std::map<std::string, Scenario> const Cases{
     {"fence243_identity_drift_after_begin_before_insert", {.fence = Fence::DriftBeforeInsert}},
     {"fence243_entry_point_binding_record_and_clear", {.markers = 1, .fence = Fence::EntryPointBinding,
         .fenceCleared = true}},
+    // #240 status owner (CS01 #80 7457976636): MySqlRecoveryStatusOwner::Inspect on a real recorded marker, with a
+    // real SQLite ledger and real Ed25519 evidence.
+    {"status240_owner_matching_record", {.markers = 1, .fence = Fence::StatusMatchingRecord}},
+    {"status240_ack_lost_applied_outcome_vs_termination", {.markers = 1, .recordMode = "applied",
+        .fence = Fence::StatusOutcomeVsTermination}},
+    {"status240_ack_lost_not_applied_outcome_vs_termination", {.recordMode = "not_applied",
+        .fence = Fence::StatusOutcomeVsTermination}},
+    {"status240_wrong_or_revoked_caller", {.markers = 1, .fence = Fence::StatusCaller}},
+    {"status240_ledger_receipt_mismatch", {.markers = 1, .fence = Fence::StatusLedgerReceipt}},
+    {"status240_observer_loss_closure_sharing", {.markers = 1, .fence = Fence::StatusObservers}},
+    {"status240_missing_evidence_live_or_unbound_worker", {.fence = Fence::StatusEvidenceAndTermination}},
 };
 
 char const* Name(S status)
@@ -3271,6 +3288,616 @@ void Fence243EntryPointBinding(Scenario const& s)
     Check("approvals_a_c_consumed_b_not", Consumed(ApprovalA) + Consumed(ApprovalB) + Consumed(ApprovalC) == "101");
 }
 
+// ---- #240 status owner (CS01 #80 7457976636) ------------------------------------------------------------------
+//
+// REAL: MySQL 8.0.46 (the recorded marker, the fenced worker, the fence and status observer logins and their
+// grants, KILL and REVOKE), the exact MySqlRecoveryStatusOwner, DurableRecoveryStatusSource, MySqlCustodyObserver and
+// native restart snapshot, the SQLite approval ledger (DurableApprovalLedger on a file the runner initializes), and
+// Ed25519 over OpenSSL for every signature.
+// SIMULATED (HARNESS): the caller authorization (AuthorizeRecoveryStatus), the retained-evidence store
+// (ReadRetainedRecoveryStatus), the topology fence (CurrentStatusFence) and the attested primary timeline, and the
+// authority's signing keys (public deterministic fixture seeds). The grant audit (CheckReadOnlyGrantAndSchema) is a
+// real query of the server's privilege tables, run by root.
+
+std::string const StatusAccount = "pb59_status_observer", StatusId = "'pb59_status_observer'@'localhost'";
+std::string const StatusAccountId = "pb59_status_observer@localhost", StatusRoleId = "`pb59_status_ro`@`%`";
+std::string const StatusRole = "'pb59_status_ro'@'%'";
+std::array<char const*, 10> const StatusTables{"pb59_custody_store", "pb59_custody_attempt", "pb59_custody_member",
+    "pb59_custody_active_owner", "pb59_custody_active_item", "pb59_custody_grant_set", "pb59_custody_grant_candidate",
+    "pb59_custody_grant_write_set", "pb59_custody_grant_write_member", "pb59_custody_restart_marker"};
+std::string statusPassword;
+
+std::string Quoted(std::string const& text)
+{
+    std::string out = "'";
+    for (char c : text)
+        out += c == '\'' ? std::string("''") : std::string(1, c);
+    return out + "'";
+}
+RP::StartupFence const StatusFence{Scope(), FenceTimeline, 7};
+ClearanceDigest const StatusApproval = Fill(0xE1);
+RP::ReviewIssuer const StatusIssuer{Fill(0x71), 1};
+
+// The read-only status login: SELECT on the 10 custody tables, only through its default role.
+bool CreateStatusObserver()
+{
+    statusPassword = ProbePassword();
+    bool ok = Admin().Raw("CREATE ROLE " + StatusRole) &&
+        Admin().Raw("CREATE USER " + StatusId + " IDENTIFIED BY '" + statusPassword + "'");
+    for (auto const* table : StatusTables)
+        ok = ok && Admin().Raw("GRANT SELECT ON " + C + table + " TO " + StatusRole);
+    return ok && Admin().Raw("GRANT " + StatusRole + " TO " + StatusId) &&
+        Admin().Raw("SET DEFAULT ROLE " + StatusRole + " TO " + StatusId);
+}
+
+bool DropStatusObserver()
+{
+    return Admin().Raw("DROP USER IF EXISTS " + StatusId) && Admin().Raw("DROP ROLE IF EXISTS " + StatusRole);
+}
+
+std::string StatusSessions()
+{
+    return Scalar("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '" + StatusAccount + "'");
+}
+
+std::string FenceObserverConnection()
+{
+    return Scalar("SELECT IFNULL(MAX(ID), 0) FROM information_schema.PROCESSLIST WHERE USER = '" + ObserverAccount +
+        "'");
+}
+
+// The status observer's own login, default schema custody.
+MySqlCustodyConnection::Connection StatusConnection(unsigned long& thread, bool roleNone = false)
+{
+    MYSQL* mysql = mysql_init(nullptr);
+    if (!mysql)
+        return MySqlCustodyConnection::Connection(nullptr);
+    unsigned int const timeout = 10, protocol = MYSQL_PROTOCOL_SOCKET, ssl = SSL_MODE_DISABLED;
+    mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+    mysql_options(mysql, MYSQL_OPT_PROTOCOL, &protocol);
+    mysql_options(mysql, MYSQL_OPT_SSL_MODE, &ssl);
+    if (!mysql_real_connect(mysql, nullptr, StatusAccount.c_str(), statusPassword.c_str(), Custody.c_str(), 0,
+            socketPath.c_str(), 0))
+    {
+        Check("status_connection", false, std::to_string(mysql_errno(mysql)));
+        mysql_close(mysql);
+        return MySqlCustodyConnection::Connection(nullptr);
+    }
+    bool const reconnect = false;
+    mysql_options(mysql, MYSQL_OPT_RECONNECT, &reconnect);
+    if (roleNone)
+        Check("status_role_none", mysql_query(mysql, "SET ROLE NONE") == 0);
+    thread = mysql_thread_id(mysql);
+    return MySqlCustodyConnection::Connection(mysql);
+}
+
+// The authority's signed, retained evidence for one spent RecordRestartMarker approval (HARNESS signer keys).
+// Public deterministic fixture seeds, one key per evidence role (HARNESS signer).
+RP::Test::Ed25519Fixture const reviewer{18}, spender{19}, intenter{20}, witnesser{21}, markerSigner{22},
+    legacySigner{23};
+
+struct StatusEvidence
+{
+    RP::PinnedEvidenceKey reviewKey{};
+    RP::AuthorityEvidenceKeys keys{};
+    ClearanceDigest digest{};           // D: the review digest, also the native marker's approval
+    RP::SpentApproval spend{};
+    RP::SignedRestartStatusEvidence evidence{};
+
+    explicit StatusEvidence(Scenario const& s)
+    {
+        auto pin = [](RP::Test::Ed25519Fixture const& key) { return key.Pinned(StatusIssuer).value(); };
+        reviewKey = pin(reviewer);
+        keys = {pin(spender), pin(intenter), pin(witnesser), pin(markerSigner), pin(legacySigner)};
+        RP::ApprovalBinding binding{RP::RootIdentity{Scope(), Root}, RP::Purpose::RecordRestartMarker, OperatorId,
+            StatusApproval, Fill(0x5A), std::nullopt};
+        // The encoding leaves out the digest, so a placeholder yields D. The marker is then recorded under D.
+        auto review = FixtureReview(s, RestartGrantMarkerRequest{Scope(), Root, binding.reviewDigest}, OperatorId);
+        digest = RP::EvidenceDigest(RP::EncodeRestartReview(binding, review, StatusIssuer).value()).value();
+        binding.reviewDigest = review.binding.digest = digest;
+        auto const reviewBytes = RP::EncodeRestartReview(binding, review, StatusIssuer).value();
+        std::vector<std::uint32_t> const sealed{Candidates.begin(), Candidates.end()};
+        std::vector<std::uint32_t> selected;
+        for (auto p : s.reviewed)
+            selected.push_back(Candidates[p]);
+        RP::Materialization const grant{binding.target, review.binding.original, review.sealAllocator, sealed,
+            selected, review.selectionDigest, review.planSerial};
+        RP::ClaimedIntent const intent{grant, Fill(0x91), Fill(0x92), FenceTimeline, 10, 11, 100};
+        RP::CommitWitness const witness{grant, Fill(0x91), Fill(0x92), FenceTimeline, RP::CommitOutcome::Acknowledged,
+            12};
+        spend = {binding, {}, 20, 21, 50};
+        evidence.proof = {spend, std::move(review), StatusIssuer, reviewer.Sign(reviewBytes), intent, witness,
+            std::nullopt};
+        evidence.signatures.claimedIntent = Signed(intenter, RP::EncodeClaimedIntent(intent, StatusIssuer).value());
+        evidence.signatures.materializationWitness = Signed(witnesser,
+            RP::EncodeCommitWitness(witness, StatusIssuer).value());
+    }
+
+    static RP::AuthorityEvidenceSignature Signed(RP::Test::Ed25519Fixture const& key, std::string const& bytes)
+    {
+        return {StatusIssuer, key.Sign(bytes), RP::EvidenceDigest(bytes).value()};
+    }
+
+    // The spend names the exact fenced execution.
+    void Lease(RP::ExecutionLease const& execution)
+    {
+        spend.lease = evidence.proof.spent.lease = execution;
+        Resign();
+    }
+
+    void Resign()
+    {
+        evidence.signatures.spentApproval = Signed(spender,
+            RP::EncodeSpentApproval(evidence.proof.spent, StatusIssuer).value());
+    }
+
+    bool Insert() const
+    {
+        return Admin().Raw("INSERT INTO " + C + "pb59_test_restart_approval VALUES (" + Hex(digest) + ", 0)");
+    }
+};
+
+// HARNESS authority bound to the authenticated caller (simulated) with a real grant audit.
+struct StatusAuthority
+{
+    std::optional<RP::SignedStatusEvidence> evidence;
+    bool callerAuthorized = true, fenceHeld = true;
+    bool revokeCallerAtRead = false, revokeCallerAtAudit = false, loseFenceAtAudit = false;
+    bool revokeTableAfterAudit = false, tableRevoked = false;
+    unsigned authorizations = 0, evidenceReads = 0, audits = 0;
+    std::string auditDetail;
+
+    [[nodiscard]] std::optional<RP::StartupFence> CurrentStatusFence() noexcept
+    {
+        return fenceHeld ? std::optional(StatusFence) : std::nullopt;
+    }
+
+    [[nodiscard]] GrantIsolation CheckReadOnlyGrantAndSchema(RP::MySqlCustodyObserverSettings const& settings)
+        noexcept
+    {
+        ++audits;
+        if (revokeCallerAtAudit)
+            callerAuthorized = false;
+        if (loseFenceAtAudit)
+            fenceHeld = false;
+        try
+        {
+            // Exactly SELECT on the 10 custody tables through the role, nothing held directly, the role default.
+            std::string const both = "(" + Quoted(StatusRole) + ", " + Quoted(StatusId) + ")";
+            auditDetail = Scalar("SELECT CONCAT_WS('|', "
+                "(SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE = " + Quoted(StatusRole) +
+                " AND TABLE_SCHEMA = '" + Custody + "' AND PRIVILEGE_TYPE = 'SELECT'), "
+                "(SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES WHERE GRANTEE IN " + both + "), "
+                "(SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE IN " + both + "), "
+                "(SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES WHERE GRANTEE IN " + both +
+                " AND PRIVILEGE_TYPE <> 'USAGE'), "
+                "(SELECT COUNT(*) FROM mysql.default_roles WHERE USER = '" + StatusAccount + "' AND HOST = "
+                "'localhost' AND DEFAULT_ROLE_USER = 'pb59_status_ro'))");
+            bool const exact = auditDetail == "10|10|0|0|1" && settings.schema == Custody &&
+                settings.account == StatusAccountId && settings.role == StatusRoleId;
+            if (exact && revokeTableAfterAudit)
+                tableRevoked = Admin().Raw("REVOKE SELECT ON " + C + "pb59_custody_restart_marker FROM " + StatusRole);
+            return exact ? GrantIsolation::Accepted : GrantIsolation::Refused;
+        }
+        catch (...)
+        {
+            return GrantIsolation::Unverified;
+        }
+    }
+
+    [[nodiscard]] bool AuthorizeRecoveryStatus(RP::GatewayRequest const&, RP::StartupFence const&) noexcept
+    {
+        ++authorizations;
+        return callerAuthorized;
+    }
+
+    [[nodiscard]] std::optional<RP::SignedStatusEvidence> ReadRetainedRecoveryStatus(RP::GatewayRequest const&,
+        RP::StartupFence const&)
+    {
+        ++evidenceReads;
+        if (revokeCallerAtRead)
+            callerAuthorized = false;
+        return evidence;
+    }
+};
+
+static_assert(RP::MySqlRecoveryStatusAccess<StatusAuthority>);
+
+using StatusResult = RP::ReconciliationResult;
+
+char const* Name(StatusResult result)
+{
+    static char const* const names[] = {"ConflictingOrUnknown", "StillHeld", "MatchingDurableSuccess"};
+    return names[static_cast<int>(result)];
+}
+
+RP::DurableApprovalLedger StatusLedger(std::uint8_t instance = 61)
+{
+    char const* path = std::getenv("PB59_STATUS_LEDGER");
+    return RP::DurableApprovalLedger(path ? path : "", ClearanceDigest{instance});
+}
+
+struct Inspected
+{
+    StatusResult result, second;
+    StatusAuthority authority;
+    Ran ran;
+    std::string sessionsAfter, errors;
+};
+
+struct StatusOptions
+{
+    bool roleNone = false;
+    bool killStatusFirst = false;
+    std::optional<std::uint64_t> connectionId;     // the settings' claim (default: the status connection's own)
+    RP::DurableApprovalLedger const* ledger = nullptr;
+    RP::PinnedEvidenceKey const* reviewKey = nullptr;
+};
+
+// One owner on a fresh status connection, one Inspect, then the single-use refusal.
+Inspected InspectStatus(RP::MySqlRecoveryFence& fence, StatusAuthority authority, StatusEvidence const& signedBy,
+    StatusOptions const& options = {})
+{
+    unsigned long thread = 0;
+    auto connection = StatusConnection(thread, options.roleNone);
+    std::string const psThread = PsThreadOf(thread);
+    std::string const mark = HistoryMark(psThread);
+    if (options.killStatusFirst)
+    {
+        Check("status_observer_killed", Admin().Raw("KILL CONNECTION " + std::to_string(thread)));
+        LeaseGone(thread);
+    }
+    std::uint64_t const claimed = options.connectionId.value_or(thread);
+    RP::MySqlCustodyObserverSettings settings{StatusFence, claimed, Custody, ServerUuid(), StatusAccountId,
+        StatusRoleId};
+    ClearanceTransaction const observer{LeaseAllocator(), claimed, 1};
+    auto const ledger = StatusLedger();
+    Inspected out{StatusResult::ConflictingOrUnknown, StatusResult::ConflictingOrUnknown, std::move(authority), {},
+        {}, {}};
+    {
+        RP::MySqlRecoveryStatusOwner owner(out.authority, fence, std::move(connection), std::move(settings),
+            observer);
+        RP::GatewayRequest const request{RP::RootIdentity{Scope(), Root}, RP::Purpose::RecordRestartMarker,
+            StatusApproval};
+        out.result = owner.Inspect(request, options.ledger ? *options.ledger : ledger,
+            RP::Purpose::RecordRestartMarker, options.reviewKey ? *options.reviewKey : signedBy.reviewKey,
+            signedBy.keys);
+        out.second = owner.Inspect(request, options.ledger ? *options.ledger : ledger,
+            RP::Purpose::RecordRestartMarker, options.reviewKey ? *options.reviewKey : signedBy.reviewKey,
+            signedBy.keys);
+    }
+    LeaseGone(thread);
+    out.sessionsAfter = StatusSessions();
+    out.ran = RanSince(psThread, mark);
+    out.errors = Scalar("SELECT IFNULL(GROUP_CONCAT(MYSQL_ERRNO ORDER BY EVENT_ID), '') FROM "
+        "performance_schema.events_statements_history_long WHERE MYSQL_ERRNO <> 0 AND THREAD_ID = " + psThread +
+        " AND EVENT_ID > " + mark);
+    return out;
+}
+
+// Every Inspect ends with its status connection closed and the second call refused.
+void CheckInspected(std::string const& label, Inspected const& got, StatusResult expected)
+{
+    Check(label + "_result", got.result == expected, Name(got.result));
+    Check(label + "_single_use", got.second == StatusResult::ConflictingOrUnknown, Name(got.second));
+    Check(label + "_status_connection_closed", got.sessionsAfter == "0", got.sessionsAfter);
+    Emit(label + "_counts", true, "authorizations " + std::to_string(got.authority.authorizations) +
+        " evidence " + std::to_string(got.authority.evidenceReads) + " audits " +
+        std::to_string(got.authority.audits) + " audit " + got.authority.auditDetail);
+    Emit(label + "_status_statements", true, std::to_string(got.ran.total) + " " + got.ran.text);
+    Emit(label + "_status_server_errors", true, got.errors);
+}
+
+StatusAuthority Holding(StatusEvidence const& signedBy)
+{
+    StatusAuthority authority;
+    authority.evidence = signedBy.evidence;
+    return authority;
+}
+
+// Status setup common to the record cases: the fence observer, the status login, D and the fenced worker.
+struct StatusRun
+{
+    Scenario const& s;
+    RP::MySqlRecoveryPrimary const primary = Primary();
+    StatusEvidence signedBy;
+    bool const prepared;
+    RP::MySqlRecoveryFence fence;
+    FencedWorker worker;
+
+    static bool Prepare(StatusEvidence const& signedBy)
+    {
+        bool const observer = CreateObserver(true), status = CreateStatusObserver(),
+            history = StatementHistory(true), approval = signedBy.Insert();
+        Check("observer_created_threads_select_only", observer);
+        Check("status_observer_created", status);
+        Check("statement_history_on", history);
+        Check("review_digest_approval_inserted", approval);
+        return observer && status && history && approval;
+    }
+
+    explicit StatusRun(Scenario const& scenario, std::string const& socket = socketPath)
+        : s(scenario), signedBy(scenario), prepared(Prepare(signedBy)), fence(RawConnection(true), primary),
+          worker(scenario, socket, true)
+    {
+        signedBy.Lease(worker.execution);
+        Emit("status_grants", true, Lines(Admin(), "SHOW GRANTS FOR " + StatusId + " USING " + StatusRole));
+        Check("fenced_worker_bound", worker.Bind(fence, primary));
+    }
+
+    S Record()
+    {
+        auto const status = worker.Record(signedBy.digest);
+        Check("worker_thread_gone", LeaseGone(worker.thread));
+        Check("execution_confirmed_terminated", fence.ConfirmTerminated(worker.execution, primary));
+        return status;
+    }
+
+    void Spend()
+    {
+        auto const ledger = StatusLedger();
+        auto const spent = ledger.TrySpend(signedBy.spend, StatusIssuer);
+        Check("ledger_spend_committed", spent == RP::ApprovalSpend::Committed,
+            std::to_string(static_cast<int>(spent)));
+    }
+
+    ~StatusRun()
+    {
+        Check("status_observer_dropped", DropStatusObserver());
+        Check("statement_history_off", StatementHistory(false));
+    }
+};
+
+std::string LedgerRead(StatusEvidence const& signedBy)
+{
+    return std::to_string(static_cast<int>(StatusLedger().Read(signedBy.spend, StatusIssuer)));
+}
+
+void Status240MatchingRecord(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    Check("marker_review_digest_is_d", Scalar("SELECT HEX(review_digest) FROM pb59_custody_restart_marker") ==
+        Hex(run.signedBy.digest).substr(2), Hex(run.signedBy.digest));
+    std::string const custody = CustodyFingerprint() + EvidenceFingerprint();
+    auto const got = InspectStatus(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckInspected("exact", got, StatusResult::MatchingDurableSuccess);
+    Check("exact_no_server_errors", got.errors.empty(), got.errors);
+    Check("exact_one_evidence_read_one_audit", got.authority.evidenceReads == 1 && got.authority.audits == 1);
+    Check("exact_snapshot_read_only", got.ran.text.find("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ") !=
+        std::string::npos && got.ran.text.find("rollback") != std::string::npos && got.ran.commits == 0,
+        got.ran.text);
+    Check("custody_unchanged_by_status", CustodyFingerprint() + EvidenceFingerprint() == custody);
+    // Status is observational: the receipt stays pending; nothing is reconciled into the ledger.
+    Check("ledger_receipt_still_pending", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+}
+
+// The COMMIT's outcome is unknown to the client; termination is confirmed either way. Only the custody snapshot
+// decides between a durable marker and a still-held root.
+void Status240OutcomeVsTermination(Scenario const& s)
+{
+    StatusRun run(s, grantSocket);
+    run.Spend();
+    auto const status = run.Record();
+    Check("record_outcome_unconfirmed", status == S::Unconfirmed, Name(status));
+    bool const applied = std::string(s.recordMode) == "applied";
+    std::string const markers = Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker");
+    Check("marker_rows_match_proxy_outcome", markers == (applied ? "1" : "0"), markers);
+    auto const got = InspectStatus(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckInspected(applied ? "applied" : "not_applied", got,
+        applied ? StatusResult::MatchingDurableSuccess : StatusResult::StillHeld);
+}
+
+void Status240Caller(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    auto& signedBy = run.signedBy;
+
+    auto wrong = Holding(signedBy);
+    wrong.callerAuthorized = false;
+    auto got = InspectStatus(run.fence, wrong, signedBy);
+    CheckInspected("wrong_caller", got, StatusResult::ConflictingOrUnknown);
+    Check("wrong_caller_no_evidence_no_audit", got.authority.evidenceReads == 0 && got.authority.audits == 0);
+    Check("wrong_caller_no_status_statement", got.ran.total == 0, got.ran.text);
+
+    auto atRead = Holding(signedBy);
+    atRead.revokeCallerAtRead = true;
+    got = InspectStatus(run.fence, atRead, signedBy);
+    CheckInspected("caller_revoked_at_evidence_read", got, StatusResult::ConflictingOrUnknown);
+    Check("revoked_at_read_no_audit", got.authority.evidenceReads == 1 && got.authority.audits == 0);
+    Check("revoked_at_read_no_status_statement", got.ran.total == 0, got.ran.text);
+
+    auto atAudit = Holding(signedBy);
+    atAudit.revokeCallerAtAudit = true;
+    got = InspectStatus(run.fence, atAudit, signedBy);
+    CheckInspected("caller_revoked_at_snapshot", got, StatusResult::ConflictingOrUnknown);
+    Check("revoked_at_snapshot_one_audit", got.authority.audits == 1);
+
+    auto fenceLost = Holding(signedBy);
+    fenceLost.loseFenceAtAudit = true;
+    got = InspectStatus(run.fence, fenceLost, signedBy);
+    CheckInspected("topology_fence_lost_at_snapshot", got, StatusResult::ConflictingOrUnknown);
+
+    // Real grants: the role loses SELECT on one table after the audit accepted it.
+    auto revoked = Holding(signedBy);
+    revoked.revokeTableAfterAudit = true;
+    got = InspectStatus(run.fence, revoked, signedBy);
+    CheckInspected("table_select_revoked_after_audit", got, StatusResult::ConflictingOrUnknown);
+    Check("table_select_revoked", got.authority.tableRevoked);
+    // The observer's engine check counts the custody tables the session can see. Without SELECT on one, it sees 9 and
+    // stops right after START TRANSACTION, before any custody read (and so before any 1142).
+    Check("table_revoke_stops_at_engine_check", got.ran.executes == 3 && got.ran.begins == 1 && got.errors.empty(),
+        std::to_string(got.ran.executes) + " " + got.errors);
+    {
+        unsigned long probeThread = 0;
+        auto probe = StatusConnection(probeThread);
+        std::string const visible = RawScalar(probe.get(), "SELECT COUNT(*) FROM information_schema.tables WHERE "
+            "TABLE_SCHEMA = DATABASE() AND CAST(TABLE_NAME AS BINARY) LIKE 'pb59\\_custody\\_%'");
+        Check("status_login_sees_9_custody_tables", visible == "9", visible);
+        unsigned const error = mysql_query(probe.get(), "SELECT COUNT(*) FROM pb59_custody_restart_marker") ?
+            mysql_errno(probe.get()) : 0;
+        Check("status_login_marker_read_denied", error == 1142, std::to_string(error));
+    }
+    // The audit now refuses the drifted grants before any snapshot.
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy);
+    CheckInspected("audit_refuses_missing_select", got, StatusResult::ConflictingOrUnknown);
+    Check("audit_refused_detail", got.authority.auditDetail.starts_with("9|9|"), got.authority.auditDetail);
+    Check("table_select_regranted", Admin().Raw("GRANT SELECT ON " + C + "pb59_custody_restart_marker TO " +
+        StatusRole));
+
+    StatusOptions roleNone;
+    roleNone.roleNone = true;
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy, roleNone);
+    CheckInspected("status_session_role_none", got, StatusResult::ConflictingOrUnknown);
+
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy);
+    CheckInspected("positive_control", got, StatusResult::MatchingDurableSuccess);
+}
+
+void Status240LedgerReceipt(Scenario const& s)
+{
+    StatusRun run(s);
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    auto& signedBy = run.signedBy;
+
+    Check("ledger_receipt_absent", LedgerRead(signedBy) == "0", LedgerRead(signedBy));
+    auto got = InspectStatus(run.fence, Holding(signedBy), signedBy);
+    CheckInspected("receipt_absent", got, StatusResult::ConflictingOrUnknown);
+    Check("receipt_absent_no_audit", got.authority.audits == 0);
+    run.Spend();
+    Check("ledger_receipt_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
+
+    // Signed evidence for a spend that differs from the receipt in one field (expiresAt), re-signed by the spender.
+    {
+        auto changed = signedBy;
+        ++changed.evidence.proof.spent.expiresAt;
+        changed.Resign();
+        got = InspectStatus(run.fence, Holding(changed), changed);
+        CheckInspected("receipt_mismatch_expiry", got, StatusResult::ConflictingOrUnknown);
+        changed.spend = changed.evidence.proof.spent;
+        Emit("ledger_read_of_changed_spend", true, LedgerRead(changed));
+        Check("receipt_mismatch_no_audit", got.authority.audits == 0);
+    }
+    {
+        auto tampered = signedBy;
+        tampered.evidence.signatures.spentApproval.bytes[5] ^= 1;
+        got = InspectStatus(run.fence, Holding(tampered), tampered);
+        CheckInspected("spent_signature_tampered", got, StatusResult::ConflictingOrUnknown);
+    }
+    {
+        RP::Test::Ed25519Fixture const other(24);
+        auto const wrongKey = other.Pinned(StatusIssuer).value();
+        StatusOptions options;
+        options.reviewKey = &wrongKey;
+        got = InspectStatus(run.fence, Holding(signedBy), signedBy, options);
+        CheckInspected("review_key_not_pinned", got, StatusResult::ConflictingOrUnknown);
+    }
+    {
+        auto const otherInstance = StatusLedger(62);
+        StatusOptions options;
+        options.ledger = &otherInstance;
+        got = InspectStatus(run.fence, Holding(signedBy), signedBy, options);
+        CheckInspected("ledger_other_instance", got, StatusResult::ConflictingOrUnknown);
+    }
+    {
+        sqlite3* db = nullptr;
+        bool const opened = sqlite3_open(std::getenv("PB59_STATUS_LEDGER"), &db) == SQLITE_OK;
+        Check("ledger_trigger_added", opened && sqlite3_exec(db, "CREATE TRIGGER pb59_probe AFTER INSERT ON "
+            "approval_spend BEGIN SELECT 1; END", nullptr, nullptr, nullptr) == SQLITE_OK);
+        got = InspectStatus(run.fence, Holding(signedBy), signedBy);
+        CheckInspected("ledger_with_trigger", got, StatusResult::ConflictingOrUnknown);
+        Check("ledger_trigger_dropped", opened && sqlite3_exec(db, "DROP TRIGGER pb59_probe", nullptr, nullptr,
+            nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+    }
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy);
+    CheckInspected("positive_control", got, StatusResult::MatchingDurableSuccess);
+}
+
+void Status240Observers(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    auto& signedBy = run.signedBy;
+
+    StatusOptions killed;
+    killed.killStatusFirst = true;
+    auto got = InspectStatus(run.fence, Holding(signedBy), signedBy, killed);
+    CheckInspected("status_observer_killed", got, StatusResult::ConflictingOrUnknown);
+
+    std::string const fenceObserver = FenceObserverConnection();
+    StatusOptions shared;
+    shared.connectionId = std::strtoull(fenceObserver.c_str(), nullptr, 10);
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy, shared);
+    CheckInspected("status_claims_fence_observer_id", got, StatusResult::ConflictingOrUnknown);
+    Check("shared_observer_refused_before_snapshot", got.authority.audits == 0);
+
+    StatusOptions worker;
+    worker.connectionId = run.worker.thread;
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy, worker);
+    CheckInspected("status_claims_worker_id", got, StatusResult::ConflictingOrUnknown);
+    Check("worker_id_refused_before_audit", got.authority.audits == 0);
+
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy);
+    CheckInspected("positive_control", got, StatusResult::MatchingDurableSuccess);
+
+    Check("fence_observer_killed", Admin().Raw("KILL CONNECTION " + fenceObserver));
+    LeaseGone(std::strtoul(fenceObserver.c_str(), nullptr, 10));
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy);
+    CheckInspected("fence_observer_lost", got, StatusResult::ConflictingOrUnknown);
+    Check("fence_observer_lost_no_audit", got.authority.audits == 0);
+}
+
+void Status240EvidenceAndTermination(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto& signedBy = run.signedBy;
+
+    StatusAuthority missing;
+    auto got = InspectStatus(run.fence, missing, signedBy);
+    CheckInspected("evidence_missing", got, StatusResult::ConflictingOrUnknown);
+    Check("evidence_missing_read_once", got.authority.evidenceReads == 1 && got.authority.audits == 0);
+    {
+        auto noIntent = Holding(signedBy);
+        std::get<RP::SignedRestartStatusEvidence>(*noIntent.evidence).proof.intent.reset();
+        got = InspectStatus(run.fence, noIntent, signedBy);
+        CheckInspected("intent_missing", got, StatusResult::ConflictingOrUnknown);
+        auto noWitness = Holding(signedBy);
+        std::get<RP::SignedRestartStatusEvidence>(*noWitness.evidence).proof.witness.reset();
+        got = InspectStatus(run.fence, noWitness, signedBy);
+        CheckInspected("witness_missing", got, StatusResult::ConflictingOrUnknown);
+    }
+
+    Check("bound_worker_live", LeaseLive(*run.worker.source->root, run.worker.settings.lease, OperatorAccount));
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy);
+    CheckInspected("worker_live", got, StatusResult::ConflictingOrUnknown);
+    Check("worker_live_no_audit", got.authority.audits == 0);
+
+    {
+        // A fence that never bound this execution.
+        RP::MySqlRecoveryFence unbound(RawConnection(true), run.primary);
+        got = InspectStatus(unbound, Holding(signedBy), signedBy);
+        CheckInspected("fence_unbound", got, StatusResult::ConflictingOrUnknown);
+    }
+
+    Check("worker_closed_without_record", run.worker.Close());
+    Check("execution_confirmed_terminated", run.fence.ConfirmTerminated(run.worker.execution, run.primary));
+    got = InspectStatus(run.fence, Holding(signedBy), signedBy);
+    CheckInspected("terminated_without_marker", got, StatusResult::StillHeld);
+    Check("review_digest_approval_unused", Consumed(signedBy.digest) == "0", Consumed(signedBy.digest));
+}
+
 void FencePhase(Scenario const& s)
 {
     {
@@ -3297,6 +3924,12 @@ void FencePhase(Scenario const& s)
         case Fence::DriftBeforeCommitUnfenced: Fence232DriftBeforeCommit(s, false); break;
         case Fence::DriftBeforeInsert: Fence243DriftBeforeInsert(s); break;
         case Fence::EntryPointBinding: Fence243EntryPointBinding(s); break;
+        case Fence::StatusMatchingRecord: Status240MatchingRecord(s); break;
+        case Fence::StatusOutcomeVsTermination: Status240OutcomeVsTermination(s); break;
+        case Fence::StatusCaller: Status240Caller(s); break;
+        case Fence::StatusLedgerReceipt: Status240LedgerReceipt(s); break;
+        case Fence::StatusObservers: Status240Observers(s); break;
+        case Fence::StatusEvidenceAndTermination: Status240EvidenceAndTermination(s); break;
         case Fence::None: break;
     }
     Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
