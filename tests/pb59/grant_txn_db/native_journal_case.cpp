@@ -5842,7 +5842,7 @@ struct LoopAttempt
 
 // For every N the settlement reaches, a revocation lands after the Nth check. No attempt in which a later check saw
 // the revocation may commit; a refused attempt leaves the spend pending. The loop ends at the first commit, which
-// must be one where no check saw the revocation: it landed after the commit's last check, or never fired.
+// must be one where no check saw the revocation: it fired after the last check that would see it, or never fired.
 void RevocationLoop(std::string const& what, StatusEvidence const& signedBy,
     std::function<LoopAttempt(unsigned)> const& attempt)
 {
@@ -5852,7 +5852,7 @@ void RevocationLoop(std::string const& what, StatusEvidence const& signedBy,
     {
         auto const got = attempt(n);
         trail += std::to_string(n) + ":" + Name(got.result) + (!got.fired ? "(never-fired)" : got.observed ?
-            "(observed)" : "(after-last-check)") + got.detail + " ";
+            "(observed)" : "(fired-unobserved)") + got.detail + " ";
         if (Committed(got.result))
         {
             observedSettled = got.observed;
@@ -5900,8 +5900,12 @@ void Admit253RevokedStatusGrant(Scenario const& s)
         bool const fired = got.authority.authorizations >= n;
         Check("marker_select_restored_" + std::to_string(n), !fired || Admin().Raw("GRANT SELECT ON " + marker +
             " TO " + StatusRole));
-        bool const observed = got.errors.find("1142") != std::string::npos || got.authority.deniedAuthorizations > 0;
-        return LoopAttempt{got.result, fired, observed, got.errors.empty() ? "" : "[" + got.errors + "]"};
+        // Seen by the owner's grant audit, by a denied read (1142) or, on the fallback, by a denied authorization.
+        auto const& a = got.authority;
+        bool const audited = a.audits > 0 && a.auditDetail != "10|10|0|0|1";
+        bool const observed = audited || got.errors.find("1142") != std::string::npos || a.deniedAuthorizations > 0;
+        return LoopAttempt{got.result, fired, observed, "[audit " + (a.audits ? a.auditDetail : "-") +
+            (got.errors.empty() ? "" : " errors " + got.errors) + "]"};
     });
 }
 
