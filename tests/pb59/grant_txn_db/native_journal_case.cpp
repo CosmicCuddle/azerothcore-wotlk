@@ -30,6 +30,7 @@
 
 #include "PB59MySqlRecoveryFence.h"
 #include "PB59MySqlRecoveryStatusOwner.h"
+#include "PB59MySqlGatewayStartup.h"
 #include "../fixtures/PB59Ed25519Fixture.h"
 #include <filesystem>
 #include <unistd.h>
@@ -234,7 +235,11 @@ enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAft
     StatusMatchingRecord, StatusOutcomeVsTermination, StatusCaller, StatusLedgerReceipt, StatusObservers,
     StatusEvidenceAndTermination,
     // #244 retained terminal status
-    RetainedAfterObserverLoss, RetainedAbsentBeforeRetention, RetainedWitnessForgeries, RetainedRevocationAndLedger };
+    RetainedAfterObserverLoss, RetainedAbsentBeforeRetention, RetainedWitnessForgeries, RetainedRevocationAndLedger,
+    // #244 characterization child
+    StartupReconciledThenCleared, StartupClearedBeforeReconcile, StartupUnspentExecutions, LaunderRawMarker,
+    LaunderRawClearAfterStillHeld, LaunderRawClearBeforeReconcile, SettleForgedSource, SettleRetainedOwnerBacked,
+    RoleTerminalKeyRoles };
 
 struct Scenario
 {
@@ -632,6 +637,23 @@ std::map<std::string, Scenario> const Cases{
         .fence = Fence::RetainedWitnessForgeries}},
     {"status244_revocation_and_exact_ledger_retained_mode", {.markers = 1,
         .fence = Fence::RetainedRevocationAndLedger}},
+    // #244 characterization child (CS01 #80 7515494858): E3 real ledger and startup gate, E4 raw-role laundering,
+    // E1 settlement composed without the owner's Inspect, E6 terminal key roles. DEFECT_* checks pass on the defect.
+    {"startup244_reconciled_record_then_fenced_clear", {.markers = 1, .fence = Fence::StartupReconciledThenCleared,
+        .fenceCleared = true}},
+    {"startup244_fenced_clear_before_reconcile", {.markers = 1, .fence = Fence::StartupClearedBeforeReconcile,
+        .fenceCleared = true}},
+    {"startup244_unspent_record_and_clear", {.markers = 1, .fence = Fence::StartupUnspentExecutions,
+        .fenceCleared = true}},
+    {"launder244_operator_raw_marker_settles_unrecorded_spend", {.markers = 1, .fence = Fence::LaunderRawMarker,
+        .fenceCleared = true}},
+    {"launder244_raw_clear_after_still_held", {.fence = Fence::LaunderRawClearAfterStillHeld,
+        .fenceCleared = true}},
+    {"launder244_raw_clear_before_reconcile", {.markers = 1, .fence = Fence::LaunderRawClearBeforeReconcile,
+        .fenceCleared = true}},
+    {"settle244_forged_status_source", {.markers = 1, .fence = Fence::SettleForgedSource, .fenceCleared = true}},
+    {"settle244_retained_owner_backed_reconcile", {.markers = 1, .fence = Fence::SettleRetainedOwnerBacked}},
+    {"role244_terminal_key_roles", {.markers = 1, .fence = Fence::RoleTerminalKeyRoles}},
 };
 
 char const* Name(S status)
@@ -4215,6 +4237,495 @@ void Status244RevocationAndLedger(Scenario const& s)
     Check("ledger_receipt_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
 }
 
+// ---- #244 characterization child (CS01 #80 7515494858) ----------------------------------------------------------
+//
+// Test-only. Characterizes the exact #244 sources as they are; nothing here changes a pinned source. Labels:
+//   ACCEPTED_*  behaviour the current design intends (fail-closed or exact).
+//   DEFECT_E1_* settlement accepts any in-process status source (no settlement-specific authority, E1/E2).
+//   DEFECT_E4_* a raw role path launders custody or the ledger into a settled or Ready state.
+//   DEFECT_E5_* an executed approval has no durable ledger spend coupled to it, and startup still reaches Ready.
+//   DEFECT_E6_* the retained terminal key is accepted with the same identity or public key as another role.
+// A DEFECT check passes when the current code shows the defect; it is expected to flip on the new implementation.
+// REAL: everything #240/#244 used, plus the exact InspectGatewayStartup over MySqlGatewayStartupSession (the real
+// MySqlCustodyObserver on the status login) and LedgerBootAuthority over the real SQLite ledger, and
+// DurableApprovalLedger::Reconcile.
+// SIMULATED (HARNESS): the startup topology fence (CurrentStartupFence = the status fence), the status login standing
+// in for the startup reader (its grant audit is #240's), direct SQLite tampering of the ledger file, the forged
+// status source of settle244, and every #240/#244 simulation.
+
+char const* Name(RP::ApprovalReconciliation result)
+{
+    static char const* const names[] = {"Committed", "AlreadyRecorded", "Refused", "Unconfirmed"};
+    return names[static_cast<int>(result)];
+}
+
+// The startup fence holder and grant auditor for the startup reader (HARNESS fence, real #240 audit).
+struct StartupFenceSource
+{
+    bool held = true;
+    StatusAuthority audit;
+
+    [[nodiscard]] std::optional<RP::StartupFence> CurrentStartupFence() noexcept
+    {
+        return held ? std::optional(StatusFence) : std::nullopt;
+    }
+
+    [[nodiscard]] GrantIsolation CheckReadOnlyGrantAndSchema(RP::MySqlCustodyObserverSettings const& settings)
+        noexcept
+    {
+        return audit.CheckReadOnlyGrantAndSchema(settings);
+    }
+};
+
+static_assert(RP::MySqlGatewayStartupAuthority<StartupFenceSource>);
+
+// The exact startup gate: custody through the real startup session, then the real ledger's execution disposition.
+BootStatus Startup(std::string const& label, bool held = true)
+{
+    unsigned long thread = 0;
+    auto connection = StatusConnection(thread);
+    StartupFenceSource source;
+    source.held = held;
+    auto const ledger = StatusLedger();
+    BootStatus status = BootStatus::Unconfirmed;
+    {
+        RP::LedgerBootAuthority<StartupFenceSource> authority(source, ledger);
+        RP::MySqlGatewayStartupSession<StartupFenceSource> session(std::move(connection),
+            RP::MySqlGatewayStartupSettings{StatusFence, thread, Custody, ServerUuid(), StatusAccountId,
+                StatusRoleId}, source);
+        status = RP::InspectGatewayStartup(session, authority, Scope());
+    }
+    Check(label + "_startup_connection_closed", LeaseGone(thread) && StatusSessions() == "0", StatusSessions());
+    auto const disposition = ledger.ReadExecutionDisposition();
+    Emit(label + "_startup_detail", true, std::string(Name(status)) + " ledger " + (!disposition ? "unknown" :
+        *disposition == RP::ExecutionDisposition::AllReconciled ? "AllReconciled" : "PendingOrUnknown") +
+        " audits " + std::to_string(source.audit.audits) + " " + source.audit.auditDetail);
+    return status;
+}
+
+void CheckStartup(std::string const& label, BootStatus expected, bool held = true)
+{
+    auto const got = Startup(label, held);
+    Check(label, got == expected, Name(got));
+}
+
+// Direct SQLite access to the ledger file (HARNESS tamper and readback).
+std::string LedgerSql(std::string const& sql)
+{
+    char const* path = std::getenv("PB59_STATUS_LEDGER");
+    sqlite3* db = nullptr;
+    std::string out = "error";
+    if (path && sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK)
+    {
+        out.clear();
+        auto row = [](void* text, int columns, char** values, char**) {
+            auto& s = *static_cast<std::string*>(text);
+            for (int i = 0; i < columns; ++i)
+                s += (s.empty() ? "" : ",") + std::string(values[i] ? values[i] : "NULL");
+            return 0;
+        };
+        if (sqlite3_exec(db, sql.c_str(), row, &out, nullptr) != SQLITE_OK)
+            out = "error";
+    }
+    sqlite3_close(db);
+    return out;
+}
+
+std::string LedgerRows()
+{
+    return LedgerSql("SELECT (SELECT COUNT(*) FROM approval_spend) || '|' || "
+        "(SELECT IFNULL(GROUP_CONCAT(outcome), '-') FROM approval_resolution)");
+}
+
+std::string Spent(ClearanceDigest const& approval)
+{
+    return LedgerSql("SELECT COUNT(*) FROM approval_spend WHERE approval_id = X'" + Hex(approval).substr(2) + "'");
+}
+
+struct Settled
+{
+    RP::ApprovalReconciliation result = RP::ApprovalReconciliation::Unconfirmed;
+    StatusResult inspectAfter = StatusResult::ConflictingOrUnknown;
+    StatusAuthority authority;
+    std::string sessionsBetween, sessionsAfter;
+};
+
+// Settlement composed directly from the owner's public status surface (E1): DurableRecoveryStatusSource around the
+// owner, then DurableApprovalLedger::Reconcile, without MySqlRecoveryStatusOwner::Inspect. Afterwards the same owner
+// is asked to Inspect once.
+Settled SettleThroughOwner(RP::MySqlRecoveryFence& fence, StatusAuthority authority, StatusEvidence const& signedBy,
+    RP::PinnedEvidenceKey const* terminalKey = nullptr)
+{
+    unsigned long thread = 0;
+    auto connection = StatusConnection(thread);
+    RP::StartupFence const statusFence = authority.fence;
+    RP::MySqlCustodyObserverSettings settings{statusFence, thread, Custody, ServerUuid(), StatusAccountId,
+        StatusRoleId};
+    ClearanceTransaction const observer{LeaseAllocator(), thread, 1};
+    auto const ledger = StatusLedger();
+    Settled out;
+    out.authority = std::move(authority);
+    auto const settle = [&](auto& owner)
+    {
+        RP::DurableRecoveryStatusSource source(owner, ledger, statusFence, RP::Purpose::RecordRestartMarker,
+            signedBy.reviewKey, signedBy.keys);
+        RP::RecoveryStatusReader reader(source);
+        out.result = ledger.Reconcile(signedBy.spend, StatusIssuer, reader);
+        out.sessionsBetween = StatusSessions();
+        RP::GatewayRequest const request{RP::RootIdentity{Scope(), Root}, RP::Purpose::RecordRestartMarker,
+            StatusApproval};
+        out.inspectAfter = owner.Inspect(request, ledger, RP::Purpose::RecordRestartMarker, signedBy.reviewKey,
+            signedBy.keys);
+    };
+    if (terminalKey)
+    {
+        RP::MySqlRecoveryStatusOwner owner(out.authority, *terminalKey, std::move(connection), std::move(settings),
+            observer);
+        settle(owner);
+    }
+    else
+    {
+        RP::MySqlRecoveryStatusOwner owner(out.authority, fence, std::move(connection), std::move(settings),
+            observer);
+        settle(owner);
+    }
+    LeaseGone(thread);
+    out.sessionsAfter = StatusSessions();
+    return out;
+}
+
+void CheckSettled(std::string const& label, Settled const& got, RP::ApprovalReconciliation expected)
+{
+    Check(label + "_reconcile", got.result == expected, Name(got.result));
+    Check(label + "_status_connection_closed", got.sessionsAfter == "0", got.sessionsAfter);
+    Emit(label + "_detail", true, "inspect_after " + std::string(Name(got.inspectAfter)) + " sessions_between " +
+        got.sessionsBetween + " authorizations " + std::to_string(got.authority.authorizations) + " evidence " +
+        std::to_string(got.authority.evidenceReads) + " audits " + std::to_string(got.authority.audits) +
+        " terminal " + std::to_string(got.authority.terminalReads));
+}
+
+// The exact fenced clearance (#243 entry point with binding) as pb59_restart_clearer, approval C, marker approval D.
+CS FencedClear(Scenario const& s, ClearanceDigest const& markerApproval)
+{
+    unsigned long thread = 0;
+    auto connection = ClearerConnection(s, socketPath, thread);
+    auto settings = ClearSettings(s, thread);
+    settings.requirePhysicalFence = true;
+    ClearSource source{s, settings.lease, markerApproval};
+    auto const primary = Primary();
+    RP::MySqlRecoveryFence fence(RawConnection(true), primary);
+    RP::ExecutionLease const execution{settings.lease, Fill(0x7B), FenceTimeline};
+    auto const status = ClearMySqlRestartGrant(std::move(connection), settings, source,
+        RestartGrantClearanceRequest{Scope(), Root, ApprovalC}, MySqlRestartFenceBinding{fence, execution, primary});
+    Check("fenced_clearance_lease_gone", LeaseGone(thread));
+    Check("fenced_clearance_execution_terminated", fence.ConfirmTerminated(execution, primary));
+    return status;
+}
+
+// The clearance principal's own login clears and releases root 1 directly, with no request or approval (#213 path).
+bool RawClearRoot()
+{
+    MySqlSession clr(socketPath, Custody, Expected(), ClearerAccount, clearerPassword);
+    Check("clearer_connects", clr.Open());
+    std::string const where = " WHERE installation_id = 7 AND realm_id = 1 AND generation = 1 AND ordinal = 1";
+    auto affected = [&clr](std::string const& sql) {
+        return clr.Raw(sql) ? std::to_string(mysql_affected_rows(clr.Handle())) : "e" + std::to_string(
+            clr.Errors().empty() ? 0u : clr.Errors().back());
+    };
+    bool const began = clr.Raw("START TRANSACTION");
+    std::string const audit = affected("UPDATE pb59_custody_attempt SET cleared_at = NOW(6), resolved_by = '" +
+        ClearerId + "', resolution_code = 3, evidence_digest = " + Hex(Fill(0x77)) + where);
+    std::string const items = affected("DELETE FROM pb59_custody_active_item" + where);
+    std::string const owner = affected("DELETE FROM pb59_custody_active_owner" + where);
+    bool const committed = began && clr.Raw("COMMIT");
+    bool const exact = committed && audit == "1" && items == "3" && owner == "1";
+    Check("raw_clearer_cleared_root_without_request", exact, audit + "/" + items + "/" + owner);
+    Check("raw_clear_root_released", RootStateOf(1) == "1|" + ClearerId + "|3" && HeldKeysOf(1) == "0|0",
+        RootStateOf(1) + " " + HeldKeysOf(1));
+    return exact;
+}
+
+// The operator principal's own login inserts the exact marker a Record of D would write, without Record (#213 path).
+bool RawMarkerForD(ClearanceDigest const& digest)
+{
+    std::string const selection = Scalar("SELECT HEX(selection_digest) FROM pb59_custody_grant_write_set WHERE "
+        "generation = 1 AND ordinal = 1");
+    MySqlSession op(socketPath, Custody, Expected(), OperatorAccount, operatorPassword);
+    Check("operator_connects", op.Open());
+    unsigned const error = Try(op, "INSERT INTO pb59_custody_restart_marker (installation_id, realm_id, generation, "
+        "ordinal, restore_epoch, seal_allocator, selection_digest, review_digest, operator_id) VALUES (7, 1, 1, 1, "
+        "0x0102030405060708090A0B0C0D0E0F10, " + Hex(Allocator()) + ", 0x" + selection + ", " + Hex(digest) + ", '" +
+        OperatorId + "')");
+    Check("DEFECT_E4_operator_raw_marker_for_d_inserted", error == 0, std::to_string(error));
+    return error == 0;
+}
+
+// E3: the real ledger and startup gate, reconciled through the owner-backed composition, then the fenced clear.
+void Startup244ReconciledThenCleared(Scenario const& s)
+{
+    StatusRun run(s);
+    CheckStartup("ACCEPTED_empty_ledger_held_root_unresolved", BootStatus::Unresolved);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    CheckStartup("ACCEPTED_recorded_pending_unresolved", BootStatus::Unresolved);
+    CheckStartup("ACCEPTED_startup_fence_absent_unconfirmed", BootStatus::Unconfirmed, false);
+
+    auto const settled = SettleThroughOwner(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckSettled("DEFECT_E1_owner_backed_reconcile_without_inspect", settled,
+        RP::ApprovalReconciliation::Committed);
+    Check("ledger_exact_success", LedgerRead(run.signedBy) == "5", LedgerRead(run.signedBy));
+    Check("ACCEPTED_owner_refuses_inspect_after_settlement", settled.inspectAfter ==
+        StatusResult::ConflictingOrUnknown, Name(settled.inspectAfter));
+    CheckStartup("ACCEPTED_reconciled_but_root_held_unresolved", BootStatus::Unresolved);
+
+    auto const cleared = FencedClear(s, run.signedBy.digest);
+    Check("fenced_clearance_cleared", cleared == CS::ClearedDurably, Name(cleared));
+    CheckStartup("ACCEPTED_reconciled_and_cleared_ready", BootStatus::Ready);
+    Check("DEFECT_E5_executed_clear_approval_never_spent_in_ledger", Consumed(ApprovalC) == "1" &&
+        Spent(ApprovalC) == "0" && LedgerRows() == "1|2", Consumed(ApprovalC) + " " + Spent(ApprovalC) + " " +
+        LedgerRows());
+
+    // HARNESS ledger tampering after Ready: each must keep startup from Ready.
+    Check("ledger_trigger_added", LedgerSql("CREATE TRIGGER pb59_t AFTER INSERT ON approval_spend BEGIN SELECT 1; "
+        "END") == "");
+    CheckStartup("ACCEPTED_ledger_trigger_unconfirmed", BootStatus::Unconfirmed);
+    Check("ledger_trigger_dropped", LedgerSql("DROP TRIGGER pb59_t") == "");
+    Check("ledger_orphan_resolution_added", LedgerSql("INSERT INTO approval_resolution VALUES (randomblob(32), "
+        "X'00', 2)") == "");
+    CheckStartup("ACCEPTED_orphan_resolution_unresolved", BootStatus::Unresolved);
+    Check("ledger_orphan_resolution_removed", LedgerSql("DELETE FROM approval_resolution WHERE evidence = X'00'") ==
+        "");
+    Check("ledger_unrelated_pending_spend_added", LedgerSql("INSERT INTO approval_spend VALUES (randomblob(32), "
+        "X'00')") == "");
+    CheckStartup("ACCEPTED_unrelated_pending_spend_unresolved", BootStatus::Unresolved);
+    Check("ledger_unrelated_pending_spend_removed", LedgerSql("DELETE FROM approval_spend WHERE evidence = X'00'") ==
+        "");
+    {
+        auto const other = RP::DurableApprovalLedger(std::getenv("PB59_STATUS_LEDGER"), ClearanceDigest{62});
+        Check("ACCEPTED_other_instance_disposition_unknown", !other.ReadExecutionDisposition().has_value());
+    }
+    CheckStartup("ACCEPTED_restored_ledger_ready", BootStatus::Ready);
+}
+
+// E3: the fenced clear runs before any reconcile. Fail-closed, and nothing can settle the spend afterwards.
+void Startup244ClearedBeforeReconcile(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    auto const cleared = FencedClear(s, run.signedBy.digest);
+    Check("fenced_clearance_cleared", cleared == CS::ClearedDurably, Name(cleared));
+    CheckStartup("ACCEPTED_custody_clear_ledger_pending_unresolved", BootStatus::Unresolved);
+    auto const settled = SettleThroughOwner(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckSettled("ACCEPTED_reconcile_after_clear_refused", settled, RP::ApprovalReconciliation::Refused);
+    Check("ledger_still_pending", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+    CheckStartup("GAP_spend_unsettleable_after_clear_unresolved", BootStatus::Unresolved);
+}
+
+// E5: neither execution spends anything in the ledger; startup reaches Ready on custody alone.
+void Startup244UnspentExecutions(Scenario const& s)
+{
+    StatusRun run(s);
+    auto const status = run.Record();
+    Check("fenced_marker_recorded_without_ledger_spend", status == S::RecordedDurably, Name(status));
+    auto const cleared = FencedClear(s, run.signedBy.digest);
+    Check("fenced_clearance_cleared_without_ledger_spend", cleared == CS::ClearedDurably, Name(cleared));
+    Check("approvals_d_and_c_consumed_in_custody", Consumed(run.signedBy.digest) + Consumed(ApprovalC) == "11");
+    Check("ledger_empty", LedgerRows() == "0|-", LedgerRows());
+    CheckStartup("DEFECT_E5_unspent_record_and_clear_reach_ready", BootStatus::Ready);
+}
+
+// E4 L2: the worker spends and terminates without recording; the operator's raw marker is settled as success, and
+// the exact fenced clear then takes startup to Ready. D is never consumed.
+void Launder244RawMarker(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    Check("worker_closed_without_record", run.worker.Close());
+    Check("execution_confirmed_terminated", run.fence.ConfirmTerminated(run.worker.execution, run.primary));
+    Check("no_marker_before_forgery", Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker") == "0");
+    RawMarkerForD(run.signedBy.digest);
+    auto const settled = SettleThroughOwner(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckSettled("DEFECT_E4_raw_marker_settled", settled, RP::ApprovalReconciliation::Committed);
+    Check("DEFECT_E4_ledger_records_success_for_unrecorded_spend", LedgerRead(run.signedBy) == "5",
+        LedgerRead(run.signedBy));
+    Check("d_never_consumed", Consumed(run.signedBy.digest) == "0", Consumed(run.signedBy.digest));
+    CheckStartup("ACCEPTED_root_held_unresolved", BootStatus::Unresolved);
+    auto const cleared = FencedClear(s, run.signedBy.digest);
+    Check("DEFECT_E4_fenced_clear_accepts_raw_marker", cleared == CS::ClearedDurably, Name(cleared));
+    CheckStartup("DEFECT_E4_raw_marker_chain_reaches_ready", BootStatus::Ready);
+}
+
+// E4 L3: an honest StillHeld settlement, then the clearer's raw clear of the same root takes startup to Ready.
+void Launder244RawClearAfterStillHeld(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    Check("worker_closed_without_record", run.worker.Close());
+    Check("execution_confirmed_terminated", run.fence.ConfirmTerminated(run.worker.execution, run.primary));
+    auto const settled = SettleThroughOwner(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckSettled("still_held_settled", settled, RP::ApprovalReconciliation::Committed);
+    Check("ledger_exact_still_held", LedgerRead(run.signedBy) == "4", LedgerRead(run.signedBy));
+    CheckStartup("ACCEPTED_still_held_root_unresolved", BootStatus::Unresolved);
+    RawClearRoot();
+    Check("no_approval_consumed", Consumed(run.signedBy.digest) + Consumed(ApprovalC) == "00");
+    CheckStartup("DEFECT_E4_raw_clear_after_still_held_reaches_ready", BootStatus::Ready);
+}
+
+// E4 L1: the raw clear comes before any settlement. Status sees no held root; the spend can never settle.
+void Launder244RawClearBeforeReconcile(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    RawClearRoot();
+    auto const settled = SettleThroughOwner(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckSettled("ACCEPTED_raw_cleared_root_refused", settled, RP::ApprovalReconciliation::Refused);
+    Check("ledger_still_pending", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+    CheckStartup("ACCEPTED_raw_clear_pending_spend_unresolved", BootStatus::Unresolved);
+}
+
+// E1: a status source that is not the owner. It authenticates the real signed evidence, then claims termination and
+// returns a held, marker-free snapshot without touching MySQL.
+struct ForgedStatusSource
+{
+    StatusEvidence const& signedBy;
+    unsigned reads = 0;
+
+    std::optional<RP::ReconciliationAttempt> ReadAuthenticatedAttempt(RP::GatewayRequest const& request)
+    {
+        ++reads;
+        auto const& evidence = signedBy.evidence;
+        return RP::AuthenticateRecoveryStatusAttempt(request, signedBy.reviewKey, signedBy.keys, evidence.proof,
+            evidence.signatures);
+    }
+
+    bool ExecutionFencedAndTerminal(RP::ReconciliationAttempt const&) { return true; }
+
+    std::optional<RP::CustodyStatusSnapshot> ReadPrimarySnapshot(RP::ReconciliationAttempt const& attempt)
+    {
+        return RP::CustodyStatusSnapshot{attempt.approved.target, attempt.execution.timeline, attempt.original,
+            attempt.child, attempt.journal, std::nullopt, RP::CustodyAudit{RP::AuditState::Unresolved, {}, {}, {}},
+            {attempt.original.owner}, attempt.original.items};
+    }
+};
+
+static_assert(RP::GatewayStatusSource<ForgedStatusSource>);
+
+void Settle244ForgedSource(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    std::string const sessions = StatusSessions();
+    ForgedStatusSource forged{run.signedBy};
+    RP::RecoveryStatusReader reader(forged);
+    auto const result = StatusLedger().Reconcile(run.signedBy.spend, StatusIssuer, reader);
+    Check("DEFECT_E1_forged_source_settles", result == RP::ApprovalReconciliation::Committed, Name(result));
+    Check("DEFECT_E1_ledger_still_held_contradicts_recorded_marker", LedgerRead(run.signedBy) == "4" &&
+        Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker") == "1", LedgerRead(run.signedBy));
+    Check("forged_settlement_opened_no_status_session", sessions == "0" && StatusSessions() == "0" &&
+        forged.reads == 1, StatusSessions());
+    auto const settled = SettleThroughOwner(run.fence, Holding(run.signedBy), run.signedBy);
+    CheckSettled("ACCEPTED_true_status_cannot_correct_settled_outcome", settled,
+        RP::ApprovalReconciliation::AlreadyRecorded);
+    Check("already_recorded_reads_nothing", settled.authority.authorizations == 0 &&
+        settled.authority.evidenceReads == 0 && settled.authority.audits == 0);
+    CheckStartup("ACCEPTED_root_held_unresolved", BootStatus::Unresolved);
+    auto const cleared = FencedClear(s, run.signedBy.digest);
+    Check("fenced_clearance_cleared", cleared == CS::ClearedDurably, Name(cleared));
+    CheckStartup("DEFECT_E1_forged_still_held_outcome_reaches_ready", BootStatus::Ready);
+}
+
+// E1 in retained mode: the owner-backed composition settles after the original observer is gone.
+void Settle244RetainedOwnerBacked(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    auto const observed = run.fence.ObserveTermination(run.worker.execution, run.primary);
+    Check("original_observer_observed_termination", observed.has_value());
+    if (!observed)
+        return;
+    auto const witness = Attest(*observed, run.signedBy);
+    Check("original_observer_killed", KillFenceObserver());
+    auto got = SettleThroughOwner(run.fence, Retained(run.signedBy, std::nullopt), run.signedBy, &TerminalKey);
+    CheckSettled("ACCEPTED_no_witness_refused", got, RP::ApprovalReconciliation::Refused);
+    auto wrong = Retained(run.signedBy, witness);
+    wrong.callerAuthorized = false;
+    got = SettleThroughOwner(run.fence, std::move(wrong), run.signedBy, &TerminalKey);
+    CheckSettled("ACCEPTED_wrong_caller_refused", got, RP::ApprovalReconciliation::Refused);
+    Check("ledger_pending_after_refusals", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+    got = SettleThroughOwner(run.fence, Retained(run.signedBy, witness), run.signedBy, &TerminalKey);
+    CheckSettled("DEFECT_E1_retained_owner_backed_reconcile_without_inspect", got,
+        RP::ApprovalReconciliation::Committed);
+    Check("retained_settled_witness_read_twice", got.authority.terminalReads == 2 && got.authority.audits == 1);
+    Check("ledger_exact_success", LedgerRead(run.signedBy) == "5", LedgerRead(run.signedBy));
+    got = SettleThroughOwner(run.fence, Retained(run.signedBy, witness), run.signedBy, &TerminalKey);
+    CheckSettled("ACCEPTED_repeat_already_recorded", got, RP::ApprovalReconciliation::AlreadyRecorded);
+    Check("repeat_reads_nothing", got.authority.authorizations == 0 && got.authority.terminalReads == 0);
+}
+
+// E6: today the owner accepts any pinned terminal key that verifies the witness. Each role's key (same issuer
+// identity as the spend) stands in for the terminal signer.
+void Role244TerminalKeyRoles(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    std::string const custody = StatusCustody();
+    auto const observed = run.fence.ObserveTermination(run.worker.execution, run.primary);
+    Check("original_observer_observed_termination", observed.has_value());
+    if (!observed)
+        return;
+    auto const& signedBy = run.signedBy;
+    auto const witness = RP::BindTerminalRecoveryWitness(*observed, signedBy.spend, StatusIssuer, 30);
+    Check("witness_bound", witness.has_value());
+    if (!witness)
+        return;
+    Check("original_observer_killed", KillFenceObserver());
+    auto const accepted = [&](std::string const& label, RP::Test::Ed25519Fixture const& key,
+        RP::ReviewIssuer const& issuer, StatusResult expected)
+    {
+        auto const pinned = key.Pinned(issuer).value();
+        auto const bytes = RP::EncodeTerminalRecoveryWitness(*witness, issuer).value();
+        RP::SignedTerminalRecoveryEvidence const evidence{*witness,
+            {issuer, key.Sign(bytes), RP::EvidenceDigest(bytes).value()}};
+        StatusOptions options;
+        options.terminalKey = &pinned;
+        auto const got = InspectStatus(run.fence, Retained(signedBy, evidence), signedBy, options);
+        CheckInspected(label, got, expected);
+    };
+    accepted("DEFECT_E6_terminal_key_is_spend_key", spender, StatusIssuer, StatusResult::MatchingDurableSuccess);
+    accepted("DEFECT_E6_terminal_key_is_review_key", reviewer, StatusIssuer, StatusResult::MatchingDurableSuccess);
+    accepted("DEFECT_E6_terminal_key_is_intent_key", intenter, StatusIssuer, StatusResult::MatchingDurableSuccess);
+    accepted("DEFECT_E6_terminal_key_is_witness_key", witnesser, StatusIssuer, StatusResult::MatchingDurableSuccess);
+    accepted("DEFECT_E6_terminal_key_is_marker_key", markerSigner, StatusIssuer,
+        StatusResult::MatchingDurableSuccess);
+    accepted("ACCEPTED_independent_issuer_terminal_key", terminalSigner, RP::ReviewIssuer{Fill(0x72), 1},
+        StatusResult::MatchingDurableSuccess);
+    Check("DEFECT_E6_spend_and_terminal_share_issuer_identity", TerminalKey.identity.issuer == StatusIssuer.issuer &&
+        TerminalKey.identity.keyVersion == StatusIssuer.keyVersion);
+    {
+        // Cross-record replay: the spender's real spend signature presented as the terminal witness signature.
+        auto const spendKey = spender.Pinned(StatusIssuer).value();
+        RP::SignedTerminalRecoveryEvidence const replay{*witness, signedBy.evidence.signatures.spentApproval};
+        StatusOptions options;
+        options.terminalKey = &spendKey;
+        auto const got = InspectStatus(run.fence, Retained(signedBy, replay), signedBy, options);
+        CheckInspected("ACCEPTED_spend_signature_replayed_as_witness_refused", got,
+            StatusResult::ConflictingOrUnknown);
+    }
+    Check("no_custody_mutation", StatusCustody() == custody);
+    Check("ledger_receipt_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
+}
+
 void FencePhase(Scenario const& s)
 {
     {
@@ -4251,6 +4762,15 @@ void FencePhase(Scenario const& s)
         case Fence::RetainedAbsentBeforeRetention: Status244AbsentBeforeRetention(s); break;
         case Fence::RetainedWitnessForgeries: Status244WitnessForgeries(s); break;
         case Fence::RetainedRevocationAndLedger: Status244RevocationAndLedger(s); break;
+        case Fence::StartupReconciledThenCleared: Startup244ReconciledThenCleared(s); break;
+        case Fence::StartupClearedBeforeReconcile: Startup244ClearedBeforeReconcile(s); break;
+        case Fence::StartupUnspentExecutions: Startup244UnspentExecutions(s); break;
+        case Fence::LaunderRawMarker: Launder244RawMarker(s); break;
+        case Fence::LaunderRawClearAfterStillHeld: Launder244RawClearAfterStillHeld(s); break;
+        case Fence::LaunderRawClearBeforeReconcile: Launder244RawClearBeforeReconcile(s); break;
+        case Fence::SettleForgedSource: Settle244ForgedSource(s); break;
+        case Fence::SettleRetainedOwnerBacked: Settle244RetainedOwnerBacked(s); break;
+        case Fence::RoleTerminalKeyRoles: Role244TerminalKeyRoles(s); break;
         case Fence::None: break;
     }
     Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
