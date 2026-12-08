@@ -69,18 +69,19 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
     for directory in args.client_include or ["/usr/include/mysql"]:
         flags.extend(["-I", directory])
     for test in args.test or fixtures:
+        compile_flags = flags.copy()
+        if test in (compile_fixture, "locked_inventory_collector_checks.cpp"):
+            for include in ("review_crypto", "approval_ledger"):
+                compile_flags += ["-I", str(Path(__file__).with_name("fixtures") / include)]
         if test == compile_fixture:
-            subprocess.run(args.compiler + flags + ["-fsyntax-only", "-I", str(work), "-I", str(database),
+            subprocess.run(args.compiler + compile_flags + ["-fsyntax-only", "-I", str(work), "-I", str(database),
                 "-I", str(database / "Implementation"), str(Path(__file__).with_name(test))], check=True, timeout=90)
             print("grant writer, restart marker, clearance and recovery status MySQL entry points compiled")
             continue
         binary = work / (Path(test).stem + ".exe")
-        compile_flags = flags.copy()
         libraries, run_args = [], []
         if test == "locked_inventory_collector_checks.cpp":
             from test_approval_ledger import initialize_approval_ledger
-            for include in ("review_crypto", "approval_ledger"):
-                compile_flags += ["-I", str(Path(__file__).with_name("fixtures") / include)]
             libraries = [args.crypto_library, args.sqlite_library]
             ledger = work / "native-status-ledger.sqlite"
             initialize_approval_ledger(ledger)
