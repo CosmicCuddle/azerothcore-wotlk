@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PB59GatewayReconciliation.h"
+#include "PB59RecoverySettlementAuthority.h"
 #include "PB59SignedRecoveryEvidence.h"
 #include <cstring>
 #include <sqlite3.h>
@@ -11,6 +12,7 @@ namespace PB59::Custody::RecoveryProof
 enum class ApprovalSpend { Committed, AlreadySpent, Refused, Unconfirmed };
 enum class ApprovalSpendStatus { Absent, ExactPendingSpend, ConflictingSpend, Unknown, ExactStillHeld, ExactSuccess };
 enum class ApprovalReconciliation { Committed, AlreadyRecorded, Refused, Unconfirmed };
+template<class Authority> class MySqlRecoveryStatusOwner;
 
 // Isolated authority storage. The trusted provider authenticates the
 // candidate before calling this class and hands it off only on Committed.
@@ -64,35 +66,33 @@ public:
         return ReadEvidence(db.get(), expected.binding.approval, *evidence);
     }
 
-    // Capture primary status outside the SQLite write transaction. The
-    // caller holds the topology fence through persistence. Only a terminal,
-    // exact authenticated attempt may add a disposition.
-    template<GatewayStatusSource Source>
-    [[nodiscard]] ApprovalReconciliation Reconcile(SpentApproval const& expected, ReviewIssuer const& issuer,
-        RecoveryStatusReader<Source>& reader) const
+private:
+    template<class Authority> friend class MySqlRecoveryStatusOwner;
+
+    // Only the single-use native owner can commit its observed result.
+    // The grant lease serializes invalidation through the commit.
+    template<class Current>
+    [[nodiscard]] ApprovalReconciliation CommitSettlement(SpentApproval const& expected, ReviewIssuer const& issuer,
+        ReconciliationResult result, RecoverySettlementAuthority::Lease const& lease, Current const& current) const
     {
         using Result = ApprovalReconciliation;
         auto const evidence = EncodeSpentApproval(expected, issuer);
-        if (!evidence)
-            return Result::Refused;
-        auto const previous = Read(expected, issuer);
-        if (previous == ApprovalSpendStatus::ExactStillHeld || previous == ApprovalSpendStatus::ExactSuccess)
-            return Result::AlreadyRecorded;
-        if (previous != ApprovalSpendStatus::ExactPendingSpend)
-            return previous == ApprovalSpendStatus::Unknown ? Result::Unconfirmed : Result::Refused;
-
-        auto const result = reader.InspectSpent(expected);
-        if (result == ReconciliationResult::ConflictingOrUnknown)
+        auto const digest = evidence ? EvidenceDigest(*evidence) : std::nullopt;
+        GatewayRequest const request{expected.binding.target, expected.binding.purpose, expected.binding.approval};
+        if (!digest || !lease.Matches(request, *digest) || !current() ||
+            (result != ReconciliationResult::StillHeld && result != ReconciliationResult::MatchingDurableSuccess))
             return Result::Refused;
         auto const wanted = result == ReconciliationResult::StillHeld
             ? ApprovalSpendStatus::ExactStillHeld : ApprovalSpendStatus::ExactSuccess;
         auto db = BeginWrite();
         if (!db)
             return Result::Unconfirmed;
-        auto const current = ReadEvidence(db.get(), expected.binding.approval, *evidence);
-        if (current == wanted)
+        auto const stored = ReadEvidence(db.get(), expected.binding.approval, *evidence);
+        if (!current() || !lease.Current())
+            return Result::Refused;
+        if (stored == wanted)
             return Result::AlreadyRecorded;
-        if (current != ApprovalSpendStatus::ExactPendingSpend)
+        if (stored != ApprovalSpendStatus::ExactPendingSpend)
             return Result::Unconfirmed;
         {
             auto insert = Prepare(db.get(),
@@ -105,10 +105,14 @@ public:
                 sqlite3_step(insert.get()) != SQLITE_DONE || sqlite3_changes(db.get()) != 1)
                 return Result::Unconfirmed;
         }
-        return ReadEvidence(db.get(), expected.binding.approval, *evidence) == wanted && Commit(db.get())
-            ? Result::Committed : Result::Unconfirmed;
+        if (ReadEvidence(db.get(), expected.binding.approval, *evidence) != wanted)
+            return Result::Unconfirmed;
+        if (!current() || !lease.Current())
+            return Result::Refused;
+        return Commit(db.get()) ? Result::Committed : Result::Unconfirmed;
     }
 
+public:
     // The caller must already hold the startup exclusion fence. Include
     // every retained timeline so an old, pending receipt still blocks.
     [[nodiscard]] std::optional<ExecutionDisposition> ReadExecutionDisposition() const noexcept

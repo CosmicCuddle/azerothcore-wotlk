@@ -59,7 +59,8 @@ with tempfile.TemporaryDirectory(prefix="pb59-readback-request-") as temp:
                  "PB59UnchangedRecoverySnapshot.h", "PB59MySqlUnchangedRecoverySnapshot.h",
                  "PB59RestartRecoverySnapshot.h", "PB59MySqlRestartRecoverySnapshot.h",
                  "PB59MySqlRecoveryStatusSession.h", "PB59MySqlRecoveryStatusOwner.h",
-                 "PB59CallerBoundRecoveryStatus.h"):
+                 "PB59CallerBoundRecoveryStatus.h", "PB59RecoverySettlementAuthority.h",
+                 "PB59TerminalSignerSeparation.h"):
         shutil.copyfile(player / name, work / name)
     shutil.copyfile(database / "DatabaseTransactionResult.h", work / "DatabaseTransactionResult.h")
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic"]

@@ -150,12 +150,6 @@ int SignedStatus(DurableApprovalLedger const& ledger, SpentApproval candidate, s
     auto const purpose = variant == "wrong-purpose" ? Purpose::ClearRestart : binding.purpose;
     DurableRecoveryStatusSource source(owner, ledger, fence, purpose, *reviewKey, keys);
     RecoveryStatusReader reader(source);
-    if (action == "signed-reconcile")
-    {
-        std::cout << static_cast<int>(ledger.Reconcile(candidate, Issuer, reader)) << '\n';
-        return 0;
-    }
-
     GatewayRequest const request{binding.target, binding.purpose, binding.approval};
     auto const result = reader.Inspect(request);
     if (variant == "reuse" && reader.Inspect(request) != ReconciliationResult::ConflictingOrUnknown)
@@ -165,35 +159,14 @@ int SignedStatus(DurableApprovalLedger const& ledger, SpentApproval candidate, s
     return 0;
 }
 
-struct StatusSource
+template<class Ledger, class Reader>
+concept PublicSettlement = requires(Ledger const& ledger, SpentApproval const& spend, Reader& reader)
 {
-    SpentApproval const& candidate;
-    std::string_view action;
-
-    std::optional<ReconciliationAttempt> ReadAuthenticatedAttempt(GatewayRequest const&)
-    {
-        auto lease = candidate.lease;
-        if (action == "reconcile-other-lease")
-            ++lease.transaction.serial;
-        return ReconciliationAttempt{candidate.binding, Original, {}, {}, lease};
-    }
-
-    bool ExecutionFencedAndTerminal(ReconciliationAttempt const&) { return action != "reconcile-live"; }
-
-    std::optional<CustodyStatusSnapshot> ReadPrimarySnapshot(ReconciliationAttempt const&)
-    {
-        CustodyStatusSnapshot snapshot{candidate.binding.target, candidate.lease.timeline,
-            Original, {}, {}, {}, {AuditState::Unresolved, {}, {}, {}}, {Original.owner}, Original.items};
-        if (action == "reconcile-success")
-        {
-            snapshot.audit = {AuditState::Complete, Resolution::VerifiedUnchanged,
-                candidate.binding.operatorId, candidate.binding.reviewDigest};
-            snapshot.activeOwners.clear();
-            snapshot.activeItems.clear();
-        }
-        return snapshot;
-    }
+    ledger.Reconcile(spend, Issuer, reader);
 };
+
+static_assert(!PublicSettlement<DurableApprovalLedger,
+    RecoveryStatusReader<DurableRecoveryStatusSource<SignedStatusOwner>>>);
 
 struct StartupOwner
 {
@@ -256,13 +229,6 @@ int main(int argc, char** argv)
             StartupReader reader{fence, action == "admit-held"};
             std::cout << static_cast<int>(InspectGatewayStartup(reader, authority, fence.scope)) << '\n';
         }
-        return 0;
-    }
-    if (action.starts_with("reconcile-"))
-    {
-        StatusSource source{candidate, action};
-        RecoveryStatusReader reader(source);
-        std::cout << static_cast<int>(ledger.Reconcile(candidate, Issuer, reader)) << '\n';
         return 0;
     }
     if (action == "read")

@@ -2,7 +2,9 @@
 #include "PB59CallerBoundRecoveryStatus.h"
 #include "PB59SignedTerminalRecovery.h"
 #include "fixtures/PB59Ed25519Fixture.h"
+#include <chrono>
 #include <cstring>
+#include <future>
 #include <iostream>
 
 namespace
@@ -270,6 +272,7 @@ std::optional<WholeInventoryObservation> Scan(std::span<std::uint32_t const> key
 Status::StartupFence constexpr StatusFence{{5, 2, {225}}, {33}, 44};
 Attempt constexpr StatusRoot{6, 7};
 ClearanceDigest constexpr ReviewDigest{231};
+ClearanceDigest auditDigest = ReviewDigest;
 ClearanceDigest constexpr PreviousReview{232};
 AllocatorIncarnation constexpr RestartAllocator{75};
 std::uint64_t constexpr PlanSerial = 19;
@@ -381,7 +384,7 @@ void PopulateStatus(FakeStatement& stmt, std::string_view table)
             root[14] = "fixture-operator";
             root[15] = restartCase != RestartCase::None ? "3" : childCase != ChildCase::None ? "2" : "1";
             if (statusCase != StatusCase::PartialAudit)
-                root[16] = statusCase == StatusCase::WrongDigest ? Bytes(ClearanceDigest{192}) : Bytes(ReviewDigest);
+                root[16] = statusCase == StatusCase::WrongDigest ? Bytes(ClearanceDigest{192}) : Bytes(auditDigest);
         }
         stmt.rows.push_back(std::move(root));
     }
@@ -485,6 +488,7 @@ void ResetStatus(StatusCase scenario, Fault injected = Fault::None)
 {
     Reset(injected);
     statusCase = scenario;
+    auditDigest = ReviewDigest;
     connection.server_status = SERVER_STATUS_IN_TRANS;
     if (scenario != StatusCase::ReadWrite)
         connection.server_status |= SERVER_STATUS_IN_TRANS_READONLY;
@@ -694,7 +698,7 @@ enum class StatusOwnerCase
 {
     Success, WrongCaller, RevokedCaller, NoReceipt, WrongReceipt, NoBind, LiveWorker, Incomplete,
     SharedObserver, StaleObserver, LostTerminal, ExpiredGrant, FutureGrant, ChangedGrant, ChangedSession,
-    WrongGrant, WrongBundle
+    WrongGrant, WrongBundle, Cleared
 };
 
 struct StatusRecords : ObserverAuthority
@@ -705,6 +709,7 @@ struct StatusRecords : ObserverAuthority
     unsigned evidenceReads = 0;
     std::array<std::optional<Status::SignedTerminalRecoveryEvidence>, 2> terminalEvidence{};
     unsigned terminalEvidenceReads = 0;
+    Status::RecoverySettlementAuthority* revokeDuringObservation = nullptr;
 
     [[nodiscard]] std::optional<Status::RecoveryStatusCaller> CurrentStatusCaller() noexcept
     {
@@ -743,38 +748,68 @@ struct StatusRecords : ObserverAuthority
     {
         CHECK(presented == grant);
         auto const index = terminalEvidenceReads++;
+        if (index == 1 && revokeDuringObservation)
+            revokeDuringObservation->Revoke();
         return index < terminalEvidence.size() ? terminalEvidence[index] : std::nullopt;
     }
 };
 
+static_assert(!Status::DurableStatusOwner<
+    Status::MySqlRecoveryStatusOwner<Status::CallerBoundRecoveryStatusProvider<StatusRecords>>>);
+
+void CheckSettlementRevocation(Status::RecoverySettlementGrant const& grant)
+{
+    using namespace Status;
+    RecoverySettlementAuthority authority(grant, [] { return 50; });
+    auto lease = authority.Acquire(grant.target);
+    CHECK(lease.has_value());
+    std::promise<void> ready;
+    auto started = ready.get_future();
+    auto revoker = std::async(std::launch::async, [&]
+    {
+        ready.set_value();
+        authority.Revoke();
+    });
+    started.wait();
+    CHECK(revoker.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+    CHECK(lease && lease->Current());
+    lease.reset();
+    revoker.get();
+    CHECK(!authority.Acquire(grant.target));
+}
+
 void CheckRetainedStatusOwner(StatusRecords const& baseRecords, Status::SpentApproval const& spend,
     Status::DurableApprovalLedger const& ledger, Status::MySqlRecoveryPrimary const& primary,
     Status::PinnedEvidenceKey const& reviewKey, Status::AuthorityEvidenceKeys const& keys,
-    Status::TerminalRecoveryWitness const& witness)
+    Status::TerminalRecoveryWitness const& witness, char const* ledgerPath, StatusCase snapshot)
 {
     using namespace Status;
     auto const& request = baseRecords.grant.request;
     Test::Ed25519Fixture const terminalSigner(23);
     auto const issuer = keys.spentApproval.identity;
-    auto const terminalKey = terminalSigner.Pinned(issuer);
+    ReviewIssuer const terminalIssuer{{72}, 1};
+    auto const terminalKey = terminalSigner.Pinned(terminalIssuer);
     CHECK(terminalKey.has_value());
     if (!terminalKey)
         return;
     auto const sign = [&](TerminalRecoveryWitness const& proof)
     {
-        auto const bytes = EncodeTerminalRecoveryWitness(proof, issuer);
+        auto const bytes = EncodeTerminalRecoveryWitness(proof, terminalIssuer);
         CHECK(bytes.has_value());
         auto const payload = bytes.value_or("");
         return SignedTerminalRecoveryEvidence{
-            proof, {issuer, terminalSigner.Sign(payload), EvidenceDigest(payload).value_or(ClearanceDigest{})}};
+            proof, {terminalIssuer, terminalSigner.Sign(payload), EvidenceDigest(payload).value_or(ClearanceDigest{})}};
     };
     auto const exact = sign(witness);
+    auto const observed = snapshot == StatusCase::Cleared ? ReconciliationResult::MatchingDurableSuccess :
+        ReconciliationResult::StillHeld;
     auto const run = [&](std::optional<SignedTerminalRecoveryEvidence> first,
         std::optional<SignedTerminalRecoveryEvidence> second, DurableApprovalLedger const& store,
         ReconciliationResult result, unsigned expectedReads, unsigned expectedSnapshots,
         StatusOwnerCase scenario = StatusOwnerCase::Success)
     {
-        ResetStatus(StatusCase::Held);
+        ResetStatus(snapshot);
+        auditDigest = spend.binding.reviewDigest;
         connection.server_status = SERVER_STATUS_AUTOCOMMIT;
         terminalIncomplete = true;
         StatusRecords records{{}, baseRecords.evidence, baseRecords.grant, scenario};
@@ -792,7 +827,7 @@ void CheckRetainedStatusOwner(StatusRecords const& baseRecords, Status::SpentApp
     };
 
     constexpr auto unknown = ReconciliationResult::ConflictingOrUnknown;
-    run(exact, exact, ledger, ReconciliationResult::StillHeld, 2, 1);
+    run(exact, exact, ledger, observed, 2, 1);
     run(std::nullopt, exact, ledger, unknown, 1, 0);
     run(exact, std::nullopt, ledger, unknown, 2, 1);
     run(exact, exact, ledger, unknown, 1, 1, StatusOwnerCase::RevokedCaller);
@@ -822,6 +857,78 @@ void CheckRetainedStatusOwner(StatusRecords const& baseRecords, Status::SpentApp
 
     DurableApprovalLedger const noReceipt("", {61});
     run(exact, exact, noReceipt, unknown, 0, 0);
+
+    using Result = ApprovalReconciliation;
+    auto const canonical = EncodeSpentApproval(spend, issuer).value_or("");
+    auto const digest = EvidenceDigest(canonical).value_or(ClearanceDigest{});
+    RecoverySettlementGrant const grant{{baseRecords.grant.caller, request, StatusFence, digest}, 49, 51};
+    CheckSettlementRevocation(grant);
+    auto const settle = [&](RecoverySettlementAuthority& settlement, SpentApproval const& requestedSpend,
+        Result expected, unsigned evidenceReads, bool revoke = false, bool hasTerminalEvidence = true,
+        StatusOwnerCase scenario = StatusOwnerCase::Success)
+    {
+        ResetStatus(snapshot);
+        auditDigest = spend.binding.reviewDigest;
+        connection.server_status = SERVER_STATUS_AUTOCOMMIT;
+        StatusRecords records{{}, baseRecords.evidence, baseRecords.grant, scenario};
+        if (hasTerminalEvidence)
+            records.terminalEvidence = {exact, exact};
+        if (revoke)
+            records.revokeDuringObservation = &settlement;
+        CallerBoundRecoveryStatusProvider authority(records);
+        MySqlRecoveryStatusOwner owner(authority, *terminalKey, MySqlCustodyConnection::Connection(&connection),
+            {StatusFence, Transaction.connection, "test_custody", primary.serverUuid, "observer@local", "status_role"},
+            Transaction);
+        CHECK(owner.Settle(requestedSpend, ledger, settlement, request.purpose, reviewKey, keys) == expected);
+        CHECK(observerCloses == 1 && records.evidenceReads == evidenceReads);
+        CHECK(owner.Settle(spend, ledger, settlement, request.purpose, reviewKey, keys) == Result::Refused);
+        CHECK(observerCloses == 1 && records.evidenceReads == evidenceReads);
+    };
+
+    RecoverySettlementAuthority valid(grant, [] { return 50; });
+    RecoverySettlementAuthority expired(grant, [] { return 51; });
+    settle(expired, spend, Result::Refused, 0);
+    for (auto mutation : {0, 1, 2, 3})
+    {
+        auto mismatch = grant;
+        switch (mutation)
+        {
+            case 0: ++mismatch.target.caller.session[0]; break;
+            case 1: ++mismatch.target.request.approval[0]; break;
+            case 2: ++mismatch.target.fence.token; break;
+            case 3: ++mismatch.target.spendDigest[0]; break;
+        }
+        RecoverySettlementAuthority wrong(mismatch, [] { return 50; });
+        settle(wrong, spend, Result::Refused, 0);
+    }
+    settle(valid, otherSpend, Result::Refused, 0);
+    settle(valid, spend, Result::Refused, 1, false, false);
+    settle(valid, spend, Result::Refused, 1, false, true, StatusOwnerCase::RevokedCaller);
+    RecoverySettlementAuthority revoked(grant, [] { return 50; });
+    settle(revoked, spend, Result::Refused, 1, true);
+    RecoverySettlementAuthority expiredDuringObservation(grant, [] { return observerCloses ? 51 : 50; });
+    settle(expiredDuringObservation, spend, Result::Refused, 1);
+    CHECK(ledger.Read(spend, issuer) == ApprovalSpendStatus::ExactPendingSpend);
+
+    sqlite3* raw = nullptr;
+    auto const opened = sqlite3_open_v2(ledgerPath, &raw, SQLITE_OPEN_READONLY, nullptr);
+    {
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> blocker(raw, sqlite3_close);
+        CHECK(opened == SQLITE_OK);
+        if (opened == SQLITE_OK)
+        {
+            CHECK(sqlite3_exec(blocker.get(), "BEGIN; SELECT 1 FROM approval_spend", nullptr, nullptr, nullptr) ==
+                SQLITE_OK);
+            settle(valid, spend, Result::Unconfirmed, 1);
+        }
+    }
+    CHECK(ledger.Read(spend, issuer) == ApprovalSpendStatus::ExactPendingSpend);
+    settle(valid, spend, Result::Committed, 1);
+    auto const disposition = snapshot == StatusCase::Cleared ? ApprovalSpendStatus::ExactSuccess :
+        ApprovalSpendStatus::ExactStillHeld;
+    CHECK(ledger.Read(spend, issuer) == disposition);
+    settle(valid, spend, Result::AlreadyRecorded, 0);
+    settle(expired, spend, Result::Refused, 0);
 }
 
 void CheckNativeStatusOwner(char const* ledgerPath)
@@ -843,9 +950,10 @@ void CheckNativeStatusOwner(char const* ledgerPath)
             StatusOwnerCase::LiveWorker, StatusOwnerCase::Incomplete, StatusOwnerCase::SharedObserver,
             StatusOwnerCase::StaleObserver, StatusOwnerCase::LostTerminal, StatusOwnerCase::ExpiredGrant,
             StatusOwnerCase::FutureGrant, StatusOwnerCase::ChangedGrant, StatusOwnerCase::ChangedSession,
-            StatusOwnerCase::WrongGrant, StatusOwnerCase::WrongBundle})
+            StatusOwnerCase::WrongGrant, StatusOwnerCase::WrongBundle, StatusOwnerCase::Cleared})
     {
-        ResetStatus(StatusCase::Held);
+        auto const snapshot = scenario == StatusOwnerCase::Cleared ? StatusCase::Cleared : StatusCase::Held;
+        ResetStatus(snapshot);
         auto const purpose = Purpose::ClearUnchanged;
         GatewayRequest const request{target, purpose, {1, static_cast<std::uint8_t>(scenario)}};
         SpentApproval spend{{target, purpose, operatorId, request.approval, {4}, {}}, execution, 31, 32, 40};
@@ -853,6 +961,7 @@ void CheckNativeStatusOwner(char const* ledgerPath)
             Resolution::VerifiedUnchanged, spend.binding.reviewDigest}, {}, {}, {}};
         auto const reviewed = EncodeLegacyReview(spend.binding, review, issuer).value_or("");
         spend.binding.reviewDigest = review.binding.digest = EvidenceDigest(reviewed).value_or(ClearanceDigest{});
+        auditDigest = spend.binding.reviewDigest;
         if (scenario != StatusOwnerCase::NoReceipt)
             CHECK(ledger.TrySpend(spend, issuer) == ApprovalSpend::Committed);
         if (scenario == StatusOwnerCase::WrongReceipt)
@@ -892,10 +1001,13 @@ void CheckNativeStatusOwner(char const* ledgerPath)
             {StatusFence, observer.connection, "test_custody", primary.serverUuid, "observer@local", "status_role"},
             observer);
         auto const result = owner.Inspect(request, ledger, purpose, reviewKey, keys);
-        CHECK(result == (scenario == StatusOwnerCase::Success ? ReconciliationResult::StillHeld :
-            ReconciliationResult::ConflictingOrUnknown));
+        if (scenario == StatusOwnerCase::Cleared)
+            CHECK(result == ReconciliationResult::MatchingDurableSuccess);
+        else
+            CHECK(result == (scenario == StatusOwnerCase::Success ? ReconciliationResult::StillHeld :
+                ReconciliationResult::ConflictingOrUnknown));
         CHECK(observerCloses == 1 && !current);
-        auto const snapshotExpected = scenario == StatusOwnerCase::Success ||
+        auto const snapshotExpected = scenario == StatusOwnerCase::Success || scenario == StatusOwnerCase::Cleared ||
             scenario == StatusOwnerCase::StaleObserver || scenario == StatusOwnerCase::LostTerminal ||
             scenario == StatusOwnerCase::RevokedCaller;
         CHECK(records.audits == (snapshotExpected ? 1u : 0u));
@@ -905,7 +1017,7 @@ void CheckNativeStatusOwner(char const* ledgerPath)
         CHECK(records.evidenceReads == (lookupExpected ? 1u : 0u));
         CHECK(owner.Inspect(request, ledger, purpose, reviewKey, keys) == ReconciliationResult::ConflictingOrUnknown);
         CHECK(observerCloses == 1 && (scenario != StatusOwnerCase::Success || terminalReads == 3));
-        if (scenario == StatusOwnerCase::Success)
+        if (scenario == StatusOwnerCase::Success || scenario == StatusOwnerCase::Cleared)
         {
             auto const observed = physical.ObserveTermination(execution, primary, observer.connection);
             auto const witness = observed ? BindTerminalRecoveryWitness(*observed, spend, issuer, 41) : std::nullopt;
@@ -921,7 +1033,7 @@ void CheckNativeStatusOwner(char const* ledgerPath)
                 CHECK(!physical.ObserveTermination(execution, primary, observer.connection));
                 CHECK(terminalKey &&
                     VerifyTerminalRecoveryWitness(*witness, signature, *terminalKey, spend, issuer, primary, 50));
-                CheckRetainedStatusOwner(records, spend, ledger, primary, reviewKey, keys, *witness);
+                CheckRetainedStatusOwner(records, spend, ledger, primary, reviewKey, keys, *witness, ledgerPath, snapshot);
             }
         }
     }
