@@ -108,7 +108,7 @@ python3 tests/pb59/grant_txn_db/run_native_journal_acceptance.py --root /root/pb
 | Run | Result | Report sha256 | Head |
 | --- | --- | --- | --- |
 | c244b-t | First pass, 9 new cases: 526 checks, 4 failed. Two harness errors: the AlreadyRecorded "reads nothing" checks counted the helper's follow-up `Inspect`. The other two failures are those cases' exit status. Every `DEFECT_*` and `ACCEPTED_*` expectation held | `67dad5d289afcecebddf73b8d6ef799d52e14492e172539efaa6eb94d630ea73` | `9d8a622c` |
-| c244b-u | RESULT_U | `SHA_U` | `69edfb0f` |
+| c244b-u | **13 cases, 737 checks, 0 failed**: the 9 new cases (527 checks, 61 of them `DEFECT_*`) plus 4 controls, `status244_retained_witness_after_observer_loss`, `status240_owner_matching_record`, `fence243_entry_point_binding_record_and_clear` and `native_commit_records` | `18eec6c91ce247d911f811a81e2222a0de5db9d9b9ca9c8f0d039fb3e8d81790` | `69edfb0f` |
 
 **Pins:**
 - `src/` at the run heads is identical to `8c8cf0ef`. The harness base is `6694e835` (#248).
@@ -117,4 +117,4 @@ python3 tests/pb59/grant_txn_db/run_native_journal_acceptance.py --root /root/pb
   `2594cb3d`, approval ledger `acf3bb61`, status owner `752331bf`, signed terminal recovery `1e90ebdc`,
   authenticated status `4d2755e3`, fenced clearance `3ba3c7f7`.
 - Fixtures: `PB59Ed25519Fixture.h` `bcead15e`, `test_approval_ledger.py` `a1326ca5` (instance 61, format 2).
-- Case source blob: CASE_BLOB.
+- Case source blob: `2587fad8` (c244b-u).
