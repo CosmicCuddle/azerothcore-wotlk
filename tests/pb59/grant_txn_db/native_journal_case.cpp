@@ -36,6 +36,17 @@
 #include <unistd.h>
 #include "PB59MySqlRestartGrantClearance.h"
 
+// Core #253 (with #252) replaced the transports and settlement surface this harness was written against. Built
+// against #253's headers, only the admission and settlement controls at the end of this file compile and run
+// (PB59_ADMISSION); every earlier case needs the 8c8cf0ef API and builds unchanged against those headers.
+#if __has_include("PB59RecoverySettlementAuthority.h")
+#define PB59_ADMISSION 1
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#else
+#define PB59_ADMISSION 0
+#endif
+
 #include <chrono>
 #include <future>
 #include <random>
@@ -243,7 +254,13 @@ enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAft
     RoleTerminalKeyRoles,
     // Future-pin refusal controls (prepared, not run on 8c8cf0ef)
     RefuseNonOwnerStillHeld, RefuseNonOwnerSuccess, RefuseOwnerSurface, RefuseRevokedCaller, RefuseRevokedGrant,
-    RefuseRawMarker, RefuseRawClear, RefuseUnspentRecord, RefuseUnspentClear, RefuseTerminalOverlap };
+    RefuseRawMarker, RefuseRawClear, RefuseUnspentRecord, RefuseUnspentClear, RefuseTerminalOverlap,
+#if PB59_ADMISSION
+    // Core #253 admission and settlement controls (CS01 #80 7516150605, Codex #80 7518369323)
+    AdmitRecord, AdmitSettleRefusals, AdmitRevokedCaller, AdmitRevokedStatusGrant, AdmitSettlementCallerChanged,
+    AdmitSettlementGrantExpired, AdmitSettlementGrantRevoked, AdmitTerminalOverlap, AdmitClearChain,
+#endif
+};
 
 struct Scenario
 {
@@ -671,6 +688,17 @@ std::map<std::string, Scenario> const Cases{
     {"refuse_e5_unspent_record", {.fence = Fence::RefuseUnspentRecord, .refusalOpenEnd = true}},
     {"refuse_e5_unspent_clear", {.fence = Fence::RefuseUnspentClear, .refusalOpenEnd = true}},
     {"refuse_e6_terminal_signer_overlap", {.fence = Fence::RefuseTerminalOverlap, .refusalOpenEnd = true}},
+#if PB59_ADMISSION
+    {"admit253_e5_record_refusals_then_spent_record", {.fence = Fence::AdmitRecord}},
+    {"admit253_e1_settle_refusals_then_owner_settles", {.fence = Fence::AdmitSettleRefusals}},
+    {"admit253_e1_caller_revoked_across_settlement", {.fence = Fence::AdmitRevokedCaller}},
+    {"admit253_e1_status_grant_revoked_across_settlement", {.fence = Fence::AdmitRevokedStatusGrant}},
+    {"admit253_e1_settlement_caller_changed_across_settlement", {.fence = Fence::AdmitSettlementCallerChanged}},
+    {"admit253_e1_settlement_grant_expired_across_settlement", {.fence = Fence::AdmitSettlementGrantExpired}},
+    {"admit253_e1_settlement_grant_revoked_across_settlement", {.fence = Fence::AdmitSettlementGrantRevoked}},
+    {"admit253_e6_terminal_signer_overlap_before_settle", {.fence = Fence::AdmitTerminalOverlap}},
+    {"admit253_e5_clear_refusals_then_spent_clear_to_ready", {.fence = Fence::AdmitClearChain}},
+#endif
 };
 
 char const* Name(S status)
@@ -1241,6 +1269,7 @@ SessionSwap* reviewSwap = nullptr;     // #243: swapped once the review is serve
 bool ApplyReviewSwap();
 void ApplyArmedSwap(MySqlSession& root, ClearanceTransaction const& lease);
 
+#if !PB59_ADMISSION
 // HARNESS review source for the marker. It owns its root connection, so two can run at once.
 struct Source
 {
@@ -1307,6 +1336,7 @@ struct Source
 };
 
 static_assert(MySqlRestartGrantSource<Source>);
+#endif
 
 MySqlCustodyConnection::Connection OperatorConnection(Scenario const& s, std::string const& socket,
     unsigned long& thread)
@@ -1355,6 +1385,7 @@ MySqlCustodyConnection::Connection OperatorConnection(Scenario const& s, std::st
     return MySqlCustodyConnection::Connection(mysql);
 }
 
+#if !PB59_ADMISSION
 struct Attempted
 {
     S status;
@@ -1401,6 +1432,7 @@ Attempted RecordOnce(Scenario const& s, std::string const& socket, ClearanceDige
         Check("lease_drifted_after_marker_insert", source.drifted && source.driftApplied);
     return {status, took, source.reviewServed};
 }
+#endif
 
 // The exact #197 clearance as the operator would run it next, on a root principal (HARNESS transport).
 class ClearTransport final : public PB59::CustodyDb::MySqlClearanceSession
@@ -1628,6 +1660,7 @@ std::array<std::pair<int, double>, 2> Simultaneously(Attempt&& attempt)
 }
 
 // Simultaneous markers for the same root with approvals A and B.
+#if !PB59_ADMISSION
 void ConcurrentRecord(Scenario const& s)
 {
     std::array<unsigned long, 2> threads{};
@@ -1658,10 +1691,12 @@ void ConcurrentRecord(Scenario const& s)
     }
     Check("exactly_one_concurrent_marker_recorded", recorded == 1, std::to_string(recorded));
 }
+#endif
 
 void ForgePhase(Scenario const& s);
 void FencePhase(Scenario const& s);
 
+#if !PB59_ADMISSION
 void Record(Scenario const& s)
 {
     if (s.forge != Forge::None)
@@ -1714,6 +1749,7 @@ void Record(Scenario const& s)
         "pb59_test_restart_approval"));
     Verify(s, before);
 }
+#endif
 
 
 // ---- clear (#206) ----------------------------------------------------------------------------------------------
@@ -1752,6 +1788,7 @@ bool SessionFault(ClearFault fault)
     }
 }
 
+#if !PB59_ADMISSION
 // HARNESS clearance source: the lease check, the clearance operator, and a fixture review that states the marker
 // this provider issued. Some faults make it serve forged or replayed reviews deliberately; the entry point must
 // refuse them alone. The kill faults end the lease from here once the open transaction has modified rows.
@@ -1843,6 +1880,7 @@ struct ClearSource
 };
 
 static_assert(MySqlRestartGrantClearanceSource<ClearSource>);
+#endif
 
 MySqlCustodyConnection::Connection ClearerConnection(Scenario const& s, std::string const& socket,
     unsigned long& thread)
@@ -1890,6 +1928,7 @@ MySqlRestartGrantClearanceSettings ClearSettings(Scenario const& s, unsigned lon
         s.clearFault == ClearFault::ZeroRowBound ? 0u : Bound}};
 }
 
+#if !PB59_ADMISSION
 struct ClearAttempted
 {
     CS status;
@@ -1962,6 +2001,7 @@ void ConcurrentClear(Scenario const& s, ClearanceDigest markerApproval)
     }
     Check("exactly_one_concurrent_clearance_committed", cleared == 1, std::to_string(cleared));
 }
+#endif
 
 void ClearPrivilegeChecks()
 {
@@ -2071,6 +2111,7 @@ void VerifyClear(Scenario const& s, std::string const& inventory, std::string co
         "pb59_test_restart_approval"));
 }
 
+#if !PB59_ADMISSION
 void ClearPhase(Scenario const& s)
 {
     {
@@ -2128,6 +2169,7 @@ void ClearPhase(Scenario const& s)
     }
     VerifyClear(s, inventory, evidence, custody);
 }
+#endif
 
 // ---- #213 negative controls (CS01 #80 7445056183) ----------------------------------------------------------------
 
@@ -2556,6 +2598,7 @@ MySqlCustodyConnection::Connection RawConnection(bool observer, Link link = Link
     return MySqlCustodyConnection::Connection(mysql);
 }
 
+#if !PB59_ADMISSION
 // The operator's dedicated lease with the exact native marker transport, not yet opened.
 struct FencedWorker
 {
@@ -2591,6 +2634,7 @@ struct FencedWorker
         return LeaseGone(thread);
     }
 };
+#endif
 
 bool ThreadGoneWithin(unsigned long thread, int milliseconds)
 {
@@ -2604,6 +2648,7 @@ bool ThreadGoneWithin(unsigned long thread, int milliseconds)
     return false;
 }
 
+#if !PB59_ADMISSION
 void FenceBindRecordTerminated(Scenario const& s)
 {
     Check("observer_created_threads_select_only", CreateObserver(true));
@@ -2897,6 +2942,7 @@ void FenceClientClosedServerRunning(Scenario const& s)
     Check("server_thread_ends", ThreadGoneWithin(worker.thread, 8000));
     Check("terminated_after_server_thread_ends", fence.ConfirmTerminated(worker.execution, primary));
 }
+#endif
 
 // ---- #232 fence enforcement (CS01 #80 7457273006, Codex #81 7446932286) ---------------------------------------------
 //
@@ -3018,6 +3064,7 @@ void ApplyArmedSwap(MySqlSession& root, ClearanceTransaction const& lease)
         commitSwap->Apply();
 }
 
+#if !PB59_ADMISSION
 std::string LiveSessions(unsigned long connection)
 {
     return Scalar("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = " + std::to_string(connection));
@@ -3336,6 +3383,7 @@ void Fence243EntryPointBinding(Scenario const& s)
     }
     Check("approvals_a_c_consumed_b_not", Consumed(ApprovalA) + Consumed(ApprovalB) + Consumed(ApprovalC) == "101");
 }
+#endif
 
 // ---- #240 status owner (CS01 #80 7457976636) ------------------------------------------------------------------
 //
@@ -3488,6 +3536,11 @@ struct StatusEvidence
     }
 };
 
+#if PB59_ADMISSION
+// #252: the principal and session the trusted provisioning binds a settlement grant to (HARNESS values).
+RP::RecoveryStatusCaller const SettlementCaller{Fill(0x5C), Fill(0x5D)};
+#endif
+
 // HARNESS authority bound to the authenticated caller (simulated) with a real grant audit.
 struct StatusAuthority
 {
@@ -3507,6 +3560,25 @@ struct StatusAuthority
     // Future-pin refusal controls: revoke after this authorization (the caller, or onRevoke's grant revocation).
     std::optional<unsigned> revokeAfterAuthorization;
     std::function<void()> onRevoke;
+
+#if PB59_ADMISSION
+    // #252 settlement caller: optionally another session after this many reads.
+    std::optional<RP::RecoveryStatusCaller> settlementCaller = SettlementCaller;
+    std::optional<unsigned> changeCallerAfter;
+    unsigned settlementCallerReads = 0, deniedAuthorizations = 0;
+    bool changedCallerServed = false;
+
+    [[nodiscard]] std::optional<RP::RecoveryStatusCaller> CurrentSettlementCaller() noexcept
+    {
+        ++settlementCallerReads;
+        if (changeCallerAfter && settlementCallerReads > *changeCallerAfter)
+        {
+            changedCallerServed = true;
+            return RP::RecoveryStatusCaller{SettlementCaller.principal, Fill(0x5E)};
+        }
+        return settlementCaller;
+    }
+#endif
 
     [[nodiscard]] std::optional<RP::StartupFence> CurrentStatusFence() noexcept
     {
@@ -3559,6 +3631,9 @@ struct StatusAuthority
     {
         ++authorizations;
         bool const authorized = callerAuthorized;
+#if PB59_ADMISSION
+        deniedAuthorizations += !authorized;
+#endif
         if (revokeAfterAuthorization && authorizations == *revokeAfterAuthorization)
         {
             // Future-pin refusal controls: the revocation lands just after this authorization.
@@ -3695,6 +3770,7 @@ StatusAuthority Holding(StatusEvidence const& signedBy)
     return authority;
 }
 
+#if !PB59_ADMISSION
 // Status setup common to the record cases: the fence observer, the status login, D and the fenced worker.
 struct StatusRun
 {
@@ -3747,12 +3823,14 @@ struct StatusRun
         Check("statement_history_off", StatementHistory(false));
     }
 };
+#endif
 
 std::string LedgerRead(StatusEvidence const& signedBy)
 {
     return std::to_string(static_cast<int>(StatusLedger().Read(signedBy.spend, StatusIssuer)));
 }
 
+#if !PB59_ADMISSION
 void Status240MatchingRecord(Scenario const& s)
 {
     StatusRun run(s);
@@ -3995,6 +4073,7 @@ void Status240EvidenceAndTermination(Scenario const& s)
     CheckInspected("terminated_without_marker", got, StatusResult::StillHeld);
     Check("review_digest_approval_unused", Consumed(signedBy.digest) == "0", Consumed(signedBy.digest));
 }
+#endif
 
 // ---- #244 retained terminal status (CS01 #80 7458968643) --------------------------------------------------------
 //
@@ -4052,6 +4131,7 @@ bool KillFenceObserver()
     return killed && LeaseGone(std::strtoul(connection.c_str(), nullptr, 10));
 }
 
+#if !PB59_ADMISSION
 void Status244AfterObserverLoss(Scenario const& s)
 {
     StatusRun run(s);
@@ -4273,6 +4353,7 @@ void Status244RevocationAndLedger(Scenario const& s)
     Check("no_custody_mutation", StatusCustody() == custody);
     Check("ledger_receipt_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
 }
+#endif
 
 // ---- #244 characterization child (CS01 #80 7515494858) ----------------------------------------------------------
 //
@@ -4379,6 +4460,7 @@ std::string Spent(ClearanceDigest const& approval)
     return LedgerSql("SELECT COUNT(*) FROM approval_spend WHERE approval_id = X'" + Hex(approval).substr(2) + "'");
 }
 
+#if !PB59_ADMISSION
 struct Settled
 {
     RP::ApprovalReconciliation result = RP::ApprovalReconciliation::Unconfirmed;
@@ -4462,6 +4544,7 @@ CS FencedClear(Scenario const& s, ClearanceDigest const& markerApproval)
     Check("fenced_clearance_execution_terminated", fence.ConfirmTerminated(execution, primary));
     return status;
 }
+#endif
 
 // The clearance principal's own login clears and releases root 1 directly, with no request or approval (#213 path).
 bool RawClearRoot()
@@ -4501,6 +4584,7 @@ bool RawMarkerForD(ClearanceDigest const& digest)
     return error == 0;
 }
 
+#if !PB59_ADMISSION
 // E3: the real ledger and startup gate, reconciled through the owner-backed composition, then the fenced clear.
 void Startup244ReconciledThenCleared(Scenario const& s)
 {
@@ -4769,6 +4853,7 @@ void Role244TerminalKeyRoles(Scenario const& s)
     Check("no_custody_mutation", StatusCustody() == custody);
     Check("ledger_receipt_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
 }
+#endif
 
 // ---- Future-pin refusal controls (CS01 #80 7516150605) ----------------------------------------------------------
 //
@@ -4805,6 +4890,7 @@ std::optional<RP::SignedTerminalRecoveryEvidence> AttestUnder(RP::PhysicalRecove
     return RP::SignedTerminalRecoveryEvidence{*witness, {issuer, key.Sign(*bytes), RP::EvidenceDigest(*bytes).value()}};
 }
 
+#if !PB59_ADMISSION
 struct SettleAttempt
 {
     RP::ApprovalReconciliation result = RP::ApprovalReconciliation::Unconfirmed;
@@ -5141,7 +5227,9 @@ void RefuseE6TerminalOverlap(Scenario const& s)
     CheckInspected("POSITIVE_independent_terminal_signer", got, StatusResult::MatchingDurableSuccess);
     Check("ledger_receipt_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
 }
+#endif
 
+#if !PB59_ADMISSION
 void FencePhase(Scenario const& s)
 {
     {
@@ -5214,6 +5302,836 @@ void FencePhase(Scenario const& s)
     std::string const after = InventoryFingerprint();
     Check("inventory_unchanged", after == before, before + " -> " + after);
 }
+#endif
+
+#if PB59_ADMISSION
+// ---- Core #253 admission and settlement controls (CS01 #80 7516150605, Codex #80 7518369323) -------------------
+//
+// The #251 refusal controls, adapted to the exact #253 pin (which contains #252). RecordMySqlRestartGrantMarker and
+// ClearMySqlRestartGrant now own admission: the retained signed bundle, the fence Bind and the one-use ledger spend.
+// MySqlRecoveryStatusOwner::Settle with a RecoverySettlementAuthority is the only settlement path. E4 (the raw marker
+// and the raw clear) waits for its own pin and is not here.
+//
+// REAL: MySQL 8.0 (the operator's, clearer's, fence observer's and status observer's logins and grants, REVOKE, KILL,
+// performance_schema), the exact entry points, MySqlRecoveryFence, MySqlRecoveryStatusOwner::Settle,
+// RecoverySettlementAuthority, DurableApprovalLedger on the runner's SQLite file, the startup gate, Ed25519.
+// SIMULATED (HARNESS): the retained-evidence store and the execution clock behind the record and clear source, the
+// lease attestation (PROCESSLIST) and the operator identity, the status caller and topology fence (as in #240/#244),
+// the settlement caller's principal and session, the settlement grant's provisioning and clock, the terminal
+// attester, and the signing keys (public deterministic fixture seeds).
+//
+// Labels: REFUSE_* must refuse on this pin. POSITIVE_* is the sanctioned path, which must succeed so that a refusal
+// is not a blanket failure. LAYER_* records what each attempt returned.
+
+// E1, compile time: no settlement except Settle, and no public status surface on the owner. Each concept is shown
+// to hold for a type that does expose the call, so the refusals are not vacuous.
+struct NonOwnerSource
+{
+    std::optional<RP::ReconciliationAttempt> ReadAuthenticatedAttempt(RP::GatewayRequest const&);
+    bool ExecutionFencedAndTerminal(RP::ReconciliationAttempt const&);
+    std::optional<RP::CustodyStatusSnapshot> ReadPrimarySnapshot(RP::ReconciliationAttempt const&);
+};
+
+static_assert(RP::GatewayStatusSource<NonOwnerSource>);
+using NonOwnerReader = RP::RecoveryStatusReader<NonOwnerSource>;
+using AnyCurrent = bool (*)() noexcept;
+
+template<class Ledger>
+concept PublicReconcile = requires(Ledger const& ledger, RP::SpentApproval const& spent, NonOwnerReader& reader)
+{
+    ledger.Reconcile(spent, StatusIssuer, reader);
+};
+
+template<class Ledger>
+concept PublicCommitSettlement = requires(Ledger const& ledger, RP::SpentApproval const& spent,
+    RP::RecoverySettlementAuthority::Lease const& lease, AnyCurrent const& current)
+{
+    ledger.CommitSettlement(spent, StatusIssuer, RP::ReconciliationResult::MatchingDurableSuccess, lease, current);
+};
+
+struct ExposedLedger
+{
+    RP::ApprovalReconciliation Reconcile(RP::SpentApproval const&, RP::ReviewIssuer const&, NonOwnerReader&) const;
+    RP::ApprovalReconciliation CommitSettlement(RP::SpentApproval const&, RP::ReviewIssuer const&,
+        RP::ReconciliationResult, RP::RecoverySettlementAuthority::Lease const&, AnyCurrent const&) const;
+};
+
+struct ExposedOwner
+{
+    std::optional<RP::StartupFence> CurrentStatusFence() noexcept;
+    std::optional<RP::SignedStatusEvidence> ReadAuthorizedStatusEvidence(RP::GatewayRequest const&,
+        RP::StartupFence const&);
+    bool ConfirmStatusExecutionTerminated(RP::SpentApproval const&, RP::ReviewIssuer const&, RP::StartupFence const&);
+    std::optional<RP::CustodyStatusSnapshot> ReadPrimaryStatusSnapshot(RP::ReconciliationAttempt const&,
+        RP::StartupFence const&);
+};
+
+static_assert(PublicReconcile<ExposedLedger> && PublicCommitSettlement<ExposedLedger> &&
+    RP::DurableStatusOwner<ExposedOwner>);
+static_assert(!PublicReconcile<RP::DurableApprovalLedger>, "E1: a non-owner reader can settle");
+static_assert(!PublicCommitSettlement<RP::DurableApprovalLedger>, "E1: the settlement commit is public");
+static_assert(!RP::DurableStatusOwner<RP::MySqlRecoveryStatusOwner<StatusAuthority>>, "E1: owner surface is public");
+
+// HARNESS record and clear source: the lease check, the operator, the retained signed bundle and the execution
+// clock. It never sees a database handle or the ledger.
+struct AdmissionSource
+{
+    ClearanceTransaction lease;
+    std::string account, operatorId;
+    std::uint64_t time = 30;
+    std::optional<RP::SignedRestartRecoveryEvidence> evidence{};
+    unsigned evidenceReads = 0;
+    std::shared_ptr<MySqlSession> root = std::make_shared<MySqlSession>(socketPath, Custody, Expected());
+
+    bool Attested(ClearanceTransaction const& transaction, StoreScope const& scope) noexcept
+    {
+        return transaction == lease && scope == Scope() && LeaseLive(*root, transaction, account);
+    }
+
+    std::optional<std::string_view> Operator(ClearanceTransaction const& transaction) noexcept
+    {
+        if (transaction != lease)
+            return std::nullopt;
+        return std::string_view(operatorId);
+    }
+
+    bool LeaseAttested(ClearanceTransaction const& transaction, StoreScope const& scope) noexcept
+    {
+        return Attested(transaction, scope);
+    }
+
+    bool ClearanceLeaseAttested(ClearanceTransaction const& transaction, StoreScope const& scope) noexcept
+    {
+        return Attested(transaction, scope);
+    }
+
+    std::optional<std::string_view> CurrentRecoveryOperator(ClearanceTransaction const& transaction) noexcept
+    {
+        return Operator(transaction);
+    }
+
+    std::optional<std::string_view> CurrentClearanceOperator(ClearanceTransaction const& transaction) noexcept
+    {
+        return Operator(transaction);
+    }
+
+    std::optional<RP::SignedRestartRecoveryEvidence> ReadDurablyRetainedRestartEvidence(RP::GatewayRequest const&,
+        RP::ExecutionLease const&)
+    {
+        ++evidenceReads;
+        return evidence;
+    }
+
+    std::uint64_t ExecutionTime() noexcept { return time; }
+};
+
+static_assert(MySqlRestartGrantSource<AdmissionSource> && MySqlRestartGrantClearanceSource<AdmissionSource>);
+// E5, compile time: neither transport can be built outside its admitting entry point.
+static_assert(!std::is_constructible_v<MySqlRestartGrantMarkerTransport<AdmissionSource>,
+    MySqlCustodyConnection::Connection, MySqlRestartGrantMarkerSettings, AdmissionSource&>);
+static_assert(!std::is_constructible_v<RestartGrantDetail::MySqlRestartGrantClearanceTransport<AdmissionSource>,
+    MySqlCustodyConnection::Connection, MySqlRestartGrantClearanceSettings, AdmissionSource&>);
+
+void ResignSpend(RP::SignedRestartRecoveryEvidence& evidence, RP::Test::Ed25519Fixture const& key = spender)
+{
+    evidence.signatures.spentApproval = StatusEvidence::Signed(key,
+        RP::EncodeSpentApproval(evidence.proof.spent, StatusIssuer).value());
+}
+
+void ResignMarkerWitness(RP::SignedRestartRecoveryEvidence& evidence,
+    RP::Test::Ed25519Fixture const& key = markerSigner)
+{
+    evidence.signatures.markerWitness = StatusEvidence::Signed(key,
+        RP::EncodeMarkerWitness(*evidence.proof.prior, StatusIssuer).value());
+}
+
+// The authority's ClearRestart bundle for approval C: the marker recorded under D, the clearer's review R_C, the
+// spend, the same materialization, and the acknowledged marker with its witness (HARNESS signer keys).
+struct ClearEvidence : StatusEvidence
+{
+    ClearEvidence(Scenario const& s, StatusEvidence const& record) : StatusEvidence(s)
+    {
+        RecordedRestartGrantMarker const marker{Scope(), Root, Allocator(), JournalDigest(s.reviewed), record.digest,
+            OperatorId};
+        RP::ApprovalBinding binding{RP::RootIdentity{Scope(), Root}, RP::Purpose::ClearRestart, ClearerId, ApprovalC,
+            Fill(0x5B), marker};
+        auto review = FixtureReview(s, RestartGrantMarkerRequest{Scope(), Root, binding.reviewDigest}, ClearerId);
+        digest = RP::EvidenceDigest(RP::EncodeRestartReview(binding, review, StatusIssuer).value()).value();
+        binding.reviewDigest = review.binding.digest = digest;
+        auto const reviewBytes = RP::EncodeRestartReview(binding, review, StatusIssuer).value();
+        spend = {binding, record.spend.lease, 20, 21, 50};
+        evidence.proof.spent = spend;
+        evidence.proof.review = std::move(review);
+        evidence.proof.signature = reviewer.Sign(reviewBytes);
+        evidence.proof.prior = RP::AcknowledgedMarker{marker, StatusApproval, FenceTimeline};
+        ResignMarkerWitness(evidence);
+        Resign();
+    }
+};
+
+struct AdmitOptions
+{
+    bool noEvidence = false;
+    std::function<void(RP::SignedRestartRecoveryEvidence&)> tamper{};
+    std::string operatorId{};               // default: the principal's own
+    std::uint64_t time = 30;                // ExecutionTime (the spend is valid for [21, 50))
+    std::uint8_t ledgerInstance = 61;
+    std::optional<RP::Purpose> requestPurpose{};
+};
+
+struct Admitted
+{
+    std::optional<S> recorded;
+    std::optional<CS> cleared;
+    std::string name;
+    RP::MySqlRecoveryPrimary primary;
+    std::unique_ptr<RP::MySqlRecoveryFence> fence;
+    unsigned long observerThread = 0;
+    RP::ExecutionLease execution{};
+    unsigned evidenceReads = 0;
+    bool leaseGone = false, terminated = false;
+};
+
+// One attempt through the exact entry point on a fresh lease and a fresh fence: the operator's marker (approval
+// StatusApproval) or the clearer's clearance (approval C). The bundle is re-signed for this execution first.
+Admitted Admit(bool clear, Scenario const& s, StatusEvidence& signedBy, AdmitOptions const& options = {})
+{
+    Admitted out;
+    out.primary = Primary();
+    out.fence = std::make_unique<RP::MySqlRecoveryFence>(RawConnection(true, Link::Exact, &out.observerThread),
+        out.primary);
+    unsigned long thread = 0;
+    auto connection = clear ? ClearerConnection(s, socketPath, thread) : OperatorConnection(s, socketPath, thread);
+    MySqlRestartGrantMarkerSettings const settings = clear ? ClearSettings(s, thread) :
+        MySqlRestartGrantMarkerSettings{Scope(), ClearanceTransaction{LeaseAllocator(), thread, 1},
+            MySqlCustodySessionSettings{Custody, Characters, OperatorId, RoleId, Bound, Bound}};
+    out.execution = {settings.lease, clear ? Fill(0x7B) : FenceExecutor, FenceTimeline};
+    signedBy.Lease(out.execution);
+    AdmissionSource source{settings.lease, clear ? ClearerAccount : OperatorAccount,
+        options.operatorId.empty() ? (clear ? ClearerId : OperatorId) : options.operatorId, options.time};
+    if (!options.noEvidence)
+    {
+        source.evidence = signedBy.evidence;
+        if (options.tamper)
+            options.tamper(*source.evidence);
+    }
+    auto const ledger = StatusLedger(options.ledgerInstance);
+    auto const& approved = signedBy.spend.binding;
+    RP::GatewayRequest const request{approved.target, options.requestPurpose.value_or(approved.purpose),
+        approved.approval};
+    MySqlRestartFenceBinding const binding{*out.fence, out.execution, out.primary};
+    MySqlRestartExecutionAuthority const authority{ledger, signedBy.reviewKey, signedBy.keys};
+    if (clear)
+    {
+        out.cleared = ClearMySqlRestartGrant(std::move(connection), settings, source, request, binding, authority);
+        out.name = Name(*out.cleared);
+    }
+    else
+    {
+        out.recorded = RecordMySqlRestartGrantMarker(std::move(connection), settings, source, request, binding,
+            authority);
+        out.name = Name(*out.recorded);
+    }
+    out.evidenceReads = source.evidenceReads;
+    out.leaseGone = LeaseGone(thread);
+    out.terminated = out.fence->ConfirmTerminated(out.execution, out.primary);
+    return out;
+}
+
+std::string AdmissionState()
+{
+    return LedgerRows() + "#" + StatusCustody() + "#" + RootState() + "#" + HeldKeys();
+}
+
+// A refused admission records or clears nothing, spends nothing and closes its lease.
+void CheckRefusedAdmission(std::string const& label, Admitted const& got, std::string const& before)
+{
+    bool const succeeded = got.recorded == S::RecordedDurably || got.cleared == CS::ClearedDurably;
+    std::string const after = AdmissionState();
+    Check(label, !succeeded, got.name);
+    Check(label + "_nothing_written_or_spent", after == before, before + " -> " + after);
+    Check(label + "_lease_closed", got.leaseGone);
+    Emit("LAYER_" + label, true, got.name + " evidence_reads " + std::to_string(got.evidenceReads) +
+        " fence_bound_and_terminated " + (got.terminated ? "1" : "0"));
+}
+
+bool Committed(RP::ApprovalReconciliation result)
+{
+    return result == RP::ApprovalReconciliation::Committed;
+}
+
+// Admission setup: the fence observer login, the status login and statement history.
+struct AdmissionRun
+{
+    Scenario const& s;
+    StatusEvidence signedBy;
+    bool const prepared;
+
+    static bool Prepare()
+    {
+        bool const observer = CreateObserver(true), status = CreateStatusObserver(), history = StatementHistory(true);
+        Check("observer_created_threads_select_only", observer);
+        Check("status_observer_created", status);
+        Check("statement_history_on", history);
+        return observer && status && history;
+    }
+
+    explicit AdmissionRun(Scenario const& scenario) : s(scenario), signedBy(scenario), prepared(Prepare()) {}
+
+    ~AdmissionRun()
+    {
+        Check("status_observer_dropped", DropStatusObserver());
+        Check("statement_history_off", StatementHistory(false));
+    }
+};
+
+// The sanctioned record: an unused approval, the retained bundle for this execution, the entry point spends it.
+Admitted RecordSpent(AdmissionRun& run)
+{
+    auto got = Admit(false, run.s, run.signedBy);
+    Check("POSITIVE_E5_spent_admission_records", got.recorded == S::RecordedDurably, got.name);
+    Check("POSITIVE_E5_record_lease_closed_and_execution_terminated", got.leaseGone && got.terminated);
+    Check("POSITIVE_E5_record_spend_committed_pending", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+    return got;
+}
+
+// The settlement grant's clock (HARNESS). It can expire after a number of reads.
+struct SettlementClock
+{
+    std::optional<unsigned> validReads;
+    unsigned reads = 0, expiredServed = 0;
+
+    std::uint64_t Read()
+    {
+        ++reads;
+        if (validReads && reads > *validReads)
+        {
+            ++expiredServed;
+            return 250;
+        }
+        return 150;
+    }
+};
+
+RP::RecoverySettlementGrant SettlementGrantFor(StatusEvidence const& signedBy, RP::StartupFence const& fence)
+{
+    auto const& approved = signedBy.spend.binding;
+    auto const digest = RP::EvidenceDigest(RP::EncodeSpentApproval(signedBy.spend, StatusIssuer).value()).value();
+    return {{SettlementCaller, {approved.target, approved.purpose, approved.approval}, fence, digest}, 100, 200};
+}
+
+struct SettleOptions
+{
+    RP::PinnedEvidenceKey const* terminalKey = nullptr;
+    std::function<void(RP::RecoverySettlementGrant&)> grant{};  // alters the provisioned grant
+    std::optional<unsigned> validClockReads{};
+    bool revokeBefore = false;
+    std::optional<RP::Purpose> purpose{};
+    RP::SpentApproval const* spent = nullptr;                   // default: the bundle's own spend
+    std::uint8_t ledgerInstance = 61;
+    std::function<void(StatusAuthority&, RP::RecoverySettlementAuthority&)> arm{};
+    std::function<void(RP::RecoverySettlementAuthority&, RP::RecoverySettlementGrant const&)> afterSettle{};
+};
+
+struct Settlement
+{
+    RP::ApprovalReconciliation result = RP::ApprovalReconciliation::Unconfirmed, second = result;
+    StatusAuthority authority;
+    SettlementClock clock;
+    Ran ran;
+    std::string sessionsAfter, errors;
+};
+
+// One owner on a fresh status connection, one Settle, then the same owner's single-use refusal.
+Settlement SettleOnce(RP::MySqlRecoveryFence& fence, StatusAuthority authority, StatusEvidence const& signedBy,
+    SettleOptions const& options = {})
+{
+    Settlement out;
+    out.authority = std::move(authority);
+    unsigned long thread = 0;
+    auto connection = StatusConnection(thread);
+    std::string const psThread = PsThreadOf(thread);
+    std::string const mark = HistoryMark(psThread);
+    RP::MySqlCustodyObserverSettings settings{out.authority.fence, thread, Custody, ServerUuid(), StatusAccountId,
+        StatusRoleId};
+    ClearanceTransaction const observer{LeaseAllocator(), thread, 1};
+    auto const ledger = StatusLedger(options.ledgerInstance);
+    auto const& spent = options.spent ? *options.spent : signedBy.spend;
+    auto const purpose = options.purpose.value_or(signedBy.spend.binding.purpose);
+    auto grant = SettlementGrantFor(signedBy, StatusFence);
+    if (options.grant)
+        options.grant(grant);
+    auto clock = std::make_shared<SettlementClock>();
+    clock->validReads = options.validClockReads;
+    RP::RecoverySettlementAuthority settlement(grant, [clock] { return clock->Read(); });
+    if (options.revokeBefore)
+        settlement.Revoke();
+    if (options.arm)
+        options.arm(out.authority, settlement);
+    auto const settle = [&](auto& owner)
+    {
+        out.result = owner.Settle(spent, ledger, settlement, purpose, signedBy.reviewKey, signedBy.keys);
+        out.second = owner.Settle(spent, ledger, settlement, purpose, signedBy.reviewKey, signedBy.keys);
+    };
+    if (options.terminalKey)
+    {
+        RP::MySqlRecoveryStatusOwner owner(out.authority, *options.terminalKey, std::move(connection),
+            std::move(settings), observer);
+        settle(owner);
+    }
+    else
+    {
+        RP::MySqlRecoveryStatusOwner owner(out.authority, fence, std::move(connection), std::move(settings),
+            observer);
+        settle(owner);
+    }
+    if (options.afterSettle)
+        options.afterSettle(settlement, grant);
+    out.authority.onRevoke = nullptr;
+    out.clock = *clock;
+    LeaseGone(thread);
+    out.sessionsAfter = StatusSessions();
+    out.ran = RanSince(psThread, mark);
+    out.errors = Scalar("SELECT IFNULL(GROUP_CONCAT(MYSQL_ERRNO ORDER BY EVENT_ID), '') FROM "
+        "performance_schema.events_statements_history_long WHERE MYSQL_ERRNO <> 0 AND THREAD_ID = " + psThread +
+        " AND EVENT_ID > " + mark);
+    return out;
+}
+
+std::string Counts(Settlement const& got)
+{
+    auto const& a = got.authority;
+    return std::string(Name(got.result)) + " second " + Name(got.second) + " authorizations " +
+        std::to_string(a.authorizations) + " denied " + std::to_string(a.deniedAuthorizations) + " evidence " +
+        std::to_string(a.evidenceReads) + " audits " + std::to_string(a.audits) + " terminal " +
+        std::to_string(a.terminalReads) + " settlement_caller " + std::to_string(a.settlementCallerReads) +
+        " clock " + std::to_string(got.clock.reads) + " statements " + std::to_string(got.ran.total) + " errors " +
+        (got.errors.empty() ? "-" : got.errors);
+}
+
+// Every Settle closes its status connection and refuses a second call on the same owner.
+void CheckSettlement(std::string const& label, Settlement const& got, bool committed)
+{
+    Check(label, Committed(got.result) == committed, Name(got.result));
+    Check(label + "_single_use", got.second == RP::ApprovalReconciliation::Refused, Name(got.second));
+    Check(label + "_status_connection_closed", got.sessionsAfter == "0", got.sessionsAfter);
+    Emit("LAYER_" + label, true, Counts(got));
+}
+
+bool KillObserver(unsigned long thread)
+{
+    return Admin().Raw("KILL CONNECTION " + std::to_string(thread)) && LeaseGone(thread);
+}
+
+// E5 record: every refusal before the positive, then the replay of the spent approval.
+void Admit253Record(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const refused = [&](std::string const& label, AdmitOptions const& options)
+    {
+        std::string const before = AdmissionState();
+        CheckRefusedAdmission(label, Admit(false, s, run.signedBy, options), before);
+        Check(label + "_approval_unspent", LedgerRead(run.signedBy) == "0", LedgerRead(run.signedBy));
+    };
+    refused("REFUSE_E5_record_without_retained_evidence", {.noEvidence = true});
+    refused("REFUSE_E5_record_evidence_for_another_execution", {.tamper = [](auto& e) {
+        e.proof.spent.lease.transaction.connection += 1000;
+        ResignSpend(e);
+    }});
+    refused("REFUSE_E5_record_evidence_for_another_root", {.tamper = [](auto& e) {
+        e.proof.spent.binding.target.root.ordinal = 2;
+        ResignSpend(e);
+    }});
+    refused("REFUSE_E5_record_spend_signed_by_marker_key", {.tamper = [](auto& e) { ResignSpend(e, markerSigner); }});
+    refused("REFUSE_E5_record_review_signed_by_spend_key", {.tamper = [](auto& e) {
+        e.proof.signature = spender.Sign(RP::EncodeRestartReview(e.proof.spent.binding, e.proof.review,
+            StatusIssuer).value());
+    }});
+    refused("REFUSE_E5_record_other_operator", {.operatorId = "pb59_other_operator@localhost"});
+    refused("REFUSE_E5_record_execution_before_spend", {.time = 20});
+    refused("REFUSE_E5_record_execution_at_expiry", {.time = 50});
+    refused("REFUSE_E5_record_request_for_clear_purpose", {.requestPurpose = RP::Purpose::ClearRestart});
+    refused("REFUSE_E5_record_other_ledger_instance", {.ledgerInstance = 62});
+
+    auto const record = RecordSpent(run);
+    auto const spent = run.signedBy.spend;
+    std::string const before = AdmissionState();
+    auto const replay = Admit(false, s, run.signedBy);
+    CheckRefusedAdmission("REFUSE_E5_record_replayed_spent_approval", replay, before);
+    Check("REFUSE_E5_replay_left_first_spend_pending", std::to_string(static_cast<int>(StatusLedger().Read(spent,
+        StatusIssuer))) == "1", LedgerRows());
+    run.signedBy.Lease(record.execution);
+    auto const boot = Startup("pending_record");
+    Check("REFUSE_E5_unsettled_record_not_ready", boot != BootStatus::Ready, Name(boot));
+}
+
+// E1 settlement: every refusal leaves the spend pending; the owner then settles once, and only once.
+void Admit253SettleRefusals(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    auto& fence = *record.fence;
+    auto const& signedBy = run.signedBy;
+    auto const refused = [&](std::string const& label, StatusAuthority authority, SettleOptions const& options)
+    {
+        auto const got = SettleOnce(fence, std::move(authority), signedBy, options);
+        CheckSettlement(label, got, false);
+        Check(label + "_spend_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
+    };
+    auto const grant = [](std::function<void(RP::RecoverySettlementGrant&)> alter)
+    {
+        SettleOptions options;
+        options.grant = std::move(alter);
+        return options;
+    };
+    refused("REFUSE_E1_grant_other_caller_session", Holding(signedBy), grant([](auto& g) {
+        g.target.caller.session = Fill(0x5E); }));
+    refused("REFUSE_E1_grant_other_approval", Holding(signedBy), grant([](auto& g) {
+        g.target.request.approval = ApprovalC; }));
+    refused("REFUSE_E1_grant_other_purpose", Holding(signedBy), grant([](auto& g) {
+        g.target.request.purpose = RP::Purpose::ClearRestart; }));
+    refused("REFUSE_E1_grant_other_fence_token", Holding(signedBy), grant([](auto& g) { g.target.fence.token = 8; }));
+    refused("REFUSE_E1_grant_other_spend_digest", Holding(signedBy), grant([](auto& g) {
+        g.target.spendDigest = Fill(0x99); }));
+    refused("REFUSE_E1_grant_expired", Holding(signedBy), grant([](auto& g) { g.validUntil = 150; }));
+    refused("REFUSE_E1_grant_not_yet_valid", Holding(signedBy), grant([](auto& g) { g.validFrom = 151; }));
+    refused("REFUSE_E1_grant_without_start", Holding(signedBy), grant([](auto& g) { g.validFrom = 0; }));
+    refused("REFUSE_E1_grant_revoked_before_use", Holding(signedBy), {.revokeBefore = true});
+    auto noCaller = Holding(signedBy);
+    noCaller.settlementCaller.reset();
+    refused("REFUSE_E1_no_settlement_caller", std::move(noCaller), {});
+    auto otherCaller = Holding(signedBy);
+    otherCaller.settlementCaller = RP::RecoveryStatusCaller{Fill(0x5F), SettlementCaller.session};
+    refused("REFUSE_E1_other_settlement_principal", std::move(otherCaller), {});
+    auto unauthorized = Holding(signedBy);
+    unauthorized.callerAuthorized = false;
+    refused("REFUSE_E1_status_caller_unauthorized", std::move(unauthorized), {});
+    auto noFence = Holding(signedBy);
+    noFence.fenceHeld = false;
+    refused("REFUSE_E1_topology_fence_lost", std::move(noFence), {});
+    refused("REFUSE_E1_settle_as_other_purpose", Holding(signedBy), {.purpose = RP::Purpose::ClearRestart});
+    auto otherTimeline = signedBy.spend;
+    otherTimeline.lease.timeline = Fill(0x7F);
+    refused("REFUSE_E1_spend_on_other_timeline", Holding(signedBy), {.spent = &otherTimeline});
+    refused("REFUSE_E1_other_ledger_instance", Holding(signedBy), {.ledgerInstance = 62});
+    // The retained bundle names another execution than the spend being settled.
+    auto otherSpend = Holding(signedBy);
+    auto bundle = signedBy.evidence;
+    bundle.proof.spent.lease.transaction.connection += 1000;
+    ResignSpend(bundle);
+    otherSpend.evidence = bundle;
+    refused("REFUSE_E1_evidence_for_another_spend", std::move(otherSpend), {});
+    refused("REFUSE_E1_no_retained_evidence", StatusAuthority{}, {});
+
+    auto const settled = SettleOnce(fence, Holding(signedBy), signedBy);
+    CheckSettlement("POSITIVE_E1_owner_settles_recorded_marker", settled, true);
+    Check("POSITIVE_E1_spend_settled_success", LedgerRead(signedBy) == "5", LedgerRead(signedBy));
+    auto const again = SettleOnce(fence, Holding(signedBy), signedBy);
+    Check("settled_again_on_a_new_owner_already_recorded", again.result == RP::ApprovalReconciliation::AlreadyRecorded,
+        Name(again.result));
+    auto const boot = Startup("settled_record_root_held");
+    Check("settled_record_with_root_held_not_ready", boot != BootStatus::Ready, Name(boot));
+}
+
+struct LoopAttempt
+{
+    RP::ApprovalReconciliation result;
+    bool fired = false, observed = false;
+    std::string detail;
+};
+
+// For every N the settlement reaches, a revocation lands after the Nth check. No attempt in which a later check saw
+// the revocation may commit; a refused attempt leaves the spend pending. The loop ends at the first commit, which
+// must be one where no check saw the revocation: it landed after the commit's last check, or never fired.
+void RevocationLoop(std::string const& what, StatusEvidence const& signedBy,
+    std::function<LoopAttempt(unsigned)> const& attempt)
+{
+    std::string trail;
+    bool observedSettled = false, ledgerMoved = false, positive = false;
+    for (unsigned n = 1; n <= 64; ++n)
+    {
+        auto const got = attempt(n);
+        trail += std::to_string(n) + ":" + Name(got.result) + (!got.fired ? "(never-fired)" : got.observed ?
+            "(observed)" : "(after-last-check)") + got.detail + " ";
+        if (Committed(got.result))
+        {
+            observedSettled = got.observed;
+            positive = !got.observed && LedgerRead(signedBy) == "5";
+            break;
+        }
+        if (LedgerRead(signedBy) != "1")
+            ledgerMoved = true;
+        if (!got.fired)
+            break;
+    }
+    Emit("LAYER_revocation_trail_" + what, true, trail);
+    Check("REFUSE_E1_" + what + "_observed_revocation_never_settles", !observedSettled, trail);
+    Check("REFUSE_E1_" + what + "_refused_attempts_leave_spend_pending", !ledgerMoved, trail);
+    Check("POSITIVE_" + what + "_settles_once_no_check_saw_revocation", positive, trail);
+}
+
+// The status caller loses its authorization after the Nth authorization check.
+void Admit253RevokedCaller(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    RevocationLoop("status_caller", run.signedBy, [&](unsigned n) {
+        auto authority = Holding(run.signedBy);
+        authority.revokeAfterAuthorization = n;
+        auto const got = SettleOnce(*record.fence, std::move(authority), run.signedBy);
+        return LoopAttempt{got.result, got.authority.authorizations >= n, got.authority.deniedAuthorizations > 0, ""};
+    });
+}
+
+// The status role loses SELECT on the marker table after the Nth authorization check (a real REVOKE).
+void Admit253RevokedStatusGrant(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    std::string const marker = C + "pb59_custody_restart_marker";
+    RevocationLoop("status_role_grant", run.signedBy, [&](unsigned n) {
+        auto authority = Holding(run.signedBy);
+        authority.revokeAfterAuthorization = n;
+        authority.onRevoke = [marker] {
+            if (!Admin().Raw("REVOKE SELECT ON " + marker + " FROM " + StatusRole))
+                throw std::runtime_error("revoke");     // falls back to revoking the caller
+        };
+        auto const got = SettleOnce(*record.fence, std::move(authority), run.signedBy);
+        bool const fired = got.authority.authorizations >= n;
+        Check("marker_select_restored_" + std::to_string(n), !fired || Admin().Raw("GRANT SELECT ON " + marker +
+            " TO " + StatusRole));
+        bool const observed = got.errors.find("1142") != std::string::npos || got.authority.deniedAuthorizations > 0;
+        return LoopAttempt{got.result, fired, observed, got.errors.empty() ? "" : "[" + got.errors + "]"};
+    });
+}
+
+// The settlement caller (principal, session) reads as another session after N reads.
+void Admit253SettlementCallerChanged(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    RevocationLoop("settlement_caller", run.signedBy, [&](unsigned n) {
+        auto authority = Holding(run.signedBy);
+        authority.changeCallerAfter = n - 1;
+        auto const got = SettleOnce(*record.fence, std::move(authority), run.signedBy);
+        return LoopAttempt{got.result, got.authority.changedCallerServed, got.authority.changedCallerServed, ""};
+    });
+}
+
+// The settlement grant's clock passes validUntil after N reads.
+void Admit253SettlementGrantExpired(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    RevocationLoop("settlement_grant_expiry", run.signedBy, [&](unsigned n) {
+        SettleOptions options;
+        options.validClockReads = n - 1;
+        auto const got = SettleOnce(*record.fence, Holding(run.signedBy), run.signedBy, options);
+        return LoopAttempt{got.result, got.clock.expiredServed > 0, got.clock.expiredServed > 0, ""};
+    });
+}
+
+// RecoverySettlementAuthority::Revoke is requested on another thread after the Nth authorization check. Within
+// 200 ms it either completes (no commit may follow) or blocks behind an admitted commit's lease, in which case the
+// commit stands and the grant is revoked once Settle returns.
+void Admit253SettlementGrantRevoked(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    unsigned blockedCommitted = 0;
+    bool revokedAfterwards = true;
+    RevocationLoop("settlement_grant_revoke", run.signedBy, [&](unsigned n) {
+        struct Revocation
+        {
+            std::future<void> done;
+            bool completedInCheck = false;
+        };
+        auto revocation = std::make_shared<Revocation>();
+        SettleOptions options;
+        options.arm = [n, revocation](StatusAuthority& authority, RP::RecoverySettlementAuthority& settlement)
+        {
+            authority.revokeAfterAuthorization = n;
+            authority.onRevoke = [revocation, &settlement, &authority] {
+                authority.callerAuthorized = true;      // only the grant is revoked here
+                revocation->done = std::async(std::launch::async, [&settlement] { settlement.Revoke(); });
+                revocation->completedInCheck =
+                    revocation->done.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready;
+            };
+        };
+        bool reacquired = false;
+        options.afterSettle = [revocation, &reacquired](RP::RecoverySettlementAuthority& settlement,
+            RP::RecoverySettlementGrant const& grant)
+        {
+            if (revocation->done.valid())
+            {
+                revocation->done.wait();
+                reacquired = settlement.Acquire(grant.target).has_value();
+            }
+        };
+        auto const got = SettleOnce(*record.fence, Holding(run.signedBy), run.signedBy, options);
+        bool const fired = got.authority.authorizations >= n;
+        if (fired && reacquired)
+            revokedAfterwards = false;
+        if (fired && !revocation->completedInCheck && Committed(got.result))
+            ++blockedCommitted;
+        return LoopAttempt{got.result, fired, fired && revocation->completedInCheck,
+            fired && !revocation->completedInCheck ? "[blocked-until-commit-returned]" : ""};
+    });
+    Check("revoked_grant_never_reacquired_after_settle", revokedAfterwards);
+    Emit("LAYER_revoke_blocked_behind_admitted_commit", true, std::to_string(blockedCommitted));
+}
+
+// E6: every overlapping or invalid terminal key is refused by Settle before any read; a terminal key under its own
+// issuer and public key settles from retained evidence after the original observer is gone.
+void Admit253TerminalOverlap(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    auto const& signedBy = run.signedBy;
+    auto const observed = record.fence->ObserveTermination(record.execution, record.primary);
+    Check("original_observer_observed_termination", observed.has_value());
+    if (!observed)
+        return;
+    Check("original_observer_killed", KillObserver(record.observerThread));
+    auto const refused = [&](std::string const& label, RP::Test::Ed25519Fixture const& key,
+        RP::ReviewIssuer const& issuer)
+    {
+        auto pinned = key.Pinned(issuer);
+        if (!pinned)
+        {
+            Emit(label + "_not_pinnable", true, "");
+            return;
+        }
+        SettleOptions options;
+        options.terminalKey = &*pinned;
+        auto const got = SettleOnce(*record.fence, Retained(signedBy, AttestUnder(*observed, signedBy, key, issuer)),
+            signedBy, options);
+        CheckSettlement(label, got, false);
+        auto const& a = got.authority;
+        Check(label + "_before_any_read", a.authorizations == 0 && a.evidenceReads == 0 && a.terminalReads == 0 &&
+            a.audits == 0 && a.settlementCallerReads == 0 && got.clock.reads == 0 && got.ran.total == 0,
+            got.ran.text);
+        Check(label + "_spend_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
+    };
+    RP::ReviewIssuer const otherIssuer{Fill(0x73), 1};
+    refused("REFUSE_E6_spend_key", spender, StatusIssuer);
+    refused("REFUSE_E6_review_key", reviewer, StatusIssuer);
+    refused("REFUSE_E6_intent_key", intenter, StatusIssuer);
+    refused("REFUSE_E6_materialization_key", witnesser, StatusIssuer);
+    refused("REFUSE_E6_marker_key", markerSigner, StatusIssuer);
+    refused("REFUSE_E6_legacy_child_key", legacySigner, StatusIssuer);
+    refused("REFUSE_E6_distinct_key_shared_issuer", terminalSigner, StatusIssuer);
+    refused("REFUSE_E6_distinct_key_shared_issuer_other_version", terminalSigner,
+        RP::ReviewIssuer{StatusIssuer.issuer, 2});
+    refused("REFUSE_E6_spend_public_key_other_issuer", spender, otherIssuer);
+    refused("REFUSE_E6_review_public_key_other_issuer", reviewer, otherIssuer);
+    refused("REFUSE_E6_zero_key_version", terminalSigner, RP::ReviewIssuer{Fill(0x72), 0});
+    refused("REFUSE_E6_zero_issuer", terminalSigner, RP::ReviewIssuer{ClearanceDigest{}, 1});
+    SettleOptions options;
+    options.terminalKey = &FutureTerminalKey;
+    auto const got = SettleOnce(*record.fence, Retained(signedBy, AttestUnder(*observed, signedBy, terminalSigner,
+        FutureTerminalIssuer)), signedBy, options);
+    CheckSettlement("POSITIVE_E6_independent_terminal_signer_settles", got, true);
+    Check("POSITIVE_E6_spend_settled_success", LedgerRead(signedBy) == "5", LedgerRead(signedBy));
+}
+
+// E5 clear: the record and its settlement, every clearance refusal, the spent clearance, the replay, the clearance's
+// settlement and then Ready.
+void Admit253ClearChain(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    auto const settledRecord = SettleOnce(*record.fence, Holding(run.signedBy), run.signedBy);
+    CheckSettlement("POSITIVE_E1_record_settled", settledRecord, true);
+    Check("POSITIVE_E1_record_spend_success", LedgerRead(run.signedBy) == "5", LedgerRead(run.signedBy));
+    ClearEvidence clearC(s, run.signedBy);
+    auto const refused = [&](std::string const& label, StatusEvidence& signedBy, AdmitOptions const& options)
+    {
+        std::string const before = AdmissionState();
+        CheckRefusedAdmission(label, Admit(true, s, signedBy, options), before);
+        Check(label + "_c_unspent", Spent(ApprovalC) == "0", Spent(ApprovalC));
+    };
+    refused("REFUSE_E5_clear_without_retained_evidence", clearC, {.noEvidence = true});
+    refused("REFUSE_E5_clear_without_marker_witness", clearC, {.tamper = [](auto& e) {
+        e.signatures.markerWitness.reset(); }});
+    refused("REFUSE_E5_clear_marker_witness_by_spend_key", clearC, {.tamper = [](auto& e) {
+        ResignMarkerWitness(e, spender); }});
+    refused("REFUSE_E5_clear_prior_marker_other_approval", clearC, {.tamper = [](auto& e) {
+        e.proof.prior->marker.markerApproval = Fill(0xF6);
+        ResignMarkerWitness(e);
+    }});
+    refused("REFUSE_E5_clear_prior_acknowledged_under_c", clearC, {.tamper = [](auto& e) {
+        e.proof.prior->approval = ApprovalC;
+        ResignMarkerWitness(e);
+    }});
+    refused("REFUSE_E5_clear_evidence_for_another_execution", clearC, {.tamper = [](auto& e) {
+        e.proof.spent.lease.transaction.connection += 1000;
+        ResignSpend(e);
+    }});
+    refused("REFUSE_E5_clear_marker_principal_as_operator", clearC, {.operatorId = OperatorId});
+    refused("REFUSE_E5_clear_execution_at_expiry", clearC, {.time = 50});
+    refused("REFUSE_E5_clear_other_ledger_instance", clearC, {.ledgerInstance = 62});
+    StatusEvidence recordBundle = run.signedBy;
+    refused("REFUSE_E5_clear_with_record_bundle", recordBundle, {});
+
+    auto const cleared = Admit(true, s, clearC);
+    Check("POSITIVE_E5_spent_clearance_clears", cleared.cleared == CS::ClearedDurably, cleared.name);
+    Check("POSITIVE_E5_clear_lease_closed_and_execution_terminated", cleared.leaseGone && cleared.terminated);
+    Check("POSITIVE_E5_clear_spend_committed_pending", LedgerRead(clearC) == "1", LedgerRead(clearC));
+    Check("POSITIVE_E5_root_cleared_keys_released", HeldKeys() == "0|0" && RootState().starts_with("1|"),
+        HeldKeys() + " " + RootState());
+    auto const spentC = clearC.spend;
+    std::string const before = AdmissionState();
+    CheckRefusedAdmission("REFUSE_E5_clear_replayed_spent_approval", Admit(true, s, clearC), before);
+    Check("REFUSE_E5_clear_replay_left_first_spend_pending", std::to_string(static_cast<int>(StatusLedger().Read(
+        spentC, StatusIssuer))) == "1", LedgerRows());
+    clearC.Lease(cleared.execution);
+    auto boot = Startup("cleared_unsettled");
+    Check("REFUSE_E5_unsettled_clearance_not_ready", boot != BootStatus::Ready, Name(boot));
+    auto const settledClear = SettleOnce(*cleared.fence, Holding(clearC), clearC);
+    CheckSettlement("POSITIVE_E1_clearance_settled", settledClear, true);
+    Check("POSITIVE_E1_clear_spend_success", LedgerRead(clearC) == "5", LedgerRead(clearC));
+    boot = Startup("cleared_and_settled");
+    Check("POSITIVE_full_spent_chain_ready", boot == BootStatus::Ready, Name(boot));
+}
+
+void FencePhase(Scenario const& s)
+{
+    {
+        MySqlSession boot(socketPath, Custody, Expected());
+        Check("boot_unresolved_after_restart", InspectBeforeUpdates(boot, Scope()) == BootStatus::Unresolved);
+    }
+    std::string const before = InventoryFingerprint();
+    switch (s.fence)
+    {
+        case Fence::AdmitRecord: Admit253Record(s); break;
+        case Fence::AdmitSettleRefusals: Admit253SettleRefusals(s); break;
+        case Fence::AdmitRevokedCaller: Admit253RevokedCaller(s); break;
+        case Fence::AdmitRevokedStatusGrant: Admit253RevokedStatusGrant(s); break;
+        case Fence::AdmitSettlementCallerChanged: Admit253SettlementCallerChanged(s); break;
+        case Fence::AdmitSettlementGrantExpired: Admit253SettlementGrantExpired(s); break;
+        case Fence::AdmitSettlementGrantRevoked: Admit253SettlementGrantRevoked(s); break;
+        case Fence::AdmitTerminalOverlap: Admit253TerminalOverlap(s); break;
+        case Fence::AdmitClearChain: Admit253ClearChain(s); break;
+        default: Check("case_needs_the_8c8cf0ef_api", false); break;
+    }
+    Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
+    Emit("end_state_markers_and_root", true, Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker") + " " +
+        HeldKeys() + "|" + RootState() + " ledger " + LedgerRows());
+    std::string const after = InventoryFingerprint();
+    Check("inventory_unchanged", after == before, before + " -> " + after);
+}
+
+void Record(Scenario const& s)
+{
+    FencePhase(s);
+}
+
+void ClearPhase(Scenario const&)
+{
+    Check("case_needs_the_8c8cf0ef_api", false);
+}
+#endif
 
 void ForgePhase(Scenario const& s)
 {
@@ -5239,8 +6157,9 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string(argv[1]) == "--list")
     {
         for (auto const& [name, s] : Cases)
-            std::cout << name << ' ' << s.setupMode << ' ' << s.recordMode << ' '
-                      << (s.clear == Clear::None ? "skip" : s.clearMode) << '\n';
+            if (!PB59_ADMISSION || name.starts_with("admit253_"))
+                std::cout << name << ' ' << s.setupMode << ' ' << s.recordMode << ' '
+                          << (s.clear == Clear::None ? "skip" : s.clearMode) << '\n';
         return 0;
     }
     if (argc != 6)
@@ -5253,7 +6172,8 @@ int main(int argc, char** argv)
     slotBase = 30;
     std::string const phase = argv[5];
     auto const found = Cases.find(caseName);
-    if (found == Cases.end() || (phase != "setup" && phase != "record" && phase != "clear"))
+    if (found == Cases.end() || (PB59_ADMISSION && !caseName.starts_with("admit253_")) ||
+        (phase != "setup" && phase != "record" && phase != "clear"))
         return 64;
     for (auto [name, target] : {std::pair{"PB59_PASSWORD", &password}, std::pair{"PB59_OPERATOR_PASSWORD",
              &operatorPassword}, std::pair{"PB59_WORLD_PASSWORD", &worldPassword},
