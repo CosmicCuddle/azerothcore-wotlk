@@ -4,6 +4,7 @@
 #include "PB59DurableRecoveryStatus.h"
 #include "PB59MySqlRecoveryFence.h"
 #include "PB59SignedTerminalRecovery.h"
+#include "PB59TerminalSignerSeparation.h"
 #include <functional>
 
 namespace PB59::Custody::RecoveryProof
@@ -51,6 +52,15 @@ public:
     {
         if (_used.test_and_set(std::memory_order_relaxed))
             return ReconciliationResult::ConflictingOrUnknown;
+        // Retained terminal evidence must have its own pinned signing role.
+        // Check before reading evidence or opening a custody snapshot.
+        if (auto const* terminal = std::get_if<PinnedEvidenceKey>(&_terminalProof);
+            terminal && !TerminalSignerSeparated(*terminal, reviewKey, keys.spentApproval,
+                keys.claimedIntent, keys.materializationWitness, keys.markerWitness, keys.legacyChildWitness))
+        {
+            _session.Abandon();
+            return ReconciliationResult::ConflictingOrUnknown;
+        }
         DurableRecoveryStatusSource source(*this, ledger, _fence, purpose, reviewKey, keys);
         RecoveryStatusReader reader(source);
         auto const result = reader.Inspect(request);
