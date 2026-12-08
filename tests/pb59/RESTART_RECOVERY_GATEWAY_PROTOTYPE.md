@@ -384,6 +384,33 @@ and provide the separate primary snapshot.
    path can append the disposition only for the same spend under its
    own authorization. The spend remains recorded in every outcome.
 
+`RecordMySqlRestartGrantMarker` and `ClearMySqlRestartGrant` take an
+exact gateway request, a physical fence binding and the trusted ledger
+and pinned keys. The trusted record source supplies the already retained
+signed bundle for that request and execution lease. Both entry points
+authenticate the review and provenance, bind the actual MySQL worker
+and observer, and require a newly acknowledged SQLite spend before
+`BEGIN`. A replay, unknown spend or failed physical bind closes the
+worker. Once a spend is acknowledged, failure to begin leaves it pending
+for recovery. Inside the MySQL transaction, the locked journal selection
+must match the signed materialization.
+
+`MySqlRecoveryStatusOwner::Settle` consumes the same single-use native
+owner as `Inspect`. Only that owner can submit a disposition to the
+ledger. Settlement requires a separately provisioned, finite grant for
+the authenticated principal and session, exact request, topology fence
+and canonical spend digest. The owner rechecks that grant after observing
+the primary and holds its lease through the independent SQLite commit.
+Expiry prevents admission to commit. An admitted commit keeps its lease
+until SQLite returns. An unconfirmed commit leaves the outcome unknown
+to the caller, which can resolve it by reading the exact durable receipt.
+
+Runtime provisioning needs a trusted non-regressing clock and one grant
+instance per authorization. Any invalidation of its caller, session or
+topology fence must revoke that instance before publishing the change.
+The isolated implementation does not supply cross-process revocation
+or production authority storage.
+
 The Core tree has the transport and the candidate WorldSession entry
 seam. Runtime activation requires reviewed answers for these ownership
 decisions.

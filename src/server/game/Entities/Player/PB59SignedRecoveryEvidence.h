@@ -229,6 +229,12 @@ struct RestartEvidenceSignatures
     std::optional<AuthorityEvidenceSignature> markerWitness;
 };
 
+struct SignedRestartRecoveryEvidence
+{
+    PreSpentRestartReview proof;
+    RestartEvidenceSignatures signatures;
+};
+
 struct LegacyEvidenceSignatures
 {
     AuthorityEvidenceSignature spentApproval;

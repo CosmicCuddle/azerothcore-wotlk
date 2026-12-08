@@ -7,18 +7,6 @@ namespace PB59::Custody::RecoveryProof
 {
 struct MySqlCustodyObserverSettings;
 
-struct RecoveryStatusCaller
-{
-    ClearanceDigest principal, session;
-
-    bool operator==(RecoveryStatusCaller const&) const = default;
-
-    [[nodiscard]] bool Valid() const noexcept
-    {
-        return RestartGrantDetail::Nonzero(principal) && RestartGrantDetail::Nonzero(session);
-    }
-};
-
 struct RecoveryStatusReadGrant
 {
     RecoveryStatusCaller caller;
@@ -64,6 +52,10 @@ public:
 
     [[nodiscard]] std::optional<StartupFence> CurrentStatusFence() noexcept { return _records.CurrentStatusFence(); }
     [[nodiscard]] std::uint64_t StatusTime() noexcept { return _records.StatusTime(); }
+    [[nodiscard]] std::optional<RecoveryStatusCaller> CurrentSettlementCaller() noexcept
+    {
+        return _fence && CallerAndFenceCurrent(*_fence) ? _caller : std::nullopt;
+    }
 
     [[nodiscard]] GrantIsolation CheckReadOnlyGrantAndSchema(MySqlCustodyObserverSettings const& settings) noexcept
     {

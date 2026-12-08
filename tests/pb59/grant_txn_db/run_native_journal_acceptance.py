@@ -97,6 +97,9 @@ INPUTS = ["tests/pb59/grant_txn_db/native_journal_case.cpp", "tests/pb59/grant_t
           "src/server/database/Database/Implementation/PB59CustodyClearance.h",
           "src/server/database/Database/Implementation/PB59SealedGrantRead.h"] + TEMPLATES
 INPUTS += [f"data/sql/base/db_characters/{table}.sql" for table in TABLES]
+# Core #252/#253: the settlement authority exists only from that pin on.
+INPUTS += [rel for rel in ["src/server/game/Entities/Player/PB59RecoverySettlementAuthority.h"]
+           if (SOURCE / rel).exists()]
 
 
 def blob(rel):
