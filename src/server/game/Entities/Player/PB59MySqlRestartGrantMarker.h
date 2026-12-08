@@ -1,5 +1,7 @@
 #pragma once
 
+#include "PB59AuthenticatedRecoveryStatus.h"
+#include "PB59DurableApprovalLedger.h"
 #include "PB59GrantJournalCodec.h"
 #include "PB59MySqlCustodyConnection.h"
 #include "PB59MySqlRecoveryFence.h"
@@ -13,7 +15,6 @@ struct MySqlRestartGrantMarkerSettings
     StoreScope scope;
     ClearanceTransaction lease;
     MySqlCustodySessionSettings mysql;
-    bool requirePhysicalFence = false;
 };
 
 struct MySqlRestartFenceBinding
@@ -23,46 +24,58 @@ struct MySqlRestartFenceBinding
     RecoveryProof::MySqlRecoveryPrimary const& primary;
 };
 
-// The review source consumes the exact one-use operator approval. It receives
-// values only. The transport owns MySQL and decodes the durable journal.
-// LeaseAttested represents the separately verified endpoint, grant, schema
-// and writer-exclusion evidence and must remain true through commit.
+struct MySqlRestartExecutionAuthority
+{
+    RecoveryProof::DurableApprovalLedger const& ledger;
+    RecoveryProof::PinnedEvidenceKey const& reviewKey;
+    RecoveryProof::AuthorityEvidenceKeys const& evidenceKeys;
+};
+
+// The trusted record source reads the already retained, independently
+// signed bundle. It cannot submit a review after opening the MySQL lease.
+// The clock, operator and lease attestation remain local through commit.
 template<class Source>
-concept MySqlRestartGrantSource = requires(Source& source, ClearanceTransaction const& transaction,
-    RestartGrantMarkerRequest const& request, StoreScope const& scope)
+concept MySqlRestartEvidenceSource = requires(Source& source, RecoveryProof::GatewayRequest const& request,
+    RecoveryProof::ExecutionLease const& execution)
+{
+    { source.ReadDurablyRetainedRestartEvidence(request, execution) }
+        -> std::same_as<std::optional<RecoveryProof::SignedRestartRecoveryEvidence>>;
+    { source.ExecutionTime() } noexcept -> std::same_as<std::uint64_t>;
+};
+
+template<class Source>
+concept MySqlRestartGrantSource = MySqlRestartEvidenceSource<Source> &&
+    requires(Source& source, ClearanceTransaction const& transaction, StoreScope const& scope)
 {
     { source.LeaseAttested(transaction, scope) } noexcept -> std::same_as<bool>;
     { source.CurrentRecoveryOperator(transaction) } noexcept -> std::same_as<std::optional<std::string_view>>;
-    { source.ReadAuthenticatedRestartReview(transaction, request) }
-        -> std::same_as<std::optional<ReviewedRestartGrant>>;
 };
+
+template<class Source>
+concept MySqlRestartGrantClearanceSource = MySqlRestartEvidenceSource<Source> &&
+    requires(Source& source, ClearanceTransaction const& transaction, StoreScope const& scope)
+{
+    { source.ClearanceLeaseAttested(transaction, scope) } noexcept -> std::same_as<bool>;
+    { source.CurrentClearanceOperator(transaction) } noexcept -> std::same_as<std::optional<std::string_view>>;
+};
+
+template<MySqlRestartGrantSource Source>
+class MySqlRestartGrantMarkerTransport;
 
 namespace RestartGrantDetail
 {
-template<class Source, auto Attest>
+template<MySqlRestartGrantClearanceSource Source>
+class MySqlRestartGrantClearanceTransport;
+
+template<MySqlRestartEvidenceSource Source, auto Attest, auto Operator>
 class MySqlRestartGrantLease
 {
 public:
-    [[nodiscard]] bool BindPhysicalFence(RecoveryProof::MySqlRecoveryFence& fence,
-        RecoveryProof::ExecutionLease const& execution, RecoveryProof::MySqlRecoveryPrimary const& primary) noexcept
-    {
-        if (std::exchange(_fenceBindingAttempted, true))
-            return false;
-        _physicalFenceBound = execution.transaction == _settings.lease && ValidSettings(_settings.scope) &&
-            (_source.*Attest)(_settings.lease, _settings.scope) && fence.Bind(_connection, execution, primary);
-        return _physicalFenceBound;
-    }
-
     [[nodiscard]] std::optional<ClearanceTransaction> Open(StoreScope const& scope) noexcept
     {
-        if ((_settings.requirePhysicalFence || _fenceBindingAttempted) && !_physicalFenceBound)
-        {
-            Abandon();
-            return std::nullopt;
-        }
-        auto const id = ValidSettings(scope) && (_source.*Attest)(_settings.lease, scope)
+        auto const id = !std::exchange(_opened, true) && scope == _settings.scope && ApprovalCurrent()
             ? _settings.lease.connection : 0;
-        if (_connection.BeginRestartRecovery(id) && _settings.mysql.Verify(_connection) && CurrentTransaction())
+        if (id && _connection.BeginRestartRecovery(id) && _settings.mysql.Verify(_connection) && CurrentTransaction())
             return _settings.lease;
         Abandon();
         return std::nullopt;
@@ -70,7 +83,7 @@ public:
 
     [[nodiscard]] std::optional<ClearanceTransaction> CurrentTransaction() noexcept
     {
-        if (!_connection.Current() || !(_source.*Attest)(_settings.lease, _settings.scope))
+        if (!_connection.Current() || !ApprovalCurrent())
             return std::nullopt;
         return _settings.lease;
     }
@@ -83,13 +96,19 @@ public:
     [[nodiscard]] std::optional<CommittedGrantSelection> ReadLockedGrantSelection(
         ClearanceTransaction const& transaction, StoreScope const& scope, Attempt root)
     {
-        if (!BorrowLockedPrimary(transaction) || scope != _settings.scope || !root.generation || !root.ordinal)
+        if (!BorrowLockedPrimary(transaction) || scope != _proof->spent.binding.target.scope ||
+            root != _proof->spent.binding.target.root)
             return std::nullopt;
         auto const journal = ReadJournal(transaction, scope, root);
         if (!journal)
             return std::nullopt;
         if (GrantJournalCodec::Digest(scope, root, journal->sealAllocator, journal->members,
                 journal->format, journal->planSerial) != journal->digest)
+            return std::nullopt;
+        auto const& signedGrant = _proof->intent->grant;
+        if (journal->sealAllocator != signedGrant.sealAllocator || journal->digest != signedGrant.journalDigest ||
+            journal->planSerial != signedGrant.planSerial ||
+            !std::ranges::equal(journal->members, signedGrant.selected, {}, &LockedGrantJournal::Member::item))
             return std::nullopt;
         Recovery::InventoryReadbackRows rows;
         rows.links.reserve(journal->members.size());
@@ -119,9 +138,40 @@ public:
     void Abandon() noexcept { _connection.Close(); }
 
 protected:
-    MySqlRestartGrantLease(MySqlCustodyConnection::Connection connection, MySqlRestartGrantMarkerSettings settings,
-        Source& source) noexcept
-        : _connection(std::move(connection)), _settings(std::move(settings)), _source(source) {}
+    [[nodiscard]] bool Admit(RecoveryProof::GatewayRequest const& request, RecoveryProof::Purpose purpose,
+        MySqlRestartFenceBinding const& binding, MySqlRestartExecutionAuthority const& authority)
+    {
+        using namespace RecoveryProof;
+        if (std::exchange(_admissionAttempted, true) || request.purpose != purpose || !request.target.Valid() ||
+            request.target.scope != _settings.scope || !_settings.lease.Valid() || !_settings.mysql.Valid() ||
+            binding.execution.transaction != _settings.lease ||
+            !(_source.*Attest)(_settings.lease, _settings.scope))
+            return false;
+        auto evidence = _source.ReadDurablyRetainedRestartEvidence(request, binding.execution);
+        if (!evidence || !AuthenticateRecoveryStatusAttempt(request, authority.reviewKey, authority.evidenceKeys,
+            evidence->proof, evidence->signatures))
+            return false;
+        auto const& spent = evidence->proof.spent;
+        if (!MatchesSpentApproval(spent.binding, binding.execution, _source.ExecutionTime(),
+                spent.binding.marker, spent) || (_source.*Operator)(_settings.lease) != spent.binding.operatorId ||
+            !binding.fence.Bind(_connection, binding.execution, binding.primary) ||
+            authority.ledger.TrySpend(spent, authority.evidenceKeys.spentApproval.identity) != ApprovalSpend::Committed)
+            return false;
+        _proof = std::move(evidence->proof);
+        return ApprovalCurrent();
+    }
+
+    [[nodiscard]] RecoveryProof::PreSpentRestartReview const* TakeReview(ClearanceTransaction const& transaction,
+        StoreScope const& scope, Attempt root, ClearanceDigest const& digest) noexcept
+    {
+        if (std::exchange(_reviewRead, true) || !BorrowLockedPrimary(transaction))
+            return nullptr;
+        auto const& binding = _proof->spent.binding;
+        return binding.target.scope == scope && binding.target.root == root && binding.reviewDigest == digest
+            ? &*_proof : nullptr;
+    }
+
+    [[nodiscard]] RecoveryProof::ApprovalBinding const& Approval() const noexcept { return _proof->spent.binding; }
 
     [[nodiscard]] std::optional<std::uint64_t> ReadProofInteger(ClearanceTransaction const& transaction,
         std::string_view sql, std::span<ClearanceParameter const> parameters, std::string_view extraRead) noexcept
@@ -174,9 +224,20 @@ protected:
     Source& _source;
 
 private:
-    [[nodiscard]] bool ValidSettings(StoreScope const& scope) const noexcept
+    template<MySqlRestartGrantSource> friend class PB59::Custody::MySqlRestartGrantMarkerTransport;
+    template<MySqlRestartGrantClearanceSource> friend class MySqlRestartGrantClearanceTransport;
+
+    MySqlRestartGrantLease(MySqlCustodyConnection::Connection connection, MySqlRestartGrantMarkerSettings settings,
+        Source& source) noexcept
+        : _connection(std::move(connection)), _settings(std::move(settings)), _source(source) {}
+
+    [[nodiscard]] bool ApprovalCurrent() noexcept
     {
-        return scope == _settings.scope && scope.Valid() && _settings.lease.Valid() && _settings.mysql.Valid();
+        if (!_proof || !(_source.*Attest)(_settings.lease, _settings.scope) ||
+            (_source.*Operator)(_settings.lease) != _proof->spent.binding.operatorId)
+            return false;
+        auto const now = _source.ExecutionTime();
+        return _proof->spent.spentAt <= now && now < _proof->spent.expiresAt;
     }
 
     [[nodiscard]] std::optional<LockedGrantJournal> ReadJournal(ClearanceTransaction const& transaction,
@@ -240,22 +301,37 @@ private:
         return journal;
     }
 
-    bool _storeLocked = false;
-    bool _fenceBindingAttempted = false;
-    bool _physicalFenceBound = false;
+    std::optional<RecoveryProof::PreSpentRestartReview> _proof;
+    bool _storeLocked = false, _admissionAttempted = false, _opened = false, _reviewRead = false;
 };
 }
 
 template<MySqlRestartGrantSource Source>
 class MySqlRestartGrantMarkerTransport final :
-    public RestartGrantDetail::MySqlRestartGrantLease<Source, &Source::LeaseAttested>
+    public RestartGrantDetail::MySqlRestartGrantLease<Source, &Source::LeaseAttested, &Source::CurrentRecoveryOperator>
 {
-    using Lease = RestartGrantDetail::MySqlRestartGrantLease<Source, &Source::LeaseAttested>;
+    using Lease =
+        RestartGrantDetail::MySqlRestartGrantLease<Source, &Source::LeaseAttested, &Source::CurrentRecoveryOperator>;
 
 public:
-    MySqlRestartGrantMarkerTransport(MySqlCustodyConnection::Connection connection,
-        MySqlRestartGrantMarkerSettings settings, Source& source) noexcept
-        : Lease(std::move(connection), std::move(settings), source) {}
+    [[nodiscard]] static RestartGrantMarkerStatus Run(MySqlCustodyConnection::Connection connection,
+        MySqlRestartGrantMarkerSettings settings, Source& source, RecoveryProof::GatewayRequest const& request,
+        MySqlRestartFenceBinding const& binding, MySqlRestartExecutionAuthority const& authority) noexcept
+    {
+        try
+        {
+            MySqlRestartGrantMarkerTransport transport(std::move(connection), std::move(settings), source);
+            if (!transport.Admit(request, RecoveryProof::Purpose::RecordRestartMarker, binding, authority))
+                return RestartGrantMarkerStatus::Unconfirmed;
+            RestartGrantMarker marker(transport);
+            auto const& approval = transport.Approval();
+            return marker.Record({approval.target.scope, approval.target.root, approval.reviewDigest});
+        }
+        catch (...)
+        {
+            return RestartGrantMarkerStatus::Unconfirmed;
+        }
+    }
 
     [[nodiscard]] std::optional<std::string_view> CurrentRecoveryOperator(
         ClearanceTransaction const& transaction) noexcept
@@ -268,13 +344,11 @@ public:
     [[nodiscard]] std::optional<ReviewedRestartGrant> ReadAuthenticatedRestartReview(
         ClearanceTransaction const& transaction, RestartGrantMarkerRequest const& request)
     {
-        if (!this->BorrowLockedPrimary(transaction) || request.scope != this->_settings.scope)
+        auto const* proof = this->TakeReview(transaction, request.scope, request.root, request.approval);
+        if (!proof)
             return std::nullopt;
-        auto review = this->_source.ReadAuthenticatedRestartReview(transaction, request);
-        if (!review || CurrentRecoveryOperator(transaction) != review->binding.operatorId)
-            return std::nullopt;
-        _operator = review->binding.operatorId;
-        return review;
+        _operator = proof->spent.binding.operatorId;
+        return proof->review;
     }
 
     [[nodiscard]] std::optional<std::uint64_t> ReadInteger(ClearanceTransaction const& transaction,
@@ -310,6 +384,10 @@ public:
     }
 
 private:
+    MySqlRestartGrantMarkerTransport(MySqlCustodyConnection::Connection connection,
+        MySqlRestartGrantMarkerSettings settings, Source& source) noexcept
+        : Lease(std::move(connection), std::move(settings), source) {}
+
     std::string _operator;
     bool _inserted = false;
 };
@@ -318,13 +396,10 @@ private:
 // every outcome and has no inventory or custody-release statement.
 template<MySqlRestartGrantSource Source>
 [[nodiscard]] RestartGrantMarkerStatus RecordMySqlRestartGrantMarker(MySqlCustodyConnection::Connection connection,
-    MySqlRestartGrantMarkerSettings settings, Source& source, RestartGrantMarkerRequest request,
-    std::optional<MySqlRestartFenceBinding> binding = std::nullopt) noexcept
+    MySqlRestartGrantMarkerSettings settings, Source& source, RecoveryProof::GatewayRequest const& request,
+    MySqlRestartFenceBinding const& binding, MySqlRestartExecutionAuthority const& authority) noexcept
 {
-    MySqlRestartGrantMarkerTransport<Source> transport(std::move(connection), std::move(settings), source);
-    if (binding && !transport.BindPhysicalFence(binding->fence, binding->execution, binding->primary))
-        return RestartGrantMarkerStatus::Unconfirmed;
-    RestartGrantMarker marker(transport);
-    return marker.Record(request);
+    return MySqlRestartGrantMarkerTransport<Source>::Run(
+        std::move(connection), std::move(settings), source, request, binding, authority);
 }
 }

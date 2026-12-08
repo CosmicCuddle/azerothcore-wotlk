@@ -384,6 +384,17 @@ and provide the separate primary snapshot.
    path can append the disposition only for the same spend under its
    own authorization. The spend remains recorded in every outcome.
 
+`RecordMySqlRestartGrantMarker` and `ClearMySqlRestartGrant` take an
+exact gateway request, a physical fence binding and the trusted ledger
+and pinned keys. The trusted record source supplies the already retained
+signed bundle for that request and execution lease. Both entry points
+authenticate the review and provenance, bind the actual MySQL worker
+and observer, and require a newly acknowledged SQLite spend before
+`BEGIN`. A replay, unknown spend or failed physical bind closes the
+worker. Once a spend is acknowledged, failure to begin leaves it pending
+for recovery. Inside the MySQL transaction, the locked journal selection
+must match the signed materialization.
+
 `MySqlRecoveryStatusOwner::Settle` consumes the same single-use native
 owner as `Inspect`. Only that owner can submit a disposition to the
 ledger. Settlement requires a separately provisioned, finite grant for

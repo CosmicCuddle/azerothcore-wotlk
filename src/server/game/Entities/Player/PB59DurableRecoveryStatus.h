@@ -7,11 +7,7 @@
 
 namespace PB59::Custody::RecoveryProof
 {
-struct SignedRestartStatusEvidence
-{
-    PreSpentRestartReview proof;
-    RestartEvidenceSignatures signatures;
-};
+using SignedRestartStatusEvidence = SignedRestartRecoveryEvidence;
 
 struct SignedLegacyStatusEvidence
 {
