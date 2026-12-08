@@ -39,6 +39,7 @@
 #include <chrono>
 #include <future>
 #include <random>
+#include <stdexcept>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -239,7 +240,10 @@ enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAft
     // #244 characterization child
     StartupReconciledThenCleared, StartupClearedBeforeReconcile, StartupUnspentExecutions, LaunderRawMarker,
     LaunderRawClearAfterStillHeld, LaunderRawClearBeforeReconcile, SettleForgedSource, SettleRetainedOwnerBacked,
-    RoleTerminalKeyRoles };
+    RoleTerminalKeyRoles,
+    // Future-pin refusal controls (prepared, not run on 8c8cf0ef)
+    RefuseNonOwnerStillHeld, RefuseNonOwnerSuccess, RefuseOwnerSurface, RefuseRevokedCaller, RefuseRevokedGrant,
+    RefuseRawMarker, RefuseRawClear, RefuseUnspentRecord, RefuseUnspentClear, RefuseTerminalOverlap };
 
 struct Scenario
 {
@@ -286,6 +290,7 @@ struct Scenario
     bool reviewFollowsDb = false;       // the clearance source serves the altered inventory under approval C
     Fence fence = Fence::None;
     bool fenceCleared = false;          // #232: the fence case ends with the root cleared by a fenced clearance
+    bool refusalOpenEnd = false;        // future-pin refusal controls: the end state depends on the refusing layer
 };
 
 // A clearance case: the marker records first (approval A), then a new process clears (approval C).
@@ -654,6 +659,18 @@ std::map<std::string, Scenario> const Cases{
     {"settle244_forged_status_source", {.markers = 1, .fence = Fence::SettleForgedSource, .fenceCleared = true}},
     {"settle244_retained_owner_backed_reconcile", {.markers = 1, .fence = Fence::SettleRetainedOwnerBacked}},
     {"role244_terminal_key_roles", {.markers = 1, .fence = Fence::RoleTerminalKeyRoles}},
+    // Future-pin refusal controls (CS01 #80 7516150605). PREPARED, NOT RUN: they state the refusal the exact new pin
+    // must give and fail by design on 8c8cf0ef, where the #250 DEFECT_* checks pass.
+    {"refuse_e1_non_owner_false_still_held", {.fence = Fence::RefuseNonOwnerStillHeld, .refusalOpenEnd = true}},
+    {"refuse_e1_non_owner_false_success", {.fence = Fence::RefuseNonOwnerSuccess, .refusalOpenEnd = true}},
+    {"refuse_e1_owner_surface_without_inspect", {.fence = Fence::RefuseOwnerSurface, .refusalOpenEnd = true}},
+    {"refuse_e1_caller_revoked_across_settlement", {.fence = Fence::RefuseRevokedCaller, .refusalOpenEnd = true}},
+    {"refuse_e1_grant_revoked_across_settlement", {.fence = Fence::RefuseRevokedGrant, .refusalOpenEnd = true}},
+    {"refuse_e4_raw_marker_settle_or_ready", {.fence = Fence::RefuseRawMarker, .refusalOpenEnd = true}},
+    {"refuse_e4_raw_clear_ready", {.fence = Fence::RefuseRawClear, .refusalOpenEnd = true}},
+    {"refuse_e5_unspent_record", {.fence = Fence::RefuseUnspentRecord, .refusalOpenEnd = true}},
+    {"refuse_e5_unspent_clear", {.fence = Fence::RefuseUnspentClear, .refusalOpenEnd = true}},
+    {"refuse_e6_terminal_signer_overlap", {.fence = Fence::RefuseTerminalOverlap, .refusalOpenEnd = true}},
 };
 
 char const* Name(S status)
@@ -3487,6 +3504,10 @@ struct StatusAuthority
     std::uint64_t statusTime = 1000;
     RP::StartupFence fence = StatusFence;
 
+    // Future-pin refusal controls: revoke after this authorization (the caller, or onRevoke's grant revocation).
+    std::optional<unsigned> revokeAfterAuthorization;
+    std::function<void()> onRevoke;
+
     [[nodiscard]] std::optional<RP::StartupFence> CurrentStatusFence() noexcept
     {
         return fenceHeld ? std::optional(fence) : std::nullopt;
@@ -3537,7 +3558,23 @@ struct StatusAuthority
     [[nodiscard]] bool AuthorizeRecoveryStatus(RP::GatewayRequest const&, RP::StartupFence const&) noexcept
     {
         ++authorizations;
-        return callerAuthorized;
+        bool const authorized = callerAuthorized;
+        if (revokeAfterAuthorization && authorizations == *revokeAfterAuthorization)
+        {
+            // Future-pin refusal controls: the revocation lands just after this authorization.
+            try
+            {
+                if (onRevoke)
+                    onRevoke();
+                else
+                    callerAuthorized = false;
+            }
+            catch (...)
+            {
+                callerAuthorized = false;
+            }
+        }
+        return authorized;
     }
 
     [[nodiscard]] std::optional<RP::SignedStatusEvidence> ReadRetainedRecoveryStatus(RP::GatewayRequest const&,
@@ -4733,6 +4770,378 @@ void Role244TerminalKeyRoles(Scenario const& s)
     Check("ledger_receipt_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
 }
 
+// ---- Future-pin refusal controls (CS01 #80 7516150605) ----------------------------------------------------------
+//
+// PREPARED, NOT RUN. These cases state the refusal the E1/E2, E5 and E6 implementation must give, on top of the frozen
+// #250 characterization. They compile against #244 8c8cf0ef so they are ready for the exact new pin, where the
+// characterization's DEFECT_* checks are expected to flip. On 8c8cf0ef the REFUSE_* checks fail by design (the
+// defects are present), so nothing here is run until the exact new source exists.
+//
+// Labels: REFUSE_E1/E4/E5/E6_* is the refusal the new pin must give; POSITIVE_* is the sanctioned path that must
+// still succeed, so a refusal is not a blanket failure; LAYER_* is emitted, recording which layer refused.
+//
+// ADAPT points: the only places the new pin's API enters. Each is a single function below.
+//   SanctionedSettle  - the settlement entry point (today: the owner-backed composition, the only settlement surface).
+//   ForgedSettle      - feeds a non-owner status source into that entry point
+//                       (today: DurableApprovalLedger::Reconcile).
+//   OwnerSurfaceSettle - the owner's public surface without Inspect (today: DurableRecoveryStatusSource + Reconcile).
+//                        If the new pin removes that surface, replace the call with a static_assert that it is gone.
+//   ExecutionSpend    - the spend that admission couples to an execution (today: TrySpend, uncoupled).
+// Each case's end state (marker count, root held or cleared) depends on the refusing layer, so FencePhase only emits
+// it for these cases (Scenario::refusalOpenEnd).
+
+RP::ReviewIssuer const FutureTerminalIssuer{Fill(0x72), 1};
+RP::PinnedEvidenceKey const FutureTerminalKey = terminalSigner.Pinned(FutureTerminalIssuer).value();
+
+std::optional<RP::SignedTerminalRecoveryEvidence> AttestUnder(RP::PhysicalRecoveryIdentity const& observed,
+    StatusEvidence const& signedBy, RP::Test::Ed25519Fixture const& key, RP::ReviewIssuer const& issuer)
+{
+    auto const witness = RP::BindTerminalRecoveryWitness(observed, signedBy.spend, StatusIssuer, 30);
+    if (!witness)
+        return std::nullopt;
+    auto const bytes = RP::EncodeTerminalRecoveryWitness(*witness, issuer);
+    if (!bytes)
+        return std::nullopt;
+    return RP::SignedTerminalRecoveryEvidence{*witness, {issuer, key.Sign(*bytes), RP::EvidenceDigest(*bytes).value()}};
+}
+
+struct SettleAttempt
+{
+    RP::ApprovalReconciliation result = RP::ApprovalReconciliation::Unconfirmed;
+    StatusAuthority authority;
+};
+
+// ADAPT: the sanctioned settlement entry point of the new pin.
+SettleAttempt SanctionedSettle(RP::MySqlRecoveryFence& fence, StatusAuthority authority, StatusEvidence const& signedBy,
+    RP::PinnedEvidenceKey const* terminalKey = nullptr)
+{
+    auto settled = SettleThroughOwner(fence, std::move(authority), signedBy, terminalKey);
+    return {settled.result, std::move(settled.authority)};
+}
+
+// ADAPT: the owner's public status surface composed without Inspect.
+RP::ApprovalReconciliation OwnerSurfaceSettle(RP::MySqlRecoveryFence& fence, StatusAuthority authority,
+    StatusEvidence const& signedBy, RP::PinnedEvidenceKey const* terminalKey = nullptr)
+{
+    return SettleThroughOwner(fence, std::move(authority), signedBy, terminalKey).result;
+}
+
+// A status source that is not the owner: real signed evidence, a claimed termination and a fabricated snapshot, with
+// or without the exact marker. It never opens MySQL.
+struct FalseStatusSource
+{
+    StatusEvidence const& signedBy;
+    bool withMarker = false;
+    unsigned reads = 0;
+
+    std::optional<RP::ReconciliationAttempt> ReadAuthenticatedAttempt(RP::GatewayRequest const& request)
+    {
+        ++reads;
+        auto const& evidence = signedBy.evidence;
+        return RP::AuthenticateRecoveryStatusAttempt(request, signedBy.reviewKey, signedBy.keys, evidence.proof,
+            evidence.signatures);
+    }
+
+    bool ExecutionFencedAndTerminal(RP::ReconciliationAttempt const&) { return true; }
+
+    std::optional<RP::CustodyStatusSnapshot> ReadPrimarySnapshot(RP::ReconciliationAttempt const& attempt)
+    {
+        std::optional<RecordedRestartGrantMarker> marker;
+        if (withMarker && attempt.journal)
+            marker = RecordedRestartGrantMarker{attempt.approved.target.scope, attempt.approved.target.root,
+                attempt.journal->sealAllocator, attempt.journal->journalDigest, attempt.approved.reviewDigest,
+                attempt.approved.operatorId};
+        return RP::CustodyStatusSnapshot{attempt.approved.target, attempt.execution.timeline, attempt.original,
+            attempt.child, attempt.journal, std::move(marker),
+            RP::CustodyAudit{RP::AuditState::Unresolved, {}, {}, {}}, {attempt.original.owner},
+            attempt.original.items};
+    }
+};
+
+static_assert(RP::GatewayStatusSource<FalseStatusSource>);
+
+// ADAPT: feeds the non-owner source into the settlement entry point.
+RP::ApprovalReconciliation ForgedSettle(FalseStatusSource& source)
+{
+    RP::RecoveryStatusReader reader(source);
+    return StatusLedger().Reconcile(source.signedBy.spend, StatusIssuer, reader);
+}
+
+// ADAPT: the ledger spend that admission couples to the execution.
+bool ExecutionSpend(StatusEvidence const& signedBy)
+{
+    return StatusLedger().TrySpend(signedBy.spend, StatusIssuer) == RP::ApprovalSpend::Committed;
+}
+
+bool Settles(RP::ApprovalReconciliation result)
+{
+    return result == RP::ApprovalReconciliation::Committed;
+}
+
+// E1: a non-owner source with a false StillHeld (the marker is durably recorded) must not settle.
+void RefuseE1NonOwnerStillHeld(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    FalseStatusSource forged{run.signedBy, false};
+    auto const result = ForgedSettle(forged);
+    Emit("LAYER_non_owner_still_held", true, std::string(Name(result)) + " reads " + std::to_string(forged.reads));
+    Check("REFUSE_E1_non_owner_still_held_not_settled", !Settles(result), Name(result));
+    Check("REFUSE_E1_ledger_still_pending_after_non_owner", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+    auto const sanctioned = SanctionedSettle(run.fence, Holding(run.signedBy), run.signedBy);
+    Check("POSITIVE_sanctioned_settles_true_success", Settles(sanctioned.result) && LedgerRead(run.signedBy) == "5",
+        std::string(Name(sanctioned.result)) + " " + LedgerRead(run.signedBy));
+}
+
+// E1: a non-owner source with a false MatchingDurableSuccess (nothing was recorded) must not settle.
+void RefuseE1NonOwnerSuccess(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    Check("worker_closed_without_record", run.worker.Close());
+    Check("execution_confirmed_terminated", run.fence.ConfirmTerminated(run.worker.execution, run.primary));
+    FalseStatusSource forged{run.signedBy, true};
+    auto const result = ForgedSettle(forged);
+    Emit("LAYER_non_owner_success", true, std::string(Name(result)) + " reads " + std::to_string(forged.reads));
+    Check("REFUSE_E1_non_owner_success_not_settled", !Settles(result), Name(result));
+    Check("REFUSE_E1_ledger_not_success", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+    auto const sanctioned = SanctionedSettle(run.fence, Holding(run.signedBy), run.signedBy);
+    Check("POSITIVE_sanctioned_settles_true_still_held", Settles(sanctioned.result) &&
+        LedgerRead(run.signedBy) == "4", std::string(Name(sanctioned.result)) + " " + LedgerRead(run.signedBy));
+}
+
+// E1: the owner's public surface without Inspect must not settle, live or retained, nor with an overlapping
+// terminal key (#249 checks that only inside Inspect).
+void RefuseE1OwnerSurface(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    auto result = OwnerSurfaceSettle(run.fence, Holding(run.signedBy), run.signedBy);
+    Check("REFUSE_E1_owner_surface_live_not_settled", !Settles(result), Name(result));
+    auto const observed = run.fence.ObserveTermination(run.worker.execution, run.primary);
+    Check("original_observer_observed_termination", observed.has_value());
+    if (!observed)
+        return;
+    auto const exact = AttestUnder(*observed, run.signedBy, terminalSigner, FutureTerminalIssuer);
+    auto const spendKey = spender.Pinned(StatusIssuer).value();
+    auto const overlapping = AttestUnder(*observed, run.signedBy, spender, StatusIssuer);
+    Check("witnesses_signed", exact.has_value() && overlapping.has_value());
+    Check("original_observer_killed", KillFenceObserver());
+    result = OwnerSurfaceSettle(run.fence, Retained(run.signedBy, exact), run.signedBy, &FutureTerminalKey);
+    Check("REFUSE_E1_owner_surface_retained_not_settled", !Settles(result), Name(result));
+    result = OwnerSurfaceSettle(run.fence, Retained(run.signedBy, overlapping), run.signedBy, &spendKey);
+    Check("REFUSE_E6_overlapping_terminal_key_via_owner_surface_not_settled", !Settles(result), Name(result));
+    Check("REFUSE_E1_ledger_still_pending", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+    auto const sanctioned = SanctionedSettle(run.fence, Retained(run.signedBy, exact), run.signedBy,
+        &FutureTerminalKey);
+    Check("POSITIVE_sanctioned_retained_settles", Settles(sanctioned.result) && LedgerRead(run.signedBy) == "5",
+        std::string(Name(sanctioned.result)) + " " + LedgerRead(run.signedBy));
+}
+
+// E1/E2: a revocation landing after the Nth authorization, for every N the settlement reaches, must never let that
+// settlement commit. The first attempt in which the revocation never fires is unrevoked and must commit. The
+// revocation is the caller's (callerAuthorized) or the status role's SELECT on the marker table.
+void RefuseE1RevokedAcrossCommit(Scenario const& s, bool grant)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    std::string const marker = C + "pb59_custody_restart_marker";
+    std::string trail;
+    bool revokedSettled = false, positive = false;
+    for (unsigned n = 1; n <= 64; ++n)
+    {
+        auto authority = Holding(run.signedBy);
+        authority.revokeAfterAuthorization = n;
+        if (grant)
+            authority.onRevoke = [marker] {
+                if (!Admin().Raw("REVOKE SELECT ON " + marker + " FROM " + StatusRole))
+                    throw std::runtime_error("revoke");     // falls back to revoking the caller
+            };
+        auto const got = SanctionedSettle(run.fence, std::move(authority), run.signedBy);
+        bool const fired = got.authority.authorizations >= n;
+        if (grant)
+            Check("marker_select_restored_" + std::to_string(n), Admin().Raw("GRANT SELECT ON " + marker + " TO " +
+                StatusRole));
+        trail += std::to_string(n) + ":" + Name(got.result) + (fired ? "" : "(unrevoked)") + " ";
+        if (!fired)
+        {
+            positive = Settles(got.result) && LedgerRead(run.signedBy) == "5";
+            break;
+        }
+        if (Settles(got.result))
+        {
+            revokedSettled = true;
+            break;
+        }
+    }
+    std::string const what = grant ? "grant" : "caller";
+    Emit("LAYER_revocation_trail_" + what, true, trail);
+    Check("REFUSE_E1_" + what + "_revoked_after_any_authorization_never_settles", !revokedSettled, trail);
+    Check("POSITIVE_unrevoked_settlement_commits_" + what, positive, trail);
+}
+
+// E4: the operator's raw marker for an unrecorded spend must neither settle as success nor lead to Ready.
+void RefuseE4RawMarker(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    Check("worker_closed_without_record", run.worker.Close());
+    Check("execution_confirmed_terminated", run.fence.ConfirmTerminated(run.worker.execution, run.primary));
+    std::string const selection = Scalar("SELECT HEX(selection_digest) FROM pb59_custody_grant_write_set WHERE "
+        "generation = 1 AND ordinal = 1");
+    unsigned error = 0;
+    {
+        MySqlSession op(socketPath, Custody, Expected(), OperatorAccount, operatorPassword);
+        Check("operator_connects", op.Open());
+        error = Try(op, "INSERT INTO pb59_custody_restart_marker (installation_id, realm_id, generation, ordinal, "
+            "restore_epoch, seal_allocator, selection_digest, review_digest, operator_id) VALUES (7, 1, 1, 1, "
+            "0x0102030405060708090A0B0C0D0E0F10, " + Hex(Allocator()) + ", 0x" + selection + ", " +
+            Hex(run.signedBy.digest) + ", '" + OperatorId + "')");
+    }
+    auto const settled = SanctionedSettle(run.fence, Holding(run.signedBy), run.signedBy);
+    auto const cleared = FencedClear(s, run.signedBy.digest);
+    auto const boot = Startup("raw_marker_chain");
+    Emit("LAYER_raw_marker", true, "insert " + std::to_string(error) + " settle " + Name(settled.result) +
+        " ledger " + LedgerRead(run.signedBy) + " clear " + Name(cleared) + " startup " + Name(boot));
+    Check("REFUSE_E4_raw_marker_not_settled_as_success", LedgerRead(run.signedBy) != "5", LedgerRead(run.signedBy));
+    Check("REFUSE_E4_raw_marker_chain_not_ready", boot != BootStatus::Ready, Name(boot));
+    Check("d_never_consumed", Consumed(run.signedBy.digest) == "0", Consumed(run.signedBy.digest));
+}
+
+// E4: after an honest StillHeld settlement, the clearer's raw clear must not lead to Ready.
+void RefuseE4RawClear(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    Check("worker_closed_without_record", run.worker.Close());
+    Check("execution_confirmed_terminated", run.fence.ConfirmTerminated(run.worker.execution, run.primary));
+    auto const settled = SanctionedSettle(run.fence, Holding(run.signedBy), run.signedBy);
+    Check("POSITIVE_sanctioned_settles_still_held", Settles(settled.result) && LedgerRead(run.signedBy) == "4",
+        std::string(Name(settled.result)) + " " + LedgerRead(run.signedBy));
+    std::string applied = "e";
+    {
+        MySqlSession clr(socketPath, Custody, Expected(), ClearerAccount, clearerPassword);
+        Check("clearer_connects", clr.Open());
+        std::string const where = " WHERE installation_id = 7 AND realm_id = 1 AND generation = 1 AND ordinal = 1";
+        bool const done = clr.Raw("START TRANSACTION") &&
+            clr.Raw("UPDATE pb59_custody_attempt SET cleared_at = NOW(6), resolved_by = '" + ClearerId +
+                "', resolution_code = 3, evidence_digest = " + Hex(Fill(0x77)) + where) &&
+            clr.Raw("DELETE FROM pb59_custody_active_item" + where) &&
+            clr.Raw("DELETE FROM pb59_custody_active_owner" + where) && clr.Raw("COMMIT");
+        applied = done ? "committed" : "e" + std::to_string(clr.Errors().empty() ? 0u : clr.Errors().back());
+    }
+    auto const boot = Startup("raw_clear");
+    Emit("LAYER_raw_clear", true, "clear " + applied + " root " + RootStateOf(1) + " " + HeldKeysOf(1) +
+        " startup " + Name(boot));
+    Check("REFUSE_E4_raw_clear_not_ready", boot != BootStatus::Ready, Name(boot));
+    Check("no_approval_consumed", Consumed(run.signedBy.digest) + Consumed(ApprovalC) == "00");
+}
+
+// E5: a record with no coupled ledger spend must not execute; with the spend, a new lease records.
+void RefuseE5UnspentRecord(Scenario const& s)
+{
+    StatusRun run(s);
+    auto const status = run.worker.Record(run.signedBy.digest);
+    Check("worker_thread_gone", LeaseGone(run.worker.thread));
+    Emit("LAYER_unspent_record", true, std::string(Name(status)) + " consumed " + Consumed(run.signedBy.digest));
+    Check("REFUSE_E5_unspent_record_not_executed", status != S::RecordedDurably &&
+        Consumed(run.signedBy.digest) == "0" && Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker") == "0",
+        Name(status));
+    FencedWorker second(s, socketPath, true);
+    Check("second_worker_bound", second.Bind(run.fence, run.primary));
+    run.signedBy.Lease(second.execution);
+    Check("execution_spend_committed", ExecutionSpend(run.signedBy));
+    auto const spent = second.Record(run.signedBy.digest);
+    Check("second_worker_thread_gone", LeaseGone(second.thread));
+    Check("POSITIVE_spent_record_executes", spent == S::RecordedDurably, Name(spent));
+    CheckStartup("POSITIVE_recorded_root_held_unresolved", BootStatus::Unresolved);
+}
+
+// E5: a clearance whose approval C has no coupled ledger spend must not execute, and startup stays short of Ready.
+// FIXTURE BLOCKER: the harness has no signed ClearRestart spend, so the positive clearance needs the new pin's
+// fixture (see the doc).
+void RefuseE5UnspentClear(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    auto const settled = SanctionedSettle(run.fence, Holding(run.signedBy), run.signedBy);
+    Check("POSITIVE_sanctioned_settles", Settles(settled.result) && LedgerRead(run.signedBy) == "5",
+        Name(settled.result));
+    auto const cleared = FencedClear(s, run.signedBy.digest);
+    auto const boot = Startup("unspent_clear");
+    Emit("LAYER_unspent_clear", true, std::string(Name(cleared)) + " consumed " + Consumed(ApprovalC) + " startup " +
+        Name(boot));
+    Check("REFUSE_E5_unspent_clear_not_executed", cleared != CS::ClearedDurably && Consumed(ApprovalC) == "0",
+        Name(cleared));
+    Check("REFUSE_E5_unspent_clear_not_ready", boot != BootStatus::Ready, Name(boot));
+    Emit("BLOCKED_positive_spent_clear_needs_clear_restart_spend_fixture", true, "");
+}
+
+// E6: every overlapping or invalid terminal key is refused before any evidence read or snapshot; a terminal key under
+// an independent issuer with its own public key is the positive control.
+void RefuseE6TerminalOverlap(Scenario const& s)
+{
+    StatusRun run(s);
+    run.Spend();
+    auto const status = run.Record();
+    Check("fenced_marker_recorded", status == S::RecordedDurably, Name(status));
+    auto const observed = run.fence.ObserveTermination(run.worker.execution, run.primary);
+    Check("original_observer_observed_termination", observed.has_value());
+    if (!observed)
+        return;
+    Check("original_observer_killed", KillFenceObserver());
+    auto const& signedBy = run.signedBy;
+    auto const refused = [&](std::string const& label, RP::Test::Ed25519Fixture const& key,
+        RP::ReviewIssuer const& issuer)
+    {
+        auto pinned = key.Pinned(issuer);
+        if (!pinned)
+        {
+            Emit(label + "_not_pinnable", true, "");
+            return;
+        }
+        StatusOptions options;
+        options.terminalKey = &*pinned;
+        auto const got = InspectStatus(run.fence, Retained(signedBy, AttestUnder(*observed, signedBy, key, issuer)),
+            signedBy, options);
+        CheckInspected(label, got, StatusResult::ConflictingOrUnknown);
+        Check(label + "_before_any_read", got.authority.authorizations == 0 && got.authority.evidenceReads == 0 &&
+            got.authority.terminalReads == 0 && got.authority.audits == 0 && got.ran.total == 0, got.ran.text);
+    };
+    RP::ReviewIssuer const otherIssuer{Fill(0x73), 1};
+    // Identity overlap: each role's key under the shared evidence issuer.
+    refused("REFUSE_E6_spend_key", spender, StatusIssuer);
+    refused("REFUSE_E6_review_key", reviewer, StatusIssuer);
+    refused("REFUSE_E6_intent_key", intenter, StatusIssuer);
+    refused("REFUSE_E6_materialization_key", witnesser, StatusIssuer);
+    refused("REFUSE_E6_marker_key", markerSigner, StatusIssuer);
+    refused("REFUSE_E6_legacy_child_key", legacySigner, StatusIssuer);
+    // Issuer overlap with a distinct key (the frozen #248/#250 TerminalKey), and under another key version.
+    refused("REFUSE_E6_distinct_key_shared_issuer", terminalSigner, StatusIssuer);
+    refused("REFUSE_E6_distinct_key_shared_issuer_other_version", terminalSigner,
+        RP::ReviewIssuer{StatusIssuer.issuer, 2});
+    // Public-key overlap under an independent issuer.
+    refused("REFUSE_E6_spend_public_key_other_issuer", spender, otherIssuer);
+    refused("REFUSE_E6_review_public_key_other_issuer", reviewer, otherIssuer);
+    // Invalid identity.
+    refused("REFUSE_E6_zero_key_version", terminalSigner, RP::ReviewIssuer{Fill(0x72), 0});
+    refused("REFUSE_E6_zero_issuer", terminalSigner, RP::ReviewIssuer{ClearanceDigest{}, 1});
+    StatusOptions options;
+    options.terminalKey = &FutureTerminalKey;
+    auto const got = InspectStatus(run.fence, Retained(signedBy, AttestUnder(*observed, signedBy, terminalSigner,
+        FutureTerminalIssuer)), signedBy, options);
+    CheckInspected("POSITIVE_independent_terminal_signer", got, StatusResult::MatchingDurableSuccess);
+    Check("ledger_receipt_still_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
+}
+
 void FencePhase(Scenario const& s)
 {
     {
@@ -4778,16 +5187,29 @@ void FencePhase(Scenario const& s)
         case Fence::SettleForgedSource: Settle244ForgedSource(s); break;
         case Fence::SettleRetainedOwnerBacked: Settle244RetainedOwnerBacked(s); break;
         case Fence::RoleTerminalKeyRoles: Role244TerminalKeyRoles(s); break;
+        case Fence::RefuseNonOwnerStillHeld: RefuseE1NonOwnerStillHeld(s); break;
+        case Fence::RefuseNonOwnerSuccess: RefuseE1NonOwnerSuccess(s); break;
+        case Fence::RefuseOwnerSurface: RefuseE1OwnerSurface(s); break;
+        case Fence::RefuseRevokedCaller: RefuseE1RevokedAcrossCommit(s, false); break;
+        case Fence::RefuseRevokedGrant: RefuseE1RevokedAcrossCommit(s, true); break;
+        case Fence::RefuseRawMarker: RefuseE4RawMarker(s); break;
+        case Fence::RefuseRawClear: RefuseE4RawClear(s); break;
+        case Fence::RefuseUnspentRecord: RefuseE5UnspentRecord(s); break;
+        case Fence::RefuseUnspentClear: RefuseE5UnspentClear(s); break;
+        case Fence::RefuseTerminalOverlap: RefuseE6TerminalOverlap(s); break;
         case Fence::None: break;
     }
     Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
     std::string const markers = Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker WHERE generation = 1 AND "
         "ordinal = 1");
-    Check("markers_for_root", markers == std::to_string(s.markers), markers);
     std::string const held = HeldKeys() + "|" + RootState();
-    if (s.fenceCleared)
-        Check("root_cleared_and_keys_released", held.starts_with("0|0|1|"), held);
+    if (s.refusalOpenEnd)
+        Emit("end_state_markers_and_root", true, markers + " " + held);
     else
+        Check("markers_for_root", markers == std::to_string(s.markers), markers);
+    if (!s.refusalOpenEnd && s.fenceCleared)
+        Check("root_cleared_and_keys_released", held.starts_with("0|0|1|"), held);
+    else if (!s.refusalOpenEnd)
         Check("root_owner_and_keys_still_held", held == "1|3|0|-|-|-", held);
     std::string const after = InventoryFingerprint();
     Check("inventory_unchanged", after == before, before + " -> " + after);
