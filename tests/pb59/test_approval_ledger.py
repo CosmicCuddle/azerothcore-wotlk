@@ -134,32 +134,26 @@ def exercise_approval_ledger(binary, work):
     all_reconciled, pending, disposition_unknown = 1, 0, 2
     still_held, success = 4, 5
     startup_held, startup_ready = 1, 2
+
+    def seed_resolution(path, approval, outcome):
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO approval_resolution SELECT approval_id, evidence, ? FROM approval_spend "
+                       "WHERE approval_id = ?", (outcome, bytes([approval]) + bytes(31)))
+
     check(run("disposition", reconciliation, 0) == all_reconciled, "empty ledger admits")
     check(run("disposition", reconciliation, 0, "lost-fence") == disposition_unknown, "lost startup fence refuses")
-    check(run("reconcile-success", reconciliation, 1) == refused, "an absent spend cannot be marked terminal")
     check(run("spend", reconciliation, 1) == committed, "spend exists before status reconciliation")
     check(run("disposition", reconciliation, 0) == pending, "a pending spend blocks startup")
     check(run("admit", reconciliation, 0) == startup_held, "empty custody keys cannot hide a lost acknowledgement")
-    check(run("reconcile-success", reconciliation, 1, "lease") == refused, "changed receipt cannot resolve the spend")
-    check(run("reconcile-other-lease", reconciliation, 1) == refused, "status for another exact lease is refused")
-    check(run("reconcile-live", reconciliation, 1) == refused, "a live worker remains unresolved")
-    check(run("read", reconciliation, 1) == exact, "failed proofs leave the exact receipt pending")
-    with closing(sqlite3.connect(reconciliation, isolation_level=None)) as db:
-        db.execute("BEGIN")
-        db.execute("SELECT evidence FROM approval_spend").fetchall()
-        check(run("reconcile-success", reconciliation, 1) == unconfirmed, "blocked disposition commit refuses")
-        db.execute("ROLLBACK")
-    check(run("disposition", reconciliation, 0) == pending, "uncertain disposition leaves startup blocked")
-    check(run("reconcile-success", reconciliation, 1) == committed, "exact terminal success is durable")
+    seed_resolution(reconciliation, 1, 2)
     check(run("read", reconciliation, 1) == success, "restart reads the exact terminal disposition")
-    check(run("reconcile-held", reconciliation, 1) == spent, "a terminal disposition cannot be replaced")
     check(run("spend", reconciliation, 1) == spent, "reconciliation never revives a spend")
     check(run("disposition", reconciliation, 0) == all_reconciled, "all exact terminal records permit startup check")
     check(run("admit", reconciliation, 0) == startup_ready, "reconciled ledger and empty custody keys admit")
 
     check(run("spend", reconciliation, 2, "timeline") == committed, "spend on an independently retained timeline")
     check(run("disposition", reconciliation, 0) == pending, "an older timeline cannot be filtered out at startup")
-    check(run("reconcile-held", reconciliation, 2, "timeline") == committed, "terminal held disposition persists")
+    seed_resolution(reconciliation, 2, 1)
     check(run("read", reconciliation, 2, "timeline") == still_held, "durable held is distinct from success")
     check(run("disposition", reconciliation, 0) == all_reconciled, "both dispositions are resolved")
     check(run("admit-held", reconciliation, 0) == startup_held, "a terminal held execution retains custody")
@@ -183,15 +177,12 @@ def exercise_approval_ledger(binary, work):
     check(status(signed, 10, "fence-at-snapshot") == (denied, 1, 1, 1), "lost snapshot fence bars handoff")
     check(status(signed, 10, "fence-after-snapshot") == (denied, 1, 2, 1), "lost terminal fence bars handoff")
     check(status(signed, 10, "legacy-applied") == (matched, 1, 2, 1), "exact legacy applied status is recognized")
-    check(run("signed-reconcile", signed, 10, "terminal-lost") == refused, "terminal loss cannot resolve the spend")
-    check(run("disposition", signed, 10) == pending, "refused status leaves the spend pending")
-    check(run("signed-reconcile", signed, 10, "legacy-applied") == committed,
-          "signed evidence and terminal observation durably resolve the exact spend")
+    check(run("disposition", signed, 10) == pending, "read-only status leaves the spend pending")
+    seed_resolution(signed, 10, 2)
     check(status(signed, 10, "legacy-applied") == (matched, 1, 2, 1), "an exact settled spend stays inspectable")
     check(run("signed-spend", signed, 11, "restart") == committed, "signed restart receipt is durable")
     check(status(signed, 11, "restart") == (matched, 1, 2, 1), "signed restart status selects the restart evidence")
-    check(run("signed-reconcile", signed, 11, "restart") == committed, "exact restart status reconciles")
-    check(run("disposition", signed, 10) == all_reconciled, "signed legacy and restart statuses are settled")
+    check(run("disposition", signed, 11) == pending, "signed restart inspection also leaves the spend pending")
     with closing(sqlite3.connect(signed)) as db, db:
         db.execute("DROP TABLE approval_resolution")
         db.execute("CREATE TABLE approval_resolution (approval_id BLOB NOT NULL, evidence BLOB, outcome INTEGER)")

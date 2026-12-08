@@ -7,32 +7,33 @@ namespace PB59::Custody
 {
 using MySqlRestartGrantClearanceSettings = MySqlRestartGrantMarkerSettings;
 
-// The provider authenticates a dedicated clearance lease, verifies its
-// narrowly scoped grants and consumes an independent one-use approval.
-// The materialization writer is the sole INSERT principal on the journal.
-// This source receives values only and never obtains a database handle.
-template<class Source>
-concept MySqlRestartGrantClearanceSource = requires(Source& source, ClearanceTransaction const& transaction,
-    StoreScope const& scope, RestartGrantClearanceRequest const& request)
-{
-    { source.ClearanceLeaseAttested(transaction, scope) } noexcept -> std::same_as<bool>;
-    { source.CurrentClearanceOperator(transaction) } noexcept -> std::same_as<std::optional<std::string_view>>;
-    { source.ReadAuthenticatedRestartClearance(transaction, request) }
-        -> std::same_as<std::optional<ReviewedRestartGrantClearance>>;
-};
-
 namespace RestartGrantDetail
 {
 template<MySqlRestartGrantClearanceSource Source>
 class MySqlRestartGrantClearanceTransport final :
-    public MySqlRestartGrantLease<Source, &Source::ClearanceLeaseAttested>
+    public MySqlRestartGrantLease<Source, &Source::ClearanceLeaseAttested, &Source::CurrentClearanceOperator>
 {
-    using Lease = MySqlRestartGrantLease<Source, &Source::ClearanceLeaseAttested>;
+    using Lease = MySqlRestartGrantLease<Source, &Source::ClearanceLeaseAttested, &Source::CurrentClearanceOperator>;
 
 public:
-    MySqlRestartGrantClearanceTransport(MySqlCustodyConnection::Connection connection,
-        MySqlRestartGrantClearanceSettings settings, Source& source) noexcept
-        : Lease(std::move(connection), std::move(settings), source) {}
+    [[nodiscard]] static ClearanceStatus Run(MySqlCustodyConnection::Connection connection,
+        MySqlRestartGrantClearanceSettings settings, Source& source, RecoveryProof::GatewayRequest const& request,
+        MySqlRestartFenceBinding const& binding, MySqlRestartExecutionAuthority const& authority) noexcept
+    {
+        try
+        {
+            MySqlRestartGrantClearanceTransport transport(std::move(connection), std::move(settings), source);
+            if (!transport.Admit(request, RecoveryProof::Purpose::ClearRestart, binding, authority))
+                return ClearanceStatus::Unconfirmed;
+            RestartGrantClearance clearance(transport);
+            auto const& approval = transport.Approval();
+            return clearance.Clear({approval.target.scope, approval.target.root, approval.reviewDigest});
+        }
+        catch (...)
+        {
+            return ClearanceStatus::Unconfirmed;
+        }
+    }
 
     [[nodiscard]] std::optional<std::string_view> CurrentClearanceOperator(
         ClearanceTransaction const& transaction) noexcept
@@ -45,14 +46,11 @@ public:
     [[nodiscard]] std::optional<ReviewedRestartGrantClearance> ReadAuthenticatedRestartClearance(
         ClearanceTransaction const& transaction, RestartGrantClearanceRequest const& request)
     {
-        if (_approvalRead || !this->BorrowLockedPrimary(transaction) || request.scope != this->_settings.scope)
+        auto const* proof = this->TakeReview(transaction, request.scope, request.root, request.approval);
+        if (!proof || !proof->spent.binding.marker)
             return std::nullopt;
-        _approvalRead = true;
-        auto review = this->_source.ReadAuthenticatedRestartClearance(transaction, request);
-        if (!review || CurrentClearanceOperator(transaction) != review->inventory.binding.operatorId)
-            return std::nullopt;
-        _operator = review->inventory.binding.operatorId;
-        return review;
+        _operator = proof->spent.binding.operatorId;
+        return ReviewedRestartGrantClearance{proof->review, *proof->spent.binding.marker};
     }
 
     [[nodiscard]] std::optional<RecordedRestartGrantMarker> ReadLockedRestartMarker(
@@ -131,7 +129,10 @@ public:
     }
 
 private:
-    bool _approvalRead = false;
+    MySqlRestartGrantClearanceTransport(MySqlCustodyConnection::Connection connection,
+        MySqlRestartGrantClearanceSettings settings, Source& source) noexcept
+        : Lease(std::move(connection), std::move(settings), source) {}
+
     std::string _operator;
     std::size_t _mutations = 0;
 };
@@ -141,14 +142,10 @@ private:
 // reconciled. Close it on every outcome, including an unknown commit.
 template<MySqlRestartGrantClearanceSource Source>
 [[nodiscard]] ClearanceStatus ClearMySqlRestartGrant(MySqlCustodyConnection::Connection connection,
-    MySqlRestartGrantClearanceSettings settings, Source& source, RestartGrantClearanceRequest request,
-    std::optional<MySqlRestartFenceBinding> binding = std::nullopt) noexcept
+    MySqlRestartGrantClearanceSettings settings, Source& source, RecoveryProof::GatewayRequest const& request,
+    MySqlRestartFenceBinding const& binding, MySqlRestartExecutionAuthority const& authority) noexcept
 {
-    RestartGrantDetail::MySqlRestartGrantClearanceTransport<Source> transport(
-        std::move(connection), std::move(settings), source);
-    if (binding && !transport.BindPhysicalFence(binding->fence, binding->execution, binding->primary))
-        return ClearanceStatus::Unconfirmed;
-    RestartGrantClearance clearance(transport);
-    return clearance.Clear(request);
+    return RestartGrantDetail::MySqlRestartGrantClearanceTransport<Source>::Run(
+        std::move(connection), std::move(settings), source, request, binding, authority);
 }
 }

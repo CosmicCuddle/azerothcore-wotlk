@@ -119,6 +119,8 @@ struct SpentApproval
     ApprovalBinding binding;
     ExecutionLease lease;
     std::uint64_t issuedAt, spentAt, expiresAt;
+
+    bool operator==(SpentApproval const&) const = default;
 };
 
 // The independent store atomically hands out this receipt once. The

@@ -3,7 +3,9 @@
 #include "PB59MySqlRecoveryStatusSession.h"
 #include "PB59DurableRecoveryStatus.h"
 #include "PB59MySqlRecoveryFence.h"
+#include "PB59RecoverySettlementAuthority.h"
 #include "PB59SignedTerminalRecovery.h"
+#include "PB59TerminalSignerSeparation.h"
 #include <functional>
 
 namespace PB59::Custody::RecoveryProof
@@ -25,12 +27,19 @@ concept MySqlRetainedTerminalStatusAccess = MySqlRecoveryStatusAccess<Authority>
     { authority.StatusTime() } noexcept -> std::same_as<std::uint64_t>;
 };
 
+template<class Authority>
+concept MySqlSettlementStatusAccess = requires(Authority& authority)
+{
+    { authority.CurrentSettlementCaller() } noexcept -> std::same_as<std::optional<RecoveryStatusCaller>>;
+};
+
 // Authority is bound to the authenticated caller. The trusted owner
 // selects the live pre-BEGIN observer or a pinned terminal signer for
 // retained evidence. Both modes require the same exact spend and snapshot.
-template<MySqlRecoveryStatusAccess Authority>
+template<class Authority>
 class MySqlRecoveryStatusOwner final
 {
+    static_assert(MySqlRecoveryStatusAccess<Authority>);
     using TerminalProof = std::variant<std::reference_wrapper<MySqlRecoveryFence>, PinnedEvidenceKey>;
 
 public:
@@ -51,11 +60,118 @@ public:
     {
         if (_used.test_and_set(std::memory_order_relaxed))
             return ReconciliationResult::ConflictingOrUnknown;
-        DurableRecoveryStatusSource source(*this, ledger, _fence, purpose, reviewKey, keys);
+        CloseAfterUse close{_session};
+        return TerminalSignerAllowed(reviewKey, keys) ? Observe(request, ledger, purpose, reviewKey, keys) :
+            ReconciliationResult::ConflictingOrUnknown;
+    }
+
+    [[nodiscard]] ApprovalReconciliation Settle(SpentApproval const& spent, DurableApprovalLedger const& ledger,
+        RecoverySettlementAuthority& authority, Purpose purpose, PinnedEvidenceKey const& reviewKey,
+        AuthorityEvidenceKeys const& keys) noexcept requires MySqlSettlementStatusAccess<Authority>
+    {
+        using Result = ApprovalReconciliation;
+        if (_used.test_and_set(std::memory_order_relaxed))
+            return Result::Refused;
+        CloseAfterUse close{_session};
+        if (!TerminalSignerAllowed(reviewKey, keys) || spent.binding.purpose != purpose ||
+            spent.lease.timeline != _fence.timeline)
+            return Result::Refused;
+        try
+        {
+            auto const caller = _authority.CurrentSettlementCaller();
+            auto const bytes = EncodeSpentApproval(spent, keys.spentApproval.identity);
+            auto const digest = bytes ? EvidenceDigest(*bytes) : std::nullopt;
+            if (!caller || !digest)
+                return Result::Refused;
+            GatewayRequest const request{spent.binding.target, purpose, spent.binding.approval};
+            RecoverySettlementTarget const target{*caller, request, _fence, *digest};
+            auto const current = [&]() noexcept
+            {
+                return _authority.CurrentSettlementCaller() == caller && Authorized(request, _fence);
+            };
+            if (!current() || !authority.Acquire(target))
+                return Result::Refused;
+
+            auto const previous = ledger.Read(spent, keys.spentApproval.identity);
+            if (previous == ApprovalSpendStatus::ExactStillHeld || previous == ApprovalSpendStatus::ExactSuccess)
+                return current() && authority.Acquire(target) ? Result::AlreadyRecorded : Result::Refused;
+            if (previous != ApprovalSpendStatus::ExactPendingSpend)
+                return previous == ApprovalSpendStatus::Unknown ? Result::Unconfirmed : Result::Refused;
+
+            auto const result = Observe(request, ledger, purpose, reviewKey, keys, &spent);
+            _session.Abandon();
+            if (result == ReconciliationResult::ConflictingOrUnknown || !current())
+                return Result::Refused;
+            auto const lease = authority.Acquire(target);
+            if (!lease)
+                return Result::Refused;
+            return ledger.CommitSettlement(spent, keys.spentApproval.identity, result, *lease, current);
+        }
+        catch (...)
+        {
+            return Result::Unconfirmed;
+        }
+    }
+
+private:
+    struct CloseAfterUse
+    {
+        MySqlRecoveryStatusSession<Authority>& session;
+        ~CloseAfterUse() { session.Abandon(); }
+    };
+
+    struct OwnedStatus
+    {
+        MySqlRecoveryStatusOwner& owner;
+        SpentApproval const* exactSpend;
+
+        std::optional<StartupFence> CurrentStatusFence() noexcept { return owner.CurrentStatusFence(); }
+
+        std::optional<SignedStatusEvidence> ReadAuthorizedStatusEvidence(GatewayRequest const& request,
+            StartupFence const& fence)
+        {
+            auto evidence = owner.ReadAuthorizedStatusEvidence(request, fence);
+            if (evidence && exactSpend)
+            {
+                bool const matches = std::visit([&](auto const& bundle)
+                {
+                    return bundle.proof.spent == *exactSpend;
+                }, *evidence);
+                if (!matches)
+                    return std::nullopt;
+            }
+            return evidence;
+        }
+
+        bool ConfirmStatusExecutionTerminated(SpentApproval const& spend, ReviewIssuer const& issuer,
+            StartupFence const& fence)
+        {
+            return owner.ConfirmStatusExecutionTerminated(spend, issuer, fence);
+        }
+
+        std::optional<CustodyStatusSnapshot> ReadPrimaryStatusSnapshot(ReconciliationAttempt const& attempt,
+            StartupFence const& fence)
+        {
+            return owner.ReadPrimaryStatusSnapshot(attempt, fence);
+        }
+    };
+
+    [[nodiscard]] ReconciliationResult Observe(GatewayRequest const& request, DurableApprovalLedger const& ledger,
+        Purpose purpose, PinnedEvidenceKey const& reviewKey, AuthorityEvidenceKeys const& keys,
+        SpentApproval const* exactSpend = nullptr) noexcept
+    {
+        OwnedStatus access{*this, exactSpend};
+        DurableRecoveryStatusSource source(access, ledger, _fence, purpose, reviewKey, keys);
         RecoveryStatusReader reader(source);
-        auto const result = reader.Inspect(request);
-        _session.Abandon();
-        return result;
+        return exactSpend ? reader.InspectSpent(*exactSpend) : reader.Inspect(request);
+    }
+
+    [[nodiscard]] bool TerminalSignerAllowed(PinnedEvidenceKey const& reviewKey,
+        AuthorityEvidenceKeys const& keys) const noexcept
+    {
+        auto const* terminal = std::get_if<PinnedEvidenceKey>(&_terminalProof);
+        return !terminal || TerminalSignerSeparated(*terminal, reviewKey, keys.spentApproval,
+            keys.claimedIntent, keys.materializationWitness, keys.markerWitness, keys.legacyChildWitness);
     }
 
     [[nodiscard]] std::optional<StartupFence> CurrentStatusFence() noexcept { return _authority.CurrentStatusFence(); }
@@ -96,7 +212,6 @@ public:
         return Authorized(*_request, fence) ? std::move(result) : std::nullopt;
     }
 
-private:
     MySqlRecoveryStatusOwner(Authority& authority, TerminalProof terminalProof,
         MySqlCustodyConnection::Connection observer, MySqlCustodyObserverSettings settings,
         ClearanceTransaction const& observerTransaction)
