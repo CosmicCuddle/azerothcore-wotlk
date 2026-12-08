@@ -4348,6 +4348,7 @@ struct Settled
     StatusResult inspectAfter = StatusResult::ConflictingOrUnknown;
     StatusAuthority authority;
     std::string sessionsBetween, sessionsAfter;
+    unsigned settleReads = 0;           // authorizations + evidence + audits + terminal reads made by Reconcile alone
 };
 
 // Settlement composed directly from the owner's public status surface (E1): DurableRecoveryStatusSource around the
@@ -4371,6 +4372,8 @@ Settled SettleThroughOwner(RP::MySqlRecoveryFence& fence, StatusAuthority author
             signedBy.reviewKey, signedBy.keys);
         RP::RecoveryStatusReader reader(source);
         out.result = ledger.Reconcile(signedBy.spend, StatusIssuer, reader);
+        out.settleReads = out.authority.authorizations + out.authority.evidenceReads + out.authority.audits +
+            out.authority.terminalReads;
         out.sessionsBetween = StatusSessions();
         RP::GatewayRequest const request{RP::RootIdentity{Scope(), Root}, RP::Purpose::RecordRestartMarker,
             StatusApproval};
@@ -4398,7 +4401,8 @@ void CheckSettled(std::string const& label, Settled const& got, RP::ApprovalReco
 {
     Check(label + "_reconcile", got.result == expected, Name(got.result));
     Check(label + "_status_connection_closed", got.sessionsAfter == "0", got.sessionsAfter);
-    Emit(label + "_detail", true, "inspect_after " + std::string(Name(got.inspectAfter)) + " sessions_between " +
+    Emit(label + "_detail", true, "settle_reads " + std::to_string(got.settleReads) + " inspect_after " +
+        std::string(Name(got.inspectAfter)) + " sessions_between " +
         got.sessionsBetween + " authorizations " + std::to_string(got.authority.authorizations) + " evidence " +
         std::to_string(got.authority.evidenceReads) + " audits " + std::to_string(got.authority.audits) +
         " terminal " + std::to_string(got.authority.terminalReads));
@@ -4631,10 +4635,12 @@ void Settle244ForgedSource(Scenario const& s)
     Check("forged_settlement_opened_no_status_session", sessions == "0" && StatusSessions() == "0" &&
         forged.reads == 1, StatusSessions());
     auto const settled = SettleThroughOwner(run.fence, Holding(run.signedBy), run.signedBy);
-    CheckSettled("ACCEPTED_true_status_cannot_correct_settled_outcome", settled,
+    CheckSettled("DEFECT_E1_false_outcome_final_true_status_ignored", settled,
         RP::ApprovalReconciliation::AlreadyRecorded);
-    Check("already_recorded_reads_nothing", settled.authority.authorizations == 0 &&
-        settled.authority.evidenceReads == 0 && settled.authority.audits == 0);
+    Check("already_recorded_settlement_reads_nothing", settled.settleReads == 0,
+        std::to_string(settled.settleReads));
+    Check("ACCEPTED_owner_inspect_still_sees_recorded_marker", settled.inspectAfter ==
+        StatusResult::MatchingDurableSuccess, Name(settled.inspectAfter));
     CheckStartup("ACCEPTED_root_held_unresolved", BootStatus::Unresolved);
     auto const cleared = FencedClear(s, run.signedBy.digest);
     Check("fenced_clearance_cleared", cleared == CS::ClearedDurably, Name(cleared));
@@ -4664,11 +4670,12 @@ void Settle244RetainedOwnerBacked(Scenario const& s)
     got = SettleThroughOwner(run.fence, Retained(run.signedBy, witness), run.signedBy, &TerminalKey);
     CheckSettled("DEFECT_E1_retained_owner_backed_reconcile_without_inspect", got,
         RP::ApprovalReconciliation::Committed);
-    Check("retained_settled_witness_read_twice", got.authority.terminalReads == 2 && got.authority.audits == 1);
+    Check("retained_settled_witness_read_twice", got.settleReads > 0 && got.authority.terminalReads == 2 &&
+        got.authority.audits == 1);
     Check("ledger_exact_success", LedgerRead(run.signedBy) == "5", LedgerRead(run.signedBy));
     got = SettleThroughOwner(run.fence, Retained(run.signedBy, witness), run.signedBy, &TerminalKey);
     CheckSettled("ACCEPTED_repeat_already_recorded", got, RP::ApprovalReconciliation::AlreadyRecorded);
-    Check("repeat_reads_nothing", got.authority.authorizations == 0 && got.authority.terminalReads == 0);
+    Check("repeat_settlement_reads_nothing", got.settleReads == 0, std::to_string(got.settleReads));
 }
 
 // E6: today the owner accepts any pinned terminal key that verifies the witness. Each role's key (same issuer
