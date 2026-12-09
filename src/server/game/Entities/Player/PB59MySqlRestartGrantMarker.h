@@ -53,10 +53,13 @@ concept MySqlRestartGrantSource = MySqlRestartEvidenceSource<Source> &&
 
 template<class Source>
 concept MySqlRestartGrantClearanceSource = MySqlRestartEvidenceSource<Source> &&
-    requires(Source& source, ClearanceTransaction const& transaction, StoreScope const& scope)
+    requires(Source& source, ClearanceTransaction const& transaction, StoreScope const& scope,
+        RecoveryProof::GatewayRequest const& prior)
 {
     { source.ClearanceLeaseAttested(transaction, scope) } noexcept -> std::same_as<bool>;
     { source.CurrentClearanceOperator(transaction) } noexcept -> std::same_as<std::optional<std::string_view>>;
+    { source.ReadDurablyRetainedMarkerEvidence(prior) }
+        -> std::same_as<std::optional<RecoveryProof::SignedRestartRecoveryEvidence>>;
 };
 
 template<MySqlRestartGrantSource Source>
@@ -138,24 +141,45 @@ public:
     void Abandon() noexcept { _connection.Close(); }
 
 protected:
-    [[nodiscard]] bool Admit(RecoveryProof::GatewayRequest const& request, RecoveryProof::Purpose purpose,
+    template<RecoveryProof::Purpose Purpose>
+    [[nodiscard]] bool Admit(RecoveryProof::GatewayRequest const& request,
         MySqlRestartFenceBinding const& binding, MySqlRestartExecutionAuthority const& authority)
     {
         using namespace RecoveryProof;
-        if (std::exchange(_admissionAttempted, true) || request.purpose != purpose || !request.target.Valid() ||
+        if (std::exchange(_admissionAttempted, true) || request.purpose != Purpose || !request.target.Valid() ||
             request.target.scope != _settings.scope || !_settings.lease.Valid() || !_settings.mysql.Valid() ||
             binding.execution.transaction != _settings.lease ||
             !(_source.*Attest)(_settings.lease, _settings.scope))
             return false;
         auto evidence = _source.ReadDurablyRetainedRestartEvidence(request, binding.execution);
-        if (!evidence || !AuthenticateRecoveryStatusAttempt(request, authority.reviewKey, authority.evidenceKeys,
-            evidence->proof, evidence->signatures))
+        if (!evidence)
+            return false;
+        auto const attempt = AuthenticateRecoveryStatusAttempt(request, authority.reviewKey, authority.evidenceKeys,
+            evidence->proof, evidence->signatures);
+        if (!attempt)
             return false;
         auto const& spent = evidence->proof.spent;
         if (!MatchesSpentApproval(spent.binding, binding.execution, _source.ExecutionTime(),
                 spent.binding.marker, spent) || (_source.*Operator)(_settings.lease) != spent.binding.operatorId ||
-            !binding.fence.Bind(_connection, binding.execution, binding.primary) ||
-            authority.ledger.TrySpend(spent, authority.evidenceKeys.spentApproval.identity) != ApprovalSpend::Committed)
+            !binding.fence.Bind(_connection, binding.execution, binding.primary))
+            return false;
+        auto const& issuer = authority.evidenceKeys.spentApproval.identity;
+        if constexpr (Purpose == RecoveryProof::Purpose::ClearRestart)
+        {
+            auto const& prior = *evidence->proof.prior; // Authentication requires the signed prior marker.
+            GatewayRequest const markerRequest{request.target, RecoveryProof::Purpose::RecordRestartMarker,
+                prior.approval};
+            auto const marker = _source.ReadDurablyRetainedMarkerEvidence(markerRequest);
+            if (!marker)
+                return false;
+            auto const markerAttempt = AuthenticateRecoveryStatusAttempt(markerRequest, authority.reviewKey,
+                authority.evidenceKeys, marker->proof, marker->signatures);
+            if (!markerAttempt || markerAttempt->journal != attempt->journal || !ApprovalCurrent(spent) ||
+                authority.ledger.TrySpendRestartClearance(spent, issuer, prior, marker->proof.spent) !=
+                    ApprovalSpend::Committed)
+                return false;
+        }
+        else if (authority.ledger.TrySpend(spent, issuer) != ApprovalSpend::Committed)
             return false;
         _proof = std::move(evidence->proof);
         return ApprovalCurrent();
@@ -233,11 +257,16 @@ private:
 
     [[nodiscard]] bool ApprovalCurrent() noexcept
     {
-        if (!_proof || !(_source.*Attest)(_settings.lease, _settings.scope) ||
-            (_source.*Operator)(_settings.lease) != _proof->spent.binding.operatorId)
+        return _proof && ApprovalCurrent(_proof->spent);
+    }
+
+    [[nodiscard]] bool ApprovalCurrent(RecoveryProof::SpentApproval const& spent) noexcept
+    {
+        if (!(_source.*Attest)(_settings.lease, _settings.scope) ||
+            (_source.*Operator)(_settings.lease) != spent.binding.operatorId)
             return false;
         auto const now = _source.ExecutionTime();
-        return _proof->spent.spentAt <= now && now < _proof->spent.expiresAt;
+        return spent.spentAt <= now && now < spent.expiresAt;
     }
 
     [[nodiscard]] std::optional<LockedGrantJournal> ReadJournal(ClearanceTransaction const& transaction,
@@ -321,7 +350,7 @@ public:
         try
         {
             MySqlRestartGrantMarkerTransport transport(std::move(connection), std::move(settings), source);
-            if (!transport.Admit(request, RecoveryProof::Purpose::RecordRestartMarker, binding, authority))
+            if (!transport.template Admit<RecoveryProof::Purpose::RecordRestartMarker>(request, binding, authority))
                 return RestartGrantMarkerStatus::Unconfirmed;
             RestartGrantMarker marker(transport);
             auto const& approval = transport.Approval();

@@ -20,6 +20,8 @@ struct TestClearanceSource : TestSource
 {
     bool ClearanceLeaseAttested(ClearanceTransaction const&, StoreScope const&) noexcept;
     std::optional<std::string_view> CurrentClearanceOperator(ClearanceTransaction const&) noexcept;
+    std::optional<RecoveryProof::SignedRestartRecoveryEvidence> ReadDurablyRetainedMarkerEvidence(
+        RecoveryProof::GatewayRequest const&);
 };
 
 struct TestStartupAuthority
