@@ -102,3 +102,35 @@ python3 tests/pb59/e4_db/run_e4_fixture_acceptance.py --root /root/pb59-custody-
 - A worker credential used from a second connection while the bound one is open, beyond the other-connection refusal.
 - Fence-authority and issuer compromise.
 - Production roles outside the fixture, which the specification leaves to a separate audited verification.
+
+## Retest on Core #262 (E4-a and E4-b follow-up)
+
+Codex's follow-up #262 is `e1640d82`, with parent #260 `c7dd4d5e` (#80 7550631454). It does two things:
+- each routine now also requires current observation before writing: the `transaction` instrument, the three consumers
+  `global_instrumentation`, `thread_instrumentation` and `events_transactions_current`, and the worker thread's
+  `INSTRUMENTED`;
+- the UTC clock sample restores the caller's time zone.
+
+The runner detects #262 and adds:
+- three observation switches: the two parent consumers, and the worker thread uninstrumented;
+- caller time-zone checks after success (`+10:00`), after every refusal (`-03:00`), and after each observation
+  refusal (`+05:30`).
+
+**Run `e262a`: 309 checks, 0 failed.**
+- By label: 140 REFUSE, 45 POSITIVE, 61 LAYER, 62 HARNESS, plus `no_sessions_left`.
+- MySQL 8.0.46. Fixture render sha256 `ec30573b85b906faa20e375b3a18b4cd53fbf21ef62a7899cc597812711f9987`.
+- `report.json` sha256 `72d1b02ed42b00fd3c6a6aba34ae7e3f2f2f71b025e201e9bb9006e0e567476f`.
+
+**Results:**
+- **E4-a is closed.** For each of the five switches turned off after binding, the routine refused before writing: no
+  effect and no consume. The bound event row was still `ACTIVE` each time, so the refusal comes from #262's new checks
+  and not from a missing row.
+  - With each switch off, the replay in a new transaction is still refused, and the issuer cannot observe a new
+    transaction.
+  - With observation restored, the call is admitted again.
+- **E4-b is closed.** The caller's zone is unchanged after success and after all 26 refusal paths checked, including
+  the expiry refusal that follows the clock read.
+- **Unchanged from #260:** the grants, positive path, refusals, rollback and reconnect all still hold. The definers
+  gained only column reads on `setup_consumers`, `setup_instruments` and `threads` (recorded as `LAYER`).
+- **Still not run on MySQL 8.4.** Observation changes made between the routine's check and its writes remain the
+  external fence's job, as #262's README states.
