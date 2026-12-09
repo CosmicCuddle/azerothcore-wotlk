@@ -25,6 +25,7 @@ the inert effect in one transaction. The owner commits that transaction.
 An error rolls it back. A different transaction does not inherit a
 permit. The external authority must invalidate the fence before admitting
 operations after restart, restore, primary replacement or role changes.
+The UTC clock sample restores the caller's time zone before any effect.
 
 Run `python -B test_render_fixture.py` for static fixture checks. Run the
 following acceptance cases separately on disposable MySQL 8.0 and 8.4.
@@ -42,6 +43,10 @@ following acceptance cases separately on disposable MySQL 8.0 and 8.4.
 - Roll back a successful call in the worker transaction and verify both
   writes roll back. Reopening on that connection must present a different
   transaction event and refuse the old permit.
-- Remove transaction observation from the verification environment and
-  confirm admission fails closed. Keep the independent test report
-  separate from actual Core integration and release acceptance.
+- Disable the current transactions consumer, transaction instrument, or
+  the worker's instrumentation after binding. Confirm the routine refuses
+  before writing even if the bound event row still appears active. Check
+  the caller's time zone after both success and refusal. Changes to the
+  server's observation settings must respect the external fence.
+- Keep the independent test report separate from Core integration and
+  release acceptance.

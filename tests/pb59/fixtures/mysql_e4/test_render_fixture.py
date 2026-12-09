@@ -41,8 +41,9 @@ class FixtureDefinition(unittest.TestCase):
                 body = self.sql[start:self.sql.index("END//", start)]
                 self.assertIn("OCTET_LENGTH(p_permit) != 32", body)
                 self.assertIn(f"purpose = {purpose} AND consumed = FALSE", body)
-                self.assertIn("event_id = v_event AND end_event_id IS NULL AND state = 'ACTIVE'", body)
-                self.assertIn("autocommit = 'NO'", body)
+                self.assertIn("tx.EVENT_ID = v_event AND tx.END_EVENT_ID IS NULL", body)
+                self.assertIn("tx.STATE = 'ACTIVE' AND tx.ACCESS_MODE = 'READ WRITE'", body)
+                self.assertIn("tx.AUTOCOMMIT = 'NO'", body)
                 self.assertIn("NOT (v_thread <=> PS_CURRENT_THREAD_ID())", body)
                 self.assertIn("fence_token = v_fence", body)
                 self.assertIn("materialization = v_materialization", body)
@@ -50,6 +51,33 @@ class FixtureDefinition(unittest.TestCase):
                 self.assertNotRegex(body, r"\bCOMMIT\b")
                 self.assertLess(body.index("SET consumed = TRUE"), body.index("INSERT INTO pb59_e4_fixture.e4_effect"))
                 self.assertEqual(body.count("ROW_COUNT() != 1"), 2)
+
+    def test_current_observation_is_required_before_either_mutation(self):
+        for operation, _, definer, _ in OPERATIONS:
+            with self.subTest(operation=operation):
+                start = self.sql.index(f"PROCEDURE {operation}(IN p_permit VARBINARY(64))")
+                body = self.sql[start:self.sql.index("SET consumed = TRUE", start)]
+                self.assertIn("AND worker.INSTRUMENTED = 'YES'", body)
+                self.assertIn("WHERE NAME = 'transaction' AND ENABLED = 'YES'", body)
+                self.assertIn("('global_instrumentation', 'thread_instrumentation', 'events_transactions_current')",
+                              body)
+                for table, columns in (("setup_consumers", "NAME, ENABLED"),
+                                       ("setup_instruments", "NAME, ENABLED"),
+                                       ("threads", "THREAD_ID, INSTRUMENTED")):
+                    self.assertIn(f"GRANT SELECT ({columns}) ON performance_schema.{table} "
+                                  f"TO '{definer}'@'localhost';", self.sql)
+
+    def test_clock_read_restores_the_session_zone(self):
+        for operation, _, _, _ in OPERATIONS:
+            with self.subTest(operation=operation):
+                start = self.sql.index(f"PROCEDURE {operation}(IN p_permit VARBINARY(64))")
+                body = self.sql[start:self.sql.index("END//", start)]
+                utc = body.index("SET SESSION time_zone = '+00:00';")
+                expire = body.index("IF v_expires <= v_now")
+                restore = "SET SESSION time_zone = v_original_zone;"
+                self.assertIn("SET v_original_zone = @@SESSION.time_zone;", body[:utc])
+                self.assertIn(f"{restore}\n            END IF;\n            RESIGNAL;", body[:utc])
+                self.assertIn(f"SET v_now = SYSDATE(6);\n        {restore}", body[utc:expire])
 
 
 if __name__ == "__main__":
