@@ -28,6 +28,41 @@ constexpr SpentApproval MakeCandidate(std::uint8_t id, std::string_view variant)
     return candidate;
 }
 
+int OrderedClearance(DurableApprovalLedger const& ledger, SpentApproval clear, std::string_view action,
+    std::string_view variant)
+{
+    auto marker = MakeCandidate(20, "exact");
+    marker.binding.purpose = Purpose::RecordRestartMarker;
+    marker.binding.reviewDigest = {89};
+    auto const& target = marker.binding.target;
+    AcknowledgedMarker const prior{{target.scope, target.root, {55}, {57}, marker.binding.reviewDigest,
+        marker.binding.operatorId}, marker.binding.approval, marker.lease.timeline};
+    clear.binding.purpose = Purpose::ClearRestart;
+    clear.binding.marker = prior.marker;
+    ++clear.lease.transaction.serial;
+    if (variant == "other-timeline")
+        ++marker.lease.timeline[0];
+    if (variant == "other-receipt")
+        ++marker.expiresAt;
+
+    if (action == "ordered-read")
+        std::cout << static_cast<int>(ledger.Read(clear, Issuer)) << '\n';
+    else if (action == "ordered-marker")
+        std::cout << static_cast<int>(ledger.TrySpend(marker, Issuer)) << '\n';
+    else if (action == "ordered-no-prerequisite")
+        std::cout << static_cast<int>(ledger.TrySpend(clear, Issuer)) << '\n';
+    else
+    {
+        if (action == "ordered-wait" && std::cin.get() != 'x')
+            return 1;
+        auto const result = ledger.TrySpendRestartClearance(clear, Issuer, prior, marker);
+        if (action == "ordered-exit")
+            std::_Exit(result == ApprovalSpend::Committed ? 91 : 1);
+        std::cout << static_cast<int>(result) << '\n';
+    }
+    return 0;
+}
+
 ReviewedItemWrite const Original{43, 45, 47, 49, 51, 53, {71}};
 
 AuthorityEvidenceSignature SignStatusRecord(Test::Ed25519Fixture const& signer,
@@ -210,6 +245,8 @@ int main(int argc, char** argv)
         return 1;
     DurableApprovalLedger const ledger(argv[2], {61});
     auto const candidate = MakeCandidate(static_cast<std::uint8_t>(id), variant);
+    if (action.starts_with("ordered-"))
+        return OrderedClearance(ledger, candidate, action, variant);
     if (action.starts_with("signed-"))
         return SignedStatus(ledger, candidate, action, variant);
     if (action == "disposition" || action == "admit" || action == "admit-held")

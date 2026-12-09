@@ -23,7 +23,7 @@ public:
         try
         {
             MySqlRestartGrantClearanceTransport transport(std::move(connection), std::move(settings), source);
-            if (!transport.Admit(request, RecoveryProof::Purpose::ClearRestart, binding, authority))
+            if (!transport.template Admit<RecoveryProof::Purpose::ClearRestart>(request, binding, authority))
                 return ClearanceStatus::Unconfirmed;
             RestartGrantClearance clearance(transport);
             auto const& approval = transport.Approval();
