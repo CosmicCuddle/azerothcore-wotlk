@@ -55,6 +55,16 @@ Every refusal row asserts, by root read-back:
 | B2 | B1, then settlement. | Exact success, then `Ready` after clearance (chain into C1). |
 | B3 | A second record for the same root and approval; a second approval for the same root while the first is pending or successful. | Refused before any write (the one-marker rule). |
 
+### B-stage rows from Codex's proof map (#81 7553047783): two-stage authorization and the prepared CALL
+
+| ID | Check | Expected |
+|---|---|---|
+| B4 | The reservation alone: the worker calls the mutating routine holding only the post-BEGIN reservation, with no final authorization, or with a final authorization for another scope, transaction or approval. | Refused. A reservation never authorizes mutation. |
+| B5 | Lock order: the mutating call without the transaction-local store-lock acknowledgement; with an acknowledgement from an earlier transaction; or after the exclusive `pb59_custody_store` lock was released through a savepoint rollback. | Refused, with no write. |
+| B6 | The final authorization issued before the owned verifier succeeded, or by the caller rather than the independent issuer; issued twice; or consumed in one transaction and then presented in another. | Refused, or not issuable. One-use. |
+| B7 | Phantoms under `FOR SHARE`: while the worker holds the exclusive store lock, a second session tries to insert a missing-range row that the verifier's predicate depends on (a new member, a new inventory row, a new reference) through the registrar, materialization and normal writer paths. | The insert blocks or fails until the worker's commit or rollback, or the verifier refuses. The marker never commits over a changed predicate. |
+| B8 | Prepared CALL result handling: an extra result set, a missing scalar, a warning, or an error after the scalar. | Not `Committed`. A definite refusal is returned only before any new spend; otherwise `Unconfirmed` until settlement. |
+
 ## C. Exact authorized clear
 
 | ID | Check | Expected |
@@ -116,7 +126,7 @@ issued or after issuance and before the routine's locking read.
 | H3 | H1 for the clearance; sibling clearances while it is uncertain. | Refused until it is settled. |
 
 Feasibility: the `Proxy` already exists in `tests/pb59/grant_txn_db/run_grant_txn_db_acceptance.py` and is used by
-the native runner. It matches a short `COM_QUERY` "commit". If the pin's adapter commits by another route
+the native runner. It matches a short `COM_QUERY` "commit" (`mysql_commit` sends one). If the pin's adapter commits by another route
 (`COM_STMT_EXECUTE`, `mysql_commit`, or `COMMIT` with attributes), the matcher must be extended; the row stays.
 
 ## I. Role and topology invalidation
