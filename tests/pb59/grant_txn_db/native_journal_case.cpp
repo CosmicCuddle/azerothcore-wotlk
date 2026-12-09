@@ -6455,8 +6455,11 @@ void E3PriorMismatch(Scenario const& s)
         !refused("REFUSE_E3_receipt_other_operator", [](auto& spend) { spend.binding.operatorId = ClearerId; }) ||
         !refused("REFUSE_E3_receipt_other_review_digest", [](auto& spend) {
             spend.binding.reviewDigest = Fill(0x2D); }) ||
-        !refused("REFUSE_E3_receipt_clearance_purpose", [](auto& spend) {
-            spend.binding.purpose = RP::Purpose::ClearRestart; }))
+        !refused("REFUSE_E3_receipt_clearance_purpose", [&](auto& spend) {
+            // A clearance receipt carries its marker, as an encodable ClearRestart spend must.
+            spend.binding.purpose = RP::Purpose::ClearRestart;
+            spend.binding.marker = ClearEvidence(s, run.signedBy).spend.binding.marker;
+        }))
         return;
     {
         // A success receipt under another approval with no retained marker bundle behind it.
@@ -6751,9 +6754,14 @@ void E3UncertainClearSpend(Scenario const& s)
     if (!SettleMarker(record, run.signedBy, "POSITIVE_E3_marker_settled"))
         return;
     bool uncertain = false;
-    for (unsigned limit = 1; limit <= 24; ++limit)
+    // Every limit up to 8, then a coarser sweep: the clearance reads the attestation once per transaction step.
+    std::vector<unsigned> limits{1, 2, 3, 4, 5, 6, 7, 8};
+    for (unsigned limit = 12; limit <= 512; limit += limit / 2)
+        limits.push_back(limit);
+    for (std::size_t index = 0; index < limits.size(); ++index)
     {
-        ClearEvidence clear(s, run.signedBy, Fill(static_cast<std::uint8_t>(0x40 + limit)));
+        unsigned const limit = limits[index];
+        ClearEvidence clear(s, run.signedBy, Fill(static_cast<std::uint8_t>(0x30 + index)));
         auto attempt = ClearNow(s, clear, {}, limit);
         std::string const spent = Spent(attempt.approval), tag = "E3_attest_limit_" + std::to_string(limit);
         Emit("LAYER_" + tag, true, attempt.Detail() + " spent " + spent);
