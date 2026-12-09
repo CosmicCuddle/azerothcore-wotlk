@@ -287,7 +287,7 @@ dedicated file and filesystem. Choosing a safe restore boundary and
 preventing old or cloned copies from reviving spent IDs remain provider
 integration requirements.
 
-The version 2 disposable ledger appends a terminal disposition only
+The version 3 disposable ledger appends a terminal disposition only
 after the authenticated status reader checks the same exact spent
 receipt and execution. It rechecks the stored receipt in its own write
 transaction and preserves the original spend. Success and still held
@@ -404,6 +404,21 @@ disposition leaves the clearance unspent. Existing spends remain
 inspectable and settle through the ordinary proof path. For a historical
 clearance that ran before the marker settled, keep the incident unresolved
 if the evidence required to settle the marker is unavailable.
+
+The format 3 spend row stores the prior marker approval and exact
+canonical marker receipt with the clearance receipt. While holding the
+same SQLite write transaction, the ledger refuses a distinct clearance
+approval if any earlier clearance for that marker is pending, unknown
+or successful. Every earlier receipt needs its own exact authenticated
+StillHeld disposition before a fresh approval can spend. The new worker
+still checks the original marker under the native MySQL lock.
+
+The prototype accepts a format 3 ledger with these links intact.
+Format 2 stores stay closed to this binary and require a separately
+reviewed transition. A missing or inconsistent link after a partial
+restore leaves ledger admission unconfirmed. Coordinated restore still
+requires the external instance and topology authority to reject a
+wholly rolled-back ledger snapshot.
 
 `MySqlRecoveryStatusOwner::Settle` consumes the same single-use native
 owner as `Inspect`. Only that owner can submit a disposition to the
