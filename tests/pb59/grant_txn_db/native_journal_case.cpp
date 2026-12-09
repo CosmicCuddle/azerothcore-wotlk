@@ -7178,6 +7178,12 @@ void F1StillHeldRetry(Scenario const& s)
     auto attempt = LostAckSpend(s, first, "F1_first");
     if (!attempt)
         return;
+    std::string const marker = LedgerKey(StatusApproval);
+    Check("POSITIVE_F1_clearance_spend_links_marker", LedgerSql("SELECT hex(marker_approval_id) || '|' || "
+        "(marker_evidence = (SELECT evidence FROM approval_spend WHERE approval_id = " + marker + ")) FROM "
+        "approval_spend WHERE approval_id = " + LedgerKey(first.spend.binding.approval)) ==
+        Hex(StatusApproval).substr(2) + "|1", LedgerSql("SELECT hex(marker_approval_id) FROM approval_spend WHERE "
+        "approval_id = " + LedgerKey(first.spend.binding.approval)));
     std::uint8_t next = 0x51;
     auto const refused = [&](std::string const& label,
         std::function<void(RP::SignedRestartRecoveryEvidence&)> const& tamper = {})
@@ -7191,21 +7197,26 @@ void F1StillHeldRetry(Scenario const& s)
     std::string const key = LedgerKey(first.spend.binding.approval), receipt = ReceiptHex(first.spend.binding.approval);
     LedgerDo("first_unknown", "INSERT INTO approval_resolution (approval_id, evidence, outcome) VALUES (" + key +
         ", X'" + receipt + "00', 1)");
-    bool ok = Require("F1_first_unknown", LedgerRead(first) == "3", LedgerRead(first)) &&
+    bool ok = Require("F1_first_unknown", LedgerRead(first) == "3" && LedgerRead(run.signedBy) == "5",
+                  LedgerRead(first) + " " + LedgerRead(run.signedBy)) &&
         refused("REFUSE_F1_sibling_while_first_unknown");
     LedgerDo("first_unknown_removed", "DELETE FROM approval_resolution WHERE approval_id = " + key);
     if (!ok)
         return;
     {
-        // A StillHeld receipt for another clearance of the same marker, never related to C1 by the ledger.
+        // A StillHeld receipt for another clearance of the same marker (linked to the marker as F1's format 3
+        // links a real clearance spend), never related to C1. The marker still reads exactly, so the ledger attests.
         ClearEvidence other(s, run.signedBy, Fill(0x5F));
         other.Lease(ClearExecution(attempt->execution.transaction.connection + 1000));
         auto const bytes = RP::EncodeSpentApproval(other.spend, StatusIssuer);
         std::string const otherKey = LedgerKey(Fill(0x5F)), blob = bytes ? "X'" + Hex(*bytes).substr(2) + "'" : "";
         ok = !blob.empty() && LedgerDo("unrelated_still_held_spend", "INSERT INTO approval_spend (approval_id, "
-                "evidence) VALUES (" + otherKey + ", " + blob + ")") &&
+                "evidence, marker_approval_id, marker_evidence) VALUES (" + otherKey + ", " + blob + ", " + marker +
+                ", (SELECT evidence FROM approval_spend WHERE approval_id = " + marker + "))") &&
             LedgerDo("unrelated_still_held", "INSERT INTO approval_resolution (approval_id, evidence, outcome) "
                 "VALUES (" + otherKey + ", " + blob + ", 1)") &&
+            Require("FORGED_unrelated_still_held_ledger_attests", LedgerRead(run.signedBy) == "5" &&
+                LedgerRead(other) == "4", LedgerRead(run.signedBy) + " " + LedgerRead(other)) &&
             refused("REFUSE_F1_sibling_when_only_unrelated_clearance_still_held");
         if (!ok)
             return;
