@@ -60,9 +60,10 @@ private:
         auto db = BeginWrite();
         if (!db)
             return ApprovalSpend::Unconfirmed;
+        std::optional<std::string> marker;
         if (markerReceipt)
         {
-            auto const marker = EncodeSpentApproval(*markerReceipt, issuer);
+            marker = EncodeSpentApproval(*markerReceipt, issuer);
             if (!marker)
                 return ApprovalSpend::Refused;
             // Read the exact terminal disposition under the same write transaction
@@ -70,15 +71,24 @@ private:
             auto const status = ReadEvidence(db.get(), markerReceipt->binding.approval, *marker);
             if (status != ApprovalSpendStatus::ExactSuccess)
                 return status == ApprovalSpendStatus::Unknown ? ApprovalSpend::Unconfirmed : ApprovalSpend::Refused;
+            // BEGIN IMMEDIATE serializes distinct approvals for the same prior
+            // receipt. Only an exact StillHeld settlement opens another attempt.
+            auto const sibling = HasBlockingSibling(db.get(), candidate.binding.approval,
+                markerReceipt->binding.approval, *marker);
+            if (!sibling)
+                return ApprovalSpend::Unconfirmed;
+            if (*sibling)
+                return ApprovalSpend::Refused;
         }
         int changed = 0;
         {
-            auto insert = Prepare(db.get(),
-                "INSERT INTO approval_spend (approval_id, evidence) VALUES (?1, ?2) "
+            auto insert = Prepare(db.get(), "INSERT INTO approval_spend "
+                "(approval_id, evidence, marker_approval_id, marker_evidence) VALUES (?1, ?2, ?3, ?4) "
                 "ON CONFLICT (approval_id) DO NOTHING");
             if (!insert || !Bind(insert.get(), 1, candidate.binding.approval) ||
-                sqlite3_bind_blob(insert.get(), 2, evidence->data(), static_cast<int>(evidence->size()),
-                    SQLITE_STATIC) != SQLITE_OK || sqlite3_step(insert.get()) != SQLITE_DONE)
+                !BindEvidence(insert.get(), 2, *evidence) ||
+                (markerReceipt && (!Bind(insert.get(), 3, markerReceipt->binding.approval) ||
+                    !BindEvidence(insert.get(), 4, *marker))) || sqlite3_step(insert.get()) != SQLITE_DONE)
                 return ApprovalSpend::Unconfirmed;
             changed = sqlite3_changes(db.get());
         }
@@ -86,7 +96,7 @@ private:
             return ApprovalSpend::AlreadySpent;
         if (changed != 1 ||
             ReadEvidence(db.get(), candidate.binding.approval, *evidence) != ApprovalSpendStatus::ExactPendingSpend ||
-            !Commit(db.get()))
+            !LinksIntact(db.get()) || !Commit(db.get()))
             return ApprovalSpend::Unconfirmed;
         return ApprovalSpend::Committed;
     }
@@ -96,8 +106,7 @@ public:
     {
         auto const evidence = EncodeSpentApproval(expected, issuer);
         auto db = Open(SQLITE_OPEN_READONLY);
-        if (!evidence || !db || !Execute(db.get(), "BEGIN") || !MatchesInstance(db.get()) ||
-            HasTriggersOrUnknownSchema(db.get()))
+        if (!evidence || !db || !Execute(db.get(), "BEGIN") || !Attest(db.get()))
             return ApprovalSpendStatus::Unknown;
 
         return ReadEvidence(db.get(), expected.binding.approval, *evidence);
@@ -155,7 +164,7 @@ public:
     [[nodiscard]] std::optional<ExecutionDisposition> ReadExecutionDisposition() const noexcept
     {
         auto db = Open(SQLITE_OPEN_READONLY);
-        if (!db || !Execute(db.get(), "BEGIN") || !MatchesInstance(db.get()) || HasTriggersOrUnknownSchema(db.get()))
+        if (!db || !Execute(db.get(), "BEGIN") || !Attest(db.get()))
             return std::nullopt;
         auto pending = Prepare(db.get(),
             "SELECT EXISTS (SELECT 1 FROM approval_spend AS s LEFT JOIN approval_resolution AS r "
@@ -163,8 +172,14 @@ public:
             "WHERE r.approval_id IS NULL OR typeof(r.outcome) != 'integer' OR r.outcome NOT IN (1, 2)) "
             "OR EXISTS (SELECT 1 FROM approval_resolution AS r LEFT JOIN approval_spend AS s "
             "ON s.approval_id = r.approval_id AND s.evidence = r.evidence WHERE s.approval_id IS NULL) "
-            "OR EXISTS (SELECT 1 FROM approval_resolution GROUP BY approval_id HAVING COUNT(*) != 1)");
-        if (!pending || sqlite3_step(pending.get()) != SQLITE_ROW ||
+            "OR EXISTS (SELECT 1 FROM approval_resolution GROUP BY approval_id HAVING COUNT(*) != 1) "
+            "OR EXISTS (SELECT 1 FROM approval_spend AS s JOIN approval_resolution AS r "
+            "ON s.approval_id = r.approval_id AND s.evidence = r.evidence "
+            "WHERE s.marker_approval_id IS NOT NULL AND r.outcome = ?1 "
+            "GROUP BY s.marker_approval_id HAVING COUNT(*) > 1)");
+        if (!pending ||
+            sqlite3_bind_int(pending.get(), 1, static_cast<int>(ReconciliationResult::MatchingDurableSuccess)) !=
+                SQLITE_OK || sqlite3_step(pending.get()) != SQLITE_ROW ||
             sqlite3_column_type(pending.get(), 0) != SQLITE_INTEGER)
             return std::nullopt;
         bool const held = sqlite3_column_int(pending.get(), 0);
@@ -195,8 +210,7 @@ private:
     [[nodiscard]] Connection BeginWrite() const noexcept
     {
         auto db = Open(SQLITE_OPEN_READWRITE);
-        if (!db || !ConfiguredForDurableWrites(db.get()) || !Execute(db.get(), "BEGIN IMMEDIATE") ||
-            !MatchesInstance(db.get()) || HasTriggersOrUnknownSchema(db.get()))
+        if (!db || !ConfiguredForDurableWrites(db.get()) || !Execute(db.get(), "BEGIN IMMEDIATE") || !Attest(db.get()))
             return Connection(nullptr, sqlite3_close);
         return db;
     }
@@ -215,6 +229,12 @@ private:
     }
 
     static bool Bind(sqlite3_stmt* statement, int index, ClearanceDigest const& bytes) noexcept
+    {
+        return sqlite3_bind_blob(statement, index, bytes.data(), static_cast<int>(bytes.size()), SQLITE_STATIC) ==
+            SQLITE_OK;
+    }
+
+    static bool BindEvidence(sqlite3_stmt* statement, int index, std::string_view bytes) noexcept
     {
         return sqlite3_bind_blob(statement, index, bytes.data(), static_cast<int>(bytes.size()), SQLITE_STATIC) ==
             SQLITE_OK;
@@ -263,20 +283,73 @@ private:
         return exact ? state : ApprovalSpendStatus::ConflictingSpend;
     }
 
+    static std::optional<bool> HasBlockingSibling(sqlite3* db, ClearanceDigest const& candidate,
+        ClearanceDigest const& markerApproval, std::string_view marker) noexcept
+    {
+        auto select = Prepare(db, "SELECT EXISTS (SELECT 1 FROM approval_spend AS s "
+            "LEFT JOIN approval_resolution AS r ON r.approval_id = s.approval_id AND r.evidence = s.evidence "
+            "WHERE s.marker_approval_id = ?1 AND s.approval_id != ?2 "
+            "AND (s.marker_evidence IS NOT ?3 OR typeof(r.outcome) != 'integer' OR r.outcome != ?4))");
+        if (!select || !Bind(select.get(), 1, markerApproval) || !Bind(select.get(), 2, candidate) ||
+            !BindEvidence(select.get(), 3, marker) ||
+            sqlite3_bind_int(select.get(), 4, static_cast<int>(ReconciliationResult::StillHeld)) != SQLITE_OK ||
+            sqlite3_step(select.get()) != SQLITE_ROW || sqlite3_column_type(select.get(), 0) != SQLITE_INTEGER)
+            return std::nullopt;
+        bool const blocked = sqlite3_column_int(select.get(), 0);
+        return sqlite3_step(select.get()) == SQLITE_DONE ? std::optional(blocked) : std::nullopt;
+    }
+
+    static bool LinksIntact(sqlite3* db) noexcept
+    {
+        // The child and its relationship are one row. Check for a missing link
+        // or split restore before authorizing observation, settlement or spend.
+        auto broken = Prepare(db, "SELECT 1 FROM approval_spend AS s "
+            "LEFT JOIN approval_spend AS m ON m.approval_id = s.marker_approval_id AND m.evidence = s.marker_evidence "
+            "LEFT JOIN approval_resolution AS r ON r.approval_id = m.approval_id AND r.evidence = m.evidence "
+            "WHERE typeof(s.evidence) != 'blob' OR substr(s.evidence, 1, ?1) IS NOT ?2 "
+            "OR length(s.evidence) < ?3 + ?5 OR substr(s.evidence, ?3, 1) NOT BETWEEN X'01' AND X'04' "
+            "OR (substr(s.evidence, ?3, 1) = X'02' AND "
+            "(m.approval_id IS NULL OR substr(m.evidence, ?3, 1) IS NOT X'01' "
+            "OR substr(m.evidence, ?3 + 1, ?5) IS NOT substr(s.evidence, ?3 + 1, ?5) "
+            "OR typeof(r.outcome) != 'integer' OR r.outcome != ?4)) "
+            "OR (substr(s.evidence, ?3, 1) != X'02' AND "
+            "(s.marker_approval_id IS NOT NULL OR s.marker_evidence IS NOT NULL)) LIMIT 1");
+        return broken &&
+            sqlite3_bind_int(broken.get(), 1, static_cast<int>(EvidenceEncoding::SpentApprovalDomain.size())) ==
+                SQLITE_OK &&
+            BindEvidence(broken.get(), 2, EvidenceEncoding::SpentApprovalDomain) &&
+            sqlite3_bind_int(broken.get(), 3, EvidenceEncoding::SpentApprovalPurposePosition) == SQLITE_OK &&
+            sqlite3_bind_int(broken.get(), 4, static_cast<int>(ReconciliationResult::MatchingDurableSuccess)) ==
+                SQLITE_OK &&
+            sqlite3_bind_int(broken.get(), 5, EvidenceEncoding::SpentApprovalScopeSize) == SQLITE_OK &&
+            sqlite3_step(broken.get()) == SQLITE_DONE;
+    }
+
+    [[nodiscard]] bool Attest(sqlite3* db) const noexcept
+    {
+        auto unsafeObjects = Prepare(db, "SELECT 1 FROM main.sqlite_schema WHERE type IN ('trigger', 'view') LIMIT 1");
+        auto const primaryKey = [](sqlite3* session, char const* query)
+        {
+            auto column = Prepare(session, query);
+            return column && sqlite3_step(column.get()) == SQLITE_ROW && sqlite3_step(column.get()) == SQLITE_DONE;
+        };
+        return MatchesInstance(db) && unsafeObjects && sqlite3_step(unsafeObjects.get()) == SQLITE_DONE &&
+            primaryKey(db, "SELECT 1 FROM pragma_table_info('approval_spend') WHERE name = 'approval_id' AND pk = 1 "
+                "AND NOT EXISTS (SELECT 1 FROM pragma_table_info('approval_spend') WHERE pk > 1)") &&
+            primaryKey(db, "SELECT 1 FROM pragma_table_info('approval_resolution') "
+                "WHERE name = 'approval_id' AND pk = 1 "
+                "AND NOT EXISTS (SELECT 1 FROM pragma_table_info('approval_resolution') WHERE pk > 1)") &&
+            LinksIntact(db);
+    }
+
     [[nodiscard]] bool MatchesInstance(sqlite3* db) const noexcept
     {
         auto meta = Prepare(db, "SELECT instance_id, format FROM approval_ledger_identity");
         return meta && sqlite3_step(meta.get()) == SQLITE_ROW &&
             sqlite3_column_type(meta.get(), 0) == SQLITE_BLOB &&
             SameBlob(meta.get(), _instance.data(), _instance.size()) &&
-            sqlite3_column_type(meta.get(), 1) == SQLITE_INTEGER && sqlite3_column_int64(meta.get(), 1) == 2 &&
+            sqlite3_column_type(meta.get(), 1) == SQLITE_INTEGER && sqlite3_column_int64(meta.get(), 1) == 3 &&
             sqlite3_step(meta.get()) == SQLITE_DONE;
-    }
-
-    static bool HasTriggersOrUnknownSchema(sqlite3* db) noexcept
-    {
-        auto triggers = Prepare(db, "SELECT 1 FROM main.sqlite_schema WHERE type = 'trigger' LIMIT 1");
-        return !triggers || sqlite3_step(triggers.get()) != SQLITE_DONE;
     }
 
     static bool ConfiguredForDurableWrites(sqlite3* db) noexcept

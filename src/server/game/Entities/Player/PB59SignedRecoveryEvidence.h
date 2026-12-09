@@ -48,6 +48,13 @@ namespace EvidenceEncoding
 using namespace ReviewEncoding;
 using RestartGrantDetail::Nonzero;
 
+inline constexpr std::string_view SpentApprovalDomain = "PB59 authority spent approval";
+inline constexpr int SpentApprovalPurposePosition =
+    static_cast<int>(SpentApprovalDomain.size() + sizeof(std::uint32_t) + ClearanceDigest{}.size() +
+        sizeof(ReviewIssuer::keyVersion) + 1); // SQLite substring positions start at one.
+inline constexpr int SpentApprovalScopeSize = static_cast<int>(sizeof(StoreScope::installation) +
+    sizeof(StoreScope::realm) + RestoreEpoch{}.size() + sizeof(Attempt::generation) + sizeof(Attempt::ordinal));
+
 inline std::optional<std::string> Start(std::string_view domain, ReviewIssuer const& issuer)
 {
     if (!Nonzero(issuer.issuer) || !issuer.keyVersion)
@@ -136,7 +143,7 @@ inline bool ValidMarker(RecordedRestartGrantMarker const& marker) noexcept
     ReviewIssuer const& issuer)
 {
     using namespace EvidenceEncoding;
-    auto bytes = Start("PB59 authority spent approval", issuer);
+    auto bytes = Start(SpentApprovalDomain, issuer);
     auto const& approved = record.binding;
     if (!bytes || !approved.Valid() || !record.lease.Valid() ||
         approved.marker.has_value() != (approved.purpose == Purpose::ClearRestart) ||
