@@ -148,6 +148,8 @@ class Run:
         self.server, self.passwords, self.checks = server, passwords, []
         self.uuid = server.sql("SELECT @@server_uuid")
         self.permits = 0
+        # Core #262 adds the current-observation checks and restores the caller's zone.
+        self.observation_checked = "INSTRUMENTED" in (render() or "")
 
     def check(self, case, name, ok, detail=""):
         self.checks.append({"case": case, "check": name, "ok": bool(ok), "detail": str(detail)[:400]})
@@ -340,6 +342,8 @@ def positive_case(run, issuer, workers):
         run.check(c, "POSITIVE_uncommitted_invisible_to_others", run.state(pid) == "0|0|0", run.state(pid))
         tz = worker.one("SELECT @@session.time_zone")
         run.check(c, "LAYER_caller_session_time_zone_after_call", True, f"set +10:00 before, {tz} after")
+        if run.observation_checked:
+            run.check(c, "POSITIVE_success_keeps_caller_zone", tz == "+10:00", tz)
         ok, _, error = worker.q("COMMIT")
         run.check(c, "POSITIVE_worker_commit", ok, error)
         run.check(c, "POSITIVE_one_effect_one_consumed_permit", run.state(pid) == "1|1|1", run.state(pid))
@@ -387,7 +391,9 @@ def refusal_cases(run, issuer, fence, workers):
         if before:
             before(c)
         before_state = run.state(pid)
+        worker.q("SET SESSION time_zone = '-03:00'")
         ok, _, error = run.call(worker, proc, call_hex or pid)
+        zone = worker.one("SELECT @@session.time_zone")
         open_after = run.root("SELECT COALESCE(GROUP_CONCAT(STATE), 'none') FROM performance_schema."
                               f"events_transactions_current WHERE THREAD_ID = {ident[1]}")
         worker.q("COMMIT")
@@ -399,6 +405,8 @@ def refusal_cases(run, issuer, fence, workers):
         run.check(c, f"REFUSE_{label}_no_effect_no_consume", run.state(pid).split("|", 1)[1] ==
                   f"{consumed_before}|0" and before_state == run.state(pid), f"{before_state} -> {run.state(pid)}")
         run.check(c, f"LAYER_{label}_caller_transaction_after_refusal", True, f"caller transaction {open_after}")
+        if run.observation_checked:
+            run.check(c, f"POSITIVE_{label}_refusal_keeps_caller_zone", zone == "-03:00", zone)
 
     attempt("missing_permit", call_hex="AB" * 32)
     attempt("malformed_permit_length", call_hex="AB" * 31)
@@ -499,23 +507,44 @@ def rollback_case(run, issuer, workers):
 
 def instrumentation_case(run, issuer, workers):
     worker, proc = workers[1]
-    consumer = "UPDATE performance_schema.setup_consumers SET ENABLED = '{}' WHERE NAME = 'events_transactions_current'"
-    instrument = "UPDATE performance_schema.setup_instruments SET ENABLED = '{}' WHERE NAME = 'transaction'"
-    for label, off, on in (("consumer_disabled", consumer.format("NO"), consumer.format("YES")),
-                           ("instrument_disabled", instrument.format("NO"), instrument.format("YES"))):
+    def consumer(name):
+        return lambda value, thread: (f"UPDATE performance_schema.setup_consumers SET ENABLED = '{value}' "
+                                      f"WHERE NAME = '{name}'")
+
+    def instrument(value, thread):
+        return f"UPDATE performance_schema.setup_instruments SET ENABLED = '{value}' WHERE NAME = 'transaction'"
+
+    def worker_thread(value, thread):
+        return f"UPDATE performance_schema.threads SET INSTRUMENTED = '{value}' WHERE THREAD_ID = {thread}"
+
+    switches = [("consumer_disabled", consumer("events_transactions_current")), ("instrument_disabled", instrument)]
+    if run.observation_checked:
+        # Core #262: the routine also requires the worker thread's and the two parent consumers' observation.
+        switches += [("global_instrumentation_disabled", consumer("global_instrumentation")),
+                     ("thread_instrumentation_disabled", consumer("thread_instrumentation")),
+                     ("worker_thread_uninstrumented", worker_thread)]
+    for label, switch in switches:
         c = f"instrumentation_{label}"
         ident = run.begin(worker)
         event, _ = run.event(issuer, ident[1])
         pid, error = run.permit(issuer, 1, *ident, event)
         if not run.check(c, "HARNESS_permit_issued", pid, error):
             continue
+        off, on = switch("NO", ident[1]), switch("YES", ident[1])
+        worker.q("SET SESSION time_zone = '+05:30'")
         run.root(off)
         try:
+            still = run.root("SELECT COUNT(*) FROM performance_schema.events_transactions_current WHERE "
+                             f"THREAD_ID = {ident[1]} AND EVENT_ID = {event} AND STATE = 'ACTIVE'")
             ok, _, error = run.call(worker, proc, pid)
+            zone = worker.one("SELECT @@session.time_zone")
             worker.q("COMMIT")
         finally:
             run.root(on)
+        run.check(c, f"LAYER_{label}_bound_event_row_still_active", True, still)
         run.check(c, f"REFUSE_{label}_fails_closed", not ok and REFUSED in error, error or "admitted and committed")
+        if run.observation_checked:
+            run.check(c, f"POSITIVE_{label}_refusal_keeps_caller_zone", zone == "+05:30", zone)
         run.check(c, f"REFUSE_{label}_no_effect_no_consume", run.state(pid).endswith("|0|0"), run.state(pid))
         run.root("DELETE FROM e4_effect")
         # The bound transaction rolls back while observation is off; the same connection starts a new one and
