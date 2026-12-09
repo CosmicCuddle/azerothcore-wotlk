@@ -1,16 +1,39 @@
-# F1 one live clearance per prior marker receipt: independent controls (prepared, not run)
+# F1 one live clearance per prior marker receipt: independent controls and disposable DB acceptance on Core #259
 
 Assignment: CS01 #80 7548432783. Contract under test: CS01's assignment to Codex, #81 7548424632. Finding F1 comes
 from #256 (run e255a on Core #255 `18f0e59c`).
 
-## Status
+## Result on the exact F1 pin (Core #259 `351297f5`)
 
-- **Prepared only.** No database run has been made with these cases. CS01 asked for the exact F1 source pin first.
-- **They build against Core #255 headers** (`-fsyntax-only -Wall -Wextra -Werror`). Every F1 addition sits inside
-  `PB59_ADMISSION`, so the pre-#253 build is unchanged.
-- **On #255 they are expected to fail.** #255 has no exclusion, so the `REFUSE_F1_*` checks describe the F1 gap, not
-  a pass. Do not run them on #255 as acceptance.
-- **#256 is preserved.** This branch starts at #256's head `909a468a` and changes none of the nine `e3_` cases.
+- **Run `f259a`: 4 cases, 656 checks, 0 failed.**
+  - By label: 52 REFUSE, 348 POSITIVE, 99 LAYER, 5 FORGED, 5 HARNESS, and 147 structural checks.
+  - Harness `63d146cb`.
+  - `report.json` sha256 `9210a90c16b2ebec7f059ee2ec65ec0b104e365c87e5aaa9dca0531c8a5bb562`.
+  - Disposable MySQL 8.0.46 and a fresh format 3 ledger per case (Codex's `initialize_approval_ledger`).
+  - Standing approval `owner-approved:#80-7422774902`.
+  - This is scoped acceptance, not a release.
+- **Binding to #259:** the entry points were unchanged. The one adaptation is that the forged StillHeld sibling row now
+  carries the marker link a real clearance spend has in format 3. Both forged states first check that the ledger
+  still attests: the marker reads exact success and the forged sibling reads StillHeld.
+- **Results:**
+  - Cross-process: C1's spend landed unacknowledged, with `begins` 0, and its process exited. In the new process,
+    startup was `Unresolved`; sibling C2 and C1's replay were refused unspent and unopened. C1 then settled exact
+    StillHeld from its retained observation, and C2 cleared and reached `Ready`.
+  - Two processes: contender `0x53` cleared (`begins` 1, spent). Contender `0x52` was refused, unspent with `begins`
+    0. Custody was cleared once, and the winner settled to success and reached `Ready`.
+  - Siblings were refused while C1 was pending or unknown, while only an unrelated sibling was StillHeld, while a
+    successful clearance was unsettled, and after it settled. Approvals stayed one-use after StillHeld. A fresh
+    approval was admitted only after the exact StillHeld. A clearance spend links its marker approval and exact
+    marker evidence.
+- **Observations:**
+  - The entry point reports a ledger refusal as `Unconfirmed`, not `Refused`: any spend that is not `Committed`
+    returns false after the fence binds. The refusals fail safe, because each one is unspent and unopened, but the
+    caller cannot tell a sibling refusal from an uncertain spend.
+  - The lost-acknowledgement-after-commit window was **not located**. Every withdrawal from 200 to 268 rolled back
+    inside the worker's transaction, and limit 269 is the full, acknowledged clearance. So that state is not
+    exercised. Case 4 still proves the successful-sibling refusals and 69 StillHeld retries in sequence.
+- **#256 is preserved.** This branch starts at #256's head `909a468a` and does not change the nine `e3_` cases.
+  They were not rerun.
 
 ## The F1 contract under test
 
@@ -58,24 +81,18 @@ As in #256:
 
 ## Known limits
 
-- In e255b, no commit landed unacknowledged. If the sweep cannot produce one either, case 4 reports
-  `LAYER_F1_lost_ack_after_commit_window` as "not located". It then proves only the successful-sibling refusals, not
-  that state.
+- The lost-acknowledgement-after-commit window is not reachable by withdrawing the attestation (see the result).
 - Process concurrency is real, but the interleaving is not forced, as in #256. Both contenders must refuse or admit by
   the ledger's rule, whichever one gets there first.
 
-## After the F1 pin
-
-1. Merge the exact pin.
-2. Adapt only the entry-point calls if the F1 surface changes. Leave the expectations as they are.
-3. Run:
+## Re-running
 
 ```
 run_native_journal_acceptance.py --approval owner-approved:#80-7422774902 --allow-root-daemon \
   --root /root/pb59-custody-db-evidence/<short> --only <the four f1_ case names>
 ```
 
-Do not repeat the #256 suite unless CS01 asks.
+Leave the expectations unchanged.
 
 ## Not covered
 
