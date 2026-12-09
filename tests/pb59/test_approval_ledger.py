@@ -5,14 +5,19 @@ import sqlite3
 import subprocess
 
 
-def initialize_approval_ledger(path, instance=61, version=2, primary_key=True):
+def initialize_approval_ledger(path, instance=61, version=3, primary_key=True, link_columns=True):
     key = "PRIMARY KEY" if primary_key else ""
+    links = "" if not link_columns else """,
+        marker_approval_id BLOB CHECK(marker_approval_id IS NULL OR length(marker_approval_id) = 32),
+        marker_evidence BLOB,
+        CHECK ((marker_approval_id IS NULL) = (marker_evidence IS NULL))
+    """
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE approval_ledger_identity (instance_id BLOB NOT NULL, format INTEGER NOT NULL)")
         db.execute("INSERT INTO approval_ledger_identity VALUES (?, ?)", (bytes([instance]) + bytes(31), version))
         db.execute(f"""CREATE TABLE approval_spend (
             approval_id BLOB NOT NULL {key} CHECK(length(approval_id) = 32),
-            evidence BLOB NOT NULL
+            evidence BLOB NOT NULL{links}
         ) STRICT""")
         db.execute("""CREATE TABLE approval_resolution (
             approval_id BLOB NOT NULL PRIMARY KEY CHECK(length(approval_id) = 32),
@@ -108,12 +113,15 @@ def exercise_approval_ledger(binary, work):
     states = [run("read", ledger, 6, variant) for variant in ("exact", "purpose")]
     check(sorted(states) == [exact, conflicting], "only the winning receipt survived")
 
-    for name, options in (("wrong-instance", {"instance": 62}), ("wrong-format", {"version": 4294967298}),
-                          ("old-format", {"version": 1}),
+    for name, options in (("wrong-instance", {"instance": 62}), ("wrong-format", {"version": 4294967299}),
+                          ("old-format", {"version": 2, "link_columns": False}),
+                          ("missing-links", {"link_columns": False}),
                           ("wrong-schema", {"primary_key": False})):
         path = work / f"{name}.sqlite"
         initialize_approval_ledger(path, **options)
         check(run("spend", path, 7) == unconfirmed, f"{name} did not authorize a spend")
+        check(run("read", path, 7) == unknown, f"{name} did not admit an exact status read")
+        check(run("disposition", path, 7) == 2, f"{name} did not admit startup")
     wrong_instance = work / "wrong-instance.sqlite"
     check(run("read", wrong_instance, 7) == unknown, "wrong instance cannot report absent")
     wal = work / "wal.sqlite"
@@ -190,16 +198,64 @@ def exercise_approval_ledger(binary, work):
         check(run("ordered-spend", ordered, 21) == unconfirmed, "uncertain clearance commit cannot be acknowledged")
         db.execute("ROLLBACK")
     check(run("ordered-read", ordered, 21) == absent, "blocked clearance commit leaves no partial spend")
-    outcomes = race(command("ordered-wait", ordered, 21), command("ordered-wait", ordered, 21, "lease"))
-    check(outcomes.count(committed) == 1 and set(outcomes) <= {committed, spent, unconfirmed},
-          "exact marker success admits one of two competing clearance leases")
-    states = [run("ordered-read", ordered, 21, variant) for variant in ("exact", "lease")]
-    check(sorted(states) == [exact, conflicting], "the winning clearance survives restart without replacement")
-    check(run("ordered-spend", ordered, 21) == spent, "restart cannot issue a second clearance spend")
-    exited = subprocess.run(command("ordered-exit", ordered, 22), timeout=10)
+    outcomes = race(command("ordered-wait", ordered, 21), command("ordered-wait", ordered, 22, "lease"))
+    check(outcomes.count(committed) == 1 and set(outcomes) <= {committed, refused, unconfirmed},
+          "distinct approvals in two processes cannot both spend for the same marker")
+    winner, loser = (21, 22) if outcomes[0] == committed else (22, 21)
+    winning_variant, losing_variant = ("exact", "lease") if winner == 21 else ("lease", "exact")
+    check(run("ordered-read", ordered, winner, winning_variant) == exact, "the winning receipt survives restart")
+    check(run("ordered-read", ordered, loser, losing_variant) == absent, "the competing approval stays unspent")
+    check(run("ordered-spend", ordered, loser, losing_variant) == refused, "a pending sibling bars a fresh process")
+    check(run("ordered-spend", ordered, winner, winning_variant) == spent, "restart cannot repeat the same spend")
+    seed_resolution(ordered, winner, 1)
+    check(run("ordered-read", ordered, winner, winning_variant) == still_held, "the original spend remains held")
+    check(run("ordered-spend", ordered, winner, winning_variant) == spent, "held settlement cannot revive an approval")
+    exited = subprocess.run(command("ordered-exit", ordered, 23), timeout=10)
     check(exited.returncode == 91, "clearance process stopped at the acknowledged spend boundary")
-    check(run("ordered-read", ordered, 22) == exact, "reopening preserves the pending clearance after lost handoff")
+    check(run("ordered-read", ordered, 23) == exact, "reopening preserves the pending clearance after lost handoff")
+    check(run("ordered-spend", ordered, 24) == refused, "the lost acknowledgment bars another clearance")
     check(run("admit", ordered, 0) == startup_held, "pending clearance keeps startup closed")
+    seed_resolution(ordered, 23, 1)
+    with closing(sqlite3.connect(ordered)) as db, db:
+        db.execute("UPDATE approval_resolution SET evidence = X'00' WHERE approval_id = ?", (bytes([23]) + bytes(31),))
+    check(run("ordered-read", ordered, 23) == unknown, "a mismatched held disposition remains unknown")
+    check(run("ordered-spend", ordered, 24) == refused, "unknown sibling disposition bars clearance")
+    with closing(sqlite3.connect(ordered)) as db, db:
+        db.execute("UPDATE approval_resolution SET evidence = (SELECT evidence FROM approval_spend "
+                   "WHERE approval_id = approval_resolution.approval_id) WHERE approval_id = ?",
+                   (bytes([23]) + bytes(31),))
+    check(run("ordered-spend", ordered, 24) == committed, "exact held dispositions allow a fresh clearance")
+    seed_resolution(ordered, 24, 2)
+    check(run("ordered-spend", ordered, 25) == refused, "a successful sibling blocks a new approval")
+    check(run("ordered-read", ordered, 25) == absent, "successful sibling refusal leaves no spend")
+    check(run("admit", ordered, 0) == startup_ready, "the held and successful receipts remain reconciled")
+    with closing(sqlite3.connect(ordered)) as db, db:
+        db.execute("UPDATE approval_resolution SET outcome = 2 WHERE approval_id = ?", (bytes([winner]) + bytes(31),))
+    check(run("admit", ordered, 0) == startup_held, "startup refuses two successful sibling dispositions")
+    with closing(sqlite3.connect(ordered)) as db, db:
+        db.execute("UPDATE approval_resolution SET outcome = 1 WHERE approval_id = ?", (bytes([winner]) + bytes(31),))
+    check(run("ordered-marker", ordered, 30, "different-root") == committed, "second root has an independent marker")
+    seed_resolution(ordered, 30, 2)
+    check(run("ordered-spend", ordered, 31, "different-root") == committed, "another root can spend independently")
+
+    marker_id, clearance_id = (bytes([approval]) + bytes(31) for approval in (30, 24))
+    for name, change, params in (
+        ("missing-link", "UPDATE approval_spend SET marker_approval_id = NULL, marker_evidence = NULL "
+                         "WHERE marker_approval_id IS NOT NULL", ()),
+        ("different-marker-bytes", "UPDATE approval_spend SET marker_evidence = X'00' "
+                                   "WHERE marker_approval_id IS NOT NULL", ()),
+        ("wrong-root-link", "UPDATE approval_spend SET marker_approval_id = ?, "
+                            "marker_evidence = (SELECT evidence FROM approval_spend WHERE approval_id = ?) "
+                            "WHERE approval_id = ?", (marker_id, marker_id, clearance_id)),
+    ):
+        restored = work / f"ordered-{name}.sqlite"
+        with closing(sqlite3.connect(ordered)) as source, closing(sqlite3.connect(restored)) as copy:
+            source.backup(copy)
+            with copy:
+                copy.execute(change, params)
+        check(run("ordered-spend", restored, 26) == unconfirmed, f"{name} restore cannot authorize clearance")
+        check(run("ordered-read", restored, 24) == unknown, f"{name} restore cannot claim exact status")
+        check(run("disposition", restored, 0) == disposition_unknown, f"{name} restore cannot admit startup")
 
     signed = work / "signed-status.sqlite"
     initialize_approval_ledger(signed)

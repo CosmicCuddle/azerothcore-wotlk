@@ -34,6 +34,12 @@ int OrderedClearance(DurableApprovalLedger const& ledger, SpentApproval clear, s
     auto marker = MakeCandidate(20, "exact");
     marker.binding.purpose = Purpose::RecordRestartMarker;
     marker.binding.reviewDigest = {89};
+    if (variant == "different-root")
+    {
+        marker.binding.approval = {30};
+        ++marker.binding.target.root.ordinal;
+        clear.binding.target = marker.binding.target;
+    }
     auto const& target = marker.binding.target;
     AcknowledgedMarker const prior{{target.scope, target.root, {55}, {57}, marker.binding.reviewDigest,
         marker.binding.operatorId}, marker.binding.approval, marker.lease.timeline};
