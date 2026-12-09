@@ -1046,6 +1046,7 @@ struct ExecutionRecords
 {
     std::optional<Status::SignedRestartRecoveryEvidence> retained;
     std::uint64_t time = 35;
+    std::optional<Status::SignedRestartRecoveryEvidence> prior = std::nullopt;
 
     bool LeaseAttested(ClearanceTransaction const&, StoreScope const&) noexcept { return true; }
     bool ClearanceLeaseAttested(ClearanceTransaction const&, StoreScope const&) noexcept { return true; }
@@ -1064,7 +1065,33 @@ struct ExecutionRecords
         CHECK(commands == 0 && prepared == 0);
         return retained;
     }
+    std::optional<Status::SignedRestartRecoveryEvidence> ReadDurablyRetainedMarkerEvidence(
+        Status::GatewayRequest const& request)
+    {
+        CHECK(request.purpose == Status::Purpose::RecordRestartMarker && commands == 0);
+        return prior;
+    }
 };
+
+bool SeedMarkerDisposition(char const* ledgerPath, ClearanceDigest const& approval, Status::ReconciliationResult state)
+{
+    // The MySQL double stops at BEGIN. Seed only the disposition inside this disposable fixture.
+    sqlite3* raw = nullptr;
+    auto const opened = sqlite3_open_v2(ledgerPath, &raw, SQLITE_OPEN_READWRITE, nullptr);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+    if (opened != SQLITE_OK)
+        return false;
+    sqlite3_stmt* statement = nullptr;
+    auto const compiled = sqlite3_prepare_v2(db.get(),
+        "INSERT INTO approval_resolution SELECT approval_id, evidence, ?2 FROM approval_spend WHERE approval_id = ?1 "
+        "ON CONFLICT (approval_id) DO UPDATE SET outcome = excluded.outcome", -1, &statement, nullptr);
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> write(statement, sqlite3_finalize);
+    return compiled == SQLITE_OK &&
+        sqlite3_bind_blob(write.get(), 1, approval.data(), static_cast<int>(approval.size()), SQLITE_STATIC) ==
+            SQLITE_OK &&
+        sqlite3_bind_int(write.get(), 2, static_cast<int>(state)) == SQLITE_OK &&
+        sqlite3_step(write.get()) == SQLITE_DONE && sqlite3_changes(db.get()) == 1;
+}
 
 void CheckRestartExecutionAdmission(char const* ledgerPath)
 {
@@ -1087,13 +1114,15 @@ void CheckRestartExecutionAdmission(char const* ledgerPath)
     StatusSession fixture;
     Materialization const grant{{StatusFence.scope, StatusRoot}, fixture.expected.original,
         RestartAllocator, {200, 201}, {200}, FixtureDigest(), PlanSerial};
-    ExecutionLease const execution{{{17}, 62, 9}, {86}, StatusFence.timeline};
     MySqlRecoveryPrimary const primary{StatusFence.timeline, std::string(PrimaryUuid)};
-    MySqlRestartGrantMarkerSettings const settings{StatusFence.scope, execution.transaction,
-        {"test_custody", "test_characters", "executor@local", "restart_role", 1, 1}};
+    std::optional<SignedRestartRecoveryEvidence> recordedMarker;
     for (auto const purpose : {Purpose::RecordRestartMarker, Purpose::ClearRestart})
     {
         bool const clear = purpose == Purpose::ClearRestart;
+        auto const serial = static_cast<std::uint8_t>(purpose);
+        ExecutionLease const execution{{{17}, 62, serial}, {serial}, StatusFence.timeline};
+        MySqlRestartGrantMarkerSettings const settings{StatusFence.scope, execution.transaction,
+            {"test_custody", "test_characters", "executor@local", "restart_role", 1, 1}};
         GatewayRequest const request{grant.target, purpose, {12, static_cast<std::uint8_t>(purpose)}};
         InventoryReviewBinding const inventory{grant.target.scope, grant.target.root, grant.original, {},
             "fixture-operator", Resolution::VerifiedRecovered, {4}};
@@ -1104,9 +1133,10 @@ void CheckRestartExecutionAdmission(char const* ledgerPath)
             CommitWitness{grant, {87}, {88}, execution.timeline, CommitOutcome::Acknowledged, 25}, {}};
         if (clear)
         {
+            auto const& marker = recordedMarker->proof.spent.binding;
             proof.spent.binding.marker = RecordedRestartGrantMarker{grant.target.scope, grant.target.root,
-                grant.sealAllocator, grant.journalDigest, PreviousReview, "marker-operator"};
-            proof.prior = AcknowledgedMarker{*proof.spent.binding.marker, {89}, execution.timeline};
+                grant.sealAllocator, grant.journalDigest, marker.reviewDigest, marker.operatorId};
+            proof.prior = AcknowledgedMarker{*proof.spent.binding.marker, marker.approval, execution.timeline};
         }
         auto const reviewEncoding = EncodeRestartReview(proof.spent.binding, proof.review, reviewerId);
         auto const review = sign(reviewer, reviewerId, reviewEncoding);
@@ -1120,9 +1150,11 @@ void CheckRestartExecutionAdmission(char const* ledgerPath)
                     std::nullopt}};
         CHECK(AuthenticateRecoveryStatusAttempt(request, reviewKey, keys, proof, evidence.signatures).has_value());
 
+        auto availableMarker = recordedMarker;
         auto run = [&](ExecutionRecords records, GatewayRequest const& target, ExecutionLease const& lease,
             bool isWorkerPresent, unsigned expectedBegins)
         {
+            records.prior = availableMarker;
             ResetStatus(StatusCase::Held);
             workerPresent = isWorkerPresent;
             unsigned begins = 0;
@@ -1163,6 +1195,36 @@ void CheckRestartExecutionAdmission(char const* ledgerPath)
         run({evidence}, request, execution, false, 0);
         CHECK(ledger.Read(proof.spent, spendId) == ApprovalSpendStatus::Absent);
 
+        if (clear)
+        {
+            auto const& marker = recordedMarker->proof.spent;
+            auto const& markerApproval = marker.binding.approval;
+            CHECK(ledger.Read(marker, spendId) == ApprovalSpendStatus::ExactPendingSpend);
+            run({evidence}, request, execution, true, 0);
+            availableMarker.reset();
+            run({evidence}, request, execution, true, 0);
+            availableMarker = recordedMarker;
+            CHECK(SeedMarkerDisposition(ledgerPath, markerApproval, ReconciliationResult::StillHeld));
+            run({evidence}, request, execution, true, 0);
+            CHECK(SeedMarkerDisposition(ledgerPath, markerApproval, ReconciliationResult::MatchingDurableSuccess));
+            availableMarker->signatures.spentApproval.bytes.clear();
+            run({evidence}, request, execution, true, 0);
+            availableMarker = recordedMarker;
+            ++availableMarker->proof.spent.expiresAt;
+            availableMarker->signatures.spentApproval =
+                sign(spender, spendId, EncodeSpentApproval(availableMarker->proof.spent, spendId));
+            run({evidence}, request, execution, true, 0);
+            availableMarker = recordedMarker;
+            auto& other = *availableMarker;
+            other.proof.intent->grant.selected = other.proof.witness->grant.selected = {201};
+            other.signatures.claimedIntent = sign(claimer, claimId, EncodeClaimedIntent(*other.proof.intent, claimId));
+            other.signatures.materializationWitness =
+                sign(committer, commitId, EncodeCommitWitness(*other.proof.witness, commitId));
+            run({evidence}, request, execution, true, 0);
+            CHECK(ledger.Read(proof.spent, spendId) == ApprovalSpendStatus::Absent);
+            availableMarker = recordedMarker;
+        }
+
         {
             sqlite3* raw = nullptr;
             auto const opened = sqlite3_open_v2(ledgerPath, &raw, SQLITE_OPEN_READONLY, nullptr);
@@ -1180,6 +1242,8 @@ void CheckRestartExecutionAdmission(char const* ledgerPath)
         CHECK(ledger.Read(proof.spent, spendId) == ApprovalSpendStatus::ExactPendingSpend);
         run({evidence}, request, execution, true, 0);
         CHECK(ledger.Read(proof.spent, spendId) == ApprovalSpendStatus::ExactPendingSpend);
+        if (!clear)
+            recordedMarker = evidence;
     }
 }
 }

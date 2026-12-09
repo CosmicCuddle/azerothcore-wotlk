@@ -26,6 +26,31 @@ public:
 
     [[nodiscard]] ApprovalSpend TrySpend(SpentApproval const& candidate, ReviewIssuer const& issuer) const
     {
+        if (candidate.binding.purpose == Purpose::ClearRestart)
+            return ApprovalSpend::Refused;
+        return Spend(candidate, issuer, nullptr);
+    }
+
+    [[nodiscard]] ApprovalSpend TrySpendRestartClearance(SpentApproval const& candidate, ReviewIssuer const& issuer,
+        AcknowledgedMarker const& prior, SpentApproval const& markerReceipt) const
+    {
+        auto const& clear = candidate.binding;
+        auto const& marker = markerReceipt.binding;
+        if (clear.purpose != Purpose::ClearRestart || clear.marker != prior.marker ||
+            marker.purpose != Purpose::RecordRestartMarker || marker.target != clear.target ||
+            prior.marker.scope != marker.target.scope || prior.marker.root != marker.target.root ||
+            marker.approval != prior.approval || marker.approval == clear.approval ||
+            marker.reviewDigest != prior.marker.markerApproval || marker.reviewDigest == clear.reviewDigest ||
+            marker.operatorId != prior.marker.operatorId ||
+            markerReceipt.lease.timeline != prior.timeline || candidate.lease.timeline != prior.timeline)
+            return ApprovalSpend::Refused;
+        return Spend(candidate, issuer, &markerReceipt);
+    }
+
+private:
+    [[nodiscard]] ApprovalSpend Spend(SpentApproval const& candidate, ReviewIssuer const& issuer,
+        SpentApproval const* markerReceipt) const
+    {
         auto evidence = EncodeSpentApproval(candidate, issuer);
         if (!evidence)
             return ApprovalSpend::Refused;
@@ -35,6 +60,17 @@ public:
         auto db = BeginWrite();
         if (!db)
             return ApprovalSpend::Unconfirmed;
+        if (markerReceipt)
+        {
+            auto const marker = EncodeSpentApproval(*markerReceipt, issuer);
+            if (!marker)
+                return ApprovalSpend::Refused;
+            // Read the exact terminal disposition under the same write transaction
+            // that will consume the clearance. A refused clearance stays unspent.
+            auto const status = ReadEvidence(db.get(), markerReceipt->binding.approval, *marker);
+            if (status != ApprovalSpendStatus::ExactSuccess)
+                return status == ApprovalSpendStatus::Unknown ? ApprovalSpend::Unconfirmed : ApprovalSpend::Refused;
+        }
         int changed = 0;
         {
             auto insert = Prepare(db.get(),
@@ -55,6 +91,7 @@ public:
         return ApprovalSpend::Committed;
     }
 
+public:
     [[nodiscard]] ApprovalSpendStatus Read(SpentApproval const& expected, ReviewIssuer const& issuer) const
     {
         auto const evidence = EncodeSpentApproval(expected, issuer);

@@ -36,7 +36,9 @@ struct PreSpentRestartReview
 // This interface belongs to the gateway, never the request caller. Spend
 // atomically consumes a globally one-use identifier, persists the spend
 // independently, and authenticates the typed intent/witness/prior-marker
-// records. VerifyReview authenticates the exact encoding against an
+// records. A restart clearance spend requires the exact prior marker's
+// successful disposition in the same ledger transaction as the spend.
+// VerifyReview authenticates the exact encoding against an
 // authorized issuer/key and checks the expected SHA-256 audit digest.
 // ConfirmTerminated independently proves the owned execution is fenced
 // and terminal. PublishMarker follows definitive commit and this proof.
