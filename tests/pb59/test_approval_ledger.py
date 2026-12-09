@@ -45,6 +45,16 @@ def exercise_approval_ledger(binary, work):
                                 timeout=10, capture_output=True, text=True)
         return tuple(map(int, result.stdout.split()))
 
+    def race(first, second):
+        with subprocess.Popen(first, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as a, \
+                subprocess.Popen(second, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as b:
+            for contender in (a, b):
+                contender.stdin.write("x")
+                contender.stdin.flush()
+            outcomes = [int(contender.communicate(timeout=10)[0]) for contender in (a, b)]
+            check(a.returncode == 0 and b.returncode == 0, "both spend processes returned")
+        return outcomes
+
     ledger = work / "independent-approval.sqlite"
     check(run("spend", ledger, 1) == unconfirmed, "a missing ledger cannot spend")
     check(run("read", ledger, 1) == unknown and not ledger.exists(), "missing ledger stays missing")
@@ -92,13 +102,7 @@ def exercise_approval_ledger(binary, work):
 
     first = command("wait-spend", ledger, 6)
     second = command("wait-spend", ledger, 6, "purpose")
-    with subprocess.Popen(first, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as a, \
-            subprocess.Popen(second, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as b:
-        for contender in (a, b):
-            contender.stdin.write("x")
-            contender.stdin.flush()
-        outcomes = [int(contender.communicate(timeout=10)[0]) for contender in (a, b)]
-        check(a.returncode == 0 and b.returncode == 0, "both spend processes returned")
+    outcomes = race(first, second)
     check(outcomes.count(committed) == 1 and set(outcomes) <= {committed, spent, unconfirmed},
           "exactly one concurrent cross-purpose spend was acknowledged")
     states = [run("read", ledger, 6, variant) for variant in ("exact", "purpose")]
@@ -161,6 +165,41 @@ def exercise_approval_ledger(binary, work):
         db.execute("UPDATE approval_resolution SET evidence = X'00' WHERE outcome = 2")
     check(run("read", reconciliation, 1) == unknown, "mismatched durable bytes invalidate exact status")
     check(run("disposition", reconciliation, 0) == pending, "mismatched disposition cannot admit startup")
+
+    ordered = work / "ordered-clearance.sqlite"
+    initialize_approval_ledger(ordered)
+    check(run("ordered-no-prerequisite", ordered, 21) == refused, "restart clearance must use the ordering gate")
+    check(run("ordered-spend", ordered, 21) == refused, "a missing marker receipt cannot authorize clearance")
+    check(run("ordered-marker", ordered, 20) == committed, "marker spend survives a separate process")
+    check(run("admit", ordered, 0) == startup_held, "pending marker keeps startup closed")
+    check(run("ordered-spend", ordered, 21) == refused, "a pending marker cannot authorize clearance")
+    seed_resolution(ordered, 20, 1)
+    check(run("ordered-spend", ordered, 21) == refused, "a terminal held marker cannot authorize clearance")
+    check(run("admit-held", ordered, 0) == startup_held, "marker settlement with held custody keeps startup closed")
+    with closing(sqlite3.connect(ordered)) as db, db:
+        db.execute("UPDATE approval_resolution SET outcome = 2, evidence = X'00'")
+    check(run("ordered-spend", ordered, 21) == unconfirmed, "unknown marker disposition cannot authorize clearance")
+    with closing(sqlite3.connect(ordered)) as db, db:
+        db.execute("UPDATE approval_resolution SET evidence = (SELECT evidence FROM approval_spend)")
+    check(run("ordered-spend", ordered, 21, "other-receipt") == refused, "a conflicting marker receipt refuses")
+    check(run("ordered-spend", ordered, 21, "other-timeline") == refused, "a marker from another timeline refuses")
+    check(run("ordered-read", ordered, 21) == absent, "all prerequisite failures leave clearance unspent")
+    with closing(sqlite3.connect(ordered, isolation_level=None)) as db:
+        db.execute("BEGIN")
+        db.execute("SELECT evidence FROM approval_spend").fetchall()
+        check(run("ordered-spend", ordered, 21) == unconfirmed, "uncertain clearance commit cannot be acknowledged")
+        db.execute("ROLLBACK")
+    check(run("ordered-read", ordered, 21) == absent, "blocked clearance commit leaves no partial spend")
+    outcomes = race(command("ordered-wait", ordered, 21), command("ordered-wait", ordered, 21, "lease"))
+    check(outcomes.count(committed) == 1 and set(outcomes) <= {committed, spent, unconfirmed},
+          "exact marker success admits one of two competing clearance leases")
+    states = [run("ordered-read", ordered, 21, variant) for variant in ("exact", "lease")]
+    check(sorted(states) == [exact, conflicting], "the winning clearance survives restart without replacement")
+    check(run("ordered-spend", ordered, 21) == spent, "restart cannot issue a second clearance spend")
+    exited = subprocess.run(command("ordered-exit", ordered, 22), timeout=10)
+    check(exited.returncode == 91, "clearance process stopped at the acknowledged spend boundary")
+    check(run("ordered-read", ordered, 22) == exact, "reopening preserves the pending clearance after lost handoff")
+    check(run("admit", ordered, 0) == startup_held, "pending clearance keeps startup closed")
 
     signed = work / "signed-status.sqlite"
     initialize_approval_ledger(signed)

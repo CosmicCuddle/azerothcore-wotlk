@@ -395,6 +395,16 @@ worker. Once a spend is acknowledged, failure to begin leaves it pending
 for recovery. Inside the MySQL transaction, the locked journal selection
 must match the signed materialization.
 
+Restart clearance also loads the signed evidence for the prior marker
+approval and checks that it describes the same materialization. The
+SQLite write transaction compares the exact canonical marker receipt
+and requires its successful settlement before inserting the clearance
+spend. A missing, pending, held, conflicting or unknown marker
+disposition leaves the clearance unspent. Existing spends remain
+inspectable and settle through the ordinary proof path. For a historical
+clearance that ran before the marker settled, keep the incident unresolved
+if the evidence required to settle the marker is unavailable.
+
 `MySqlRecoveryStatusOwner::Settle` consumes the same single-use native
 owner as `Inspect`. Only that owner can submit a disposition to the
 ledger. Settlement requires a separately provisioned, finite grant for
