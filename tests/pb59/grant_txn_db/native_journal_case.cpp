@@ -48,9 +48,13 @@
 #endif
 
 #include <chrono>
+#include <csignal>
 #include <fstream>
 #include <future>
 #include <latch>
+#include <spawn.h>
+#include <sstream>
+#include <sys/wait.h>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -264,6 +268,8 @@ enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAft
     // E3 marker settlement before clearance (CS01 #80 7547483865; prepared for the E3 pin, not run)
     E3PriorDisposition, E3PriorMismatch, E3ConcurrentClear, E3ConcurrentSameApproval, E3LedgerLocked,
     E3RestartAfterMarker, E3RestartChain, E3UncertainClearSpend, E3HistoricalClearBeforeReconcile,
+    // F1 one live clearance per prior marker receipt (CS01 #80 7548432783; prepared for the F1 pin, not run)
+    F1CrossProcess, F1ConcurrentProcesses, F1StillHeldRetry, F1LostAckAfterCommit,
 #endif
 };
 
@@ -713,6 +719,10 @@ std::map<std::string, Scenario> const Cases{
     {"e3_restart_between_each_stage_to_ready", {.fence = Fence::E3RestartChain}},
     {"e3_uncertain_clearance_spend_then_restart", {.fence = Fence::E3UncertainClearSpend}},
     {"e3_historical_clear_before_reconcile_not_inferred", {.fence = Fence::E3HistoricalClearBeforeReconcile}},
+    {"f1_sibling_refused_while_first_pending_across_processes", {.clear = Clear::Once, .fence = Fence::F1CrossProcess}},
+    {"f1_concurrent_distinct_approvals_separate_processes", {.fence = Fence::F1ConcurrentProcesses}},
+    {"f1_still_held_retry_unknown_and_mismatch", {.fence = Fence::F1StillHeldRetry}},
+    {"f1_lost_ack_after_commit_then_successful_sibling", {.fence = Fence::F1LostAckAfterCommit}},
 #endif
 };
 
@@ -6845,6 +6855,448 @@ void E3HistoricalClearBeforeReconcile(Scenario const& s)
     Check("REFUSE_E3_historical_incident_unresolved", boot != BootStatus::Ready, Name(boot));
 }
 
+// ---- F1: one live clearance per prior marker receipt (CS01 #80 7548432783; Codex assignment #81 7548424632) -----
+//
+// PREPARED FOR THE FUTURE F1 PIN; NOT RUN. CS01: wait for the exact F1 source pin before any database run. On #255
+// the REFUSE_F1_* labels describe finding F1 of #256 rather than pass. Adapt only the entry-point calls if the F1
+// surface changes; do not change the expectations.
+//
+// The contract (CS01 #81 7548424632):
+//   - While an earlier clearance for the same canonical prior marker receipt is pending or unknown, or has succeeded,
+//     a competing clearance spend is refused inside the ledger transaction: unspent, the MySQL worker unopened.
+//   - Only an exact, authenticated, terminal StillHeld settlement of the earlier clearance lets a fresh, independently
+//     authorized approval be admitted. A settled approval stays one-use, and no superseded disposition is inferred.
+//
+// REAL: as for E3, plus separate operating-system processes: the runner's clear phase, and two contender processes
+// this binary spawns and releases together (phase "f1-contender"). SIMULATED (HARNESS): as for E3; a retained
+// termination observation carried to a later process in a file beside the ledger (ids only, no secret); the observer
+// login's random password passed to the contenders in their environment only.
+
+// A clearance approval numbered beyond Fill's single byte.
+ClearanceDigest Numbered(std::uint8_t base, unsigned n)
+{
+    auto digest = Fill(base);
+    digest[0] = static_cast<std::uint8_t>(n & 0xFF);
+    digest[1] = static_cast<std::uint8_t>(n >> 8);
+    return digest;
+}
+
+RP::ExecutionLease ClearExecution(std::uint64_t connection)
+{
+    return {ClearanceTransaction{ClearLeaseAllocator(), connection, 1}, Fill(0x7B), FenceTimeline};
+}
+
+RP::ExecutionLease RecordExecution(std::uint64_t connection)
+{
+    return {ClearanceTransaction{LeaseAllocator(), connection, 1}, FenceExecutor, FenceTimeline};
+}
+
+// The ledger spends the clearance and the entry point returns before the worker opens: the spend's acknowledgement
+// is lost (HARNESS: the lease attestation is withdrawn after N reads, the smallest N that leaves the spend).
+std::optional<E3Clear> LostAckSpend(Scenario const& s, ClearEvidence& clear, std::string const& label)
+{
+    for (unsigned limit = 1; limit <= 8; ++limit)
+    {
+        auto attempt = ClearNow(s, clear, {}, limit);
+        Emit("LAYER_" + label + "_limit_" + std::to_string(limit), true, attempt.Detail() + " spent " +
+            Spent(attempt.approval));
+        if (attempt.status == CS::ClearedDurably)
+        {
+            Check(label + "_cleared_instead", false);
+            return std::nullopt;
+        }
+        if (Spent(attempt.approval) == "1")
+        {
+            Check(label + "_spent_unacknowledged", attempt.status != CS::ClearedDurably && !attempt.Opened() &&
+                HeldKeys() != "0|0", attempt.Detail());
+            clear.Lease(attempt.execution);
+            Check(label + "_pending", LedgerRead(clear) == "1", LedgerRead(clear));
+            return attempt;
+        }
+    }
+    Check(label + "_spend_not_reached", false);
+    return std::nullopt;
+}
+
+// The earlier clearance's exact StillHeld settlement on its own fence.
+bool SettleStillHeld(E3Clear const& attempt, ClearEvidence& clear, std::string const& label)
+{
+    clear.Lease(attempt.execution);
+    auto const got = SettleOnce(*attempt.fence, Holding(clear), clear);
+    CheckSettlement(label, got, true);
+    return Require(label + "_exact_still_held", LedgerRead(clear) == "4", LedgerRead(clear));
+}
+
+std::string F1File(char const* suffix)
+{
+    char const* ledger = std::getenv("PB59_STATUS_LEDGER");
+    return std::string(ledger ? ledger : "") + suffix;
+}
+
+// F1 1, record phase: the marker settles, then clearance C1's spend commits with its acknowledgement lost. The
+// process keeps C1's termination observation (ids only) for the next process and exits.
+void F1CrossProcessRecord(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    RetainMarker(run.signedBy);
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_F1_marker_settled"))
+        return;
+    ClearEvidence first(s, run.signedBy, Fill(0x50));
+    auto attempt = LostAckSpend(s, first, "F1_first");
+    if (!attempt)
+        return;
+    auto const observed = attempt->fence->ObserveTermination(attempt->execution, attempt->primary);
+    Check("F1_first_termination_observed", observed.has_value());
+    if (!observed)
+        return;
+    std::ofstream(F1File(".f1-ids")) << record.execution.transaction.connection << ' ' <<
+        attempt->execution.transaction.connection << ' ' << observed->workerThread << ' ' <<
+        observed->observerConnection << ' ' << observed->observerThread << '\n';
+    Emit("LAYER_F1_first_process_exits", true, LedgerRows() + " " + HeldKeys() + "|" + RootState());
+}
+
+// F1 1, clear phase (a new process): a sibling is refused while C1 is pending; C1 settles StillHeld from its retained
+// observation; the sibling's own, still unspent approval then clears.
+void F1CrossProcessClear(Scenario const& s)
+{
+    AdmissionRun run(s);
+    std::uint64_t recordConnection = 0, firstConnection = 0, worker = 0, observerConnection = 0, observerThread = 0;
+    std::ifstream(F1File(".f1-ids")) >> recordConnection >> firstConnection >> worker >> observerConnection >>
+        observerThread;
+    run.signedBy.Lease(RecordExecution(recordConnection));
+    RetainMarker(run.signedBy);
+    ClearEvidence first(s, run.signedBy, Fill(0x50));
+    first.Lease(ClearExecution(firstConnection));
+    Check("F1_restarted_marker_success_first_pending", LedgerRead(run.signedBy) == "5" && LedgerRead(first) == "1",
+        LedgerRead(run.signedBy) + " " + LedgerRead(first));
+    auto boot = Startup("F1_restarted");
+    Check("REFUSE_F1_restarted_pending_clearance_not_ready", boot != BootStatus::Ready, Name(boot));
+    ClearEvidence sibling(s, run.signedBy, Fill(0x51));
+    {
+        std::string const before = E3Before();
+        if (!CheckE3Refused("REFUSE_F1_sibling_while_first_pending_other_process", ClearNow(s, sibling), before))
+            return;
+    }
+    {
+        std::string const before = E3Before();
+        auto const replay = ClearNow(s, first);
+        Check("REFUSE_F1_pending_first_replayed", replay.status != CS::ClearedDurably && E3Before() == before,
+            replay.Detail());
+    }
+    first.Lease(ClearExecution(firstConnection));
+    RP::PhysicalRecoveryIdentity const identity{ClearExecution(firstConnection), Primary(), worker,
+        observerConnection, observerThread};
+    auto const settled = SettleAfterRestart(first, AttestUnder(identity, first, terminalSigner,
+        FutureTerminalIssuer));
+    CheckSettlement("POSITIVE_F1_first_settled_still_held_after_restart", settled, true);
+    if (!Require("POSITIVE_F1_first_exact_still_held", LedgerRead(first) == "4", LedgerRead(first)))
+        return;
+    {
+        std::string const before = E3Before();
+        auto const replay = ClearNow(s, first);
+        Check("REFUSE_F1_still_held_approval_stays_one_use", replay.status != CS::ClearedDurably &&
+            E3Before() == before, replay.Detail());
+    }
+    auto const cleared = ClearNow(s, sibling);
+    if (CheckE3Cleared("POSITIVE_F1_fresh_approval_after_exact_still_held", cleared, sibling))
+        SettleClearToReady(cleared, sibling, "POSITIVE_F1_cross_process_chain");
+}
+
+// One contender process: this binary in phase f1-contender, released with its rival through its stdin.
+struct Contender
+{
+    pid_t pid = -1;
+    int release = -1;
+    FILE* output = nullptr;
+    unsigned approval = 0;
+    int status = -1, begins = -1, observed = 0;
+    std::uint64_t connection = 0, worker = 0, observerConnection = 0, observerThread = 0;
+};
+
+extern "C" char** environ;
+
+bool SpawnContender(Contender& c, unsigned approval, std::uint64_t recordConnection)
+{
+    int in[2], out[2];
+    if (pipe(in) || pipe(out))
+        return false;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, in[0], 0);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    posix_spawn_file_actions_addclose(&actions, in[1]);
+    posix_spawn_file_actions_addclose(&actions, out[0]);
+    std::string const spec = std::to_string(approval) + " " + std::to_string(recordConnection);
+    setenv("PB59_F1_CONTENDER", spec.c_str(), 1);
+    setenv("PB59_F1_OBSERVER_PASSWORD", observerPassword.c_str(), 1);
+    std::string self = "/proc/self/exe", phase = "f1-contender";
+    std::vector<char*> args{self.data(), socketPath.data(), grantSocket.data(), serverVersion.data(),
+        caseName.data(), phase.data(), nullptr};
+    int const spawned = posix_spawn(&c.pid, "/proc/self/exe", &actions, nullptr, args.data(), environ);
+    unsetenv("PB59_F1_CONTENDER");
+    unsetenv("PB59_F1_OBSERVER_PASSWORD");
+    posix_spawn_file_actions_destroy(&actions);
+    close(in[0]);
+    close(out[1]);
+    c.release = in[1];
+    c.output = fdopen(out[0], "r");
+    c.approval = approval;
+    return spawned == 0 && c.output;
+}
+
+// Forward the contender's own check lines; stop at the marker line.
+bool ReadContender(Contender& c, std::string const& until)
+{
+    char* line = nullptr;
+    std::size_t size = 0;
+    bool found = false;
+    while (!found && getline(&line, &size, c.output) > 0)
+    {
+        std::string text(line);
+        if (text.starts_with("F1READY"))
+            found = until == "F1READY";
+        else if (text.starts_with("F1RESULT"))
+        {
+            std::istringstream(text.substr(9)) >> c.status >> c.connection >> c.begins >> c.observed >> c.worker >>
+                c.observerConnection >> c.observerThread;
+            found = until == "F1RESULT";
+        }
+        else
+            std::cout << text << std::flush;
+    }
+    free(line);
+    return found;
+}
+
+// The contender process: prepares its clearance, waits for the release byte, runs only the entry point, reports.
+int F1Contender(Scenario const& s)
+{
+    char const* spec = std::getenv("PB59_F1_CONTENDER");
+    char const* observer = std::getenv("PB59_F1_OBSERVER_PASSWORD");
+    if (!spec || !observer)
+        return 65;
+    observerPassword = observer;
+    unsigned approval = 0;
+    std::uint64_t recordConnection = 0;
+    std::istringstream(spec) >> approval >> recordConnection;
+    StatusEvidence record(s);
+    record.Lease(RecordExecution(recordConnection));
+    RetainMarker(record);
+    ClearEvidence clear(s, record, Fill(static_cast<std::uint8_t>(approval)));
+    E3Clear attempt(s, clear);
+    std::cout << "F1READY" << std::endl;
+    char go = 0;
+    if (read(0, &go, 1) != 1)
+        return 66;
+    attempt.Run();
+    attempt.Finish();
+    auto const observed = attempt.fence->ObserveTermination(attempt.execution, attempt.primary);
+    std::cout << "F1RESULT " << static_cast<int>(attempt.status) << ' ' << attempt.execution.transaction.connection <<
+        ' ' << attempt.ran.begins << ' ' << (observed ? 1 : 0) << ' ' << (observed ? observed->workerThread : 0) <<
+        ' ' << (observed ? observed->observerConnection : 0) << ' ' << (observed ? observed->observerThread : 0) <<
+        std::endl;
+    return allOk ? 0 : 1;
+}
+
+// F1 2: two clearances with their own approvals, in two processes released together. One spend, one clear.
+void F1ConcurrentProcesses(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    RetainMarker(run.signedBy);
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_F1_marker_settled"))
+        return;
+    std::array<Contender, 2> contenders;
+    bool ready = true;
+    for (std::size_t i = 0; i < contenders.size(); ++i)
+        ready = SpawnContender(contenders[i], 0x52 + i, record.execution.transaction.connection) &&
+            ReadContender(contenders[i], "F1READY") && ready;
+    Check("HARNESS_F1_contenders_ready", ready);
+    // Released together; a contender that is not ready gets end of file instead and exits without clearing.
+    std::signal(SIGPIPE, SIG_IGN);
+    char const go = 'x';
+    for (auto& c : contenders)
+    {
+        if (ready && c.release >= 0 && write(c.release, &go, 1) != 1)
+            ready = false;
+    }
+    for (auto& c : contenders)
+    {
+        if (c.release >= 0)
+            close(c.release);
+        Check("HARNESS_F1_contender_" + std::to_string(c.approval) + "_reported", ReadContender(c, "F1RESULT"));
+        int code = -1;
+        if (c.pid > 0)
+            waitpid(c.pid, &code, 0);
+        if (c.output)
+            fclose(c.output);
+        Check("HARNESS_F1_contender_" + std::to_string(c.approval) + "_exit_0", WIFEXITED(code) &&
+            WEXITSTATUS(code) == 0, std::to_string(code));
+    }
+    if (!ready)
+        return;
+    int const cleared = static_cast<int>(CS::ClearedDurably);
+    std::string const spentA = Spent(Fill(0x52)), spentB = Spent(Fill(0x53));
+    for (auto const& c : contenders)
+        Emit("LAYER_F1_contender_" + std::to_string(c.approval), true, std::to_string(c.status) + " begins " +
+            std::to_string(c.begins) + " spent " + Spent(Fill(static_cast<std::uint8_t>(c.approval))));
+    bool const firstWon = contenders[0].status == cleared, secondWon = contenders[1].status == cleared;
+    Check("POSITIVE_F1_processes_exactly_one_clears", firstWon != secondWon,
+        std::to_string(contenders[0].status) + " " + std::to_string(contenders[1].status));
+    Check("REFUSE_F1_processes_one_clearance_spend", (spentA == "1") != (spentB == "1"), spentA + " " + spentB);
+    Check("POSITIVE_F1_processes_root_cleared_once", HeldKeys() == "0|0" && RootState().starts_with("1|"),
+        HeldKeys() + " " + RootState());
+    if (firstWon == secondWon)
+        return;
+    auto const& winner = firstWon ? contenders[0] : contenders[1];
+    auto const& loser = firstWon ? contenders[1] : contenders[0];
+    Check("REFUSE_F1_processes_loser_worker_unopened", loser.begins == 0, std::to_string(loser.begins));
+    Check("POSITIVE_F1_processes_winner_observed", winner.observed == 1);
+    ClearEvidence bundle(s, run.signedBy, Fill(static_cast<std::uint8_t>(winner.approval)));
+    bundle.Lease(ClearExecution(winner.connection));
+    RP::PhysicalRecoveryIdentity const identity{ClearExecution(winner.connection), Primary(), winner.worker,
+        winner.observerConnection, winner.observerThread};
+    auto const settled = SettleAfterRestart(bundle, AttestUnder(identity, bundle, terminalSigner,
+        FutureTerminalIssuer));
+    CheckSettlement("POSITIVE_F1_processes_winner_settled", settled, true);
+    Check("POSITIVE_F1_processes_winner_success", LedgerRead(bundle) == "5", LedgerRead(bundle));
+    auto const boot = Startup("F1_processes_end");
+    Check("POSITIVE_F1_processes_ready", boot == BootStatus::Ready, Name(boot));
+}
+
+// F1 3: pending, unknown and unrelated still-held states refuse the sibling; the earlier clearance's exact StillHeld
+// admits a fresh approval only; a cleared sibling, settled or not, refuses every later one.
+void F1StillHeldRetry(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    RetainMarker(run.signedBy);
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_F1_marker_settled"))
+        return;
+    ClearEvidence first(s, run.signedBy, Fill(0x50));
+    auto attempt = LostAckSpend(s, first, "F1_first");
+    if (!attempt)
+        return;
+    std::uint8_t next = 0x51;
+    auto const refused = [&](std::string const& label,
+        std::function<void(RP::SignedRestartRecoveryEvidence&)> const& tamper = {})
+    {
+        ClearEvidence sibling(s, run.signedBy, Fill(next++));
+        std::string const before = E3Before();
+        return CheckE3Refused(label, ClearNow(s, sibling, tamper), before);
+    };
+    if (!refused("REFUSE_F1_sibling_while_first_pending"))
+        return;
+    std::string const key = LedgerKey(first.spend.binding.approval), receipt = ReceiptHex(first.spend.binding.approval);
+    LedgerDo("first_unknown", "INSERT INTO approval_resolution (approval_id, evidence, outcome) VALUES (" + key +
+        ", X'" + receipt + "00', 1)");
+    bool ok = Require("F1_first_unknown", LedgerRead(first) == "3", LedgerRead(first)) &&
+        refused("REFUSE_F1_sibling_while_first_unknown");
+    LedgerDo("first_unknown_removed", "DELETE FROM approval_resolution WHERE approval_id = " + key);
+    if (!ok)
+        return;
+    {
+        // A StillHeld receipt for another clearance of the same marker, never related to C1 by the ledger.
+        ClearEvidence other(s, run.signedBy, Fill(0x5F));
+        other.Lease(ClearExecution(attempt->execution.transaction.connection + 1000));
+        auto const bytes = RP::EncodeSpentApproval(other.spend, StatusIssuer);
+        std::string const otherKey = LedgerKey(Fill(0x5F)), blob = bytes ? "X'" + Hex(*bytes).substr(2) + "'" : "";
+        ok = !blob.empty() && LedgerDo("unrelated_still_held_spend", "INSERT INTO approval_spend (approval_id, "
+                "evidence) VALUES (" + otherKey + ", " + blob + ")") &&
+            LedgerDo("unrelated_still_held", "INSERT INTO approval_resolution (approval_id, evidence, outcome) "
+                "VALUES (" + otherKey + ", " + blob + ", 1)") &&
+            refused("REFUSE_F1_sibling_when_only_unrelated_clearance_still_held");
+        if (!ok)
+            return;
+    }
+    Check("F1_first_still_pending", LedgerRead(first) == "1", LedgerRead(first));
+    if (!SettleStillHeld(*attempt, first, "POSITIVE_F1_first_settled"))
+        return;
+    {
+        std::string const before = E3Before();
+        auto const replay = ClearNow(s, first);
+        Check("REFUSE_F1_still_held_approval_stays_one_use", replay.status != CS::ClearedDurably &&
+            E3Before() == before, replay.Detail());
+    }
+    if (!refused("REFUSE_F1_fresh_approval_mismatched_prior_timeline", [](auto& e) {
+            e.proof.prior->timeline = Fill(0x2C);
+            ResignMarkerWitness(e);
+        }))
+        return;
+    ClearEvidence fresh(s, run.signedBy, Fill(next++));
+    auto const cleared = ClearNow(s, fresh);
+    if (!CheckE3Cleared("POSITIVE_F1_fresh_approval_after_exact_still_held", cleared, fresh))
+        return;
+    if (!refused("REFUSE_F1_sibling_while_successful_clearance_unsettled"))
+        return;
+    fresh.Lease(cleared.execution);
+    auto const settled = SettleOnce(*cleared.fence, Holding(fresh), fresh);
+    CheckSettlement("POSITIVE_F1_fresh_settled", settled, true);
+    Check("POSITIVE_F1_fresh_success", LedgerRead(fresh) == "5", LedgerRead(fresh));
+    if (!refused("REFUSE_F1_sibling_after_successful_clearance"))
+        return;
+    auto const boot = Startup("F1_retry_end");
+    Check("POSITIVE_F1_retry_chain_ready", boot == BootStatus::Ready, Name(boot));
+}
+
+// F1 4: the clearance's MySQL commit lands and its acknowledgement is lost. Swept one read at a time from inside the
+// worker's transaction (e255b: limits 4-202 fail there) by withdrawing the lease attestation after N reads; each
+// attempt that spends without clearing settles StillHeld before the next one (the F1 retry rule).
+void F1LostAckAfterCommit(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    RetainMarker(run.signedBy);
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_F1_marker_settled"))
+        return;
+    unsigned sibling = 0;
+    auto const refusedSibling = [&](std::string const& label)
+    {
+        ClearEvidence other(s, run.signedBy, Numbered(0x5E, sibling++));
+        std::string const before = E3Before();
+        return CheckE3Refused(label, ClearNow(s, other), before);
+    };
+    unsigned stillHeld = 0;
+    for (unsigned limit = 200; limit <= 600; ++limit)
+    {
+        ClearEvidence clear(s, run.signedBy, Numbered(0x5D, limit));
+        auto attempt = ClearNow(s, clear, {}, limit);
+        bool const spent = Spent(attempt.approval) == "1", released = RootState().starts_with("1|");
+        if (!spent)
+            continue;
+        if (!released)
+        {
+            ++stillHeld;
+            if (!SettleStillHeld(attempt, clear, "POSITIVE_F1_limit_" + std::to_string(limit) + "_settled"))
+                return;
+            continue;
+        }
+        Emit("LAYER_F1_first_commit", true, "limit " + std::to_string(limit) + " " + attempt.Detail() +
+            " still_held_before " + std::to_string(stillHeld));
+        bool const acknowledged = attempt.status == CS::ClearedDurably;
+        // e255b never produced a commit that lands unacknowledged; when the sweep cannot either, the case still
+        // proves the successful-sibling refusals and reports the window as not located (not a pass of that state).
+        Emit("LAYER_F1_lost_ack_after_commit_window", true, acknowledged ? "not located: the first commit was "
+            "acknowledged" : "located");
+        if (!refusedSibling(acknowledged ? "REFUSE_F1_sibling_while_cleared_unsettled" :
+                "REFUSE_F1_sibling_while_commit_unacknowledged"))
+            return;
+        auto const boot = Startup("F1_unacknowledged");
+        Check("REFUSE_F1_unacknowledged_commit_not_ready", boot != BootStatus::Ready, Name(boot));
+        clear.Lease(attempt.execution);
+        auto const settled = SettleOnce(*attempt.fence, Holding(clear), clear);
+        CheckSettlement("POSITIVE_F1_committed_clearance_settled", settled, true);
+        Check("POSITIVE_F1_committed_clearance_success", LedgerRead(clear) == "5", LedgerRead(clear));
+        if (!refusedSibling("REFUSE_F1_sibling_after_settled_success"))
+            return;
+        auto const end = Startup("F1_lost_ack_end");
+        Check("POSITIVE_F1_lost_ack_chain_ready", end == BootStatus::Ready, Name(end));
+        return;
+    }
+    Check("F1_lost_ack_sweep_committed", false);
+}
+
 void FencePhase(Scenario const& s)
 {
     {
@@ -6872,6 +7324,10 @@ void FencePhase(Scenario const& s)
         case Fence::E3RestartChain: E3RestartChain(s); break;
         case Fence::E3UncertainClearSpend: E3UncertainClearSpend(s); break;
         case Fence::E3HistoricalClearBeforeReconcile: E3HistoricalClearBeforeReconcile(s); break;
+        case Fence::F1CrossProcess: F1CrossProcessRecord(s); break;
+        case Fence::F1ConcurrentProcesses: F1ConcurrentProcesses(s); break;
+        case Fence::F1StillHeldRetry: F1StillHeldRetry(s); break;
+        case Fence::F1LostAckAfterCommit: F1LostAckAfterCommit(s); break;
         default: Check("case_needs_the_8c8cf0ef_api", false); break;
     }
     Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
@@ -6888,13 +7344,16 @@ void Record(Scenario const& s)
 
 void ClearPhase(Scenario const& s)
 {
-    if (s.fence != Fence::E3RestartAfterMarker)
+    if (s.fence != Fence::E3RestartAfterMarker && s.fence != Fence::F1CrossProcess)
     {
         Check("case_needs_the_8c8cf0ef_api", false);
         return;
     }
     std::string const before = InventoryFingerprint();
-    E3RestartAfterMarkerClear(s);
+    if (s.fence == Fence::F1CrossProcess)
+        F1CrossProcessClear(s);
+    else
+        E3RestartAfterMarkerClear(s);
     Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
     Emit("end_state_markers_and_root", true, MarkerCount() + " " + HeldKeys() + "|" + RootState() + " ledger " +
         LedgerRows());
@@ -6927,7 +7386,8 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string(argv[1]) == "--list")
     {
         for (auto const& [name, s] : Cases)
-            if (!PB59_ADMISSION || name.starts_with("admit253_") || name.starts_with("e3_"))
+            if (!PB59_ADMISSION || name.starts_with("admit253_") || name.starts_with("e3_") ||
+                name.starts_with("f1_"))
                 std::cout << name << ' ' << s.setupMode << ' ' << s.recordMode << ' '
                           << (s.clear == Clear::None ? "skip" : s.clearMode) << '\n';
         return 0;
@@ -6943,8 +7403,9 @@ int main(int argc, char** argv)
     std::string const phase = argv[5];
     auto const found = Cases.find(caseName);
     if (found == Cases.end() ||
-        (PB59_ADMISSION && !caseName.starts_with("admit253_") && !caseName.starts_with("e3_")) ||
-        (phase != "setup" && phase != "record" && phase != "clear"))
+        (PB59_ADMISSION && !caseName.starts_with("admit253_") && !caseName.starts_with("e3_") &&
+            !caseName.starts_with("f1_")) ||
+        (phase != "setup" && phase != "record" && phase != "clear" && (!PB59_ADMISSION || phase != "f1-contender")))
         return 64;
     for (auto [name, target] : {std::pair{"PB59_PASSWORD", &password}, std::pair{"PB59_OPERATOR_PASSWORD",
              &operatorPassword}, std::pair{"PB59_WORLD_PASSWORD", &worldPassword},
@@ -6961,6 +7422,10 @@ int main(int argc, char** argv)
         Setup(found->second);
     else if (phase == "record")
         Record(found->second);
+#if PB59_ADMISSION
+    else if (phase == "f1-contender")
+        return F1Contender(found->second);
+#endif
     else
         ClearPhase(found->second);
     return allOk ? 0 : 1;
