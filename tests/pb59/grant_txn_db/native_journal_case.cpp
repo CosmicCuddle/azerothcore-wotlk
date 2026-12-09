@@ -48,7 +48,9 @@
 #endif
 
 #include <chrono>
+#include <fstream>
 #include <future>
+#include <latch>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -259,6 +261,9 @@ enum class Fence { None, BindRecordTerminated, NoThreadsSelect, LookupRevokedAft
     // Core #253 admission and settlement controls (CS01 #80 7516150605, Codex #80 7518369323)
     AdmitRecord, AdmitSettleRefusals, AdmitRevokedCaller, AdmitRevokedStatusGrant, AdmitSettlementCallerChanged,
     AdmitSettlementGrantExpired, AdmitSettlementGrantRevoked, AdmitTerminalOverlap, AdmitClearChain,
+    // E3 marker settlement before clearance (CS01 #80 7547483865; prepared for the E3 pin, not run)
+    E3PriorDisposition, E3PriorMismatch, E3ConcurrentClear, E3ConcurrentSameApproval, E3LedgerLocked,
+    E3RestartAfterMarker, E3RestartChain, E3UncertainClearSpend, E3HistoricalClearBeforeReconcile,
 #endif
 };
 
@@ -698,6 +703,16 @@ std::map<std::string, Scenario> const Cases{
     {"admit253_e1_settlement_grant_revoked_across_settlement", {.fence = Fence::AdmitSettlementGrantRevoked}},
     {"admit253_e6_terminal_signer_overlap_before_settle", {.fence = Fence::AdmitTerminalOverlap}},
     {"admit253_e5_clear_refusals_then_spent_clear_to_ready", {.fence = Fence::AdmitClearChain}},
+    {"e3_prior_marker_disposition_refusals_then_exact_success", {.fence = Fence::E3PriorDisposition}},
+    {"e3_prior_receipt_mismatch_refusals_then_exact_success", {.fence = Fence::E3PriorMismatch}},
+    {"e3_concurrent_clearances_one_marker", {.fence = Fence::E3ConcurrentClear}},
+    {"e3_concurrent_same_clearance_approval", {.fence = Fence::E3ConcurrentSameApproval}},
+    {"e3_ledger_write_locked_at_clearance_spend", {.fence = Fence::E3LedgerLocked}},
+    {"e3_process_restart_after_marker_before_settlement",
+        {.clear = Clear::Once, .fence = Fence::E3RestartAfterMarker}},
+    {"e3_restart_between_each_stage_to_ready", {.fence = Fence::E3RestartChain}},
+    {"e3_uncertain_clearance_spend_then_restart", {.fence = Fence::E3UncertainClearSpend}},
+    {"e3_historical_clear_before_reconcile_not_inferred", {.fence = Fence::E3HistoricalClearBeforeReconcile}},
 #endif
 };
 
@@ -5382,9 +5397,13 @@ struct AdmissionSource
     std::optional<RP::SignedRestartRecoveryEvidence> evidence{};
     unsigned evidenceReads = 0;
     std::shared_ptr<MySqlSession> root = std::make_shared<MySqlSession>(socketPath, Custody, Expected());
+    std::optional<unsigned> attestLimit{};  // E3: the lease attestation fails after this many reads (HARNESS)
+    unsigned attests = 0;
 
     bool Attested(ClearanceTransaction const& transaction, StoreScope const& scope) noexcept
     {
+        if (attestLimit && ++attests > *attestLimit)
+            return false;
         return transaction == lease && scope == Scope() && LeaseLive(*root, transaction, account);
     }
 
@@ -5449,11 +5468,12 @@ void ResignMarkerWitness(RP::SignedRestartRecoveryEvidence& evidence,
 // spend, the same materialization, and the acknowledged marker with its witness (HARNESS signer keys).
 struct ClearEvidence : StatusEvidence
 {
-    ClearEvidence(Scenario const& s, StatusEvidence const& record) : StatusEvidence(s)
+    ClearEvidence(Scenario const& s, StatusEvidence const& record, ClearanceDigest approval = ApprovalC)
+        : StatusEvidence(s)
     {
         RecordedRestartGrantMarker const marker{Scope(), Root, Allocator(), JournalDigest(s.reviewed), record.digest,
             OperatorId};
-        RP::ApprovalBinding binding{RP::RootIdentity{Scope(), Root}, RP::Purpose::ClearRestart, ClearerId, ApprovalC,
+        RP::ApprovalBinding binding{RP::RootIdentity{Scope(), Root}, RP::Purpose::ClearRestart, ClearerId, approval,
             Fill(0x5B), marker};
         auto review = FixtureReview(s, RestartGrantMarkerRequest{Scope(), Root, binding.reviewDigest}, ClearerId);
         digest = RP::EvidenceDigest(RP::EncodeRestartReview(binding, review, StatusIssuer).value()).value();
@@ -6099,6 +6119,656 @@ void Admit253ClearChain(Scenario const& s)
     Check("POSITIVE_full_spent_chain_ready", boot == BootStatus::Ready, Name(boot));
 }
 
+// ---- E3: exact marker settlement before clearance (CS01 #80 7547483865; Codex #81 7518998284) --------------------
+//
+// PREPARED FOR THE FUTURE E3 PIN; NOT RUN. CS01: wait for the exact E3 source pin before any database run. #253 has no
+// E3: its clearance admission does not read the prior marker's ledger disposition, so on #253 the REFUSE_E3_* labels
+// would characterize the gap rather than pass. Adapt the entry-point calls to the E3 pin if its surface changes; do
+// not change the expectations.
+//
+// The contract (Codex #81 7518998284, approved by CS01 #81 7547406444):
+//   - Only an exact durable ExactSuccess for the prior marker's receipt admits a clearance. The receipt is resolved by
+//     the prior approval and must match the marker's root, timeline, operator, review digest and journal identity.
+//   - That comparison and the clearance's one-use spend are one ledger write transaction.
+//   - Missing, pending, held, conflicting and unknown dispositions leave the clearance unspent and the MySQL worker
+//     unopened: no BEGIN and no prepared execution on the clearer's session.
+//   - A clearance that ran before the marker was reconciled is not proof: settling the marker after custody was
+//     released records no success, and the incident stays unresolved.
+//
+// REAL: as for the #253 cases above, plus a second operating-system process for the process-restart case (the
+// runner's clear phase). SIMULATED (HARNESS): as above. The ledger states the native path cannot produce on demand
+// (held, conflicting, unknown, missing, and success receipts for another root, timeline, operator, review digest or
+// purpose) are written into the runner's disposable SQLite ledger directly, labelled FORGED, and restored after each
+// control. An in-process restart drops every object and session of the previous stage and starts fresh ones; MySQL
+// and the ledger file stay.
+
+bool Require(std::string const& label, bool ok, std::string const& detail = {})
+{
+    Check(label, ok, detail);
+    return ok;
+}
+
+std::string MarkerCount()
+{
+    return Scalar("SELECT COUNT(*) FROM pb59_custody_restart_marker");
+}
+
+std::string LedgerKey(ClearanceDigest const& approval)
+{
+    return "X'" + Hex(approval).substr(2) + "'";
+}
+
+bool LedgerDo(std::string const& label, std::string const& sql)
+{
+    return Require("FORGED_" + label, LedgerSql(sql) != "error", sql.substr(0, 60));
+}
+
+std::string ReceiptHex(ClearanceDigest const& approval)
+{
+    return LedgerSql("SELECT hex(evidence) FROM approval_spend WHERE approval_id = " + LedgerKey(approval));
+}
+
+// A durable ExactSuccess receipt under `approval` for a spend that differs from the marker's (FORGED).
+bool ForgeSuccessReceipt(std::string const& label, RP::SpentApproval spend)
+{
+    auto const bytes = RP::EncodeSpentApproval(spend, StatusIssuer);
+    if (!bytes)
+    {
+        Check("FORGED_" + label + "_encodable", false);
+        return false;
+    }
+    std::string const key = LedgerKey(spend.binding.approval), blob = "X'" + Hex(*bytes).substr(2) + "'";
+    return LedgerDo(label + "_spend", "INSERT INTO approval_spend (approval_id, evidence) VALUES (" + key + ", " +
+            blob + ")") &&
+        LedgerDo(label + "_success", "INSERT INTO approval_resolution (approval_id, evidence, outcome) VALUES (" + key +
+            ", " + blob + ", 2)") &&
+        Require(label + "_receipt_is_exact_success", StatusLedger().Read(spend, StatusIssuer) ==
+            RP::ApprovalSpendStatus::ExactSuccess);
+}
+
+// One clearance through the exact entry point. Everything but the entry-point call is prepared and read back on the
+// runner thread, so the concurrent cases run only Run() on worker threads.
+struct E3Clear
+{
+    RP::MySqlRecoveryPrimary primary = Primary();
+    std::unique_ptr<RP::MySqlRecoveryFence> fence;
+    unsigned long observerThread = 0, thread = 0;
+    std::optional<MySqlCustodyConnection::Connection> connection;
+    std::optional<MySqlRestartGrantClearanceSettings> settings;
+    std::unique_ptr<AdmissionSource> source;
+    std::unique_ptr<RP::DurableApprovalLedger> ledger = std::make_unique<RP::DurableApprovalLedger>(StatusLedger());
+    RP::ExecutionLease execution{};
+    std::optional<RP::GatewayRequest> request;
+    RP::PinnedEvidenceKey reviewKey{};
+    RP::AuthorityEvidenceKeys keys{};
+    ClearanceDigest approval{};
+    std::string psThread, mark;
+    CS status = CS::Unconfirmed;
+    Ran ran;
+    bool leaseGone = false, terminated = false;
+
+    E3Clear(Scenario const& s, StatusEvidence& signedBy,
+        std::function<void(RP::SignedRestartRecoveryEvidence&)> const& tamper = {},
+        std::optional<unsigned> attestLimit = {})
+    {
+        fence = std::make_unique<RP::MySqlRecoveryFence>(RawConnection(true, Link::Exact, &observerThread), primary);
+        connection.emplace(ClearerConnection(s, socketPath, thread));
+        settings.emplace(ClearSettings(s, thread));
+        execution = {settings->lease, Fill(0x7B), FenceTimeline};
+        signedBy.Lease(execution);
+        source.reset(new AdmissionSource{settings->lease, ClearerAccount, ClearerId, 30});
+        source->evidence = signedBy.evidence;
+        if (tamper)
+            tamper(*source->evidence);
+        source->attestLimit = attestLimit;
+        auto const& approved = signedBy.spend.binding;
+        approval = approved.approval;
+        request.emplace(RP::GatewayRequest{approved.target, approved.purpose, approved.approval});
+        reviewKey = signedBy.reviewKey;
+        keys = signedBy.keys;
+        psThread = PsThreadOf(thread);
+        mark = HistoryMark(psThread);
+    }
+
+    void Run()
+    {
+        MySqlRestartFenceBinding const binding{*fence, execution, primary};
+        MySqlRestartExecutionAuthority const authority{*ledger, reviewKey, keys};
+        status = ClearMySqlRestartGrant(std::move(*connection), *settings, *source, *request, binding, authority);
+    }
+
+    void Finish()
+    {
+        leaseGone = LeaseGone(thread);
+        terminated = fence->ConfirmTerminated(execution, primary);
+        ran = RanSince(psThread, mark);
+    }
+
+    bool Opened() const { return ran.begins != 0 || ran.executes != 0; }
+
+    std::string Detail() const
+    {
+        return std::string(Name(status)) + " evidence_reads " + std::to_string(source->evidenceReads) +
+            " attests " + std::to_string(source->attests) + " fence_bound_and_terminated " +
+            (terminated ? "1" : "0") + " clearer_begins " + std::to_string(ran.begins) + " executes " +
+            std::to_string(ran.executes) + " statements " + std::to_string(ran.total);
+    }
+};
+
+E3Clear ClearNow(Scenario const& s, StatusEvidence& signedBy,
+    std::function<void(RP::SignedRestartRecoveryEvidence&)> const& tamper = {},
+    std::optional<unsigned> attestLimit = {})
+{
+    E3Clear attempt(s, signedBy, tamper, attestLimit);
+    attempt.Run();
+    attempt.Finish();
+    return attempt;
+}
+
+// An E3 refusal: nothing cleared, the clearance's approval not spent, the clearer's worker never opened, the
+// marker, custody, root and ledger as they were, the lease closed. False if the root was cleared after all: the case
+// stops there, because every later control would run on a released root.
+bool CheckE3Refused(std::string const& label, E3Clear const& got, std::string const& before)
+{
+    std::string const after = AdmissionState() + "#" + MarkerCount();
+    Check(label, got.status != CS::ClearedDurably, Name(got.status));
+    Check(label + "_clearance_unspent", Spent(got.approval) == "0", Spent(got.approval));
+    Check(label + "_worker_unopened", !got.Opened(), got.ran.text);
+    Check(label + "_nothing_written", after == before, before + " -> " + after);
+    Check(label + "_lease_closed", got.leaseGone);
+    Emit("LAYER_" + label, true, got.Detail());
+    if (got.status != CS::ClearedDurably)
+        return true;
+    Check(label + "_case_stopped_root_cleared", false);
+    return false;
+}
+
+std::string E3Before()
+{
+    return AdmissionState() + "#" + MarkerCount();
+}
+
+// The sanctioned clearance: the root clears, the clearance's own spend is pending, the worker did open (so the
+// refusals' worker_unopened check is not vacuous).
+bool CheckE3Cleared(std::string const& label, E3Clear const& got, StatusEvidence const& signedBy)
+{
+    bool const cleared = got.status == CS::ClearedDurably;
+    Check(label, cleared, Name(got.status));
+    Check(label + "_worker_opened", got.Opened(), got.ran.text);
+    Check(label + "_spend_pending", LedgerRead(signedBy) == "1", LedgerRead(signedBy));
+    Check(label + "_root_cleared_keys_released", HeldKeys() == "0|0" && RootState().starts_with("1|"),
+        HeldKeys() + " " + RootState());
+    Check(label + "_lease_closed_and_execution_terminated", got.leaseGone && got.terminated);
+    Emit("LAYER_" + label, true, got.Detail());
+    return cleared;
+}
+
+// The marker settles through the owner on its own fence (MatchingDurableSuccess).
+bool SettleMarker(Admitted const& record, StatusEvidence const& signedBy, std::string const& label)
+{
+    auto const got = SettleOnce(*record.fence, Holding(signedBy), signedBy);
+    CheckSettlement(label, got, true);
+    return Require(label + "_exact_success", LedgerRead(signedBy) == "5", LedgerRead(signedBy));
+}
+
+// A clearance's settlement on its own fence, then the startup gate.
+void SettleClearToReady(E3Clear const& cleared, ClearEvidence& clear, std::string const& label)
+{
+    clear.Lease(cleared.execution);
+    auto const got = SettleOnce(*cleared.fence, Holding(clear), clear);
+    CheckSettlement(label + "_clearance_settled", got, true);
+    Check(label + "_clearance_success", LedgerRead(clear) == "5", LedgerRead(clear));
+    auto const boot = Startup(label);
+    Check(label + "_ready", boot == BootStatus::Ready, Name(boot));
+}
+
+// E3 1: every prior-marker disposition but ExactSuccess refuses before the clearance's spend and worker.
+void E3PriorDisposition(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    std::string const m = LedgerKey(StatusApproval), receipt = ReceiptHex(StatusApproval);
+    if (!Require("marker_receipt_read", receipt.size() > 64, receipt.substr(0, 16)))
+        return;
+    std::string const exact = "X'" + receipt + "'", altered = "X'" + receipt + "00'";
+    std::uint8_t next = 0x40;
+    auto const refused = [&](std::string const& label, std::string const& disposition,
+        std::function<void(RP::SignedRestartRecoveryEvidence&)> const& tamper = {})
+    {
+        Check(label + "_marker_disposition", LedgerRead(run.signedBy) == disposition, LedgerRead(run.signedBy));
+        ClearEvidence clear(s, run.signedBy, Fill(next++));
+        std::string const before = E3Before();
+        return CheckE3Refused(label, ClearNow(s, clear, tamper), before);
+    };
+
+    if (!refused("REFUSE_E3_prior_pending", "1"))
+        return;
+    LedgerDo("missing_receipt", "DELETE FROM approval_spend WHERE approval_id = " + m);
+    bool ok = refused("REFUSE_E3_prior_missing_receipt", "0");
+    LedgerDo("missing_receipt_restored", "INSERT INTO approval_spend (approval_id, evidence) VALUES (" + m + ", " +
+        exact + ")");
+    if (!ok)
+        return;
+    LedgerDo("conflicting_receipt", "UPDATE approval_spend SET evidence = " + altered + " WHERE approval_id = " + m);
+    ok = refused("REFUSE_E3_prior_conflicting", "2");
+    LedgerDo("conflicting_receipt_restored", "UPDATE approval_spend SET evidence = " + exact + " WHERE approval_id = " +
+        m);
+    if (!ok)
+        return;
+    LedgerDo("still_held", "INSERT INTO approval_resolution (approval_id, evidence, outcome) VALUES (" + m + ", " +
+        exact + ", 1)");
+    ok = refused("REFUSE_E3_prior_still_held", "4");
+    LedgerDo("still_held_removed", "DELETE FROM approval_resolution WHERE approval_id = " + m);
+    if (!ok)
+        return;
+    LedgerDo("unknown_resolution", "INSERT INTO approval_resolution (approval_id, evidence, outcome) VALUES (" + m +
+        ", " + altered + ", 2)");
+    ok = refused("REFUSE_E3_prior_unknown", "3");
+    LedgerDo("unknown_resolution_removed", "DELETE FROM approval_resolution WHERE approval_id = " + m);
+    if (!ok)
+        return;
+
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_E3_marker_settled"))
+        return;
+    if (!refused("REFUSE_E3_prior_names_unspent_approval", "5", [](auto& e) {
+            e.proof.prior->approval = Fill(0x2F);
+            ResignMarkerWitness(e);
+        }))
+        return;
+    LedgerDo("unknown_after_success", "UPDATE approval_resolution SET evidence = " + altered +
+        " WHERE approval_id = " + m);
+    ok = refused("REFUSE_E3_prior_unknown_after_success", "3");
+    LedgerDo("unknown_after_success_restored", "UPDATE approval_resolution SET evidence = " + exact +
+        " WHERE approval_id = " + m);
+    if (!ok)
+        return;
+
+    Check("POSITIVE_E3_marker_success_restored", LedgerRead(run.signedBy) == "5", LedgerRead(run.signedBy));
+    ClearEvidence clear(s, run.signedBy, Fill(next++));
+    auto const cleared = ClearNow(s, clear);
+    if (CheckE3Cleared("POSITIVE_E3_exact_success_clears", cleared, clear))
+        SettleClearToReady(cleared, clear, "POSITIVE_E3_disposition_chain");
+}
+
+// E3 2: an ExactSuccess receipt that is not the marker's own refuses: another root, timeline, operator, review digest
+// or purpose under the prior approval, and the marker's own receipt under another prior timeline.
+void E3PriorMismatch(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_E3_marker_settled"))
+        return;
+    std::uint8_t next = 0x40, receipt = 0x20;
+    auto const refused = [&](std::string const& label, std::function<void(RP::SpentApproval&)> const& alter)
+    {
+        auto spend = run.signedBy.spend;
+        spend.binding.approval = Fill(receipt++);
+        alter(spend);
+        if (!ForgeSuccessReceipt(label, spend))
+            return false;
+        ClearEvidence clear(s, run.signedBy, Fill(next++));
+        auto const approval = spend.binding.approval;
+        std::string const before = E3Before();
+        return CheckE3Refused(label, ClearNow(s, clear, [approval](auto& e) {
+            e.proof.prior->approval = approval;
+            ResignMarkerWitness(e);
+        }), before);
+    };
+    Attempt const otherRoot{Root.generation, Root.ordinal + 1};
+    if (!refused("REFUSE_E3_receipt_other_root", [&](auto& spend) { spend.binding.target.root = otherRoot; }) ||
+        !refused("REFUSE_E3_receipt_other_timeline", [](auto& spend) { spend.lease.timeline = Fill(0x2E); }) ||
+        !refused("REFUSE_E3_receipt_other_operator", [](auto& spend) { spend.binding.operatorId = ClearerId; }) ||
+        !refused("REFUSE_E3_receipt_other_review_digest", [](auto& spend) {
+            spend.binding.reviewDigest = Fill(0x2D); }) ||
+        !refused("REFUSE_E3_receipt_clearance_purpose", [](auto& spend) {
+            spend.binding.purpose = RP::Purpose::ClearRestart; }))
+        return;
+    {
+        ClearEvidence clear(s, run.signedBy, Fill(next++));
+        std::string const before = E3Before();
+        if (!CheckE3Refused("REFUSE_E3_prior_other_timeline", ClearNow(s, clear, [](auto& e) {
+                e.proof.prior->timeline = Fill(0x2C);
+                ResignMarkerWitness(e);
+            }), before))
+            return;
+    }
+    {
+        ClearEvidence clear(s, run.signedBy, Fill(next++));
+        std::string const before = E3Before();
+        if (!CheckE3Refused("REFUSE_E3_prior_other_journal", ClearNow(s, clear, [](auto& e) {
+                e.proof.prior->marker.selectionDigest = Fill(0x2B);
+                ResignMarkerWitness(e);
+            }), before))
+            return;
+    }
+    ClearEvidence clear(s, run.signedBy, Fill(next++));
+    auto const cleared = ClearNow(s, clear);
+    if (CheckE3Cleared("POSITIVE_E3_own_receipt_clears", cleared, clear))
+        SettleClearToReady(cleared, clear, "POSITIVE_E3_mismatch_chain");
+}
+
+// Both attempts are prepared on this thread; only the entry points run together.
+void RunTogether(E3Clear& a, E3Clear& b)
+{
+    std::latch start(3);
+    std::thread first([&] { start.arrive_and_wait(); a.Run(); });
+    std::thread second([&] { start.arrive_and_wait(); b.Run(); });
+    start.arrive_and_wait();
+    first.join();
+    second.join();
+    a.Finish();
+    b.Finish();
+}
+
+// E3 3: two clearances with their own approvals for the one marker, admitted at once. Exactly one clears.
+void E3ConcurrentClear(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_E3_marker_settled"))
+        return;
+    ClearEvidence one(s, run.signedBy, Fill(0x40)), two(s, run.signedBy, Fill(0x41));
+    E3Clear a(s, one), b(s, two);
+    RunTogether(a, b);
+    bool const firstWon = a.status == CS::ClearedDurably, secondWon = b.status == CS::ClearedDurably;
+    Emit("LAYER_E3_concurrent_first", true, a.Detail() + " spent " + Spent(a.approval));
+    Emit("LAYER_E3_concurrent_second", true, b.Detail() + " spent " + Spent(b.approval));
+    Check("POSITIVE_E3_concurrent_exactly_one_clears", firstWon != secondWon,
+        std::string(Name(a.status)) + " " + Name(b.status));
+    Check("POSITIVE_E3_concurrent_root_cleared_once", HeldKeys() == "0|0" && RootState().starts_with("1|"),
+        HeldKeys() + " " + RootState());
+    Check("REFUSE_E3_concurrent_marker_receipt_unchanged", LedgerRead(run.signedBy) == "5", LedgerRead(run.signedBy));
+    if (firstWon == secondWon)
+        return;
+    auto& winner = firstWon ? a : b;
+    auto& loser = firstWon ? b : a;
+    auto& winnerBundle = firstWon ? one : two;
+    auto& loserBundle = firstWon ? two : one;
+    Check("REFUSE_E3_concurrent_loser_not_cleared", loser.status != CS::ClearedDurably, Name(loser.status));
+    winnerBundle.Lease(winner.execution);
+    auto const settled = SettleOnce(*winner.fence, Holding(winnerBundle), winnerBundle);
+    CheckSettlement("POSITIVE_E3_concurrent_winner_settled", settled, true);
+    // The loser's spend, if it got one, is a durable receipt with no execution behind it that cleared anything.
+    if (Spent(loser.approval) == "1")
+    {
+        loserBundle.Lease(loser.execution);
+        auto const loserSettled = SettleOnce(*loser.fence, Holding(loserBundle), loserBundle);
+        Emit("LAYER_E3_concurrent_loser_spent_settlement", true, Counts(loserSettled) + " ledger " +
+            LedgerRead(loserBundle));
+    }
+    auto const boot = Startup("E3_concurrent_end");
+    Emit("LAYER_E3_concurrent_startup", true, Name(boot));
+}
+
+// E3 4: the same clearance approval admitted twice at once. Its one-use spend admits at most one.
+void E3ConcurrentSameApproval(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_E3_marker_settled"))
+        return;
+    ClearEvidence clear(s, run.signedBy, Fill(0x40));
+    E3Clear a(s, clear);
+    auto const firstExecution = a.execution;
+    E3Clear b(s, clear);
+    RunTogether(a, b);
+    bool const firstWon = a.status == CS::ClearedDurably, secondWon = b.status == CS::ClearedDurably;
+    Emit("LAYER_E3_same_approval_first", true, a.Detail());
+    Emit("LAYER_E3_same_approval_second", true, b.Detail());
+    Check("POSITIVE_E3_same_approval_exactly_one_clears", firstWon != secondWon,
+        std::string(Name(a.status)) + " " + Name(b.status));
+    Check("REFUSE_E3_same_approval_one_spend", LedgerRows().starts_with("2|"), LedgerRows());
+    if (firstWon == secondWon)
+        return;
+    auto& winner = firstWon ? a : b;
+    clear.Lease(firstWon ? firstExecution : b.execution);
+    Check("POSITIVE_E3_same_approval_spend_is_winners", LedgerRead(clear) == "1", LedgerRead(clear));
+    auto const settled = SettleOnce(*winner.fence, Holding(clear), clear);
+    CheckSettlement("POSITIVE_E3_same_approval_settled", settled, true);
+    auto const boot = Startup("E3_same_approval_end");
+    Check("POSITIVE_E3_same_approval_ready", boot == BootStatus::Ready, Name(boot));
+}
+
+// E3 5: while another writer holds the ledger, the comparison and the spend cannot run, so nothing is admitted.
+void E3LedgerLocked(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_E3_marker_settled"))
+        return;
+    sqlite3* holder = nullptr;
+    bool const locked = sqlite3_open_v2(std::getenv("PB59_STATUS_LEDGER"), &holder, SQLITE_OPEN_READWRITE,
+        nullptr) == SQLITE_OK && sqlite3_exec(holder, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
+    Check("HARNESS_ledger_write_lock_held", locked);
+    ClearEvidence blocked(s, run.signedBy, Fill(0x40));
+    std::string const before = E3Before();
+    auto const got = ClearNow(s, blocked);
+    Check("HARNESS_ledger_write_lock_released", sqlite3_exec(holder, "ROLLBACK", nullptr, nullptr, nullptr) ==
+        SQLITE_OK);
+    sqlite3_close(holder);
+    if (!CheckE3Refused("REFUSE_E3_ledger_locked", got, before))
+        return;
+    ClearEvidence clear(s, run.signedBy, Fill(0x41));
+    auto const cleared = ClearNow(s, clear);
+    if (CheckE3Cleared("POSITIVE_E3_clears_after_lock_released", cleared, clear))
+        SettleClearToReady(cleared, clear, "POSITIVE_E3_locked_chain");
+}
+
+// E3 6, record phase: the marker records and its process exits with the receipt pending and nothing retained.
+std::string RecordConnectionFile()
+{
+    char const* ledger = std::getenv("PB59_STATUS_LEDGER");
+    return std::string(ledger ? ledger : "") + ".e3-record-connection";
+}
+
+void E3RestartAfterMarkerRecord(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    std::ofstream(RecordConnectionFile()) << record.execution.transaction.connection << '\n';
+    Emit("LAYER_E3_marker_process_exits", true, LedgerRows() + " markers " + MarkerCount());
+}
+
+// E3 6, clear phase (a new process): pending receipt, no held-state observation retained by the old process.
+void E3RestartAfterMarkerClear(Scenario const& s)
+{
+    AdmissionRun run(s);
+    // The marker's spend names the old process's execution; only its connection id differs between runs.
+    std::uint64_t connection = 0;
+    std::ifstream(RecordConnectionFile()) >> connection;
+    run.signedBy.Lease({ClearanceTransaction{LeaseAllocator(), connection, 1}, FenceExecutor, FenceTimeline});
+    Check("E3_restarted_marker_present", MarkerCount() == "1", MarkerCount());
+    Check("E3_restarted_receipt_pending", LedgerRows() == "1|-" && LedgerRead(run.signedBy) == "1",
+        LedgerRows() + " " + LedgerRead(run.signedBy));
+    auto boot = Startup("E3_restarted");
+    Check("REFUSE_E3_restarted_pending_not_ready", boot != BootStatus::Ready, Name(boot));
+    ClearEvidence clear(s, run.signedBy, Fill(0x40));
+    std::string const before = E3Before();
+    if (!CheckE3Refused("REFUSE_E3_restarted_pending_marker", ClearNow(s, clear), before))
+        return;
+    // The status owner cannot settle without the original execution's termination observation.
+    unsigned long unusedObserver = 0;
+    RP::MySqlRecoveryFence unbound(RawConnection(true, Link::Exact, &unusedObserver), Primary());
+    SettleOptions options;
+    options.terminalKey = &FutureTerminalKey;
+    auto const got = SettleOnce(unbound, Retained(run.signedBy, std::nullopt), run.signedBy, options);
+    CheckSettlement("REFUSE_E3_restarted_no_observation_settles", got, false);
+    Check("REFUSE_E3_restarted_receipt_still_pending", LedgerRows() == "1|-", LedgerRows());
+    boot = Startup("E3_restarted_unresolved");
+    Check("REFUSE_E3_restarted_incident_unresolved", boot != BootStatus::Ready, Name(boot));
+}
+
+// A retained termination observation for an execution, taken before its in-process objects are dropped.
+std::optional<RP::SignedTerminalRecoveryEvidence> RetainTermination(RP::MySqlRecoveryFence& fence,
+    RP::ExecutionLease const& execution, RP::MySqlRecoveryPrimary const& primary, StatusEvidence const& signedBy,
+    unsigned long observerThread, std::string const& label)
+{
+    auto const observed = fence.ObserveTermination(execution, primary);
+    Check(label + "_termination_observed", observed.has_value());
+    Check(label + "_observer_dropped_with_restart", KillObserver(observerThread));
+    if (!observed)
+        return std::nullopt;
+    return AttestUnder(*observed, signedBy, terminalSigner, FutureTerminalIssuer);
+}
+
+// Retained-mode settlement on a fresh owner after a restart: no object from before the restart is used.
+Settlement SettleAfterRestart(StatusEvidence const& signedBy,
+    std::optional<RP::SignedTerminalRecoveryEvidence> const& retained)
+{
+    unsigned long unusedObserver = 0;
+    RP::MySqlRecoveryFence unbound(RawConnection(true, Link::Exact, &unusedObserver), Primary());
+    SettleOptions options;
+    options.terminalKey = &FutureTerminalKey;
+    return SettleOnce(unbound, Retained(signedBy, retained), signedBy, options);
+}
+
+// E3 7: a restart after each stage (marker, marker settlement, clearance, clearance settlement); each stage resumes
+// on fresh objects, and the startup gate stays closed until the last settlement.
+void E3RestartChain(Scenario const& s)
+{
+    AdmissionRun run(s);
+    std::optional<RP::SignedTerminalRecoveryEvidence> markerTerminal;
+    {
+        auto record = RecordSpent(run);
+        markerTerminal = RetainTermination(*record.fence, record.execution, record.primary, run.signedBy,
+            record.observerThread, "E3_marker");
+    }
+    auto boot = Startup("E3_after_marker");
+    Check("REFUSE_E3_after_marker_not_ready", boot != BootStatus::Ready, Name(boot));
+    {
+        ClearEvidence clear(s, run.signedBy, Fill(0x40));
+        std::string const before = E3Before();
+        if (!CheckE3Refused("REFUSE_E3_after_marker_restart_pending", ClearNow(s, clear), before))
+            return;
+    }
+    auto const markerSettled = SettleAfterRestart(run.signedBy, markerTerminal);
+    CheckSettlement("POSITIVE_E3_marker_settled_after_restart", markerSettled, true);
+    if (!Require("POSITIVE_E3_marker_success_after_restart", LedgerRead(run.signedBy) == "5", LedgerRead(run.signedBy)))
+        return;
+    boot = Startup("E3_after_marker_settlement");
+    Check("REFUSE_E3_custody_held_not_ready", boot != BootStatus::Ready, Name(boot));
+    ClearEvidence clear(s, run.signedBy, Fill(0x41));
+    std::optional<RP::SignedTerminalRecoveryEvidence> clearTerminal;
+    RP::ExecutionLease clearExecution{};
+    {
+        auto cleared = ClearNow(s, clear);
+        if (!CheckE3Cleared("POSITIVE_E3_clears_after_restart", cleared, clear))
+            return;
+        clearExecution = cleared.execution;
+        clearTerminal = RetainTermination(*cleared.fence, cleared.execution, cleared.primary, clear,
+            cleared.observerThread, "E3_clearance");
+    }
+    boot = Startup("E3_after_clearance");
+    Check("REFUSE_E3_unsettled_clearance_not_ready", boot != BootStatus::Ready, Name(boot));
+    {
+        std::string const before = E3Before();
+        auto const replay = ClearNow(s, clear);
+        Check("REFUSE_E3_replayed_clearance_after_restart", replay.status != CS::ClearedDurably, Name(replay.status));
+        Check("REFUSE_E3_replayed_clearance_nothing_written", E3Before() == before, before + " -> " + E3Before());
+        Emit("LAYER_REFUSE_E3_replayed_clearance_after_restart", true, replay.Detail());
+    }
+    clear.Lease(clearExecution);
+    auto const clearSettled = SettleAfterRestart(clear, clearTerminal);
+    CheckSettlement("POSITIVE_E3_clearance_settled_after_restart", clearSettled, true);
+    Check("POSITIVE_E3_clearance_success_after_restart", LedgerRead(clear) == "5", LedgerRead(clear));
+    boot = Startup("E3_after_clearance_settlement");
+    Check("POSITIVE_E3_restart_chain_ready", boot == BootStatus::Ready, Name(boot));
+}
+
+// E3 8: the clearance's spend commits in the ledger and its MySQL transaction then fails (the lease attestation is
+// withdrawn after N reads, HARNESS). Swept until the root clears.
+void E3UncertainClearSpend(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto const record = RecordSpent(run);
+    if (!SettleMarker(record, run.signedBy, "POSITIVE_E3_marker_settled"))
+        return;
+    bool uncertain = false;
+    for (unsigned limit = 1; limit <= 24; ++limit)
+    {
+        ClearEvidence clear(s, run.signedBy, Fill(static_cast<std::uint8_t>(0x40 + limit)));
+        auto attempt = ClearNow(s, clear, {}, limit);
+        std::string const spent = Spent(attempt.approval), tag = "E3_attest_limit_" + std::to_string(limit);
+        Emit("LAYER_" + tag, true, attempt.Detail() + " spent " + spent);
+        if (attempt.status == CS::ClearedDurably)
+        {
+            Check("E3_uncertain_spend_observed_before_clear", uncertain);
+            if (CheckE3Cleared("POSITIVE_E3_clears_after_uncertain_spends", attempt, clear))
+                SettleClearToReady(attempt, clear, "POSITIVE_E3_uncertain_chain");
+            return;
+        }
+        if (spent != "1")
+            continue;
+        if (RootState().starts_with("1|"))
+        {
+            // The MySQL commit landed and the entry point could not confirm it: settle it as the success it is.
+            Emit("LAYER_" + tag + "_committed_unconfirmed", true, HeldKeys() + " " + RootState());
+            Check("E3_uncertain_spend_observed_before_clear", uncertain);
+            clear.Lease(attempt.execution);
+            auto const settled = SettleOnce(*attempt.fence, Holding(clear), clear);
+            CheckSettlement("POSITIVE_" + tag + "_unconfirmed_commit_settled", settled, true);
+            Check("POSITIVE_" + tag + "_unconfirmed_commit_success", LedgerRead(clear) == "5", LedgerRead(clear));
+            auto const boot = Startup(tag + "_end");
+            Check("POSITIVE_E3_uncertain_chain_ready", boot == BootStatus::Ready, Name(boot));
+            return;
+        }
+        uncertain = true;
+        Check("REFUSE_" + tag + "_custody_still_held", HeldKeys() != "0|0" && RootState().starts_with("0|") &&
+            MarkerCount() == "1", HeldKeys() + " " + RootState() + " markers " + MarkerCount());
+        auto const boot = Startup(tag);
+        Check("REFUSE_" + tag + "_pending_spend_not_ready", boot != BootStatus::Ready, Name(boot));
+        {
+            std::string const before = E3Before();
+            auto const replay = ClearNow(s, clear);
+            Check("REFUSE_" + tag + "_replay", replay.status != CS::ClearedDurably, Name(replay.status));
+            Check("REFUSE_" + tag + "_replay_nothing_written", E3Before() == before, before + " -> " + E3Before());
+        }
+        clear.Lease(attempt.execution);
+        auto const settled = SettleOnce(*attempt.fence, Holding(clear), clear);
+        CheckSettlement("POSITIVE_" + tag + "_settled", settled, true);
+        Check("POSITIVE_" + tag + "_still_held", LedgerRead(clear) == "4", LedgerRead(clear));
+    }
+    Check("E3_uncertain_sweep_cleared", false);
+}
+
+// E3 9: a clearance that ran before the marker was reconciled. The history is produced by a FORGED success for the
+// marker that admits the clearance and is then removed; the marker's own settlement runs only after custody was
+// released, and must not be inferred from that later snapshot.
+void E3HistoricalClearBeforeReconcile(Scenario const& s)
+{
+    AdmissionRun run(s);
+    auto record = RecordSpent(run);
+    std::string const m = LedgerKey(StatusApproval), exact = "X'" + ReceiptHex(StatusApproval) + "'";
+    if (!LedgerDo("historical_success", "INSERT INTO approval_resolution (approval_id, evidence, outcome) VALUES (" +
+            m + ", " + exact + ", 2)"))
+        return;
+    ClearEvidence clear(s, run.signedBy, Fill(0x40));
+    auto const cleared = ClearNow(s, clear);
+    if (!CheckE3Cleared("HARNESS_E3_historical_clearance", cleared, clear))
+        return;
+    clear.Lease(cleared.execution);
+    auto const clearSettled = SettleOnce(*cleared.fence, Holding(clear), clear);
+    CheckSettlement("HARNESS_E3_historical_clearance_settled", clearSettled, true);
+    LedgerDo("historical_success_removed", "DELETE FROM approval_resolution WHERE approval_id = " + m);
+    Check("E3_historical_marker_pending", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+    std::string const markers = MarkerCount();
+    auto boot = Startup("E3_historical");
+    Check("REFUSE_E3_historical_not_ready", boot != BootStatus::Ready, Name(boot));
+
+    auto const late = SettleOnce(*record.fence, Holding(run.signedBy), run.signedBy);
+    CheckSettlement("REFUSE_E3_historical_settlement_after_release", late, false);
+    Check("REFUSE_E3_historical_success_not_inferred", LedgerRead(run.signedBy) == "1", LedgerRead(run.signedBy));
+    auto const lateTerminal = RetainTermination(*record.fence, record.execution, record.primary, run.signedBy,
+        record.observerThread, "E3_historical");
+    auto const retained = SettleAfterRestart(run.signedBy, lateTerminal);
+    CheckSettlement("REFUSE_E3_historical_retained_snapshot_after_release", retained, false);
+    Check("REFUSE_E3_historical_success_not_inferred_retained", LedgerRead(run.signedBy) == "1",
+        LedgerRead(run.signedBy));
+    Check("E3_historical_evidence_preserved", MarkerCount() == markers, markers + " -> " + MarkerCount());
+    boot = Startup("E3_historical_unresolved");
+    Check("REFUSE_E3_historical_incident_unresolved", boot != BootStatus::Ready, Name(boot));
+}
+
 void FencePhase(Scenario const& s)
 {
     {
@@ -6117,6 +6787,15 @@ void FencePhase(Scenario const& s)
         case Fence::AdmitSettlementGrantRevoked: Admit253SettlementGrantRevoked(s); break;
         case Fence::AdmitTerminalOverlap: Admit253TerminalOverlap(s); break;
         case Fence::AdmitClearChain: Admit253ClearChain(s); break;
+        case Fence::E3PriorDisposition: E3PriorDisposition(s); break;
+        case Fence::E3PriorMismatch: E3PriorMismatch(s); break;
+        case Fence::E3ConcurrentClear: E3ConcurrentClear(s); break;
+        case Fence::E3ConcurrentSameApproval: E3ConcurrentSameApproval(s); break;
+        case Fence::E3LedgerLocked: E3LedgerLocked(s); break;
+        case Fence::E3RestartAfterMarker: E3RestartAfterMarkerRecord(s); break;
+        case Fence::E3RestartChain: E3RestartChain(s); break;
+        case Fence::E3UncertainClearSpend: E3UncertainClearSpend(s); break;
+        case Fence::E3HistoricalClearBeforeReconcile: E3HistoricalClearBeforeReconcile(s); break;
         default: Check("case_needs_the_8c8cf0ef_api", false); break;
     }
     Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
@@ -6131,9 +6810,20 @@ void Record(Scenario const& s)
     FencePhase(s);
 }
 
-void ClearPhase(Scenario const&)
+void ClearPhase(Scenario const& s)
 {
-    Check("case_needs_the_8c8cf0ef_api", false);
+    if (s.fence != Fence::E3RestartAfterMarker)
+    {
+        Check("case_needs_the_8c8cf0ef_api", false);
+        return;
+    }
+    std::string const before = InventoryFingerprint();
+    E3RestartAfterMarkerClear(s);
+    Check("observer_dropped", Admin().Raw("DROP USER IF EXISTS " + ObserverId));
+    Emit("end_state_markers_and_root", true, MarkerCount() + " " + HeldKeys() + "|" + RootState() + " ledger " +
+        LedgerRows());
+    std::string const after = InventoryFingerprint();
+    Check("inventory_unchanged", after == before, before + " -> " + after);
 }
 #endif
 
@@ -6161,7 +6851,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string(argv[1]) == "--list")
     {
         for (auto const& [name, s] : Cases)
-            if (!PB59_ADMISSION || name.starts_with("admit253_"))
+            if (!PB59_ADMISSION || name.starts_with("admit253_") || name.starts_with("e3_"))
                 std::cout << name << ' ' << s.setupMode << ' ' << s.recordMode << ' '
                           << (s.clear == Clear::None ? "skip" : s.clearMode) << '\n';
         return 0;
@@ -6176,7 +6866,8 @@ int main(int argc, char** argv)
     slotBase = 30;
     std::string const phase = argv[5];
     auto const found = Cases.find(caseName);
-    if (found == Cases.end() || (PB59_ADMISSION && !caseName.starts_with("admit253_")) ||
+    if (found == Cases.end() ||
+        (PB59_ADMISSION && !caseName.starts_with("admit253_") && !caseName.starts_with("e3_")) ||
         (phase != "setup" && phase != "record" && phase != "clear"))
         return 64;
     for (auto [name, target] : {std::pair{"PB59_PASSWORD", &password}, std::pair{"PB59_OPERATOR_PASSWORD",
