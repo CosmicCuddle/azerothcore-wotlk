@@ -1,0 +1,90 @@
+CREATE USER '@DEFINER@'@'localhost' ACCOUNT LOCK;
+GRANT SELECT, UPDATE (consumed) ON pb59_e4_fixture.e4_permit TO '@DEFINER@'@'localhost';
+GRANT SELECT ON pb59_e4_fixture.e4_fence TO '@DEFINER@'@'localhost';
+GRANT SELECT ON pb59_e4_fixture.e4_proof TO '@DEFINER@'@'localhost';
+GRANT SELECT ON performance_schema.events_transactions_current TO '@DEFINER@'@'localhost';
+GRANT INSERT ON pb59_e4_fixture.e4_effect TO '@DEFINER@'@'localhost';
+
+DELIMITER //
+CREATE DEFINER = '@DEFINER@'@'localhost' PROCEDURE @OPERATION@(IN p_permit VARBINARY(64))
+SQL SECURITY DEFINER
+BEGIN
+    DECLARE v_installation, v_generation, v_ordinal, v_fence BIGINT UNSIGNED;
+    DECLARE v_connection, v_thread, v_event BIGINT UNSIGNED;
+    DECLARE v_realm INT UNSIGNED;
+    DECLARE v_epoch BINARY(16);
+    DECLARE v_timeline, v_materialization BINARY(32);
+    DECLARE v_uuid CHAR(36) CHARACTER SET ascii;
+    DECLARE v_expires DATETIME(6);
+    DECLARE v_present BOOLEAN;
+    DECLARE EXIT HANDLER FOR NOT FOUND
+    BEGIN
+        ROLLBACK;
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PB59 fixture authorization refused';
+    END;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    IF p_permit IS NULL OR OCTET_LENGTH(p_permit) != 32 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PB59 fixture authorization refused';
+    END IF;
+
+    SELECT installation_id, realm_id, root_generation, root_ordinal, restore_epoch, timeline, fence_token,
+        materialization, server_uuid, connection_id, thread_id, transaction_event_id, expires_at
+    INTO v_installation, v_realm, v_generation, v_ordinal, v_epoch, v_timeline, v_fence,
+        v_materialization, v_uuid, v_connection, v_thread, v_event, v_expires
+    FROM pb59_e4_fixture.e4_permit
+    WHERE permit_id = p_permit AND purpose = @PURPOSE@ AND consumed = FALSE
+    FOR UPDATE NOWAIT;
+
+    -- SYSDATE must be the real server clock in this disposable fixture.
+    SET SESSION time_zone = '+00:00';
+    IF v_expires <= SYSDATE(6) OR CAST(v_uuid AS BINARY) != CAST(@@global.server_uuid AS BINARY)
+        OR v_connection != CONNECTION_ID() OR NOT (v_thread <=> PS_CURRENT_THREAD_ID()) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PB59 fixture authorization refused';
+    END IF;
+
+    SELECT TRUE INTO v_present
+    FROM performance_schema.events_transactions_current
+    WHERE thread_id = v_thread AND event_id = v_event AND end_event_id IS NULL AND state = 'ACTIVE'
+        AND access_mode = 'READ WRITE' AND autocommit = 'NO';
+
+    SELECT TRUE INTO v_present
+    FROM pb59_e4_fixture.e4_fence
+    WHERE installation_id = v_installation AND realm_id = v_realm AND restore_epoch = v_epoch
+        AND timeline = v_timeline AND fence_token = v_fence AND server_uuid = v_uuid
+    FOR SHARE NOWAIT;
+
+    SELECT TRUE INTO v_present
+    FROM pb59_e4_fixture.e4_proof
+    WHERE installation_id = v_installation AND realm_id = v_realm AND root_generation = v_generation
+        AND root_ordinal = v_ordinal AND restore_epoch = v_epoch AND materialization = v_materialization
+    FOR SHARE NOWAIT;
+
+    IF v_expires <= SYSDATE(6) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PB59 fixture authorization refused';
+    END IF;
+
+    UPDATE pb59_e4_fixture.e4_permit SET consumed = TRUE WHERE permit_id = p_permit AND consumed = FALSE;
+    IF ROW_COUNT() != 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PB59 fixture authorization refused';
+    END IF;
+
+    -- The effect is an inert receipt. This fixture never mutates game custody or inventory.
+    INSERT INTO pb59_e4_fixture.e4_effect
+        (permit_id, installation_id, realm_id, restore_epoch, root_generation, root_ordinal, purpose,
+            approval_id, materialization)
+    SELECT permit_id, installation_id, realm_id, restore_epoch, root_generation, root_ordinal, purpose,
+        approval_id, materialization
+    FROM pb59_e4_fixture.e4_permit WHERE permit_id = p_permit;
+    IF ROW_COUNT() != 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'PB59 fixture authorization refused';
+    END IF;
+END//
+DELIMITER ;
+
+GRANT EXECUTE ON PROCEDURE pb59_e4_fixture.@OPERATION@ TO '@DEFINER@'@'localhost';
+GRANT EXECUTE ON PROCEDURE pb59_e4_fixture.@OPERATION@ TO '@WORKER@';

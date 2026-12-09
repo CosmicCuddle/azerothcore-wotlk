@@ -1,0 +1,74 @@
+-- PB59 E4 inert fixture only. Load into a new disposable MySQL instance.
+CREATE DATABASE pb59_e4_fixture;
+USE pb59_e4_fixture;
+
+CREATE TABLE e4_fence (
+    installation_id BIGINT UNSIGNED NOT NULL,
+    realm_id INT UNSIGNED NOT NULL,
+    restore_epoch BINARY(16) NOT NULL,
+    timeline BINARY(32) NOT NULL,
+    fence_token BIGINT UNSIGNED NOT NULL,
+    server_uuid CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (installation_id, realm_id),
+    CHECK (installation_id > 0 AND realm_id BETWEEN 1 AND 255 AND fence_token > 0)
+) ENGINE = InnoDB;
+
+CREATE TABLE e4_proof (
+    installation_id BIGINT UNSIGNED NOT NULL,
+    realm_id INT UNSIGNED NOT NULL,
+    root_generation BIGINT UNSIGNED NOT NULL,
+    root_ordinal BIGINT UNSIGNED NOT NULL,
+    restore_epoch BINARY(16) NOT NULL,
+    materialization BINARY(32) NOT NULL,
+    PRIMARY KEY (installation_id, realm_id, root_generation, root_ordinal)
+) ENGINE = InnoDB;
+
+CREATE TABLE e4_permit (
+    permit_id BINARY(32) PRIMARY KEY,
+    ledger_instance BINARY(32) NOT NULL,
+    approval_id BINARY(32) NOT NULL,
+    spent_digest BINARY(32) NOT NULL,
+    materialization BINARY(32) NOT NULL,
+    prior_approval BINARY(32) NULL,
+    purpose TINYINT UNSIGNED NOT NULL,
+    installation_id BIGINT UNSIGNED NOT NULL,
+    realm_id INT UNSIGNED NOT NULL,
+    root_generation BIGINT UNSIGNED NOT NULL,
+    root_ordinal BIGINT UNSIGNED NOT NULL,
+    restore_epoch BINARY(16) NOT NULL,
+    timeline BINARY(32) NOT NULL,
+    fence_token BIGINT UNSIGNED NOT NULL,
+    server_uuid CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    connection_id BIGINT UNSIGNED NOT NULL,
+    thread_id BIGINT UNSIGNED NOT NULL,
+    transaction_event_id BIGINT UNSIGNED NOT NULL,
+    expires_at DATETIME(6) NOT NULL,
+    consumed BOOLEAN NOT NULL DEFAULT FALSE,
+    UNIQUE KEY (ledger_instance, approval_id),
+    UNIQUE KEY (server_uuid, connection_id, thread_id, transaction_event_id),
+    CHECK ((purpose = 1 AND prior_approval IS NULL) OR
+        (purpose = 2 AND prior_approval IS NOT NULL AND prior_approval != approval_id)),
+    CHECK (installation_id > 0 AND realm_id BETWEEN 1 AND 255 AND root_generation > 0 AND root_ordinal > 0 AND
+        fence_token > 0 AND connection_id > 0 AND thread_id > 0 AND transaction_event_id > 0),
+    CHECK (consumed IN (0, 1))
+) ENGINE = InnoDB;
+
+CREATE TABLE e4_effect (
+    permit_id BINARY(32) PRIMARY KEY,
+    installation_id BIGINT UNSIGNED NOT NULL,
+    realm_id INT UNSIGNED NOT NULL,
+    restore_epoch BINARY(16) NOT NULL,
+    root_generation BIGINT UNSIGNED NOT NULL,
+    root_ordinal BIGINT UNSIGNED NOT NULL,
+    purpose TINYINT UNSIGNED NOT NULL,
+    approval_id BINARY(32) NOT NULL,
+    materialization BINARY(32) NOT NULL
+) ENGINE = InnoDB;
+
+CREATE ROLE 'pb59_e4_issuer', 'pb59_e4_fence', 'pb59_e4_marker_worker', 'pb59_e4_clear_worker';
+GRANT INSERT (permit_id, ledger_instance, approval_id, spent_digest, materialization, prior_approval, purpose,
+    installation_id, realm_id, root_generation, root_ordinal, restore_epoch, timeline, fence_token, server_uuid,
+    connection_id, thread_id, transaction_event_id, expires_at) ON pb59_e4_fixture.e4_permit TO 'pb59_e4_issuer';
+GRANT SELECT ON performance_schema.events_transactions_current TO 'pb59_e4_issuer';
+GRANT SELECT, INSERT ON pb59_e4_fixture.e4_fence TO 'pb59_e4_fence';
+GRANT UPDATE (restore_epoch, timeline, fence_token, server_uuid) ON pb59_e4_fixture.e4_fence TO 'pb59_e4_fence';
