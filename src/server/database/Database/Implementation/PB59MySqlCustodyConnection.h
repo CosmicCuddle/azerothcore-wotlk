@@ -281,12 +281,13 @@ private:
     // Reserved for a future fixed protected-operation adapter. No existing
     // execution path calls these methods. Capture before the first CALL,
     // under the independently held recovery fence, and retain through commit.
-    [[nodiscard]] bool CaptureProtectedCallIdentity() noexcept
+    [[nodiscard]] bool CaptureProtectedCallIdentity(std::uint64_t expectedGeneration) noexcept
     {
         _protectedCallStarted = true;
-        if (_physicalThread && Current() && MatchesPhysicalThread() &&
+        if (expectedGeneration && _physicalThread && Current() && MatchesPhysicalThread() &&
             _protectedCallIdentity.Capture(_physicalThread))
         {
+            _protectedExpectedGeneration = expectedGeneration;
             _protectedCallPhase = ProtectedCallPhase::Captured;
             return true;
         }
@@ -334,11 +335,10 @@ private:
                 return ordered && Current() && MatchesPhysicalThread() &&
                     _protectedCallIdentity.Verify() && verifyAuthority() &&
                     _protectedCallIdentity.Verify() && Current();
-            }, [lock](std::uint64_t value) noexcept { return lock ? value != 0 : value == 1; });
-        // These response values are the provisional native contract. The
-        // fixed lock routine must return its exact generation (nonzero),
-        // and the final mutation must return exactly one. The future adapter
-        // must independently validate the generation against its proof.
+            }, [this, lock](std::uint64_t value) noexcept
+            { return lock ? _protectedExpectedGeneration != 0 && value == _protectedExpectedGeneration : value == 1; });
+        // The lock response must match the reviewed root generation pinned
+        // at capture. The final mutation must return exactly one.
         if (!result)
         {
             Close();
@@ -346,6 +346,48 @@ private:
         }
         _protectedCallPhase = lock ? ProtectedCallPhase::Locked : ProtectedCallPhase::MutationComplete;
         return result;
+    }
+
+    // Provisional marker-only routine names; no production procedure or
+    // runtime caller exists yet. The independent issuer supplies each permit
+    // and the trusted adapter holds the authority fence through commit.
+    // Never accept SQL or routine identifiers from the caller.
+    template<class VerifyAuthority>
+    [[nodiscard]] std::optional<std::uint64_t> ExecuteProtectedMarkerCall(
+        ProtectedCallKind kind, std::array<std::uint8_t, 32> const& permit,
+        VerifyAuthority&& verifyAuthority) noexcept
+    {
+        if (!std::ranges::any_of(permit, [](auto byte) { return byte != 0; }) ||
+            !BeginProtectedCall(kind, verifyAuthority))
+        {
+            Close();
+            return std::nullopt;
+        }
+        constexpr std::string_view lockSql = "CALL pb59_lock_restart_marker(?)";
+        constexpr std::string_view recordSql = "CALL pb59_record_restart_marker(?)";
+        auto const sql = kind == ProtectedCallKind::Lock ? lockSql : recordSql;
+        auto inputs = Bind(permit);
+        Statement statement(mysql_stmt_init(_connection.get()));
+        auto refuse = [&]() noexcept -> std::optional<std::uint64_t>
+        {
+            statement.reset();
+            Close();
+            return std::nullopt;
+        };
+        if (!statement || mysql_stmt_prepare(statement.get(), sql.data(), static_cast<unsigned long>(sql.size())) ||
+            mysql_stmt_param_count(statement.get()) != inputs.size() || !Current() || mysql_stmt_errno(statement.get()))
+            return refuse();
+#if MYSQL_VERSION_ID >= 80300
+        if (mysql_stmt_bind_named_param(statement.get(), inputs.data(), inputs.size(), nullptr))
+#else
+        if (mysql_stmt_bind_param(statement.get(), inputs.data()))
+#endif
+            return refuse();
+        if (!Current() || mysql_stmt_errno(statement.get()) || mysql_stmt_execute(statement.get()))
+            return refuse();
+        // Pending CALL results are expected here. Do not use ordinary Execute's
+        // post-execute Healthy() check before the strict completion consumer.
+        return CompleteProtectedCall(std::move(statement), kind, verifyAuthority);
     }
 
     // Private, not wired to a runtime caller. The independent authority
@@ -412,6 +454,7 @@ private:
     bool _physicalFenceRequested = false;
     bool _attempted = false;
     bool _active = false;
+    std::uint64_t _protectedExpectedGeneration = 0;
     bool _protectedCallStarted = false;
     ProtectedCallPhase _protectedCallPhase = ProtectedCallPhase::None;
     PreparedCallTransactionIdentity<MySqlCustodyConnection> _protectedCallIdentity{*this};

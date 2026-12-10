@@ -24,6 +24,8 @@ unsigned fetched, advances, authorityCalls, eventReads, commits, closes, stateme
 bool pending = false, badOrdinary = false, commitError = false, commitLeavesTransaction = false;
 std::uint64_t callValue = 55;
 unsigned checks = 0;
+unsigned callPrepares = 0, callExecutes = 0, executorFault = 0;
+std::string lastCall;
 void check(bool ok, std::source_location where = std::source_location::current())
 {
     if (!ok) { std::cerr << "Failed case " << static_cast<unsigned>(scenario) << " line " << where.line() << '\n'; std::abort(); }
@@ -36,6 +38,7 @@ void reset(Scenario s)
     event = 42; thread = 7; binding = nullptr;
     fetched = advances = authorityCalls = eventReads = commits = closes = statementCloses = 0;
     pending = badOrdinary = commitError = commitLeavesTransaction = false; callValue = 55;
+    callPrepares = callExecutes = executorFault = 0; lastCall.clear();
 }
 void accessBinding()
 {
@@ -78,16 +81,37 @@ int mysql_stmt_prepare(MYSQL_STMT*, const char* q, unsigned long n)
     if (sql == "SELECT CONNECTION_ID()") kind = Kind::Connection;
     else if (sql == "SELECT PS_CURRENT_THREAD_ID()") kind = Kind::Thread;
     else if (sql.starts_with("SELECT tx.EVENT_ID")) kind = Kind::Event;
+    else if (sql == "CALL pb59_lock_restart_marker(?)" || sql == "CALL pb59_record_restart_marker(?)")
+    {
+        kind = Kind::Call; ++callPrepares; lastCall = sql;
+        return executorFault == 1;
+    }
     else kind = Kind::Ordinary;
     return 0;
 }
-unsigned long mysql_stmt_param_count(MYSQL_STMT*) { return kind == Kind::Event ? 1 : 0; }
+unsigned long mysql_stmt_param_count(MYSQL_STMT*) { return kind == Kind::Event ? 1 : kind == Kind::Call ? (executorFault == 2 ? 2 : 1) : 0; }
 decltype(mysql_stmt_bind_param(nullptr, nullptr)) mysql_stmt_bind_param(MYSQL_STMT*, MYSQL_BIND* p)
 {
+    if (kind == Kind::Call)
+    {
+        if (p->buffer_type != MYSQL_TYPE_BLOB || p->buffer_length != 32 ||
+            static_cast<std::uint8_t const*>(p->buffer)[0] != 9) std::abort();
+        return executorFault == 3;
+    }
     if (kind != Kind::Event || *static_cast<std::uint64_t*>(p->buffer) != 7) std::abort();
     return 0;
 }
-int mysql_stmt_execute(MYSQL_STMT*) { if (kind == Kind::Event) ++eventReads; return 0; }
+int mysql_stmt_execute(MYSQL_STMT*)
+{
+    if (kind == Kind::Event) ++eventReads;
+    if (kind == Kind::Call)
+    {
+        ++callExecutes; pending = true;
+        field.type = MYSQL_TYPE_LONGLONG; field.flags = UNSIGNED_FLAG;
+        return executorFault == 4;
+    }
+    return 0;
+}
 unsigned int mysql_stmt_field_count(MYSQL_STMT*) { return advances ? 0 : 1; }
 int mysql_stmt_store_result(MYSQL_STMT*) { return 0; }
 unsigned long long mysql_stmt_num_rows(MYSQL_STMT*) { return kind == Kind::Event && scenario == Scenario::MissingEvent && eventReads > 1 ? 0 : 1; }
@@ -121,7 +145,14 @@ namespace PB59::Custody::RecoveryProof
 class MySqlRecoveryFence
 {
 public:
-    static bool Capture(Owner& owner) { return owner.CaptureProtectedCallIdentity(); }
+    static bool Capture(Owner& owner, std::uint64_t generation = 55) { return owner.CaptureProtectedCallIdentity(generation); }
+    static auto ExecuteMarker(Owner& owner, bool mutation = false, bool permitPresent = true, bool authorized = true)
+    {
+        std::array<std::uint8_t, 32> permit{};
+        if (permitPresent) permit[0] = 9;
+        return owner.ExecuteProtectedMarkerCall(mutation ? Owner::ProtectedCallKind::Mutation : Owner::ProtectedCallKind::Lock,
+            permit, [&]() noexcept { return authorized; });
+    }
     static bool Preflight(Owner& owner, bool mutation = false, bool authorized = true, bool drift = false)
     {
         return owner.BeginProtectedCall(mutation ? Owner::ProtectedCallKind::Mutation : Owner::ProtectedCallKind::Lock,
@@ -308,5 +339,37 @@ int main()
         check(!Access::Preflight(guarded, false, true, true));
         check(!guarded.Current() && closes == 1 && commits == 0 && !live);
     }
-    std::cout << checks << " native owner assertions passed (34 scripted scenarios)\n";
+    for (unsigned fault = 0; fault < 10; ++fault)
+    {
+        reset(Scenario::Good);
+        Owner executor{Owner::Connection(&db)};
+        check(executor.BeginRestartRecovery(10));
+        if (fault == 9)
+        {
+            check(!Access::Capture(executor, 0));
+            check(closes == 1 && !executor.Current() && callPrepares == 0);
+            continue;
+        }
+        check(Access::Capture(executor));
+        executorFault = fault;
+        if (fault == 8) callValue = 56;
+        auto lock = Access::ExecuteMarker(executor, fault == 7, fault != 5, fault != 6);
+        if (fault == 0)
+        {
+            check(lock == 55 && lastCall == "CALL pb59_lock_restart_marker(?)");
+            callValue = 1;
+            check(Access::ExecuteMarker(executor, true) == 1);
+            check(lastCall == "CALL pb59_record_restart_marker(?)");
+            check(callPrepares == 2 && callExecutes == 2);
+            check(Access::Commit(executor) && commits == 1 && closes == 1);
+        }
+        else
+        {
+            check(!lock && !executor.Current() && !live && closes == 1 && commits == 0);
+            check(callPrepares == (fault <= 4 || fault == 8 ? 1u : 0u));
+            check(callExecutes == (fault == 4 || fault == 8 ? 1u : 0u));
+            check(!Access::Commit(executor) && commits == 0);
+        }
+    }
+    std::cout << checks << " native owner assertions passed (44 scripted scenarios)\n";
 }
