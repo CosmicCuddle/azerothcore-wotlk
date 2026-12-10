@@ -49,9 +49,68 @@ Concurrency is real:
 - **KILL:** `KILL CONNECTION` is sent once the worker thread is in `User sleep`, or between the drained result and
   COMMIT.
 
-RESULTS
+## Results
 
-SEQUENCE_TABLE
+Run from commit `8a8eff21` (client and harness unchanged since `5c0c0445`) on a disposable stock mysqld 8.0.46.
+
+| Run | Evidence | Exit | Result |
+|---|---|---|---|
+| Conformance | `tool-c1/call_conformance_report.json` sha256 `e9b324935d2c412ee399ee45599017e9a56e993443d15d4a65df318989939add` | 0 | 392 checks, 0 failed; 26 scenarios × 3 consumers = 78 runs |
+| Sequence table | `tool-c1/call_conformance_table.md` sha256 `021327dfedf91ba3ab056720204ba6df7c949643b8c2970f15c5bd52e9ebec57` | | Identical to the two development runs |
+| Strict-consumer mutants | MUTANTS_ROW |
+
+Checks by class:
+- **208 REAL_MYSQL:** readback, transaction identity and state, statement history, deadlock rollback, partial work.
+- **66 CLIENT_API:** exact errno, metadata type, fetch code, row count, field counts and the `next_result` sequence.
+- **90 HARNESS:** strict verdict, stage and reason; COMMIT withheld after poison; outcome class.
+- **26 NEGATIVE:** naive false success where expected, and none where not.
+- **2 RELAY:** exactly one COMMIT fault fired.
+
+Each mutant removes one strict rule:
+- the `SERVER_STATUS_IN_TRANS` check;
+- the metadata type check;
+- the error check on the `next_result` after the scalar;
+- the extra-result-set check;
+- the row-count check;
+- the NULL and conversion-error check;
+- closing the session on poison.
+
+For the last of these, the server's own statement history shows the `Close stmt` and `COMMIT` that a poisoned session
+would otherwise send.
+
+
+## Sequence table (run `tool-c1`)
+
+Native client API evidence (trace column) is libmysqlclient's own return values. `T`/`-` after execute/next is SERVER_STATUS_IN_TRANS. `!` marks a column whose bind error flag was set. The other columns are oracle readback and harness interpretation.
+
+| Scenario | trace: libmysqlclient sequence | oracle after CALL (P_S state, InnoDB rows) | unacked work kept | strict | strict outcome | naive |
+|---|---|---|---|---|---|---|
+| scalar_status | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | accepted | applied | success |
+| null_scalar | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:NULL) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at fetch | proven_refusal | false success |
+| null_type | `prepare(0) execute(0)T fields(1) meta(6) store(0) rows(1) fetch(0:NULL) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at metadata | proven_refusal | false success |
+| string_type | `prepare(0) execute(0)T fields(1) meta(253) store(0) rows(1) fetch(0:7) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at metadata | proven_refusal | false success |
+| decimal_overflow | `prepare(0) execute(0)T fields(1) meta(246) store(0) rows(1) fetch(101:-1!) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at metadata | proven_refusal | false success |
+| string_truncation | `prepare(0) execute(0)T fields(1) meta(253) store(0) rows(1) fetch(101:abcd!) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at metadata | proven_refusal | false success |
+| two_columns | `prepare(0) execute(0)T fields(2) meta(8,8) store(0) rows(1) fetch(0:7,8) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at metadata | proven_refusal | false success |
+| zero_rows | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(0) fetch(100:) next(0)T fields(0) affected(0) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at rows | proven_refusal | no_value |
+| two_rows | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(2) fetch(0:7) fetch(0:8) fetch(100:) next(0)T fields(0) affected(2) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at rows | proven_refusal | false success |
+| extra_result_set | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(0)T fields(1) meta(8) store(0) rows(1) fetch(0:8) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at status | proven_refusal | false success |
+| no_result_set | `prepare(0) execute(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | poisoned at metadata | proven_refusal | no_value |
+| signal_before_select | `prepare(0) execute(1)[1644/45000]T` | ACTIVE, RUNNING/1 | no | poisoned at execute | proven_refusal | refused |
+| signal_after_select | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(1)[1644/45000]T` | ACTIVE, RUNNING/1 | no | poisoned at status | proven_refusal | false success |
+| missing_routine | `prepare(1)[1305/42000]` | ACTIVE, None/None | no | poisoned at prepare | proven_refusal | refused |
+| no_execute_privilege | `prepare(1)[1370/42000]` | ACTIVE, None/None | no | poisoned at prepare | proven_refusal | refused |
+| lock_wait_after_select | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(1)[1205/HY000]T` | ACTIVE, RUNNING/1 | no | poisoned at status | proven_refusal | false success |
+| deadlock_after_select | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(1)[1213/40001]T` | ROLLED BACK, None/None | no | poisoned at status | proven_refusal | false success |
+| kill_before_result | `prepare(0) execute(1)[2013/HY000]T` | None, None/None | no | poisoned at execute | proven_refusal | refused |
+| kill_during_drain | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(1)[2013/HY000]T` | None, None/None | no | poisoned at status | proven_refusal | success |
+| kill_after_drain | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | accepted | uncertain_resolved_by_readback_not_applied | success |
+| lost_ack_applied | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | accepted | uncertain_resolved_by_readback_applied | success |
+| lost_ack_not_applied | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, RUNNING/1 | no | accepted | uncertain_resolved_by_readback_not_applied | success |
+| internal_commit | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(0)- fields(0) affected(1) next(-1)-` | COMMITTED, None/None | yes | poisoned at transaction | refusal_not_proven_work_applied | false success |
+| internal_commit_restart | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, None/None | yes | accepted | success_but_applied_boundary=True | false success |
+| implicit_ddl | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(0)- fields(0) affected(1) next(-1)-` | COMMITTED, None/None | yes | poisoned at transaction | refusal_not_proven_work_applied | false success |
+| implicit_start_transaction | `prepare(0) execute(0)T fields(1) meta(8) store(0) rows(1) fetch(0:7) fetch(100:) next(0)T fields(0) affected(1) next(-1)T` | ACTIVE, None/None | yes | accepted | success_but_applied_boundary=True | false success |
 
 ## Findings for the integration adapter
 
