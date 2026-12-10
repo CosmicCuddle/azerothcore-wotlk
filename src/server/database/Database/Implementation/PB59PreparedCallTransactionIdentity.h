@@ -43,6 +43,13 @@ public:
         return true;
     }
 
+    // Observation only. Revalidate the original event before copying it;
+    // never export a cached event after a refused or closed lease.
+    [[nodiscard]] std::optional<std::uint64_t> VerifiedEvent() noexcept
+    {
+        return Verify() ? std::optional<std::uint64_t>(_event) : std::nullopt;
+    }
+
 private:
     static std::optional<std::uint64_t> Observe(Connection& connection, std::uint64_t thread) noexcept
     {
