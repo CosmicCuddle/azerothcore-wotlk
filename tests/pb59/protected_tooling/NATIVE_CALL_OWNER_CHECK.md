@@ -105,13 +105,13 @@ mutant counts as killed only when the run exits 1 with FAIL lines.
 
 | Mutant | Header | Result | Killed by |
 |---|---|---|---|
-| `no_commit_guard` | owner | killed | protected_accept_then_commit: `Commit()` true, COMMIT sent, marker committed |
-| `no_first_event_check` | owner | killed | the changed-event cases, call_without_capture and consumer-off-after-capture: callback runs |
-| `no_second_event_check` | owner | killed | both authority drift cases: completion returns 42 and the owner stays open |
+| `no_commit_guard` | owner | killed | accept then `Commit()`: true, COMMIT sent, marker committed |
+| `no_first_event_check` | owner | killed | changed event, no capture, consumer off after capture: callback runs |
+| `no_second_event_check` | owner | killed | both drift cases: completion returns 42, owner stays open |
 | `no_authority_check` | owner | killed | authority_refuses: completion returns 42 |
 | `sql_no_instrumented_thread` | identity | killed | visibility_thread_not_instrumented: capture succeeds |
 | `sql_no_instrument_enabled` | identity | killed | visibility_instrument_off: capture succeeds |
-| `sql_no_consumers` | identity | killed | visibility_consumer_off and consumer-off-after-capture: capture and completion succeed |
+| `sql_no_consumers` | identity | killed | consumer off (before or after capture): capture or completion succeeds |
 | `sql_no_active_state` | identity | survived | not distinguishable by this suite |
 
 All 4 behavioural mutants are killed. Three of the four observation-SQL clauses tried are load-bearing on 8.0.46.
@@ -126,8 +126,8 @@ From harness and client at `6a6383f4`, with the pinned files extracted from `821
 
 | Run | Exit | Result | Evidence sha256 |
 |---|---|---|---|
-| `nco-f1`, plain and ASan/UBSan | 0 | 481 checks / 0 failed, 40 runs | report `73e489d2…72f8`, table `8800cc96…96e` |
-| `nco-fm2`, owner mutants (plain build) | 0 | 4 / 4 behavioural killed; SQL clauses 3 killed, 1 survived | log `93cbbb15…bc1a` |
+| `nco-f1`, plain and ASan/UBSan | 0 | 481 checks / 0 failed, 40 runs | report `73e489d2…72f8` |
+| `nco-fm2`, owner mutants | 0 | 4 / 4 behavioural killed; SQL clauses 3 killed, 1 survived | log `93cbbb15…bc1a` |
 
 `nco-f1` ran 20 scenarios on each build. Checks by class: OWNER 224, REAL_MYSQL 217, HARNESS 40. Both builds gave
 the same result in every scenario, and neither printed a sanitizer report. The report is byte-identical to the
