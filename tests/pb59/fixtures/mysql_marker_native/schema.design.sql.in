@@ -1,0 +1,103 @@
+-- DESIGN ONLY. Inert disposable fixture sketch, not an executable migration.
+-- No roles, routines, production tables or automated importer integration.
+-- A separate reviewed runner must prove the server is disposable before use.
+CREATE DATABASE pb59_marker_handoff_fixture;
+USE pb59_marker_handoff_fixture;
+
+CREATE TABLE fixture_reservation (
+    reservation_id BINARY(32) PRIMARY KEY,
+    ledger_instance BINARY(32) NOT NULL,
+    approval_id BINARY(32) NOT NULL,
+    spent_digest BINARY(32) NOT NULL,
+    installation_id BIGINT UNSIGNED NOT NULL,
+    realm_id INT UNSIGNED NOT NULL,
+    root_generation BIGINT UNSIGNED NOT NULL,
+    root_ordinal BIGINT UNSIGNED NOT NULL,
+    restore_epoch BINARY(16) NOT NULL,
+    timeline BINARY(32) NOT NULL,
+    fence_token BIGINT UNSIGNED NOT NULL,
+    server_uuid CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    connection_id BIGINT UNSIGNED NOT NULL,
+    thread_id BIGINT UNSIGNED NOT NULL,
+    transaction_event_id BIGINT UNSIGNED NOT NULL,
+    expires_at DATETIME(6) NOT NULL,
+    UNIQUE KEY (ledger_instance, approval_id),
+    UNIQUE KEY (server_uuid, connection_id, thread_id, transaction_event_id),
+    CHECK (installation_id > 0 AND realm_id BETWEEN 1 AND 255 AND root_generation > 0 AND root_ordinal > 0
+        AND fence_token > 0 AND connection_id > 0 AND thread_id > 0 AND transaction_event_id > 0)
+) ENGINE = InnoDB;
+
+-- Synthetic store generation; never the real custody store.
+CREATE TABLE fixture_store (
+    installation_id BIGINT UNSIGNED NOT NULL,
+    realm_id INT UNSIGNED NOT NULL,
+    format_version INT UNSIGNED NOT NULL,
+    restore_epoch BINARY(16) NOT NULL,
+    last_generation BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (installation_id, realm_id),
+    CHECK (last_generation > 0)
+) ENGINE = InnoDB;
+
+-- Written by the future lock routine, not by the independent issuer.
+-- The writer transaction owns this acknowledgement until commit/rollback.
+CREATE TABLE fixture_lock_ack (
+    reservation_id BINARY(32) PRIMARY KEY,
+    store_generation BIGINT UNSIGNED NOT NULL,
+    transaction_event_id BIGINT UNSIGNED NOT NULL,
+    CHECK (store_generation > 0 AND transaction_event_id > 0)
+) ENGINE = InnoDB;
+
+-- Issuer owns a distinct row. It cannot require access to the uncommitted
+-- worker acknowledgement or acquire the worker's reservation/store locks.
+-- All linkage predicates must be explicitly verified by the final routine.
+CREATE TABLE fixture_final_authorization (
+    permit_id BINARY(32) PRIMARY KEY,
+    reservation_id BINARY(32) NOT NULL,
+    reservation_digest BINARY(32) NOT NULL,
+    final_proof_digest BINARY(32) NOT NULL,
+    ledger_instance BINARY(32) NOT NULL,
+    approval_id BINARY(32) NOT NULL,
+    spent_digest BINARY(32) NOT NULL,
+    installation_id BIGINT UNSIGNED NOT NULL,
+    realm_id INT UNSIGNED NOT NULL,
+    root_generation BIGINT UNSIGNED NOT NULL,
+    root_ordinal BIGINT UNSIGNED NOT NULL,
+    restore_epoch BINARY(16) NOT NULL,
+    seal_allocator BINARY(16) NOT NULL,
+    selection_digest BINARY(32) NOT NULL,
+    review_digest BINARY(32) NOT NULL,
+    operator_id VARBINARY(128) NOT NULL,
+    timeline BINARY(32) NOT NULL,
+    fence_token BIGINT UNSIGNED NOT NULL,
+    server_uuid CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    connection_id BIGINT UNSIGNED NOT NULL,
+    thread_id BIGINT UNSIGNED NOT NULL,
+    transaction_event_id BIGINT UNSIGNED NOT NULL,
+    expires_at DATETIME(6) NOT NULL,
+    consumed BOOLEAN NOT NULL DEFAULT FALSE,
+    UNIQUE KEY (reservation_id),
+    UNIQUE KEY (ledger_instance, approval_id),
+    UNIQUE KEY (server_uuid, connection_id, thread_id, transaction_event_id),
+    CHECK (permit_id != reservation_id),
+    CHECK (installation_id > 0 AND realm_id BETWEEN 1 AND 255 AND root_generation > 0 AND root_ordinal > 0
+        AND fence_token > 0 AND connection_id > 0 AND thread_id > 0 AND transaction_event_id > 0
+        AND OCTET_LENGTH(operator_id) BETWEEN 1 AND 128 AND consumed IN (0,1))
+) ENGINE = InnoDB;
+
+-- Inert receipt mirrors the real marker's nine value columns for comparison.
+-- It intentionally does not reference or mutate any existing custody tables.
+CREATE TABLE fixture_marker_effect (
+    installation_id BIGINT UNSIGNED NOT NULL,
+    realm_id INT UNSIGNED NOT NULL,
+    generation BIGINT UNSIGNED NOT NULL,
+    ordinal BIGINT UNSIGNED NOT NULL,
+    restore_epoch BINARY(16) NOT NULL,
+    seal_allocator BINARY(16) NOT NULL,
+    selection_digest BINARY(32) NOT NULL,
+    review_digest BINARY(32) NOT NULL,
+    operator_id VARBINARY(128) NOT NULL,
+    permit_id BINARY(32) NOT NULL,
+    PRIMARY KEY (installation_id, realm_id, generation, ordinal),
+    UNIQUE KEY (permit_id),
+    UNIQUE KEY (installation_id, realm_id, restore_epoch, review_digest)
+) ENGINE = InnoDB;
