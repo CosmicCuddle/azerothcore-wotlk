@@ -23,6 +23,7 @@ std::uint64_t event = 42, thread = 7;
 unsigned fetched, advances, authorityCalls, eventReads, commits, closes, statementCloses;
 bool pending = false, badOrdinary = false, commitError = false, commitLeavesTransaction = false;
 std::uint64_t callValue = 55;
+unsigned postCommitFault = 0, postCommitReads = 0;
 unsigned checks = 0;
 unsigned callPrepares = 0, callExecutes = 0, executorFault = 0;
 std::string lastCall;
@@ -39,6 +40,7 @@ void reset(Scenario s)
     event = 42; thread = 7; binding = nullptr;
     fetched = advances = authorityCalls = eventReads = commits = closes = statementCloses = 0;
     pending = badOrdinary = commitError = commitLeavesTransaction = false; callValue = 55;
+    postCommitFault = postCommitReads = 0;
     callPrepares = callExecutes = executorFault = 0; lastCall.clear(); lastPermit.fill(0);
 }
 void accessBinding()
@@ -69,7 +71,13 @@ int mysql_query(MYSQL* c, const char* q)
     if (std::string_view(q) == "START TRANSACTION READ WRITE") c->server_status |= SERVER_STATUS_IN_TRANS;
     return 0;
 }
-decltype(mysql_commit(nullptr)) mysql_commit(MYSQL* c) { ++commits; if (!commitLeavesTransaction) c->server_status &= ~SERVER_STATUS_IN_TRANS; return commitError; }
+decltype(mysql_commit(nullptr)) mysql_commit(MYSQL* c)
+{
+    ++commits;
+    if (!commitLeavesTransaction) c->server_status &= ~SERVER_STATUS_IN_TRANS;
+    if (postCommitFault == 1) ++thread;
+    return commitError;
+}
 MYSQL_STMT* mysql_stmt_init(MYSQL*)
 {
     if (live) std::abort();
@@ -80,7 +88,15 @@ int mysql_stmt_prepare(MYSQL_STMT*, const char* q, unsigned long n)
 {
     std::string_view sql(q, n);
     if (sql == "SELECT CONNECTION_ID()") kind = Kind::Connection;
-    else if (sql == "SELECT PS_CURRENT_THREAD_ID()") kind = Kind::Thread;
+    else if (sql == "SELECT PS_CURRENT_THREAD_ID()")
+    {
+        kind = Kind::Thread;
+        if (commits)
+        {
+            ++postCommitReads;
+            if (postCommitFault == 2) return 1;
+        }
+    }
     else if (sql.starts_with("SELECT tx.EVENT_ID")) kind = Kind::Event;
     else if (sql == "CALL pb59_lock_restart_marker(?)" || sql == "CALL pb59_record_restart_marker(?)")
     {
@@ -106,6 +122,8 @@ decltype(mysql_stmt_bind_param(nullptr, nullptr)) mysql_stmt_bind_param(MYSQL_ST
 int mysql_stmt_execute(MYSQL_STMT*)
 {
     if (kind == Kind::Event) ++eventReads;
+    if (kind == Kind::Thread && commits && postCommitFault == 3)
+        db.server_status |= SERVER_STATUS_IN_TRANS;
     if (kind == Kind::Call)
     {
         ++callExecutes; pending = true;
@@ -402,5 +420,21 @@ int main()
             check(!Access::Commit(owner) && commits == 0);
         }
     }
-    std::cout << checks << " native owner assertions passed (48 scripted scenarios)\n";
+    for (unsigned fault = 0; fault < 6; ++fault)
+    {
+        reset(Scenario::Good);
+        Owner owner{Owner::Connection(&db)};
+        check(owner.BeginRestartRecovery(10) && Access::Capture(owner));
+        check(Access::ExecuteMarker(owner) == 55);
+        callValue = 1;
+        check(Access::ExecuteMarker(owner, true) == 1);
+        postCommitFault = fault;
+        commitError = fault == 4;
+        commitLeavesTransaction = fault == 5;
+        check(Access::Commit(owner) == (fault == 0));
+        check(postCommitReads == (fault < 4 ? 1u : 0u));
+        check(commits == 1 && closes == 1 && !owner.Current() && !live);
+        check(!Access::Commit(owner) && commits == 1 && closes == 1);
+    }
+    std::cout << checks << " native owner assertions passed (54 scripted scenarios)\n";
 }
