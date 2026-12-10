@@ -71,6 +71,13 @@ public:
 
     [[nodiscard]] bool Commit() noexcept
     {
+        // Protected work must not use the ordinary commit path. A separate
+        // authority- and event-bound commit path is not implemented yet.
+        if (_protectedCallStarted)
+        {
+            Close();
+            return false;
+        }
         bool const ready = Current() && ReadOne("SELECT CONNECTION_ID()", {}) == _connectionId &&
             MatchesPhysicalThread() && Current();
         bool const acknowledged = ready && mysql_commit(_connection.get()) == 0;
@@ -271,6 +278,7 @@ private:
     // under the independently held recovery fence, and retain through commit.
     [[nodiscard]] bool CaptureProtectedCallIdentity() noexcept
     {
+        _protectedCallStarted = true;
         if (_physicalThread && Current() && MatchesPhysicalThread() &&
             _protectedCallIdentity.Capture(_physicalThread))
             return true;
@@ -346,6 +354,7 @@ private:
     bool _physicalFenceRequested = false;
     bool _attempted = false;
     bool _active = false;
+    bool _protectedCallStarted = false;
     PreparedCallTransactionIdentity<MySqlCustodyConnection> _protectedCallIdentity{*this};
 };
 
