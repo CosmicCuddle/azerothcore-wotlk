@@ -298,6 +298,31 @@ private:
     enum class ProtectedCallPhase { None, Captured, LockInFlight, Locked, MutationInFlight, MutationComplete };
     enum class ProtectedCallKind { Lock, Mutation };
 
+    // Private value-only observation for the future independent issuer.
+    // This is neither a permit nor proof of the complete inventory or fence.
+    struct MarkerHandoffObservation
+    {
+        std::uint64_t connection, thread, event, generation;
+        std::optional<std::array<std::uint8_t, 32>> reservation;
+    };
+
+    [[nodiscard]] std::optional<MarkerHandoffObservation> ObserveMarkerHandoff(ProtectedCallKind next) noexcept
+    {
+        bool const ready = next == ProtectedCallKind::Lock ?
+            _protectedCallPhase == ProtectedCallPhase::Captured && !_markerReservation :
+            next == ProtectedCallKind::Mutation && _protectedCallPhase == ProtectedCallPhase::Locked &&
+                _markerReservation.has_value();
+        if (ready && Current() && _physicalThread && _protectedExpectedGeneration && MatchesPhysicalThread())
+        {
+            auto const event = _protectedCallIdentity.VerifiedEvent();
+            if (event && Current())
+                return MarkerHandoffObservation{_connectionId, _physicalThread, *event,
+                    _protectedExpectedGeneration, _markerReservation};
+        }
+        Close();
+        return std::nullopt;
+    }
+
     // Admission for the next fixed protected procedure. This is a private
     // preflight, not permission to execute arbitrary SQL. The future adapter
     // must hold its independent authority fence and use the same connection.
