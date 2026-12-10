@@ -126,16 +126,35 @@ leaves a gap lock that the issuer's insert has to pass. That variant is not run 
 `mh_mutants.py` loads scratch copies of the pinned sketch with one constraint removed. A mutant counts as killed only
 when the run exits 1 with FAIL lines.
 
-MUTANT_TABLE
+| Mutant | Constraint removed | Killed by |
+|---|---|---|
+| `no_authorization_reservation_unique` | authorization `UNIQUE (reservation_id)` | duplicate reservation stored; gap range widens |
+| `no_authorization_spend_unique` | authorization `UNIQUE (ledger_instance, approval_id)` | duplicate spend stored |
+| `no_authorization_event_unique` | authorization thread-identity key | duplicate event stored |
+| `no_permit_reservation_check` | `CHECK (permit_id != reservation_id)` | permit equal to its reservation stored |
+| `no_reservation_spend_unique` | reservation `UNIQUE (ledger_instance, approval_id)` | duplicate spend stored |
+| `no_ack_primary_key` | acknowledgement primary key | second acknowledgement stored |
+| `no_effect_permit_unique` | receipt `UNIQUE (permit_id)` | second receipt for one permit stored |
+| `no_effect_review_unique` | receipt `UNIQUE (..., review_digest)` | second receipt for one review stored |
+| `no_operator_length_check` | operator length check | empty operator stored |
+| `no_consumed_domain_check` | `consumed IN (0,1)` | `consumed = 2` stored |
+
+All 10 are killed. Without the authorization's `reservation_id` key the worker's look-up has no unique index to
+use, and its locking read then also blocks an insert outside the gap it held before: the key both refuses
+duplicates and narrows finding 3's lock. A first final mutant run (`mh-fm1`, 10 / 10) killed that mutant through the
+gap-range case only, because the duplicate-reservation row also reused the spend and was refused by the spend key;
+`dadb90bf` adds a duplicate that only the reservation key can refuse, and `mh-f2`/`mh-fm2` are the complete reruns.
 
 ## Final runs
 
-From the harness at `HARNESS_COMMIT`, with the pinned files read from `16dfd713` and hash-checked.
+From the harness at `dadb90bf`, with the pinned files read from `16dfd713` and hash-checked.
 
 | Run | Exit | Result | Evidence sha256 |
 |---|---|---|---|
-| `mh-f1` | F1_EXIT | F1_RESULT | report `F1_SHA` |
-| `mh-fm1`, sketch mutants | FM1_EXIT | FM1_RESULT | log `FM1_SHA` |
+| `mh-f2` | 0 | 306 checks / 0 failed, 15 cases | report `e9149fdf…f2f6` |
+| `mh-fm2`, sketch mutants | 0 | 10 / 10 killed | log `b4346ee5…a7ea` |
+
+Checks by class: SESSION 216, ORACLE 78, HARNESS 12. `mh-f1` (305 / 0) ran the same suite before `dadb90bf`.
 
 ## Limitations
 
