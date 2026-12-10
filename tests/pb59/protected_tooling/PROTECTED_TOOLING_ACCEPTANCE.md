@@ -146,7 +146,50 @@ unlocked roles. A mutant counts as killed only when its run exits 1 and prints `
 
   Uncertain traffic is relayed unchanged and recorded, so it can never be counted as a fault.
 
-RESULTS_H
+### Results (H)
+
+Run from tooling commit `598bddbd` against the same kind of disposable mysqld 8.0.46.
+
+| Run | Evidence | Exit | Result |
+|---|---|---|---|
+| Acceptance | `tool-h1/commit_proxy_report.json` sha256 `7d21dc32560ba6a161db48b006bdd3e1f57a42d06b294c28fa61023989174ea0` | 0 | 255 checks, 0 failed; 34 relay cases |
+| Mutants | `tool-hm1/commit_proxy_mutants.json` sha256 `604b24782ab82344707ff537c181d10c7b563fca8fd1738ceb60aea4c5c66f4b` | 0 | 14 of 14 killed |
+
+Checks by evidence class: 143 `REAL_MYSQL` (server replies, lost acknowledgements, oracle readback of rows, Performance
+Schema transaction state, worker sessions gone), 45 `RELAY` (fault and outcome records), 5 `NO_FALLBACK` (the outcome
+fails on ambiguous or opaque traffic), and 62 `HARNESS` (57 parser checks with no server: 38 classification,
+11 attribute blocks, 7 statement lifecycle, 1 framing; plus the legacy matcher comparison).
+
+Real-MySQL relay cases:
+- **Applied and not applied, each with independent readback by the root oracle:**
+  - `COMMIT` with a query attribute, `COMMIT` without the attribute capability, a prepared `COMMIT` run by statement
+    ID, and `COMMIT RELEASE` (raw client);
+  - the same through libmysqlclient: plain, with `mysql_bind_param` attributes, and prepared;
+  - `COMMIT AND CHAIN` as the first commit; and at the chain boundary (`skip=1`: the first chained COMMIT passes and
+    the Performance Schema shows the new transaction `ACTIVE`; the second is faulted). Through libmysqlclient, the
+    first and the second COMMIT of a chain, in both modes.
+
+  In `applied` mode the row is committed and the client gets no acknowledgement. In `not_applied` mode the row is
+  absent. In both, the worker sessions are gone.
+- **Statement lifecycle:** `COM_STMT_RESET` keeps the ID; `COM_STMT_CLOSE`, `COM_RESET_CONNECTION` and
+  `COM_CHANGE_USER` drop it, and the server confirms with error 1243; the same ID on another connection is a different
+  statement.
+- **Negative controls:** eight non-COMMIT statements (`SELECT 'commit'`, `` SELECT `commit` ``, `#commit`,
+  `/* commit */ SELECT 1`, `SELECT 1 -- commit`, `SET @commit = 1`, `COMMITTED`, `SELECT 1`) and a `ROLLBACK` with a
+  commit comment are never faulted; the rolled-back row is absent, and the armed relay then faults the real COMMIT
+  that follows. An executable comment (`/*!...*/`), several statements in one packet and a malformed attribute block
+  are recorded as ambiguous, are never faulted, and make the outcome fail.
+- **Opaque:** a raw TLS connection and a compressed CLI connection are opaque; nothing is faulted and the outcome
+  fails.
+- **Unarmed:** with no fault armed, every statement passes through unchanged.
+
+The legacy matcher used by the frozen suites, compared on the same packets: it matches a plain COMMIT with an empty
+attribute block, misses COMMIT with one attribute, `AND CHAIN` and a prepared COMMIT run by ID, and matches
+`#commit`, a comment.
+
+Each mutant removes one rule: attribute parsing, statement close, `COM_RESET_CONNECTION` and `COM_CHANGE_USER`
+dropping IDs, per-connection IDs, the outcome's uncertain-traffic check, line comments, executable comments, several
+statements, the chain kind, `not_applied` not forwarding, `applied` forwarding, `skip`, and TLS detection.
 
 ## Remaining limitations
 
