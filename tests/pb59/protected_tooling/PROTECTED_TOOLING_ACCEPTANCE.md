@@ -86,7 +86,30 @@ from the walk.
 - SHOW GRANTS agrees in every state.
 - Every probe agrees.
 
-RESULTS_A
+### Results (A)
+
+Run from tooling commit `598bddbd` against a disposable stock mysqld 8.0.46 (`--skip-networking`, socket only).
+
+| Run | Evidence | Exit | Result |
+|---|---|---|---|
+| Acceptance | `tool-a1/privilege_walker_report.json` sha256 `92f653cd33dbb602884ec955c1e777e31ad1a87fb3b7248df85903c8b2332787` | 0 | 246 checks, 0 failed; 3,024 server probes; 22 cases, every verdict as expected |
+| Mutants | `tool-am1/privilege_walker_mutants.json` sha256 `d8514beb932f31399c465516a7cf8ab49235be4421e61c1d3c877b8c1229b078` | 0 | 11 of 11 killed |
+
+Checks by evidence class: 178 `REAL_MYSQL` (server login, `CURRENT_USER`, `CURRENT_ROLE`, SHOW GRANTS and probe
+results), 22 `VERDICT`, 20 `REFUSE` reason checks, 24 `HARNESS` (grant-table checksums before and after, parser and
+vocabulary), and 2 `FORGED` (the cycle, written into `mysql.role_edges` because the server refuses a circular grant
+with error 4027).
+
+Verdicts: 7 cases accept (exact recursive roles, multiple declared roles, exact host identity, anonymous account
+removed, `activate_all_roles_on_login` OFF and ON, mandatory role declared). 15 refuse: a second role hidden by the
+default state, `WITH GRANT OPTION`, `WITH ADMIN OPTION`, a global privilege, `PROXY`, a wrong declared host, an
+anonymous account shadowing the worker, a reachable role that can log in, an undeclared mandatory role, a mandatory
+role reached by `SET ROLE ALL`, root declared as the worker, a wildcard schema grant, unknown vocabulary, a partial
+revoke, and a role cycle.
+
+Each mutant removes one rule: role recursion, mandatory roles, the `all`/`none` states, the admin option, proxy grants,
+unknown observations, probe disagreement, cycle detection, `activate_all_roles_on_login`, the identity prediction, or
+unlocked roles. A mutant counts as killed only when its run exits 1 and prints `FAIL` lines.
 
 ## H. Protocol-aware COMMIT relay
 
