@@ -407,10 +407,17 @@ private:
         bool const ready = _protectedCallPhase == ProtectedCallPhase::MutationComplete &&
             Current() && MatchesPhysicalThread() && _protectedCallIdentity.Verify() &&
             verifyAuthority() && _protectedCallIdentity.Verify() && Current();
-        bool const acknowledged = ready && mysql_commit(_connection.get()) == 0 &&
-            Healthy() && !(_connection->server_status & SERVER_STATUS_IN_TRANS);
+        bool const acknowledged = ready && mysql_commit(_connection.get()) == 0;
+        // Match the ordinary commit path's post-commit physical-session
+        // attestation. The transaction is over: retire the active lease
+        // before the read-only identity query, and never retry COMMIT.
+        Invalidate();
+        bool const committed = acknowledged && Healthy() &&
+            !(_connection->server_status & SERVER_STATUS_IN_TRANS) &&
+            MatchesPhysicalThread() && Healthy() &&
+            !(_connection->server_status & SERVER_STATUS_IN_TRANS);
         Close();
-        return acknowledged;
+        return committed;
     }
 
     [[nodiscard]] Statement Execute(std::string_view sql, std::span<MYSQL_BIND> inputs) noexcept
