@@ -66,11 +66,11 @@ def main():
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=1200)
             code, out = r.returncode, r.stdout
-        except subprocess.TimeoutExpired as e:
-            code, out = "timeout", (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        except subprocess.TimeoutExpired:
+            code, out = "timeout", ""
             subprocess.run(["pkill", "-f", str(args.root / name)], capture_output=True)
         fails = [line for line in out.splitlines() if line.startswith("FAIL ")]
-        killed = (code == 1 and bool(fails)) or code == "timeout"
+        killed = code == 1 and bool(fails)
         results[name] = {"exit": code, "killed": killed, "failed_checks": fails}
         print(f"{name}: exit {code}, {len(fails)} failed checks", flush=True)
         for line in fails[:4]:

@@ -23,6 +23,7 @@ import secrets
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -509,6 +510,16 @@ def unarmed_case(run):
     run.record(case, p)
 
 
+def guarded(run, name, fn, *args, **kw):
+    """A case group that raises is a failed check, not a crashed run; later groups still run."""
+    try:
+        fn(run, *args, **kw)
+    except Exception as e:  # noqa: BLE001 - every failure must become a recorded check
+        run.check(name, "HARNESS_case_group_completed", False, f"{type(e).__name__}: {e} "
+                  f"{traceback.format_exc()[-300:]}")
+        run.settle()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--root", required=True, type=Path)
@@ -538,20 +549,19 @@ def main():
             run.passwords[login] = secrets.token_hex(16)
             server.must(f"CREATE USER '{login}'@'localhost' IDENTIFIED BY '{run.passwords[login]}'")
             server.must(f"GRANT SELECT, INSERT ON {DB}.t TO '{login}'@'localhost'")
-        unarmed_case(run)
+        guarded(run, "unarmed", unarmed_case)
         for mode in ("applied", "not_applied"):
-            raw_commit_case(run, f"raw_attr_commit_{mode}", mode, "COMMIT", f"attr_{mode}", "commit",
-                            attrs=[("pb59_trace", "COMMIT"), ("n", 5)])
-            raw_commit_case(run, f"raw_commit_no_attribute_capability_{mode}", mode, "commit", f"noattr_{mode}",
-                            "commit", attributes=False)
-            raw_commit_case(run, f"raw_prepared_commit_{mode}", mode, "prepared", f"prep_{mode}", "commit")
-            raw_commit_case(run, f"raw_commit_release_{mode}", mode, "COMMIT RELEASE", f"rel_{mode}",
-                            "commit_release")
-        chain_cases(run)
-        lifecycle_cases(run)
-        negative_cases(run)
-        libmysqlclient_cases(run)
-        opaque_cases(run)
+            guarded(run, f"raw_attr_commit_{mode}", raw_commit_case, f"raw_attr_commit_{mode}", mode, "COMMIT",
+                    f"attr_{mode}", "commit", attrs=[("pb59_trace", "COMMIT"), ("n", 5)])
+            guarded(run, f"raw_commit_no_attribute_capability_{mode}", raw_commit_case,
+                    f"raw_commit_no_attribute_capability_{mode}", mode, "commit", f"noattr_{mode}", "commit",
+                    attributes=False)
+            guarded(run, f"raw_prepared_commit_{mode}", raw_commit_case, f"raw_prepared_commit_{mode}", mode,
+                    "prepared", f"prep_{mode}", "commit")
+            guarded(run, f"raw_commit_release_{mode}", raw_commit_case, f"raw_commit_release_{mode}", mode,
+                    "COMMIT RELEASE", f"rel_{mode}", "commit_release")
+        for fn in (chain_cases, lifecycle_cases, negative_cases, libmysqlclient_cases, opaque_cases):
+            guarded(run, fn.__name__, fn)
     finally:
         server.stop()
     failed = [c for c in run.checks if not c["ok"]]
