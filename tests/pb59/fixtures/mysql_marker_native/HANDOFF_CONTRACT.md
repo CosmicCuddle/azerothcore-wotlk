@@ -7,7 +7,7 @@ Owner: CosmicCuddle. Preserve existing custody and inventory proof semantics.
 ## Why the current E4 fixture cannot be reused unchanged
 
 The current fixture `mysql_e4/schema.sql.in` has blob
-`the exact parent revision (see schema path below)`. Its e4_permit has both a unique (ledger_instance,
+`dbc789e07beba0861b3dde6d0f8e56560ed9f35e`. Its e4_permit has both a unique (ledger_instance,
 approval_id) key and a unique (server_uuid, connection_id, thread_id,
 transaction_event_id) key. The paired operation consumes one permit and
 inserts an inert effect. It does not establish a store lock that remains
