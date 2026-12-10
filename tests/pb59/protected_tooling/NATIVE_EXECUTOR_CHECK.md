@@ -127,7 +127,21 @@ were refused without calling the authority.
 `nex_mutants.py` builds a scratch copy of the pinned owner header with one check removed and runs the plain build. A
 mutant counts as killed only when the run exits 1 with FAIL lines. Each pattern is checked to occur exactly once.
 
-MUTANT_TABLE
+| Mutant | Check removed | Killed by |
+|---|---|---|
+| `no_generation_check` | lock scalar equals captured generation | wrong_generation: 7 accepted for 8 |
+| `no_final_scalar_check` | record scalar equals 1 | final_scalar_two: 2 accepted, protected commit true |
+| `no_lock_order_check` | lock only after capture | lock_twice: second CALL executed |
+| `no_mutation_order_check` | record only after lock | mutation_before_lock: record 1, protected commit true |
+| `no_commit_phase_check` | protected commit only after record | commit_before_mutation: COMMIT sent, lock row kept |
+| `no_commit_authority_check` | authority call in protected commit | authority_refuses_commit: committed, no callback |
+| `no_permit_check` | refuse an all-zero permit | zero_permit: CALL executed, lock returns 7 |
+| `no_ordinary_mutation_guard` | `ExecuteMutation` refused after capture | ordinary_mutation_after_capture: accepted |
+| `no_ordinary_commit_guard` | `Commit()` refused after protected start | ordinary_commit_after_mutation: committed |
+
+All 9 are killed, each by a real server observation or an owner return that the unchanged executor does not give.
+The commit-authority mutant first failed to compile in `nex-fm1` (its parameter became unused under `-Werror`);
+`1687f818` keeps the parameter referenced, and `nex-fm2` is the complete rerun with all nine.
 
 ## Final runs
 
@@ -136,7 +150,7 @@ From harness and client at `36a50c54`, with the pinned files extracted from `694
 | Run | Exit | Result | Evidence sha256 |
 |---|---|---|---|
 | `nex-f1`, plain and ASan/UBSan | 0 | 843 checks / 0 failed, 44 runs | report `93816a20…7b9f` |
-| `nex-fm1`, executor mutants | MUTANT_EXIT | MUTANT_RESULT | log `MUTANT_SHA` |
+| `nex-fm2`, executor mutants (from `1687f818`) | 0 | 9 / 9 killed | log `6f020256…993c` |
 
 `nex-f1` ran 22 scenarios on each build. Checks by class: OWNER 526, REAL 229, HARNESS 88. Neither build printed a
 sanitizer report.
