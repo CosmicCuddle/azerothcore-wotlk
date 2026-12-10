@@ -21,7 +21,8 @@ MYSQL_BIND* binding = nullptr;
 Kind kind;
 std::uint64_t event = 42, thread = 7;
 unsigned fetched, advances, authorityCalls, eventReads, commits, closes, statementCloses;
-bool pending = false, badOrdinary = false;
+bool pending = false, badOrdinary = false, commitError = false, commitLeavesTransaction = false;
+std::uint64_t callValue = 55;
 unsigned checks = 0;
 void check(bool ok, std::source_location where = std::source_location::current())
 {
@@ -34,7 +35,7 @@ void reset(Scenario s)
     scenario = s; db = {}; db.server_status = SERVER_STATUS_AUTOCOMMIT;
     event = 42; thread = 7; binding = nullptr;
     fetched = advances = authorityCalls = eventReads = commits = closes = statementCloses = 0;
-    pending = badOrdinary = false;
+    pending = badOrdinary = commitError = commitLeavesTransaction = false; callValue = 55;
 }
 void accessBinding()
 {
@@ -64,7 +65,7 @@ int mysql_query(MYSQL* c, const char* q)
     if (std::string_view(q) == "START TRANSACTION READ WRITE") c->server_status |= SERVER_STATUS_IN_TRANS;
     return 0;
 }
-decltype(mysql_commit(nullptr)) mysql_commit(MYSQL* c) { ++commits; c->server_status &= ~SERVER_STATUS_IN_TRANS; return 0; }
+decltype(mysql_commit(nullptr)) mysql_commit(MYSQL* c) { ++commits; if (!commitLeavesTransaction) c->server_status &= ~SERVER_STATUS_IN_TRANS; return commitError; }
 MYSQL_STMT* mysql_stmt_init(MYSQL*)
 {
     if (live) std::abort();
@@ -99,7 +100,7 @@ decltype(mysql_stmt_bind_result(nullptr, nullptr)) mysql_stmt_bind_result(MYSQL_
 int mysql_stmt_fetch(MYSQL_STMT*)
 {
     if (++fetched == 2) return MYSQL_NO_DATA;
-    *static_cast<std::uint64_t*>(binding->buffer) = kind == Kind::Connection ? 10 : kind == Kind::Thread ? thread : kind == Kind::Event ? event : 55;
+    *static_cast<std::uint64_t*>(binding->buffer) = kind == Kind::Connection ? 10 : kind == Kind::Thread ? thread : kind == Kind::Event ? event : kind == Kind::Call ? callValue : 55;
     *binding->is_null = kind == Kind::Ordinary && badOrdinary;
     return 0;
 }
@@ -121,16 +122,24 @@ class MySqlRecoveryFence
 {
 public:
     static bool Capture(Owner& owner) { return owner.CaptureProtectedCallIdentity(); }
-    static auto Complete(Owner& owner)
+    static auto Complete(Owner& owner, bool mutation = false)
     {
         Owner::Statement stmt(mysql_stmt_init(&db));
         kind = Kind::Call; pending = true;
         field.type = scenario == Scenario::BadScalar ? MYSQL_TYPE_STRING : MYSQL_TYPE_LONGLONG;
         field.flags = UNSIGNED_FLAG;
-        return owner.CompleteProtectedCall(std::move(stmt), []() noexcept {
+        return owner.CompleteProtectedCall(std::move(stmt), mutation ? Owner::ProtectedCallKind::Mutation : Owner::ProtectedCallKind::Lock, []() noexcept {
             ++authorityCalls;
             if (scenario == Scenario::AuthorityDrift) ++event;
             return scenario != Scenario::AuthorityRefuses;
+        });
+    }
+    static bool Commit(Owner& owner, bool authorized = true, bool drift = false)
+    {
+        return owner.CommitProtectedMutation([&]() noexcept {
+            ++authorityCalls;
+            if (drift) ++event;
+            return authorized;
         });
     }
 };
@@ -179,5 +188,88 @@ int main()
     check(ordinary.Begin(10));
     check(ordinary.Commit());
     check(commits == 1 && closes == 1 && !ordinary.Current());
-    std::cout << checks << " native owner assertions passed (11 scripted scenarios)\n";
+    // Separate lock acknowledgement and final mutation completion; no real SQL.
+    for (unsigned stage = 0; stage < 13; ++stage)
+    {
+        reset(Scenario::Good);
+        Owner protectedOwner{Owner::Connection(&db)};
+        check(protectedOwner.BeginRestartRecovery(10));
+        check(Access::Capture(protectedOwner));
+        if (stage == 0) // capture alone
+        {
+            check(!Access::Commit(protectedOwner) && commits == 0);
+            check(!protectedOwner.Current() && closes == 1);
+            continue;
+        }
+        if (stage == 1) // mutation before lock
+        {
+            callValue = 1;
+            check(!Access::Complete(protectedOwner, true) && authorityCalls == 0);
+            check(!Access::Commit(protectedOwner) && commits == 0 && closes == 1);
+            continue;
+        }
+        if (stage == 2) callValue = 0; // invalid lock response
+        auto lock = Access::Complete(protectedOwner);
+        if (stage == 2)
+        {
+            check(!lock && authorityCalls == 0 && eventReads == 1);
+            check(!Access::Commit(protectedOwner) && commits == 0 && closes == 1);
+            continue;
+        }
+        check(lock == 55);
+        if (stage == 3) // lock alone cannot commit
+        {
+            check(!Access::Commit(protectedOwner) && commits == 0 && closes == 1);
+            continue;
+        }
+        if (stage == 4) // ordinary mutation blocked during protected path
+        {
+            auto prior = statementCloses;
+            check(!protectedOwner.ExecuteMutation("unused fixture", {}));
+            check(statementCloses == prior && !protectedOwner.Current() && closes == 1);
+            check(!Access::Commit(protectedOwner) && commits == 0);
+            continue;
+        }
+        if (stage == 5) // repeated lock rejected
+        {
+            auto prior = authorityCalls;
+            check(!Access::Complete(protectedOwner) && authorityCalls == prior);
+            check(!Access::Commit(protectedOwner) && commits == 0 && closes == 1);
+            continue;
+        }
+        callValue = stage == 6 ? 2 : 1;
+        auto prior = authorityCalls;
+        auto mutation = Access::Complete(protectedOwner, true);
+        if (stage == 6)
+        {
+            check(!mutation && authorityCalls == prior);
+            check(!Access::Commit(protectedOwner) && commits == 0 && closes == 1);
+            continue;
+        }
+        check(mutation == 1);
+        if (stage == 7) ++event;
+        if (stage == 10) commitError = true;
+        if (stage == 11) commitLeavesTransaction = true;
+        if (stage == 12) // ordinary commit remains blocked even after final response
+        {
+            check(!protectedOwner.Commit() && commits == 0 && closes == 1);
+            continue;
+        }
+        auto committed = Access::Commit(protectedOwner, stage != 8, stage == 9);
+        check(!committed); // all remaining stages refuse
+        check(commits == (stage == 10 || stage == 11 ? 1u : 0u));
+        check(!protectedOwner.Current() && closes == 1);
+        auto attempted = commits;
+        check(!Access::Commit(protectedOwner) && commits == attempted && closes == 1);
+    }
+    reset(Scenario::Good);
+    Owner successful{Owner::Connection(&db)};
+    check(successful.BeginRestartRecovery(10));
+    check(Access::Capture(successful));
+    check(Access::Complete(successful) == 55);
+    callValue = 1;
+    check(Access::Complete(successful, true) == 1);
+    check(Access::Commit(successful) && commits == 1 && closes == 1);
+    check(!Access::Commit(successful) && commits == 1 && closes == 1);
+    std::cout << checks << " native owner assertions passed (25 scripted scenarios)\n";
 }
