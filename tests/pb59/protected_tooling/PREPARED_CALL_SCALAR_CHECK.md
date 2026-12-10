@@ -132,10 +132,10 @@ Both from harness and client at `72405842`, with the pinned files extracted from
 
 | Run | Exit | Result | Evidence sha256 |
 |---|---|---|---|
-| `pcs-f1`, plain and ASan/UBSan | 0 | 801 checks / 0 failed, 64 runs (32 scenarios x 2 builds) | report `8c42574a…b8`, table `06f43643…64` |
+| `pcs-f1`, plain and ASan/UBSan | 0 | 801 checks / 0 failed, 64 runs | report `8c42574a…b8`, table `06f43643…64` |
 | `pcs-fm1`, mutants (plain build) | 0 | 8 / 8 counted killed, 1 equivalent | log `f2725fe5…8e` |
 
-`pcs-f1` checks by class: REAL_MYSQL 423, CLIENT_API 120, LIFETIME 120, HELPER 68, HARNESS 66, CONTROL 4. The two
+`pcs-f1` ran 32 scenarios on each build. Checks by class: REAL_MYSQL 423, CLIENT_API 120, LIFETIME 120, HELPER 68, HARNESS 66, CONTROL 4. The two
 builds gave the same result in every scenario, and neither printed a sanitizer report.
 
 ## Limitations
