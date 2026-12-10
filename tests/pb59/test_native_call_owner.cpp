@@ -166,6 +166,10 @@ class MySqlRecoveryFence
 {
 public:
     static bool Capture(Owner& owner, std::uint64_t generation = 55) { return owner.CaptureProtectedCallIdentity(generation); }
+    static auto Handoff(Owner& owner, bool final = false)
+    {
+        return owner.ObserveMarkerHandoff(final ? Owner::ProtectedCallKind::Mutation : Owner::ProtectedCallKind::Lock);
+    }
     static auto ExecuteMarker(Owner& owner, bool mutation = false, bool permitPresent = true, bool authorized = true,
         bool reuse = false, bool alterDuringCheck = false)
     {
@@ -436,5 +440,41 @@ int main()
         check(commits == 1 && closes == 1 && !owner.Current() && !live);
         check(!Access::Commit(owner) && commits == 1 && closes == 1);
     }
-    std::cout << checks << " native owner assertions passed (54 scripted scenarios)\n";
+    for (unsigned stage = 0; stage < 11; ++stage)
+    {
+        reset(Scenario::Good);
+        Owner owner{Owner::Connection(&db)};
+        check(owner.BeginRestartRecovery(10));
+        if (stage != 0) check(Access::Capture(owner));
+        if (stage == 1)
+        {
+            auto initial = Access::Handoff(owner);
+            check(initial && initial->connection == 10 && initial->thread == 7 && initial->event == 42 &&
+                initial->generation == 55 && !initial->reservation);
+            check(Access::ExecuteMarker(owner) == 55);
+            auto final = Access::Handoff(owner, true);
+            check(final && final->connection == initial->connection && final->thread == initial->thread &&
+                final->event == initial->event && final->generation == initial->generation);
+            check(final->reservation && *final->reservation == lastPermit && !initial->reservation);
+            check(callExecutes == 1 && commits == 0 && owner.Current());
+            callValue = 1;
+            check(Access::ExecuteMarker(owner, true) == 1);
+            check(Access::Commit(owner) && commits == 1 && closes == 1);
+            continue;
+        }
+        if (stage == 2) check(Access::Preflight(owner));
+        if (stage == 3) ++event;
+        if (stage == 4) ++thread;
+        if (stage == 5) scenario = Scenario::MissingEvent;
+        if (stage == 6) check(Access::Complete(owner) == 55); // No fixed lock token.
+        if (stage == 7 || stage == 8 || stage == 10) check(Access::ExecuteMarker(owner) == 55);
+        if (stage == 8) { callValue = 1; check(Access::ExecuteMarker(owner, true) == 1); }
+        if (stage == 10) owner.Close();
+        auto const prior = callExecutes;
+        check(!Access::Handoff(owner, stage == 6 || stage == 8 || stage == 9 || stage == 10));
+        check(!owner.Current() && closes == 1 && callExecutes == prior && commits == 0 && !live);
+        check(!Access::Handoff(owner) && closes == 1);
+        check(!Access::Commit(owner) && commits == 0);
+    }
+    std::cout << checks << " native owner assertions passed (65 scripted scenarios)\n";
 }
