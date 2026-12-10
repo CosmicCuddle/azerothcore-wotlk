@@ -170,11 +170,37 @@ public:
     {
         return owner.ObserveMarkerHandoff(final ? Owner::ProtectedCallKind::Mutation : Owner::ProtectedCallKind::Lock);
     }
+    static bool Acknowledge(Owner& owner, unsigned fault = 0)
+    {
+        auto observation = Handoff(owner, true);
+        if (!observation)
+            return false;
+        Owner::MarkerFinalAuthorizationReceipt receipt{*observation, {}};
+        receipt.permit[0] = 9;
+        receipt.permit.back() = 1;
+        switch (fault)
+        {
+            case 1: return owner.AcceptMarkerFinalAuthorization(std::nullopt);
+            case 2: ++receipt.handoff.event; break;
+            case 3: ++receipt.handoff.generation; break;
+            case 4: receipt.handoff.reservation.reset(); break;
+            case 5: receipt.permit = *observation->reservation; break;
+            case 6: receipt.permit.fill(0); break;
+            case 7: ++receipt.handoff.connection; break;
+            case 8: ++receipt.handoff.thread; break;
+            case 9: ++event; break;
+            case 10: receipt.permit.back() = 2; break;
+            default: break;
+        }
+        return owner.AcceptMarkerFinalAuthorization(receipt);
+    }
     static auto ExecuteMarker(Owner& owner, bool mutation = false, bool permitPresent = true, bool authorized = true,
-        bool reuse = false, bool alterDuringCheck = false)
+        bool reuse = false, bool alterDuringCheck = false, bool acknowledge = true)
     {
         std::array<std::uint8_t, 32> permit{};
         if (permitPresent) { permit[0] = 9; permit.back() = mutation && !reuse ? 1 : 0; }
+        if (mutation && acknowledge && !Acknowledge(owner))
+            return std::optional<std::uint64_t>{};
         return owner.ExecuteProtectedMarkerCall(mutation ? Owner::ProtectedCallKind::Mutation : Owner::ProtectedCallKind::Lock,
             permit, [&]() noexcept { if (alterDuringCheck) permit.back() = 7; return authorized; });
     }
@@ -476,5 +502,41 @@ int main()
         check(!Access::Handoff(owner) && closes == 1);
         check(!Access::Commit(owner) && commits == 0);
     }
-    std::cout << checks << " native owner assertions passed (65 scripted scenarios)\n";
+    // A synthetic acknowledgement is not an actual issuer. Verify only the
+    // native sequencing and exact receipt binding, before any final CALL.
+    for (unsigned fault = 0; fault < 13; ++fault)
+    {
+        reset(Scenario::Good);
+        Owner owner{Owner::Connection(&db)};
+        check(owner.BeginRestartRecovery(10) && Access::Capture(owner));
+        check(Access::ExecuteMarker(owner) == 55);
+        auto const prepares = callPrepares, executes = callExecutes;
+        callValue = 1;
+        if (fault == 11)
+            check(!Access::ExecuteMarker(owner, true, true, true, false, false, false));
+        else if (fault == 12)
+        {
+            check(Access::Acknowledge(owner));
+            check(!Access::Acknowledge(owner));
+        }
+        else if (fault == 0)
+        {
+            check(Access::Acknowledge(owner));
+            check(Access::ExecuteMarker(owner, true, true, true, false, false, false) == 1);
+            check(Access::Commit(owner) && commits == 1 && closes == 1);
+            continue;
+        }
+        else if (fault == 10)
+        {
+            check(Access::Acknowledge(owner, fault));
+            check(!Access::ExecuteMarker(owner, true, true, true, false, false, false));
+        }
+        else
+            check(!Access::Acknowledge(owner, fault));
+        check(callPrepares == prepares && callExecutes == executes && commits == 0);
+        check(!owner.Current() && closes == 1 && !live);
+        check(!Access::Acknowledge(owner));
+        check(!Access::Commit(owner) && commits == 0 && closes == 1);
+    }
+    std::cout << checks << " native owner assertions passed (78 scripted scenarios)\n";
 }
