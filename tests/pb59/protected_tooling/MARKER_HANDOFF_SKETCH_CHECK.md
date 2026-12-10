@@ -128,7 +128,7 @@ when the run exits 1 with FAIL lines.
 
 | Mutant | Constraint removed | Killed by |
 |---|---|---|
-| `no_authorization_reservation_unique` | authorization `UNIQUE (reservation_id)` | duplicate reservation stored; gap range widens |
+| `no_authorization_reservation_unique` | authorization `UNIQUE (reservation_id)` | duplicate stored; wider lock |
 | `no_authorization_spend_unique` | authorization `UNIQUE (ledger_instance, approval_id)` | duplicate spend stored |
 | `no_authorization_event_unique` | authorization thread-identity key | duplicate event stored |
 | `no_permit_reservation_check` | `CHECK (permit_id != reservation_id)` | permit equal to its reservation stored |
