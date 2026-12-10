@@ -127,4 +127,41 @@ RESULTS_H
 
 ## Remaining limitations
 
-LIMITS
+A (walker):
+- **Privileges with no effect-free probe** are judged from the grant tables and SHOW GRANTS only:
+  - `REFERENCES`, `TRIGGER`, `SHOW VIEW`, `EVENT`, `ALTER ROUTINE`, `CREATE TEMPORARY TABLES`, `SHOW DATABASES`;
+  - `RELOAD`, `SHUTDOWN` and the replication privileges;
+  - `PROXY`, `SET_USER_ID`, and most dynamic privileges. `ROLE_ADMIN` and `SYSTEM_VARIABLES_ADMIN` are probed.
+
+  The verdict still requires each of these to be on the allow-list, so none is accepted silently.
+- **Two probes act when they are allowed.** `SET GLOBAL max_connections` writes its own current value, and
+  `LOCK TABLES` takes and releases a read lock. All other probes change nothing.
+- **Routine EXECUTE.** Probes call only routines the caller marks safe. When the pin's role matrix is run, the E4 and
+  marker routines are not called by the walker; their EXECUTE is judged from metadata and SHOW GRANTS, and the routine
+  runners prove the behaviour.
+- **Identity** is modelled for socket logins (`localhost`) only. TCP host, IP and DNS matching is not.
+- **Schema names in schema-level grants are patterns.** An unescaped `_` is a wildcard, so
+  `GRANT ... ON pb59_e4_fixture.*` reads as unknown and refuses. A pin that uses schema-level grants must escape the
+  name (`pb59\_e4\_fixture`) or use table-level grants.
+- **Role states.** `login`, `all` and `none` are evaluated. `all` is the superset, so any `SET ROLE <subset>` is covered
+  by the verdict. Subsets are not probed one by one.
+- **Not modelled; these refuse:** partial revokes, `PROXY`, unknown account attributes, cycles, and roles that can log
+  in. `DEFINER` routines are reported as surfaces but not judged.
+- **Vocabulary** is the static privilege columns and dynamic privileges of a stock 8.0.46 server. MySQL 8.4 needs its
+  own vocabulary check; it is not run here.
+
+H (relay):
+- **Implicit commits are never faulted.** DDL, `BEGIN` or `START TRANSACTION` while a transaction is open,
+  `SET autocommit = 1`, `LOCK TABLES` and similar statements are recorded only. A COMMIT inside a stored procedure
+  (`CALL`) is invisible to the relay.
+- **Not tracked:** SQL-level `PREPARE` and `EXECUTE`, and `XA COMMIT`, are flagged `unsupported`.
+- **TLS and compression connections are opaque.** The relay cannot fault them, and its outcome fails if they appear.
+  Fault runs must use plain socket connections; the matrix runs already do.
+- **Applied-mode server error.** The case where the server answers the faulted COMMIT with an error is checked by
+  `Proxy.outcome()` but not produced by any case, because a COMMIT error cannot be produced on demand here.
+- **Finding: the server ran a "malformed" block as a COMMIT.** In `raw_malformed_attributes`, the server accepted an
+  attribute block with an unknown type byte (`0x63`), ran the COMMIT and committed the row. The relay classed it
+  `ambiguous`, did not fault it, and its outcome failed. So the server is more lenient than the relay's parser, and
+  the relay errs on the side of refusing.
+- **Frozen suites unchanged.** They keep `run_grant_txn_db_acceptance.Proxy`. This relay is meant for the matrix's H
+  rows on the integration pin; binding it there is pin work, not done here.
