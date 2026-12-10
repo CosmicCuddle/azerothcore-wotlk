@@ -304,6 +304,7 @@ private:
     {
         std::uint64_t connection, thread, event, generation;
         std::optional<std::array<std::uint8_t, 32>> reservation;
+        bool operator==(MarkerHandoffObservation const&) const = default;
     };
 
     [[nodiscard]] std::optional<MarkerHandoffObservation> ObserveMarkerHandoff(ProtectedCallKind next) noexcept
@@ -321,6 +322,35 @@ private:
         }
         Close();
         return std::nullopt;
+    }
+
+    // Data returned by the future independent issuer only after its final
+    // authorization insert is durably acknowledged. This value check is
+    // not authentication or proof of inventory verification or a held fence.
+    struct MarkerFinalAuthorizationReceipt
+    {
+        MarkerHandoffObservation handoff;
+        std::array<std::uint8_t, 32> permit;
+    };
+
+    // No polling or retry while holding the store lock. Missing, uncertain
+    // or mismatched issuer acknowledgement terminates the worker lease.
+    [[nodiscard]] bool AcceptMarkerFinalAuthorization(
+        std::optional<MarkerFinalAuthorizationReceipt> const& acknowledged) noexcept
+    {
+        if (!_markerFinalPermit && acknowledged && _markerReservation &&
+            acknowledged->permit != *_markerReservation &&
+            std::ranges::any_of(acknowledged->permit, [](auto byte) { return byte != 0; }))
+        {
+            auto const current = ObserveMarkerHandoff(ProtectedCallKind::Mutation);
+            if (current && *current == acknowledged->handoff)
+            {
+                _markerFinalPermit = acknowledged->permit;
+                return true;
+            }
+        }
+        Close();
+        return false;
     }
 
     // Admission for the next fixed protected procedure. This is a private
@@ -386,7 +416,8 @@ private:
         // requires a different token and a successful fixed lock CALL.
         bool const lock = kind == ProtectedCallKind::Lock;
         if (!std::ranges::any_of(permit, [](auto byte) { return byte != 0; }) ||
-            (!lock && (!_markerReservation || *_markerReservation == permit)) ||
+            (!lock && (!_markerReservation || *_markerReservation == permit ||
+                !_markerFinalPermit || *_markerFinalPermit != permit)) ||
             !BeginProtectedCall(kind, verifyAuthority))
         {
             Close();
@@ -494,6 +525,7 @@ private:
     bool _attempted = false;
     bool _active = false;
     std::optional<std::array<std::uint8_t, 32>> _markerReservation;
+    std::optional<std::array<std::uint8_t, 32>> _markerFinalPermit;
     std::uint64_t _protectedExpectedGeneration = 0;
     bool _protectedCallStarted = false;
     ProtectedCallPhase _protectedCallPhase = ProtectedCallPhase::None;
