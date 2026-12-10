@@ -122,8 +122,15 @@ class MySqlRecoveryFence
 {
 public:
     static bool Capture(Owner& owner) { return owner.CaptureProtectedCallIdentity(); }
-    static auto Complete(Owner& owner, bool mutation = false)
+    static bool Preflight(Owner& owner, bool mutation = false, bool authorized = true, bool drift = false)
     {
+        return owner.BeginProtectedCall(mutation ? Owner::ProtectedCallKind::Mutation : Owner::ProtectedCallKind::Lock,
+            [&]() noexcept { if (drift) ++event; return authorized; });
+    }
+    static auto Complete(Owner& owner, bool mutation = false, bool preflight = true)
+    {
+        if (preflight && !Preflight(owner, mutation))
+            return std::optional<std::uint64_t>{};
         Owner::Statement stmt(mysql_stmt_init(&db));
         kind = Kind::Call; pending = true;
         field.type = scenario == Scenario::BadScalar ? MYSQL_TYPE_STRING : MYSQL_TYPE_LONGLONG;
@@ -162,7 +169,7 @@ int main()
         if (scenario == Scenario::Good)
         {
             check(result == 55 && owner.Current());
-            check(authorityCalls == 1 && eventReads == 3 && closes == 0);
+            check(authorityCalls == 1 && eventReads == 5 && closes == 0);
             check(!owner.Commit() && commits == 0);
             check(!owner.Current());
         }
@@ -212,7 +219,7 @@ int main()
         auto lock = Access::Complete(protectedOwner);
         if (stage == 2)
         {
-            check(!lock && authorityCalls == 0 && eventReads == 1);
+            check(!lock && authorityCalls == 0 && eventReads == 3);
             check(!Access::Commit(protectedOwner) && commits == 0 && closes == 1);
             continue;
         }
@@ -271,5 +278,35 @@ int main()
     check(Access::Complete(successful, true) == 1);
     check(Access::Commit(successful) && commits == 1 && closes == 1);
     check(!Access::Commit(successful) && commits == 1 && closes == 1);
-    std::cout << checks << " native owner assertions passed (25 scripted scenarios)\n";
+    // A refused preflight must not create or execute a statement for a CALL.
+    for (unsigned fault = 0; fault < 8; ++fault)
+    {
+        reset(Scenario::Good);
+        Owner guarded{Owner::Connection(&db)};
+        check(guarded.BeginRestartRecovery(10));
+        if (fault != 0) check(Access::Capture(guarded));
+        if (fault == 1) ++event;
+        if (fault == 2) ++thread;
+        if (fault == 5) check(Access::Preflight(guarded));
+        if (fault == 6) check(Access::Complete(guarded) == 55);
+        if (fault == 7) // a response without preflight is never accepted
+        {
+            check(!Access::Complete(guarded, false, false));
+        }
+        else
+        {
+            check(!Access::Preflight(guarded, fault == 6 ? false : fault == 4,
+                fault != 3, false));
+        }
+        check(!guarded.Current() && !live && closes == 1 && commits == 0);
+        check(!Access::Commit(guarded) && commits == 0);
+    }
+    {
+        reset(Scenario::Good);
+        Owner guarded{Owner::Connection(&db)};
+        check(guarded.BeginRestartRecovery(10) && Access::Capture(guarded));
+        check(!Access::Preflight(guarded, false, true, true));
+        check(!guarded.Current() && closes == 1 && commits == 0 && !live);
+    }
+    std::cout << checks << " native owner assertions passed (34 scripted scenarios)\n";
 }
