@@ -57,7 +57,7 @@ Run from commit `8a8eff21` (client and harness unchanged since `5c0c0445`) on a 
 |---|---|---|---|
 | Conformance | `tool-c1/call_conformance_report.json` sha256 `e9b324935d2c412ee399ee45599017e9a56e993443d15d4a65df318989939add` | 0 | 392 checks, 0 failed; 26 scenarios × 3 consumers = 78 runs |
 | Sequence table | `tool-c1/call_conformance_table.md` sha256 `021327dfedf91ba3ab056720204ba6df7c949643b8c2970f15c5bd52e9ebec57` | | Identical to the two development runs |
-| Strict-consumer mutants | MUTANTS_ROW |
+| Strict-consumer mutants | `tool-cm1/call_conformance_mutants.json` sha256 `e62251c0fdf67a05dfe2834f5a2dfe75a7caa0b4b0c1971f5467ad146ee8741b` | 0 | 7 of 7 killed (exit 1 with FAIL lines) |
 
 Checks by class:
 - **208 REAL_MYSQL:** readback, transaction identity and state, statement history, deadlock rollback, partial work.
