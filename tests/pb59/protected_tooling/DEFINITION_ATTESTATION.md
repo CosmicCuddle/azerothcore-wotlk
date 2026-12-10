@@ -63,7 +63,7 @@ Run from commit `3158af0e` (module and harness unchanged since `3c6ca1e5`) on a 
 | Run | Evidence | Exit | Result |
 |---|---|---|---|
 | Acceptance | `tool-d1/definition_attestation_report.json` sha256 `e4a8be3131ee93d6e79d4244c4d5522623450bed9d09e310760e9ee1d4100d3c` | 0 | 196 checks, 0 failed; 36 cases (2 accept, 34 refuse) |
-| Mutants | MUTANTS_ROW |
+| Mutants | `tool-dm1/definition_attestation_mutants.json` sha256 `f0ce904757fbe4b3214d7a001acaab22c30bea567f8f50860a8b6edb49490d8d` | 0 | 16 of 16 killed (exit 1 with FAIL lines) |
 
 **Determinism.** The authority manifest pin was the same,
 `cc9543dbfa45ce35481e756a0985bc6249f567e109dcb9d020d45d4284a339bc`, on three separately initialized disposable
