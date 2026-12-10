@@ -354,10 +354,14 @@ private:
     // Never accept SQL or routine identifiers from the caller.
     template<class VerifyAuthority>
     [[nodiscard]] std::optional<std::uint64_t> ExecuteProtectedMarkerCall(
-        ProtectedCallKind kind, std::array<std::uint8_t, 32> const& permit,
+        ProtectedCallKind kind, std::array<std::uint8_t, 32> const permit,
         VerifyAuthority&& verifyAuthority) noexcept
     {
+        // Snapshot the input before authority callbacks; the second stage
+        // requires a different token and a successful fixed lock CALL.
+        bool const lock = kind == ProtectedCallKind::Lock;
         if (!std::ranges::any_of(permit, [](auto byte) { return byte != 0; }) ||
+            (!lock && (!_markerReservation || *_markerReservation == permit)) ||
             !BeginProtectedCall(kind, verifyAuthority))
         {
             Close();
@@ -387,7 +391,10 @@ private:
             return refuse();
         // Pending CALL results are expected here. Do not use ordinary Execute's
         // post-execute Healthy() check before the strict completion consumer.
-        return CompleteProtectedCall(std::move(statement), kind, verifyAuthority);
+        auto result = CompleteProtectedCall(std::move(statement), kind, verifyAuthority);
+        if (result && lock)
+            _markerReservation = permit;
+        return result;
     }
 
     // Private, not wired to a runtime caller. The independent authority
@@ -454,6 +461,7 @@ private:
     bool _physicalFenceRequested = false;
     bool _attempted = false;
     bool _active = false;
+    std::optional<std::array<std::uint8_t, 32>> _markerReservation;
     std::uint64_t _protectedExpectedGeneration = 0;
     bool _protectedCallStarted = false;
     ProtectedCallPhase _protectedCallPhase = ProtectedCallPhase::None;

@@ -26,6 +26,7 @@ std::uint64_t callValue = 55;
 unsigned checks = 0;
 unsigned callPrepares = 0, callExecutes = 0, executorFault = 0;
 std::string lastCall;
+std::array<std::uint8_t, 32> lastPermit{};
 void check(bool ok, std::source_location where = std::source_location::current())
 {
     if (!ok) { std::cerr << "Failed case " << static_cast<unsigned>(scenario) << " line " << where.line() << '\n'; std::abort(); }
@@ -38,7 +39,7 @@ void reset(Scenario s)
     event = 42; thread = 7; binding = nullptr;
     fetched = advances = authorityCalls = eventReads = commits = closes = statementCloses = 0;
     pending = badOrdinary = commitError = commitLeavesTransaction = false; callValue = 55;
-    callPrepares = callExecutes = executorFault = 0; lastCall.clear();
+    callPrepares = callExecutes = executorFault = 0; lastCall.clear(); lastPermit.fill(0);
 }
 void accessBinding()
 {
@@ -96,6 +97,7 @@ decltype(mysql_stmt_bind_param(nullptr, nullptr)) mysql_stmt_bind_param(MYSQL_ST
     {
         if (p->buffer_type != MYSQL_TYPE_BLOB || p->buffer_length != 32 ||
             static_cast<std::uint8_t const*>(p->buffer)[0] != 9) std::abort();
+        std::copy_n(static_cast<std::uint8_t const*>(p->buffer), lastPermit.size(), lastPermit.begin());
         return executorFault == 3;
     }
     if (kind != Kind::Event || *static_cast<std::uint64_t*>(p->buffer) != 7) std::abort();
@@ -146,12 +148,13 @@ class MySqlRecoveryFence
 {
 public:
     static bool Capture(Owner& owner, std::uint64_t generation = 55) { return owner.CaptureProtectedCallIdentity(generation); }
-    static auto ExecuteMarker(Owner& owner, bool mutation = false, bool permitPresent = true, bool authorized = true)
+    static auto ExecuteMarker(Owner& owner, bool mutation = false, bool permitPresent = true, bool authorized = true,
+        bool reuse = false, bool alterDuringCheck = false)
     {
         std::array<std::uint8_t, 32> permit{};
-        if (permitPresent) permit[0] = 9;
+        if (permitPresent) { permit[0] = 9; permit.back() = mutation && !reuse ? 1 : 0; }
         return owner.ExecuteProtectedMarkerCall(mutation ? Owner::ProtectedCallKind::Mutation : Owner::ProtectedCallKind::Lock,
-            permit, [&]() noexcept { return authorized; });
+            permit, [&]() noexcept { if (alterDuringCheck) permit.back() = 7; return authorized; });
     }
     static bool Preflight(Owner& owner, bool mutation = false, bool authorized = true, bool drift = false)
     {
@@ -371,5 +374,33 @@ int main()
             check(!Access::Commit(executor) && commits == 0);
         }
     }
-    std::cout << checks << " native owner assertions passed (44 scripted scenarios)\n";
+    for (unsigned mode = 0; mode < 4; ++mode)
+    {
+        reset(Scenario::Good);
+        Owner owner{Owner::Connection(&db)};
+        check(owner.BeginRestartRecovery(10) && Access::Capture(owner));
+        if (mode == 2) // No fixed lock execution, even if lower-level phase advanced.
+            check(Access::Complete(owner) == 55);
+        else
+        {
+            check(Access::ExecuteMarker(owner, false, true, true, false, mode == 3) == 55);
+            check(lastPermit.front() == 9 && lastPermit.back() == 0);
+        }
+        auto priorPrepares = callPrepares, priorExecutes = callExecutes;
+        callValue = 1;
+        auto result = Access::ExecuteMarker(owner, true, mode != 1, true, mode == 0, mode == 3);
+        if (mode == 3)
+        {
+            check(result == 1 && lastPermit.front() == 9 && lastPermit.back() == 1);
+            check(callPrepares == priorPrepares + 1 && callExecutes == priorExecutes + 1);
+            check(Access::Commit(owner) && commits == 1 && closes == 1);
+        }
+        else
+        {
+            check(!result && !owner.Current() && closes == 1 && commits == 0);
+            check(callPrepares == priorPrepares && callExecutes == priorExecutes);
+            check(!Access::Commit(owner) && commits == 0);
+        }
+    }
+    std::cout << checks << " native owner assertions passed (48 scripted scenarios)\n";
 }
