@@ -1,6 +1,8 @@
 #pragma once
 
 #include "MySQLWorkaround.h"
+#include "PB59PreparedCallCompletion.h"
+#include "PB59PreparedCallTransactionIdentity.h"
 #include <algorithm>
 #include <array>
 #include <concepts>
@@ -264,6 +266,38 @@ private:
             !(_connection->server_status & SERVER_STATUS_IN_TRANS_READONLY);
     }
 
+    // Reserved for a future fixed protected-operation adapter. No existing
+    // execution path calls these methods. Capture before the first CALL,
+    // under the independently held recovery fence, and retain through commit.
+    [[nodiscard]] bool CaptureProtectedCallIdentity() noexcept
+    {
+        if (_physicalThread && Current() && MatchesPhysicalThread() &&
+            _protectedCallIdentity.Capture(_physicalThread))
+            return true;
+        Close();
+        return false;
+    }
+
+    // The statement must have been executed on this exclusive connection,
+    // using the future fixed protected-operation allowlist. Ordinary Execute
+    // is deliberately unchanged: it rejects pending result sets.
+    template<class VerifyAuthority>
+    [[nodiscard]] std::optional<std::uint64_t> CompleteProtectedCall(
+        Statement statement, VerifyAuthority&& verifyAuthority) noexcept
+    {
+        static_assert(std::is_nothrow_invocable_r_v<bool, VerifyAuthority&>);
+        auto result = FinishPreparedCallScalar(_connection, std::move(statement), _connectionId,
+            [&]() noexcept
+            {
+                return Current() && MatchesPhysicalThread() &&
+                    _protectedCallIdentity.Verify() && verifyAuthority() &&
+                    _protectedCallIdentity.Verify() && Current();
+            });
+        if (!result)
+            Close();
+        return result;
+    }
+
     [[nodiscard]] Statement Execute(std::string_view sql, std::span<MYSQL_BIND> inputs) noexcept
     {
         if (!Healthy())
@@ -288,16 +322,18 @@ private:
 
     [[nodiscard]] std::optional<std::uint64_t> ReadOne(std::string_view sql, std::span<MYSQL_BIND> inputs) noexcept
     {
+        // The statement must be destroyed before its bound storage on
+        // every error path, not only when explicit close succeeds.
+        std::uint64_t value = 0;
+        using BindFlag = std::remove_pointer_t<decltype(MYSQL_BIND{}.is_null)>;
+        BindFlag null = false, error = false;
+        auto result = Param(value);
+        result.is_null = &null;
+        result.error = &error;
         auto statement = Execute(sql, inputs);
         if (!statement || mysql_stmt_field_count(statement.get()) != 1 || mysql_stmt_store_result(statement.get()) ||
             mysql_stmt_num_rows(statement.get()) != 1 || !Healthy())
             return std::nullopt;
-        std::uint64_t value = 0;
-        auto result = Param(value);
-        using BindFlag = std::remove_pointer_t<decltype(result.is_null)>;
-        BindFlag null = false, error = false;
-        result.is_null = &null;
-        result.error = &error;
         if (mysql_stmt_bind_result(statement.get(), &result) || mysql_stmt_fetch(statement.get()) || null || error ||
             mysql_stmt_fetch(statement.get()) != MYSQL_NO_DATA || mysql_stmt_close(statement.release()) || !Healthy())
             return std::nullopt;
@@ -310,6 +346,7 @@ private:
     bool _physicalFenceRequested = false;
     bool _attempted = false;
     bool _active = false;
+    PreparedCallTransactionIdentity<MySqlCustodyConnection> _protectedCallIdentity{*this};
 };
 
 struct MySqlCustodySessionSettings
