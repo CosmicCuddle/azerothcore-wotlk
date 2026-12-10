@@ -294,8 +294,28 @@ private:
         return false;
     }
 
-    enum class ProtectedCallPhase { None, Captured, Locked, MutationComplete };
+    enum class ProtectedCallPhase { None, Captured, LockInFlight, Locked, MutationInFlight, MutationComplete };
     enum class ProtectedCallKind { Lock, Mutation };
+
+    // Admission for the next fixed protected procedure. This is a private
+    // preflight, not permission to execute arbitrary SQL. The future adapter
+    // must hold its independent authority fence and use the same connection.
+    template<class VerifyAuthority>
+    [[nodiscard]] bool BeginProtectedCall(ProtectedCallKind kind, VerifyAuthority&& verifyAuthority) noexcept
+    {
+        static_assert(std::is_nothrow_invocable_r_v<bool, VerifyAuthority&>);
+        bool const lock = kind == ProtectedCallKind::Lock;
+        bool const ordered = lock ? _protectedCallPhase == ProtectedCallPhase::Captured :
+            kind == ProtectedCallKind::Mutation && _protectedCallPhase == ProtectedCallPhase::Locked;
+        if (!ordered || !Current() || !MatchesPhysicalThread() || !_protectedCallIdentity.Verify() ||
+            !verifyAuthority() || !_protectedCallIdentity.Verify() || !Current())
+        {
+            Close();
+            return false;
+        }
+        _protectedCallPhase = lock ? ProtectedCallPhase::LockInFlight : ProtectedCallPhase::MutationInFlight;
+        return true;
+    }
 
     // The statement must have been executed on this exclusive connection,
     // using the future fixed protected-operation allowlist. Ordinary Execute
@@ -306,8 +326,8 @@ private:
     {
         static_assert(std::is_nothrow_invocable_r_v<bool, VerifyAuthority&>);
         bool const lock = kind == ProtectedCallKind::Lock;
-        bool const ordered = lock ? _protectedCallPhase == ProtectedCallPhase::Captured :
-            kind == ProtectedCallKind::Mutation && _protectedCallPhase == ProtectedCallPhase::Locked;
+        bool const ordered = lock ? _protectedCallPhase == ProtectedCallPhase::LockInFlight :
+            kind == ProtectedCallKind::Mutation && _protectedCallPhase == ProtectedCallPhase::MutationInFlight;
         auto result = FinishPreparedCallScalar(_connection, std::move(statement), _connectionId,
             [&]() noexcept
             {
