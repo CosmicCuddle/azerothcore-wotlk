@@ -96,7 +96,7 @@ Further checks in those cases:
 | `retry_missing` | re-reads up to three times | missing, mismatch and consumed cases: 3 reads |
 | `no_terminate_missing` | stays open after a missing answer | gap lock kept; the waiting insert times out with 1205 |
 | `no_terminate_uncertain` | stays open after 1205 | locks and transaction kept; store `NOWAIT` refused with 3572 |
-| `no_linkage` | reads by reservation id only | mismatch case: generation-8 authorization consumed and receipt committed |
+| `no_linkage` | reads by reservation id only | mismatch case: generation-8 authorization consumed, receipt kept |
 
 All 6 are killed by the oracle or the driver's own outcome, not by a harness error.
 
