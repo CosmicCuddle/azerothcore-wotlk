@@ -25,7 +25,8 @@ MUTANTS = {
                               "bool const ready ="),
     "no_commit_authority_check": ("_protectedCallIdentity.Verify() &&\n            verifyAuthority() && "
                                   "_protectedCallIdentity.Verify() && Current();",
-                                  "_protectedCallIdentity.Verify() && Current();"),
+                                  "_protectedCallIdentity.Verify() &&\n            "
+                                  "(static_cast<void>(verifyAuthority), true) && Current();"),
     "no_permit_check": ("if (!std::ranges::any_of(permit, [](auto byte) { return byte != 0; }) ||\n"
                         "            !BeginProtectedCall(kind, verifyAuthority))",
                         "if (!BeginProtectedCall(kind, verifyAuthority))"),
