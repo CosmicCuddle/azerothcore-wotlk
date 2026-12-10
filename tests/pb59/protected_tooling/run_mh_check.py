@@ -517,6 +517,9 @@ class Run:
                               thread_id=res["thread_id"], transaction_event_id=res["transaction_event_id"]),
              "reservation_duplicate_event"),
             (FA, authorization(res, case + "/again"), "authorization_duplicate_reservation"),
+            # Differs in spend and event too, so only the reservation key can refuse it.
+            (FA, authorization(res, case + "/again2", approval_id=hx(case + "/a2"), transaction_event_id=99998),
+             "authorization_duplicate_reservation_only"),
             (FA, authorization(res2, case + "/spend", ledger_instance=res["ledger_instance"],
                                approval_id=res["approval_id"]), "authorization_duplicate_spend"),
             (FA, authorization(res2, case + "/event", transaction_event_id=res["transaction_event_id"],
