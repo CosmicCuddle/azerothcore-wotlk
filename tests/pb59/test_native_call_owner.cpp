@@ -1,0 +1,183 @@
+// Standalone native-header characterization using scripted C API responses.
+// No real database, SQL execution or protected-operation authorization.
+#include "PB59MySqlCustodyConnection.h"
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <source_location>
+
+namespace
+{
+using Owner = PB59::Custody::MySqlCustodyConnection;
+enum class Kind { Connection, Thread, Event, Ordinary, Call };
+enum class Scenario { Good, NoCapture, ChangedEvent, AuthorityRefuses, AuthorityDrift,
+    BadScalar, CloseFails, LostThread, MissingEvent, NormalReadFails };
+Scenario scenario;
+MYSQL db{};
+MYSQL_STMT* live = nullptr;
+MYSQL_RES metadata{};
+MYSQL_FIELD field{};
+MYSQL_BIND* binding = nullptr;
+Kind kind;
+std::uint64_t event = 42, thread = 7;
+unsigned fetched, advances, authorityCalls, eventReads, commits, closes, statementCloses;
+bool pending = false, badOrdinary = false;
+unsigned checks = 0;
+void check(bool ok, std::source_location where = std::source_location::current())
+{
+    if (!ok) { std::cerr << "Failed case " << static_cast<unsigned>(scenario) << " line " << where.line() << '\n'; std::abort(); }
+    ++checks;
+}
+void reset(Scenario s)
+{
+    if (live) std::abort();
+    scenario = s; db = {}; db.server_status = SERVER_STATUS_AUTOCOMMIT;
+    event = 42; thread = 7; binding = nullptr;
+    fetched = advances = authorityCalls = eventReads = commits = closes = statementCloses = 0;
+    pending = badOrdinary = false;
+}
+void accessBinding()
+{
+    if (binding)
+    {
+        auto* value = static_cast<volatile std::uint64_t*>(binding->buffer);
+        *value = *value;
+        using Flag = std::remove_pointer_t<decltype(binding->is_null)>;
+        volatile Flag* null = binding->is_null;
+        volatile Flag* error = binding->error;
+        *null = *null;
+        *error = *error;
+    }
+}
+}
+
+extern "C" {
+unsigned long mysql_thread_id(MYSQL*) { return 10; }
+unsigned int mysql_errno(MYSQL*) { return 0; }
+unsigned int mysql_stmt_errno(MYSQL_STMT*) { return 0; }
+unsigned int mysql_warning_count(MYSQL*) { return 0; }
+decltype(mysql_more_results(nullptr)) mysql_more_results(MYSQL*) { return pending; }
+void mysql_close(MYSQL*) { if (live) std::abort(); ++closes; }
+int mysql_get_option(MYSQL*, enum mysql_option, void* p) { *static_cast<decltype(mysql_more_results(nullptr))*>(p) = false; return 0; }
+int mysql_query(MYSQL* c, const char* q)
+{
+    if (std::string_view(q) == "START TRANSACTION READ WRITE") c->server_status |= SERVER_STATUS_IN_TRANS;
+    return 0;
+}
+decltype(mysql_commit(nullptr)) mysql_commit(MYSQL* c) { ++commits; c->server_status &= ~SERVER_STATUS_IN_TRANS; return 0; }
+MYSQL_STMT* mysql_stmt_init(MYSQL*)
+{
+    if (live) std::abort();
+    fetched = advances = 0; binding = nullptr;
+    live = new MYSQL_STMT{}; return live;
+}
+int mysql_stmt_prepare(MYSQL_STMT*, const char* q, unsigned long n)
+{
+    std::string_view sql(q, n);
+    if (sql == "SELECT CONNECTION_ID()") kind = Kind::Connection;
+    else if (sql == "SELECT PS_CURRENT_THREAD_ID()") kind = Kind::Thread;
+    else if (sql.starts_with("SELECT tx.EVENT_ID")) kind = Kind::Event;
+    else kind = Kind::Ordinary;
+    return 0;
+}
+unsigned long mysql_stmt_param_count(MYSQL_STMT*) { return kind == Kind::Event ? 1 : 0; }
+decltype(mysql_stmt_bind_param(nullptr, nullptr)) mysql_stmt_bind_param(MYSQL_STMT*, MYSQL_BIND* p)
+{
+    if (kind != Kind::Event || *static_cast<std::uint64_t*>(p->buffer) != 7) std::abort();
+    return 0;
+}
+int mysql_stmt_execute(MYSQL_STMT*) { if (kind == Kind::Event) ++eventReads; return 0; }
+unsigned int mysql_stmt_field_count(MYSQL_STMT*) { return advances ? 0 : 1; }
+int mysql_stmt_store_result(MYSQL_STMT*) { return 0; }
+unsigned long long mysql_stmt_num_rows(MYSQL_STMT*) { return kind == Kind::Event && scenario == Scenario::MissingEvent && eventReads > 1 ? 0 : 1; }
+unsigned long long mysql_stmt_affected_rows(MYSQL_STMT*) { return 1; }
+MYSQL_RES* mysql_stmt_result_metadata(MYSQL_STMT*) { return &metadata; }
+unsigned int mysql_num_fields(MYSQL_RES*) { return 1; }
+MYSQL_FIELD* mysql_fetch_fields(MYSQL_RES*) { return &field; }
+void mysql_free_result(MYSQL_RES*) {}
+decltype(mysql_stmt_bind_result(nullptr, nullptr)) mysql_stmt_bind_result(MYSQL_STMT*, MYSQL_BIND* p) { binding = p; return 0; }
+int mysql_stmt_fetch(MYSQL_STMT*)
+{
+    if (++fetched == 2) return MYSQL_NO_DATA;
+    *static_cast<std::uint64_t*>(binding->buffer) = kind == Kind::Connection ? 10 : kind == Kind::Thread ? thread : kind == Kind::Event ? event : 55;
+    *binding->is_null = kind == Kind::Ordinary && badOrdinary;
+    return 0;
+}
+decltype(mysql_stmt_free_result(nullptr)) mysql_stmt_free_result(MYSQL_STMT*) { return 0; }
+int mysql_stmt_next_result(MYSQL_STMT*) { if (++advances == 1) return 0; pending = false; return -1; }
+decltype(mysql_stmt_close(nullptr)) mysql_stmt_close(MYSQL_STMT* s)
+{
+    if (s != live) std::abort();
+    accessBinding(); binding = nullptr; ++statementCloses;
+    delete live; live = nullptr; pending = false;
+    return kind == Kind::Call && scenario == Scenario::CloseFails;
+}
+}
+
+// Test-only definition of the existing friend. No production friend changes.
+namespace PB59::Custody::RecoveryProof
+{
+class MySqlRecoveryFence
+{
+public:
+    static bool Capture(Owner& owner) { return owner.CaptureProtectedCallIdentity(); }
+    static auto Complete(Owner& owner)
+    {
+        Owner::Statement stmt(mysql_stmt_init(&db));
+        kind = Kind::Call; pending = true;
+        field.type = scenario == Scenario::BadScalar ? MYSQL_TYPE_STRING : MYSQL_TYPE_LONGLONG;
+        field.flags = UNSIGNED_FLAG;
+        return owner.CompleteProtectedCall(std::move(stmt), []() noexcept {
+            ++authorityCalls;
+            if (scenario == Scenario::AuthorityDrift) ++event;
+            return scenario != Scenario::AuthorityRefuses;
+        });
+    }
+};
+}
+
+int main()
+{
+    using Access = PB59::Custody::RecoveryProof::MySqlRecoveryFence;
+    for (unsigned i = 0; i < static_cast<unsigned>(Scenario::NormalReadFails); ++i)
+    {
+        reset(static_cast<Scenario>(i));
+        Owner owner{Owner::Connection(&db)};
+        check(owner.BeginRestartRecovery(10));
+        if (scenario != Scenario::NoCapture) check(Access::Capture(owner));
+        if (scenario == Scenario::ChangedEvent) ++event;
+        if (scenario == Scenario::LostThread) ++thread;
+        auto result = Access::Complete(owner);
+        check(!live && !pending);
+        check(commits == 0);
+        if (scenario == Scenario::Good)
+        {
+            check(result == 55 && owner.Current());
+            check(authorityCalls == 1 && eventReads == 3 && closes == 0);
+            check(!owner.Commit() && commits == 0);
+            check(!owner.Current());
+        }
+        else
+        {
+            check(!result && !owner.Current() && !owner.Borrow());
+            check(closes == 1);
+            check(authorityCalls == (scenario == Scenario::AuthorityRefuses || scenario == Scenario::AuthorityDrift ? 1u : 0u));
+            check(!owner.Commit() && commits == 0);
+        }
+        check(closes == 1);
+    }
+    reset(Scenario::NormalReadFails);
+    Owner owner{Owner::Connection(&db)};
+    check(owner.Begin(10));
+    badOrdinary = true;
+    check(!owner.ReadBound("SELECT 55", {}));
+    check(!owner.Current() && !live);
+    owner.Close();
+    check(closes == 1);
+    reset(Scenario::Good);
+    Owner ordinary{Owner::Connection(&db)};
+    check(ordinary.Begin(10));
+    check(ordinary.Commit());
+    check(commits == 1 && closes == 1 && !ordinary.Current());
+    std::cout << checks << " native owner assertions passed (11 scripted scenarios)\n";
+}
