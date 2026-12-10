@@ -29,7 +29,8 @@ MUTANTS = {
                 mysql_close(_db);
                 events.Add("mysql_close", ",\\"after\\":\\"poison\\"");
             }
-            _open = false;''', '''            _poisonStage = where;'''),
+            _open = false;''', '''            (void)events;
+            _poisonStage = where;'''),
 }
 
 

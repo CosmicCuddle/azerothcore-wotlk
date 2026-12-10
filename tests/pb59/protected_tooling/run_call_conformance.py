@@ -115,6 +115,19 @@ SCENARIOS = {
     "implicit_start_transaction": (MARK + "START TRANSACTION;" + SCALAR, "longlong", None,
                                    dict(strict="accepted", applied=True, boundary=True, api=None, naive_false=True)),
 }
+# The reason the strict consumer must give, so a refusal at the right stage for the wrong reason still fails.
+STRICT_REASON = {
+    "null_scalar": "NULL scalar", "null_type": "got type 6", "string_type": "got type 253",
+    "decimal_overflow": "got type 246", "string_truncation": "got type 253",
+    "two_columns": "expected one column, got 2",
+    "zero_rows": "expected one row, got 0", "two_rows": "expected one row, got 2",
+    "extra_result_set": "an extra result set", "no_result_set": "expected one column, got 0",
+    "signal_before_select": "execute failed", "signal_after_select": "error after the scalar",
+    "missing_routine": "prepare failed", "no_execute_privilege": "prepare failed",
+    "lock_wait_after_select": "error after the scalar", "deadlock_after_select": "error after the scalar",
+    "kill_before_result": "execute failed", "kill_during_drain": "error after the scalar",
+    "internal_commit": "SERVER_STATUS_IN_TRANS cleared", "implicit_ddl": "SERVER_STATUS_IN_TRANS cleared",
+}
 KEPT_WITHOUT_COMMIT = {"internal_commit", "internal_commit_restart", "implicit_ddl", "implicit_start_transaction"}
 
 
@@ -359,6 +372,9 @@ class Run:
             want = expect["strict"]
             got = "accepted" if verdict == "accepted" else stage
             self.check(case, f"HARNESS_strict_{want}", got == want, f"{verdict} at {stage}: {call.get('reason')}")
+            if name in STRICT_REASON:
+                self.check(case, "HARNESS_strict_reason", STRICT_REASON[name] in (call.get("reason") or ""),
+                           f"want {STRICT_REASON[name]!r}, got {call.get('reason')!r}")
             commit = rec.get("commit") or {}
             if verdict != "accepted":
                 self.check(case, "HARNESS_strict_poisoned_sends_no_commit", commit.get("sent") is False, commit)
