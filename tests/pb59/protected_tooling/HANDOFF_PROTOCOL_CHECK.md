@@ -89,7 +89,16 @@ Further checks in those cases:
 
 `hp_mutants.py` reruns the suite once per fault. A fault counts as killed only when the run exits 1 with FAIL lines.
 
-FAULT_TABLE
+| Fault | Driver change | Killed by |
+|---|---|---|
+| `premature_read` | reads before the acknowledgement | commit case: issuer insert waits 6 s, 1205, no acknowledgement |
+| `read_without_ack` | reads without an acknowledgement | no-ack cases: 1 read instead of 0 (1205 on the open insert) |
+| `retry_missing` | re-reads up to three times | missing, mismatch and consumed cases: 3 reads |
+| `no_terminate_missing` | stays open after a missing answer | gap lock kept; the waiting insert times out with 1205 |
+| `no_terminate_uncertain` | stays open after 1205 | locks and transaction kept; store `NOWAIT` refused with 3572 |
+| `no_linkage` | reads by reservation id only | mismatch case: generation-8 authorization consumed and receipt committed |
+
+All 6 are killed by the oracle or the driver's own outcome, not by a harness error.
 
 ## Unresolved separate design gates (not accepted by this run)
 
@@ -111,8 +120,10 @@ From the harness at `69f8e34a`, with the pinned files read from `16dfd713` and h
 
 | Run | Exit | Result | Evidence sha256 |
 |---|---|---|---|
-| `hp-f1` | F1_EXIT | F1_RESULT | report `F1_SHA` |
-| `hp-fm1`, driver faults | FM1_EXIT | FM1_RESULT | log `FM1_SHA` |
+| `hp-f1` | 0 | 190 checks / 0 failed, 10 cases | report `037a0bc6…0938` |
+| `hp-fm1`, driver faults | 0 | 6 / 6 killed | log `93afb431…8782` |
+
+Checks by class: SESSION 85, ORACLE 82, PROTOCOL 11, HARNESS 12.
 
 ## Limitations
 
