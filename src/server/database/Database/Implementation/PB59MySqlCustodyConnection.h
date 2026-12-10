@@ -71,8 +71,7 @@ public:
 
     [[nodiscard]] bool Commit() noexcept
     {
-        // Protected work must not use the ordinary commit path. A separate
-        // authority- and event-bound commit path is not implemented yet.
+        // Protected work must not use the ordinary commit path.
         if (_protectedCallStarted)
         {
             Close();
@@ -121,6 +120,12 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> ExecuteMutation(std::string_view sql,
         std::span<MYSQL_BIND> inputs) noexcept
     {
+        // The protected adapter must use only its future fixed procedure path.
+        if (_protectedCallStarted)
+        {
+            Close();
+            return std::nullopt;
+        }
         auto statement = Current() && MatchesPhysicalThread() ? Execute(sql, inputs) : Statement{};
         if (statement && !mysql_stmt_field_count(statement.get()))
         {
@@ -281,29 +286,62 @@ private:
         _protectedCallStarted = true;
         if (_physicalThread && Current() && MatchesPhysicalThread() &&
             _protectedCallIdentity.Capture(_physicalThread))
+        {
+            _protectedCallPhase = ProtectedCallPhase::Captured;
             return true;
+        }
         Close();
         return false;
     }
+
+    enum class ProtectedCallPhase { None, Captured, Locked, MutationComplete };
+    enum class ProtectedCallKind { Lock, Mutation };
 
     // The statement must have been executed on this exclusive connection,
     // using the future fixed protected-operation allowlist. Ordinary Execute
     // is deliberately unchanged: it rejects pending result sets.
     template<class VerifyAuthority>
     [[nodiscard]] std::optional<std::uint64_t> CompleteProtectedCall(
-        Statement statement, VerifyAuthority&& verifyAuthority) noexcept
+        Statement statement, ProtectedCallKind kind, VerifyAuthority&& verifyAuthority) noexcept
     {
         static_assert(std::is_nothrow_invocable_r_v<bool, VerifyAuthority&>);
+        bool const lock = kind == ProtectedCallKind::Lock;
+        bool const ordered = lock ? _protectedCallPhase == ProtectedCallPhase::Captured :
+            kind == ProtectedCallKind::Mutation && _protectedCallPhase == ProtectedCallPhase::Locked;
         auto result = FinishPreparedCallScalar(_connection, std::move(statement), _connectionId,
             [&]() noexcept
             {
-                return Current() && MatchesPhysicalThread() &&
+                return ordered && Current() && MatchesPhysicalThread() &&
                     _protectedCallIdentity.Verify() && verifyAuthority() &&
                     _protectedCallIdentity.Verify() && Current();
-            });
+            }, [lock](std::uint64_t value) noexcept { return lock ? value != 0 : value == 1; });
+        // These response values are the provisional native contract. The
+        // fixed lock routine must return its exact generation (nonzero),
+        // and the final mutation must return exactly one. The future adapter
+        // must independently validate the generation against its proof.
         if (!result)
+        {
             Close();
+            return std::nullopt;
+        }
+        _protectedCallPhase = lock ? ProtectedCallPhase::Locked : ProtectedCallPhase::MutationComplete;
         return result;
+    }
+
+    // Private, not wired to a runtime caller. The independent authority
+    // fence must already be held across this entire call, including COMMIT.
+    // False means not acknowledged, never proof that work was not applied.
+    template<class VerifyAuthority>
+    [[nodiscard]] bool CommitProtectedMutation(VerifyAuthority&& verifyAuthority) noexcept
+    {
+        static_assert(std::is_nothrow_invocable_r_v<bool, VerifyAuthority&>);
+        bool const ready = _protectedCallPhase == ProtectedCallPhase::MutationComplete &&
+            Current() && MatchesPhysicalThread() && _protectedCallIdentity.Verify() &&
+            verifyAuthority() && _protectedCallIdentity.Verify() && Current();
+        bool const acknowledged = ready && mysql_commit(_connection.get()) == 0 &&
+            Healthy() && !(_connection->server_status & SERVER_STATUS_IN_TRANS);
+        Close();
+        return acknowledged;
     }
 
     [[nodiscard]] Statement Execute(std::string_view sql, std::span<MYSQL_BIND> inputs) noexcept
@@ -355,6 +393,7 @@ private:
     bool _attempted = false;
     bool _active = false;
     bool _protectedCallStarted = false;
+    ProtectedCallPhase _protectedCallPhase = ProtectedCallPhase::None;
     PreparedCallTransactionIdentity<MySqlCustodyConnection> _protectedCallIdentity{*this};
 };
 
