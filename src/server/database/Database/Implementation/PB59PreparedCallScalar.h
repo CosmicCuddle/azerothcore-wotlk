@@ -5,63 +5,77 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 namespace PB59::Custody
 {
-// Consume an already executed, fixed prepared CALL. The owning lease must
-// invalidate and close on every failure, and must reattest the physical
-// thread, session and authority before any subsequent operation. This helper
-// does not execute SQL, authorize a mutation, commit, or release custody.
-// The caller must own both handles exclusively on the same physical session.
-[[nodiscard]] inline std::optional<std::uint64_t> ReadPreparedCallScalar(
-    MYSQL* connection, MYSQL_STMT* statement, std::uint64_t connectionId) noexcept
+// Stable storage for a single prepared CALL. The exclusive statement/connection
+// owner must declare this before its handles (or otherwise keep it alive until
+// both handles are closed), including all error paths. No reusing or moving a
+// bound buffer. This is response parsing, not authorization or commit proof.
+class PreparedCallScalarStorage final
 {
-    auto const healthy = [&]() noexcept
+public:
+    PreparedCallScalarStorage() = default;
+    PreparedCallScalarStorage(PreparedCallScalarStorage const&) = delete;
+    PreparedCallScalarStorage& operator=(PreparedCallScalarStorage const&) = delete;
+    PreparedCallScalarStorage(PreparedCallScalarStorage&&) = delete;
+    PreparedCallScalarStorage& operator=(PreparedCallScalarStorage&&) = delete;
+
+    [[nodiscard]] std::optional<std::uint64_t> Read(
+        MYSQL* connection, MYSQL_STMT* statement, std::uint64_t connectionId) noexcept
     {
-        return connection && statement && connectionId &&
-            mysql_thread_id(connection) == connectionId &&
-            (connection->server_status & SERVER_STATUS_IN_TRANS) &&
-            !(connection->server_status & SERVER_STATUS_IN_TRANS_READONLY) &&
-            !mysql_errno(connection) && !mysql_stmt_errno(statement) &&
-            !mysql_warning_count(connection);
-    };
-    if (!healthy() || mysql_stmt_field_count(statement) != 1)
-        return std::nullopt;
+        if (std::exchange(_attempted, true))
+            return std::nullopt;
+        auto const healthy = [&]() noexcept
+        {
+            return connection && statement && connectionId &&
+                mysql_thread_id(connection) == connectionId &&
+                (connection->server_status & SERVER_STATUS_IN_TRANS) &&
+                !(connection->server_status & SERVER_STATUS_IN_TRANS_READONLY) &&
+                !mysql_errno(connection) && !mysql_stmt_errno(statement) &&
+                !mysql_warning_count(connection);
+        };
+        if (!healthy() || mysql_stmt_field_count(statement) != 1)
+            return std::nullopt;
 
-    // Reject missing metadata and implicit numeric/string conversions.
-    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> metadata(
-        mysql_stmt_result_metadata(statement), &mysql_free_result);
-    if (!metadata || mysql_num_fields(metadata.get()) != 1)
-        return std::nullopt;
-    auto const* field = mysql_fetch_fields(metadata.get());
-    if (!field || field->type != MYSQL_TYPE_LONGLONG || !(field->flags & UNSIGNED_FLAG) || !healthy())
-        return std::nullopt;
-    metadata.reset();
+        std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> metadata(
+            mysql_stmt_result_metadata(statement), &mysql_free_result);
+        if (!metadata || mysql_num_fields(metadata.get()) != 1)
+            return std::nullopt;
+        auto const* field = mysql_fetch_fields(metadata.get());
+        if (!field || field->type != MYSQL_TYPE_LONGLONG || !(field->flags & UNSIGNED_FLAG) || !healthy())
+            return std::nullopt;
+        metadata.reset();
 
-    std::uint64_t value = 0;
-    MYSQL_BIND output{};
-    using BindFlag = std::remove_pointer_t<decltype(output.is_null)>;
-    BindFlag isNull = false, error = false;
-    output.buffer_type = MYSQL_TYPE_LONGLONG;
-    output.buffer = &value;
-    output.is_unsigned = true;
-    output.is_null = &isNull;
-    output.error = &error;
-    if (mysql_stmt_bind_result(statement, &output) || !healthy() ||
-        mysql_stmt_fetch(statement) != 0 || isNull || error || !healthy())
-        return std::nullopt;
-    auto const scalar = value;
-    // Fetch at most two rows. Do not buffer an unbounded unexpected result.
-    if (mysql_stmt_fetch(statement) != MYSQL_NO_DATA || !healthy() ||
-        mysql_stmt_free_result(statement) || !healthy())
-        return std::nullopt;
+        _output.buffer_type = MYSQL_TYPE_LONGLONG;
+        _output.buffer = &_value;
+        _output.is_unsigned = true;
+        _output.is_null = &_isNull;
+        _output.error = &_error;
+        if (mysql_stmt_bind_result(statement, &_output) || !healthy() ||
+            mysql_stmt_fetch(statement) != 0 || _isNull || _error || !healthy())
+            return std::nullopt;
+        auto const scalar = _value;
+        if (mysql_stmt_fetch(statement) != MYSQL_NO_DATA || !healthy() ||
+            mysql_stmt_free_result(statement) || !healthy())
+            return std::nullopt;
 
-    // A prepared CALL must finish with exactly one status, not another row set.
-    if (mysql_stmt_next_result(statement) != 0 || !healthy() ||
-        mysql_stmt_field_count(statement) != 0)
-        return std::nullopt;
-    if (mysql_stmt_next_result(statement) != -1 || !healthy() || mysql_more_results(connection))
-        return std::nullopt;
-    return scalar;
-}
+        if (mysql_stmt_next_result(statement) != 0 || !healthy() ||
+            mysql_stmt_field_count(statement) != 0)
+            return std::nullopt;
+        if (mysql_stmt_next_result(statement) != -1 || !healthy() || mysql_more_results(connection))
+            return std::nullopt;
+        // Only the wire response is checked. Same-transaction EVENT_ID and
+        // independent definition/authority fence checks belong to the owner.
+        return scalar;
+    }
+
+private:
+    using BindFlag = std::remove_pointer_t<decltype(MYSQL_BIND{}.is_null)>;
+    std::uint64_t _value = 0;
+    BindFlag _isNull = false, _error = false;
+    MYSQL_BIND _output{};
+    bool _attempted = false;
+};
 }
