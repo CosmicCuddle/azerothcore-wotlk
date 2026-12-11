@@ -275,6 +275,37 @@ void ScriptMgr::OnPlayerSave(Player* player)
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_SAVE, script->OnPlayerSave(player));
 }
 
+bool ScriptMgr::TryReadPB59AutoGearProgression(Player* player, uint8& raw, uint8& effective)
+{
+    raw = effective = 0;
+    auto const& hooks = ScriptRegistry<PlayerScript>::EnabledHooks;
+    if (!player || hooks.size() <= PLAYERHOOK_ON_PB59_AUTOGEAR_PROGRESSION)
+        return false;
+
+    constexpr uint8 MaxProgressionStage = 18;
+    uint8 verifiedRaw = 0;
+    uint8 verifiedEffective = 0;
+    bool found = false;
+    for (PlayerScript* script : hooks[PLAYERHOOK_ON_PB59_AUTOGEAR_PROGRESSION])
+    {
+        uint8 candidateRaw = 0;
+        uint8 candidateEffective = 0;
+        if (!script->OnPlayerPB59AutoGearProgression(player, candidateRaw, candidateEffective))
+            continue;
+
+        if (found || candidateRaw > MaxProgressionStage || candidateEffective > candidateRaw)
+            return false;
+
+        found = true;
+        verifiedRaw = candidateRaw;
+        verifiedEffective = candidateEffective;
+    }
+
+    raw = verifiedRaw;
+    effective = verifiedEffective;
+    return found;
+}
+
 void ScriptMgr::OnPlayerDelete(ObjectGuid guid, uint32 accountId)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_DELETE, script->OnPlayerDelete(guid, accountId));
