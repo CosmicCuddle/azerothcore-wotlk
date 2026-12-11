@@ -242,6 +242,7 @@ enum PlayerHook
     PLAYERHOOK_ON_BEFORE_RECEIVE_SPELL_LIST_FROM_TRAINER,
     PLAYERHOOK_ON_GET_TRAINER_SPELL_STATE,
     PLAYERHOOK_ON_AFTER_TRAIN_SPELL,
+    PLAYERHOOK_ON_PB59_AUTOGEAR_PROGRESSION,
     PLAYERHOOK_END
 };
 
@@ -988,6 +989,12 @@ public:
      * @param spellId The id of the trainer spell that was bought
      */
     virtual void OnPlayerAfterTrainSpell(Player* /*player*/, Creature* /*trainer*/, uint32 /*spellId*/) {}
+
+    // Reports a verified stage pair when the script provides one.
+    virtual bool OnPlayerPB59AutoGearProgression(Player* /*player*/, uint8& /*raw*/, uint8& /*effective*/)
+    {
+        return false;
+    }
 };
 
 #endif
