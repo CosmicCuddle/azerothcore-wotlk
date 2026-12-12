@@ -819,6 +819,7 @@ public:
     typedef std::unordered_map<ObjectGuid::LowType, std::vector<float>> CreatureSparringContainer;
 
     GameObjectTemplate const* GetGameObjectTemplate(uint32 entry);
+    GameObjectTemplate const* GetGameObjectTemplate(uint32 entry) const;
     bool IsGameObjectStaticTransport(uint32 entry);
     [[nodiscard]] GameObjectTemplateContainer const* GetGameObjectTemplates() const { return &_gameObjectTemplateStore; }
     int LoadReferenceVendor(int32 vendor, int32 item_id, std::set<uint32>* skip_vendors);
@@ -828,6 +829,7 @@ public:
     void AddGameobjectInfo(GameObjectTemplate* goinfo);
 
     CreatureTemplate const* GetCreatureTemplate(uint32 entry);
+    CreatureTemplate const* GetCreatureTemplate(uint32 entry) const;
     [[nodiscard]] CreatureTemplateContainer const* GetCreatureTemplates() const { return &_creatureTemplateStore; }
     CreatureModelInfo const* GetCreatureModelInfo(uint32 modelId) const;
     CreatureModelInfo const* GetCreatureModelRandomGender(CreatureModel* model, CreatureTemplate const* creatureTemplate) const;
@@ -1746,6 +1748,7 @@ private:
     CatalogLoadStatus _catalogGameObjectPlacements;
     CatalogLoadStatus _catalogSpawnGroups;
     CatalogLoadStatus _catalogLinkedRespawns;
+    CatalogLoadStatus _catalogInstanceEncounters;
 
     CreatureDataContainer _creatureDataStore;
     CreatureTemplateContainer _creatureTemplateStore;

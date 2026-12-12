@@ -43,7 +43,7 @@ struct CreatureTemplate
 struct GameObjectTemplate
 {
     uint32 type, displayId;
-    struct { uint32 lootId, lockId; int32 questId; } chest;
+    struct { uint32 lootId, lockId; uint32 questId; } chest;
     uint32 GetLootId() const { return chest.lootId; }
 };
 struct ItemTemplate
@@ -54,6 +54,10 @@ struct ItemTemplate
 
 struct Creature {};
 struct GameObject {};
+struct Pool {};
+enum EncounterCreditType { ENCOUNTER_CREDIT_KILL_CREATURE, ENCOUNTER_CREDIT_CAST_SPELL };
+struct DungeonEncounterEntry { uint32 id, mapId, difficulty; };
+struct DungeonEncounter { DungeonEncounterEntry const* dbcEntry; EncounterCreditType creditType; uint32 creditEntry; };
 
 template <typename Map>
 auto Lookup(Map const& map, uint32 key) -> typename Map::mapped_type const*
@@ -69,7 +73,8 @@ struct ObjectMgr
     std::unordered_map<uint32, CatalogPlacementJoin> _catalogCreaturePlacementJoins, _catalogGameObjectPlacementJoins;
     CatalogLoadStatus _catalogCreatureTemplates, _catalogGameObjectTemplates, _catalogItemTemplates,
         _catalogCreaturePlacements, _catalogCreatureAlternates, _catalogGameObjectPlacements,
-        _catalogSpawnGroups, _catalogLinkedRespawns;
+        _catalogSpawnGroups, _catalogLinkedRespawns, _catalogInstanceEncounters;
+    std::unordered_map<uint32, std::vector<DungeonEncounter const*>> _dungeonEncounterStore;
     std::unordered_map<uint32, CreatureTemplate> creatures;
     std::unordered_map<uint32, CreatureData> creatureSpawns;
     std::unordered_map<uint32, GameObjectTemplate> gameObjects;
@@ -103,12 +108,15 @@ inline bool GetMapDifficultyData(uint16 mapId, Difficulty difficulty) { return m
 
 struct PoolMgr
 {
-    std::unordered_map<uint32, uint32> creaturePools;
+    std::unordered_map<uint32, uint32> creaturePools, parentPools;
     template <typename T>
     uint32 IsPartOfAPool(uint32 key) const
     {
         if constexpr (std::is_same_v<T, Creature>)
             if (auto value = Lookup(creaturePools, key))
+                return *value;
+        if constexpr (std::is_same_v<T, Pool>)
+            if (auto value = Lookup(parentPools, key))
                 return *value;
         return 0;
     }
@@ -124,3 +132,12 @@ struct LootStore
 inline LootStore LootTemplates_Creature, LootTemplates_Gameobject, LootTemplates_Item;
 inline bool hasVerifiedLoot = true;
 inline bool GetCatalogStartupSources() { return hasVerifiedLoot; }
+
+struct GameEventMgr
+{
+    std::unordered_map<uint32, std::vector<int16>> pools;
+    bool complete = true;
+    auto const* GetCatalogPoolEvents() const { return complete ? &pools : nullptr; }
+};
+inline GameEventMgr gameEventMgr;
+inline auto* sGameEventMgr = &gameEventMgr;

@@ -18,6 +18,7 @@
 #ifndef ACORE_GAMEEVENT_MGR_H
 #define ACORE_GAMEEVENT_MGR_H
 
+#include "CatalogLoadStatus.h"
 #include "Common.h"
 #include "ObjectGuid.h"
 #include "SharedDefines.h"
@@ -109,6 +110,12 @@ public:
     [[nodiscard]] GameEventDataMap const& GetEventMap() const { return _gameEvent; }
     [[nodiscard]] bool CheckOneGameEvent(uint16 entry) const;
     [[nodiscard]] uint32 NextCheck(uint16 entry) const;
+    using CatalogPoolEvents = std::unordered_map<uint32, std::vector<int16>>;
+    [[nodiscard]] CatalogPoolEvents const* GetCatalogPoolEvents() const
+    {
+        return _catalogPoolEventStatus.IsComplete() ? &_catalogPoolEvents : nullptr;
+    }
+
     void LoadFromDB();
     void LoadHolidayDates();
     uint32 Update();
@@ -186,6 +193,8 @@ private:
     GameEventQuestMap _gameEventGameObjectQuests;
     GameEventNPCVendorMap _gameEventVendors;
     GameEventModelEquipMap _gameEventModelEquip;
+    CatalogLoadStatus _catalogPoolEventStatus;
+    CatalogPoolEvents _catalogPoolEvents;
     GameEventIdMap    _gameEventPoolIds;
     GameEventDataMap  _gameEvent;
     GameEventBitmask  _gameEventBattlegroundHolidays;

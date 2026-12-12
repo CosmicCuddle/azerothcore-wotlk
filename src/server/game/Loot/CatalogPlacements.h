@@ -17,6 +17,7 @@ enum class CatalogPlacementProvenance : uint8
     Event,
     Pool,
     Mixed,
+    EventPool,
     Unknown
 };
 
@@ -25,6 +26,7 @@ struct CatalogPlacementMembership
 {
     std::vector<int16> events;
     std::vector<uint32> pools;
+    std::vector<int16> poolEvents;
     bool hasUnconditionalRow = false;
 
     void Observe(int16 event, uint32 pool);
@@ -68,7 +70,17 @@ struct CatalogChestLootAssociation
     uint32 spawnId;
     std::optional<uint32> lootId;
     uint32 lockId;
-    int32 questId;
+    uint32 questId;
+};
+
+struct CatalogEncounterLootAssociation
+{
+    uint32 encounterId;
+    uint32 mapId;
+    uint32 difficulty;
+    uint32 creditEntry;
+    uint32 effectiveEntry;
+    std::optional<uint32> lootId;
 };
 
 struct CatalogPlacements
@@ -77,6 +89,7 @@ struct CatalogPlacements
     std::vector<CatalogCreatureLootAssociation> creatureLoot;
     std::vector<CatalogGameObjectPlacement> gameObjects;
     std::vector<CatalogChestLootAssociation> chestLoot;
+    std::vector<CatalogEncounterLootAssociation> encounterLoot;
     std::vector<uint32> containerLootItems; // Native ordinary item loot roots.
 };
 

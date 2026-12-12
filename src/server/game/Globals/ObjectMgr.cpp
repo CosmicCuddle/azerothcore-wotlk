@@ -6686,12 +6686,16 @@ InstanceTemplate const* ObjectMgr::GetInstanceTemplate(uint32 mapID)
 
 void ObjectMgr::LoadInstanceEncounters()
 {
+    _catalogInstanceEncounters = {};
+    auto& catalog = _catalogInstanceEncounters;
     uint32 oldMSTime = getMSTime();
 
     //                                                 0         1            2                3
-    QueryResult result = WorldDatabase.Query("SELECT entry, creditType, creditEntry, lastEncounterDungeon FROM instance_encounters");
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT entry, creditType, creditEntry, lastEncounterDungeon FROM instance_encounters", &catalog.bufferedRows);
     if (!result)
     {
+        catalog.rejectedRows = _dungeonEncounterStore.size();
+        catalog.finished = true;
         LOG_WARN("server.loading", ">> Loaded 0 instance encounters, table is empty!");
         LOG_INFO("server.loading", " ");
         return;
@@ -6701,6 +6705,7 @@ void ObjectMgr::LoadInstanceEncounters()
     std::map<uint32, DungeonEncounterEntry const*> dungeonLastBosses;
     do
     {
+        ++catalog.visitedRows;
         Field* fields = result->Fetch();
         uint32 entry = fields[0].Get<uint32>();
         uint8 creditType = fields[1].Get<uint8>();
@@ -6764,6 +6769,13 @@ void ObjectMgr::LoadInstanceEncounters()
         encounters.push_back(new DungeonEncounter(dungeonEncounter, EncounterCreditType(creditType), creditEntry, lastEncounterDungeon));
         ++count;
     } while (result->NextRow());
+    catalog.rejectedRows = catalog.visitedRows - count;
+    uint64 retainedEncounterCount = 0;
+    for (auto const& [_, encounters] : _dungeonEncounterStore)
+        retainedEncounterCount += encounters.size();
+    if (retainedEncounterCount != count)
+        ++catalog.rejectedRows;
+    catalog.finished = true;
 
     LOG_INFO("server.loading", ">> Loaded {} Instance Encounters in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -11263,6 +11275,11 @@ void ObjectMgr::LoadFactionChangeTitles()
 
 GameObjectTemplate const* ObjectMgr::GetGameObjectTemplate(uint32 entry)
 {
+    return static_cast<ObjectMgr const&>(*this).GetGameObjectTemplate(entry);
+}
+
+GameObjectTemplate const* ObjectMgr::GetGameObjectTemplate(uint32 entry) const
+{
     GameObjectTemplateContainer::const_iterator itr = _gameObjectTemplateStore.find(entry);
     if (itr != _gameObjectTemplateStore.end())
         return &(itr->second);
@@ -11286,6 +11303,11 @@ GameObjectTemplateAddon const* ObjectMgr::GetGameObjectTemplateAddon(uint32 entr
 }
 
 CreatureTemplate const* ObjectMgr::GetCreatureTemplate(uint32 entry)
+{
+    return static_cast<ObjectMgr const&>(*this).GetCreatureTemplate(entry);
+}
+
+CreatureTemplate const* ObjectMgr::GetCreatureTemplate(uint32 entry) const
 {
     return entry < _creatureTemplateStoreFast.size() ? _creatureTemplateStoreFast[entry] : nullptr;
 }

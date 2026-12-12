@@ -1016,10 +1016,12 @@ void GameEventMgr::LoadEventPoolData()
 {
     LOG_INFO("server.loading", "Loading Game Event Pool Data...");
 
+    _catalogPoolEventStatus = {};
+    _catalogPoolEvents.clear();
     uint32 oldMSTime = getMSTime();
 
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_SEL_GAME_EVENT_POOL_DATA);
-    PreparedQueryResult result = WorldDatabase.Query(stmt);
+    PreparedQueryResult result = WorldDatabase.QueryWithRowCount(stmt, &_catalogPoolEventStatus.bufferedRows);
 
     if (!result)
     {
@@ -1031,6 +1033,7 @@ void GameEventMgr::LoadEventPoolData()
         uint32 count = 0;
         do
         {
+            ++_catalogPoolEventStatus.visitedRows;
             Field* fields = result->Fetch();
 
             uint32 entry = fields[0].Get<uint32>();
@@ -1053,12 +1056,18 @@ void GameEventMgr::LoadEventPoolData()
             IdList& poollist = _gameEventPoolIds[internal_event_id];
             poollist.push_back(entry);
 
+            if (entry && eventId)
+                _catalogPoolEvents[entry].push_back(eventId);
+            else
+                ++_catalogPoolEventStatus.rejectedRows;
             ++count;
         } while (result->NextRow());
+        _catalogPoolEventStatus.rejectedRows += _catalogPoolEventStatus.visitedRows - count;
 
         LOG_INFO("server.loading", ">> Loaded {} Pools For Game Events in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
         LOG_INFO("server.loading", " ");
     }
+    _catalogPoolEventStatus.finished = true;
 }
 
 void GameEventMgr::LoadFromDB()

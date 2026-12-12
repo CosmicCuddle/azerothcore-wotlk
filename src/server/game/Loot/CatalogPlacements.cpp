@@ -6,10 +6,12 @@
 #include "CatalogPlacements.h"
 #include "CatalogStartupSources.h"
 #include "DBCStores.h"
+#include "GameEventMgr.h"
 #include "ObjectMgr.h"
 #include "PoolMgr.h"
 #include <algorithm>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 
 void CatalogPlacementMembership::Observe(int16 event, uint32 pool)
@@ -28,7 +30,7 @@ CatalogPlacementProvenance CatalogPlacementMembership::Classify(bool otherRestri
     if (!events.empty())
         return CatalogPlacementProvenance::Event;
     if (!pools.empty())
-        return CatalogPlacementProvenance::Pool;
+        return poolEvents.empty() ? CatalogPlacementProvenance::Pool : CatalogPlacementProvenance::EventPool;
     return hasUnconditionalRow && !otherRestriction ? CatalogPlacementProvenance::Ordinary
                                                     : CatalogPlacementProvenance::Unknown;
 }
@@ -99,11 +101,15 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
 {
     if (!GetCatalogStartupSources())
         return std::nullopt;
-    for (auto const* receipt :
-         {&_catalogCreatureTemplates, &_catalogGameObjectTemplates, &_catalogItemTemplates, &_catalogCreaturePlacements,
-          &_catalogCreatureAlternates, &_catalogGameObjectPlacements, &_catalogSpawnGroups, &_catalogLinkedRespawns})
+    for (auto const* receipt : {&_catalogCreatureTemplates, &_catalogGameObjectTemplates, &_catalogItemTemplates,
+                                &_catalogCreaturePlacements, &_catalogCreatureAlternates, &_catalogGameObjectPlacements,
+                                &_catalogSpawnGroups, &_catalogLinkedRespawns, &_catalogInstanceEncounters})
         if (!receipt->IsComplete())
             return std::nullopt;
+
+    auto const* poolEvents = sGameEventMgr->GetCatalogPoolEvents();
+    if (!poolEvents)
+        return std::nullopt;
 
     auto const copyPlacement = [&](CatalogPlacementJoin const& join, SpawnData const& spawn, uint32 entry,
                                    ObjectGuid guid, uint32 nativePool, bool otherRestriction)
@@ -111,6 +117,19 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
         CatalogPlacementMembership membership = join.membership;
         if (nativePool && std::ranges::find(membership.pools, nativePool) == membership.pools.end())
             membership.pools.push_back(nativePool);
+        for (uint32 direct : membership.pools)
+        {
+            std::unordered_set<uint32> ancestors;
+            for (uint32 pool = direct; pool && ancestors.insert(pool).second;
+                 pool = sPoolMgr->IsPartOfAPool<Pool>(pool))
+                if (auto const found = poolEvents->find(pool); found != poolEvents->end())
+                    membership.poolEvents.insert(membership.poolEvents.end(), found->second.begin(),
+                                                 found->second.end());
+        }
+        std::ranges::sort(membership.poolEvents);
+        auto const duplicateEvents = std::ranges::unique(membership.poolEvents);
+        membership.poolEvents.erase(duplicateEvents.begin(), duplicateEvents.end());
+
         auto provenance = membership.Classify(otherRestriction || spawn.ScriptId || spawn.spawnGroupId ||
                                               spawn.phaseMask != PHASEMASK_NORMAL || GetLinkedRespawnGuid(guid));
         if (!spawn.dbData || !join.consistent || join.entry != entry || join.mapId != spawn.mapid ||
@@ -121,6 +140,7 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
     };
 
     CatalogPlacements snapshot;
+    std::unordered_set<uint32> placedCreatureEntries;
     for (auto const& [spawnId, join] : _catalogCreaturePlacementJoins)
     {
         auto const* spawn = GetCreatureData(spawnId);
@@ -138,6 +158,7 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
         {
             if (!entry)
                 continue;
+            placedCreatureEntries.insert(entry);
             auto const* normal = GetCreatureTemplate(entry);
             if (!normal)
                 return std::nullopt;
@@ -149,6 +170,7 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
                                                                        sMapStore.LookupEntry(spawn->mapid)->IsRaid());
                 if (!resolved.valid)
                     return std::nullopt;
+                placedCreatureEntries.insert(resolved.info->Entry);
                 uint32 npcFlags, unitFlags, dynamicFlags;
                 ChooseCreatureFlags(resolved.info, npcFlags, unitFlags, dynamicFlags, spawn);
                 snapshot.creatureLoot.push_back({spawnId, diff, entry, resolved.info->Entry, npcFlags,
@@ -172,6 +194,30 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
                                           object->chest.lockId, object->chest.questId});
     }
 
+    for (auto const& [_, encounters] : _dungeonEncounterStore)
+    {
+        for (auto const* encounter : encounters)
+        {
+            if (encounter->creditType != ENCOUNTER_CREDIT_KILL_CREATURE ||
+                placedCreatureEntries.contains(encounter->creditEntry))
+                continue;
+
+            auto const& dbc = *encounter->dbcEntry;
+            auto const* map = sMapStore.LookupEntry(dbc.mapId);
+            auto const* creature = GetCreatureTemplate(encounter->creditEntry);
+            if (!map || !creature || dbc.difficulty >= MAX_DIFFICULTY ||
+                !GetMapDifficultyData(dbc.mapId, Difficulty(dbc.difficulty)))
+                return std::nullopt;
+
+            auto const resolved = ResolveCatalogCreatureDifficulty(*this, *creature, dbc.difficulty, map->IsRaid());
+            if (!resolved.valid)
+                return std::nullopt;
+            snapshot.encounterLoot.push_back({dbc.id, dbc.mapId, dbc.difficulty, encounter->creditEntry,
+                                              resolved.info->Entry,
+                                              VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid)});
+        }
+    }
+
     for (auto const& [entry, item] : *GetItemTemplateStore())
         if (item.HasFlag(ITEM_FLAG_HAS_LOOT) && LootTemplates_Item.HaveLootFor(entry))
             snapshot.containerLootItems.push_back(entry);
@@ -181,6 +227,7 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
                       [](auto const& row) { return std::tuple{row.spawnId, row.spawnEntry, row.difficulty}; });
     std::ranges::sort(snapshot.gameObjects, {}, [](auto const& row) { return row.placement.spawnId; });
     std::ranges::sort(snapshot.chestLoot, {}, &CatalogChestLootAssociation::spawnId);
+    std::ranges::sort(snapshot.encounterLoot, {}, &CatalogEncounterLootAssociation::encounterId);
     std::ranges::sort(snapshot.containerLootItems);
     return snapshot;
 }

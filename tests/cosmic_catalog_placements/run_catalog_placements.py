@@ -22,6 +22,7 @@ def loader_contracts():
         ("LoadGameobjects", "_catalogGameObjectPlacements"),
         ("LoadSpawnGroups", "_catalogSpawnGroups"),
         ("LoadLinkedRespawn", "_catalogLinkedRespawns"),
+        ("LoadInstanceEncounters", "_catalogInstanceEncounters"),
     ):
         body = source.split(f"void ObjectMgr::{name}()", 1)[1].split("\n}", 1)[0]
         assert body.index(status + " = {};") < body.index("QueryWithRowCount("), name
@@ -47,7 +48,7 @@ def main():
                                       "using uint8 = std::uint8_t; using uint16 = std::uint16_t; using uint32 = std::uint32_t;\n",
                                       encoding="utf-8")
         (temp / "CatalogPlacementJoin.inc").write_text(join, encoding="utf-8")
-        for header in ("CatalogStartupSources.h", "DBCStores.h", "ObjectMgr.h", "PoolMgr.h"):
+        for header in ("CatalogStartupSources.h", "DBCStores.h", "GameEventMgr.h", "ObjectMgr.h", "PoolMgr.h"):
             (temp / header).write_text('#include "catalog_fixture.h"\n', encoding="utf-8")
         (temp / "CatalogPlacements.cpp").write_bytes((GAME / "Loot/CatalogPlacements.cpp").read_bytes())
         exe = temp / ("catalog_placements.exe" if os.name == "nt" else "catalog_placements")
