@@ -25,6 +25,7 @@
 #include "Banner.h"
 #include "BattlegroundMgr.h"
 #include "BigNumber.h"
+#include "CatalogStartupSources.h"
 #include "CliRunnable.h"
 #include "Common.h"
 #include "Config.h"
@@ -396,6 +397,7 @@ int main(int argc, char** argv)
 
     LOG_INFO("server.worldserver", "{} (worldserver-daemon) ready...", GitRevision::GetFullVersion());
 
+    CaptureCatalogStartupSources();
     sScriptMgr->OnStartup();
 
     // Launch CliRunnable thread

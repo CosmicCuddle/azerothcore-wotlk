@@ -16,6 +16,7 @@
  */
 
 #include "LootMgr.h"
+#include "CatalogStartupSources.h"
 #include "Containers.h"
 #include "DisableMgr.h"
 #include "Group.h"
@@ -184,6 +185,9 @@ uint32 LootStore::LoadLootTable()
     LootTemplateMap::const_iterator tab;
 
     // Clearing store (for reloading case)
+    if (this == &LootTemplates_Creature || this == &LootTemplates_Gameobject || this == &LootTemplates_Item ||
+        this == &LootTemplates_Reference)
+        InvalidateCatalogStartupSources();
     Clear();
 
     //                                                  0     1            2               3         4         5             6
