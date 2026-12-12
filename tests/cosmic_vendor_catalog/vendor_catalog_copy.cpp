@@ -118,6 +118,9 @@ struct FixtureDatabase
 
 FixtureDatabase WorldDatabase;
 
+unsigned catalogInvalidations = 0;
+void InvalidateCatalogStartupSources() { ++catalogInvalidations; }
+
 struct FixtureCosts : std::unordered_map<uint32, ItemExtendedCostEntry>
 {
     ItemExtendedCostEntry const* LookupEntry(uint32 id) const
@@ -258,6 +261,7 @@ void TestOrdinaryAndEventOffers(ObjectMgr& mgr)
     Check(firstVendor && firstVendor->items.size() == 4 && secondVendor && secondVendor->items.size() == 2,
           "The existing cache should keep accepted pairs and continue rejecting invalid stock, costs and duplicates");
 
+    unsigned const beforeEvent = catalogInvalidations;
     mgr.AddVendorItem(10, 555, 0, 0, 0, false);
     mgr.AddVendorItem(30, 556, 0, 0, 0, false);
     auto const* eventVendor = mgr.GetNpcVendorItemList(30);
@@ -268,6 +272,7 @@ void TestOrdinaryAndEventOffers(ObjectMgr& mgr)
               !HasOffer(afterEvent.offers, 10, 555, 0, Items{}) && !HasOffer(afterEvent.offers, 30, 556, 0, Items{}),
           "Event additions and removals must not change the ordinary snapshot");
     Check(WorldDatabase.writes == 0, "Reads and event-style operations should perform no persistent writes");
+    Check(catalogInvalidations == beforeEvent, "Transient event operations must keep captured ordinary inputs usable");
 
     std::set<uint32> skip;
     auto const loaded = mgr.LoadReferenceVendor(40, 201, &skip);
@@ -360,6 +365,16 @@ void TestAuthoritativeRows(ObjectMgr& mgr)
     Check(!rejected.status.IsComplete() && rejected.status.rejectedRows == 1,
           "A fully read query with a rejected cost must stay incomplete");
 }
+
+void TestPersistentEditsInvalidate(ObjectMgr& mgr)
+{
+    unsigned const initial = catalogInvalidations;
+    mgr.AddVendorItem(50, 500, 0, 0, 0, true);
+    Check(catalogInvalidations == initial + 1 && WorldDatabase.writes == 1,
+          "A persistent add must invalidate and preserve its database operation");
+    Check(mgr.RemoveVendorItem(50, 500, true) && catalogInvalidations == initial + 2 && WorldDatabase.writes == 2,
+          "A persistent removal must invalidate and preserve its database operation");
+}
 } // namespace
 
 int main()
@@ -369,6 +384,7 @@ int main()
     TestOrdinaryAndEventOffers(mgr);
     TestRepeatedAndInterruptedLoads(mgr);
     TestAuthoritativeRows(mgr);
+    TestPersistentEditsInvalidate(mgr);
     std::cout << checks - failures << '/' << checks << " Core vendor catalog capture checks passed\n";
     return failures ? 1 : 0;
 }

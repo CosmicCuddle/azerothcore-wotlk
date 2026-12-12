@@ -18,6 +18,7 @@
 #include "ObjectMgr.h"
 #include "AchievementMgr.h"
 #include "ArenaTeamMgr.h"
+#include "CatalogStartupSources.h"
 #include "CharacterCache.h"
 #include "Chat.h"
 #include "Common.h"
@@ -10000,6 +10001,7 @@ void ObjectMgr::LoadTrainers()
     uint32 oldMSTime = getMSTime();
 
     // For reload case
+    InvalidateCatalogStartupSources();
     _trainerCatalogLoadStatus = {};
     _trainers.clear();
     _classTrainers.clear();
@@ -10148,6 +10150,7 @@ void ObjectMgr::LoadCreatureDefaultTrainers()
 {
     uint32 oldMSTime = getMSTime();
 
+    InvalidateCatalogStartupSources();
     auto& status = _trainerCatalogLoadStatus.bindings;
     status = {};
     _creatureDefaultTrainers.clear();
@@ -10240,6 +10243,7 @@ static void RecordOrdinaryVendorOffer(OrdinaryVendorCatalog& catalog, uint32 sel
 
 int ObjectMgr::LoadReferenceVendor(int32 vendor, int32 item, std::set<uint32>* skip_vendors)
 {
+    InvalidateCatalogStartupSources();
     return LoadReferenceVendorRows(vendor, item, skip_vendors, nullptr);
 }
 
@@ -10311,6 +10315,7 @@ void ObjectMgr::LoadVendors()
     uint32 oldMSTime = getMSTime();
 
     // For reload case
+    InvalidateCatalogStartupSources();
     _ordinaryVendorCatalog = {};
     _ordinaryVendorCatalog.loadState = OrdinaryVendorLoadState::Reading;
     for (CacheVendorItemContainer::iterator itr = _cacheVendorItemStore.begin(); itr != _cacheVendorItemStore.end(); ++itr)
@@ -10506,6 +10511,8 @@ void ObjectMgr::LoadGossipMenuItems()
 
 void ObjectMgr::AddVendorItem(uint32 entry, uint32 item, uint32 maxcount, uint32 incrtime, uint32 extendedCost, bool persist /*= true*/)
 {
+    if (persist)
+        InvalidateCatalogStartupSources();
     VendorItemData& vList = _cacheVendorItemStore[entry];
     vList.AddItem(item, maxcount, incrtime, extendedCost);
 
@@ -10529,6 +10536,8 @@ bool ObjectMgr::RemoveVendorItem(uint32 entry, uint32 item, bool persist /*= tru
     if (iter == _cacheVendorItemStore.end())
         return false;
 
+    if (persist)
+        InvalidateCatalogStartupSources();
     if (!iter->second.RemoveItem(item))
         return false;
 
