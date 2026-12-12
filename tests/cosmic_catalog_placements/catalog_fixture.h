@@ -81,6 +81,7 @@ struct ObjectMgr
     std::unordered_map<uint32, GameObjectData> gameObjectSpawns;
     std::unordered_map<uint32, ItemTemplate> items;
     std::unordered_set<uint32> linked;
+    std::unordered_set<uint32> _transportMaps;
 
     auto const* GetCreatureTemplate(uint32 key) const { return Lookup(creatures, key); }
     auto const* GetCreatureData(uint32 key) const { return Lookup(creatureSpawns, key); }

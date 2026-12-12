@@ -51,9 +51,14 @@ void ObjectMgr::CatalogPlacementJoin::Observe(SpawnData const& spawn, uint32 spa
 
 namespace
 {
-bool ValidCatalogSpawnMask(SpawnData const& spawn)
+bool ValidCatalogSpawnMask(SpawnData const& spawn, bool transport)
 {
-    if (!spawn.spawnMask || spawn.spawnMask >> MAX_DIFFICULTY || !sMapStore.LookupEntry(spawn.mapid))
+    if (!sMapStore.LookupEntry(spawn.mapid))
+        return false;
+    // Native placement gives transport maps their own spawn context instead of requiring MapDifficulty rows.
+    if (transport)
+        return true;
+    if (!spawn.spawnMask || spawn.spawnMask >> MAX_DIFFICULTY)
         return false;
     for (uint8 diff = 0; diff < MAX_DIFFICULTY; ++diff)
         if ((spawn.spawnMask & (1u << diff)) && !GetMapDifficultyData(spawn.mapid, Difficulty(diff)))
@@ -144,14 +149,15 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
     for (auto const& [spawnId, join] : _catalogCreaturePlacementJoins)
     {
         auto const* spawn = GetCreatureData(spawnId);
-        if (!spawn || !ValidCatalogSpawnMask(*spawn) || join.alternates != std::array{spawn->id2, spawn->id3} ||
-            !spawn->id || (spawn->id3 && !spawn->id2) || spawn->id == spawn->id2 || spawn->id == spawn->id3 ||
-            (spawn->id2 && spawn->id2 == spawn->id3))
+        bool const transport = spawn && _transportMaps.contains(spawn->mapid);
+        if (!spawn || !ValidCatalogSpawnMask(*spawn, transport) ||
+            join.alternates != std::array{spawn->id2, spawn->id3} || !spawn->id || (spawn->id3 && !spawn->id2) ||
+            spawn->id == spawn->id2 || spawn->id == spawn->id3 || (spawn->id2 && spawn->id2 == spawn->id3))
             return std::nullopt;
 
         auto const placement =
             copyPlacement(join, *spawn, spawn->id, ObjectGuid::Create<HighGuid::Unit>(spawn->id, spawnId),
-                          sPoolMgr->IsPartOfAPool<Creature>(spawnId), false);
+                          sPoolMgr->IsPartOfAPool<Creature>(spawnId), transport);
         std::array const entries{spawn->id, spawn->id2, spawn->id3};
         snapshot.creatures.push_back({placement, entries});
         for (uint32 entry : entries)
@@ -162,6 +168,8 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
             auto const* normal = GetCreatureTemplate(entry);
             if (!normal)
                 return std::nullopt;
+            if (transport)
+                continue;
             for (uint8 diff = 0; diff < MAX_DIFFICULTY; ++diff)
             {
                 if (!(spawn->spawnMask & (1u << diff)))
@@ -183,13 +191,14 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
     {
         auto const* spawn = GetGameObjectData(spawnId);
         auto const* object = spawn ? GetGameObjectTemplate(spawn->id) : nullptr;
-        if (!object || !ValidCatalogSpawnMask(*spawn))
+        bool const transport = spawn && _transportMaps.contains(spawn->mapid);
+        if (!object || !ValidCatalogSpawnMask(*spawn, transport))
             return std::nullopt;
-        auto const placement =
-            copyPlacement(join, *spawn, spawn->id, ObjectGuid::Create<HighGuid::GameObject>(spawn->id, spawnId),
-                          sPoolMgr->IsPartOfAPool<GameObject>(spawnId), spawn->spawntimesecs < 0 || !object->displayId);
+        auto const placement = copyPlacement(
+            join, *spawn, spawn->id, ObjectGuid::Create<HighGuid::GameObject>(spawn->id, spawnId),
+            sPoolMgr->IsPartOfAPool<GameObject>(spawnId), transport || spawn->spawntimesecs < 0 || !object->displayId);
         snapshot.gameObjects.push_back({placement, spawn->id});
-        if (object->type == GAMEOBJECT_TYPE_CHEST)
+        if (!transport && object->type == GAMEOBJECT_TYPE_CHEST)
             snapshot.chestLoot.push_back({spawnId, VerifyLootRoot(LootTemplates_Gameobject, object->GetLootId()),
                                           object->chest.lockId, object->chest.questId});
     }

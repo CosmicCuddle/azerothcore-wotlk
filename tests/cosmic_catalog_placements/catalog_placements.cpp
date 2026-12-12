@@ -110,12 +110,43 @@ int main()
     store.creatureSpawns[1].id3 = 30;
     store.creatures.erase(11);
     CHECK(!store.CopyCatalogPlacements());
-    store.creatures.emplace(12, CreatureTemplate{12, 102});
+    store.creatures.emplace(11, CreatureTemplate{11, 101});
     store.creatureSpawns[1].mapid = 99;
     CHECK(!store.CopyCatalogPlacements());
     store.creatureSpawns[1].mapid = 2;
     CHECK(!store.CopyCatalogPlacements());
     store.creatureSpawns[1].mapid = 1;
+
+    // Native transport maps skip exact MapDifficulty validation, even for bits with no DBC row.
+    store._transportMaps.insert(2);
+    auto& transportNpc = store.creatureSpawns[9];
+    transportNpc.spawnId = 9;
+    transportNpc.id = 60;
+    transportNpc.mapid = 2;
+    transportNpc.spawnMask = 8;
+    transportNpc.spawnGroupId = 1;
+    store.creatures.emplace(60, CreatureTemplate{60, 100});
+    store._catalogCreaturePlacementJoins[9].Observe(transportNpc, 60, 0, 0, 1, true, true);
+    auto& transportChest = store.gameObjectSpawns[12];
+    transportChest.spawnId = 12;
+    transportChest.id = 100;
+    transportChest.mapid = 2;
+    transportChest.spawnMask = 8;
+    transportChest.spawnGroupId = 1;
+    store._catalogGameObjectPlacementJoins[12].Observe(transportChest, 100, 0, 0, 1, true, true);
+    auto const withTransport = store.CopyCatalogPlacements();
+    CHECK(withTransport && withTransport->creatures[0].placement.provenance == Provenance::Ordinary);
+    CHECK(withTransport->creatures.back().placement.provenance == Provenance::Unknown);
+    CHECK(withTransport->gameObjects.back().placement.provenance == Provenance::Unknown);
+    CHECK(withTransport->creatureLoot.size() == snapshot->creatureLoot.size());
+    CHECK(withTransport->chestLoot.size() == snapshot->chestLoot.size());
+    store._transportMaps.clear();
+    CHECK(!store.CopyCatalogPlacements());
+    store._transportMaps.insert(2);
+    transportNpc.mapid = 99;
+    CHECK(!store.CopyCatalogPlacements());
+    transportNpc.mapid = 2;
+
     store._catalogSpawnGroups = {};
     CHECK(!store.CopyCatalogPlacements());
     store._catalogSpawnGroups = {.bufferedRows = 0, .finished = true};
