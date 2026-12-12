@@ -40,7 +40,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 class Item;
 struct DungeonProgressionRequirements;
@@ -725,6 +727,13 @@ typedef std::array<uint32, MAX_QUEST_MONEY_REWARDS> QuestMoneyRewardArray;
 typedef std::unordered_map<uint32, QuestMoneyRewardArray> QuestMoneyRewardStore;
 
 class PlayerDumpReader;
+
+struct CreatureDefaultTrainerCatalogEntry
+{
+    uint32 creatureEntry;
+    uint32 trainerId;
+    std::optional<std::vector<uint32>> spellIds; // Disengaged when the binding's trainer definition is missing.
+};
 
 class ObjectMgr
 {
@@ -1444,6 +1453,9 @@ public:
 
     Trainer::Trainer* GetTrainer(uint32 creatureId);
     std::vector<Trainer::Trainer const*> const& GetClassTrainers(uint8 classId) const { return _classTrainers.at(classId); }
+
+    // Copies bindings and spell IDs from stable trainer stores. Verify load status and placement separately.
+    [[nodiscard]] std::vector<CreatureDefaultTrainerCatalogEntry> CopyCreatureDefaultTrainerCatalog() const;
 
     [[nodiscard]] VendorItemData const* GetNpcVendorItemList(uint32 entry) const
     {

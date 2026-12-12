@@ -10160,6 +10160,28 @@ Trainer::Trainer* ObjectMgr::GetTrainer(uint32 creatureId)
     return nullptr;
 }
 
+std::vector<CreatureDefaultTrainerCatalogEntry> ObjectMgr::CopyCreatureDefaultTrainerCatalog() const
+{
+    std::vector<CreatureDefaultTrainerCatalogEntry> entries;
+    entries.reserve(_creatureDefaultTrainers.size());
+
+    for (auto const& [creatureEntry, trainerId] : _creatureDefaultTrainers)
+    {
+        auto& entry = entries.emplace_back(CreatureDefaultTrainerCatalogEntry{creatureEntry, trainerId, std::nullopt});
+        auto const trainer = _trainers.find(trainerId);
+        if (trainer == _trainers.end())
+            continue;
+
+        auto const& spells = trainer->second.GetSpells();
+        auto& spellIds = entry.spellIds.emplace();
+        spellIds.reserve(spells.size());
+        for (Trainer::Spell const& spell : spells)
+            spellIds.push_back(spell.SpellId);
+    }
+
+    return entries;
+}
+
 int ObjectMgr::LoadReferenceVendor(int32 vendor, int32 item, std::set<uint32>* skip_vendors)
 {
     // find all items from the reference vendor
