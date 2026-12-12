@@ -112,6 +112,9 @@ public:
     LootStoreItemList* GetEqualChancedItemList() { return &EqualChanced; }
     void CopyConditions(ConditionList conditions);
 private:
+    friend class LootTemplate;
+    void AppendCatalogRows(uint32 entry, std::vector<LootCatalogRow>& rows) const;
+
     LootStoreItemList ExplicitlyChanced;                // Entries with chances defined in DB
     LootStoreItemList EqualChanced;                     // Zero chances - every entry takes the same chance
 
@@ -121,6 +124,41 @@ private:
     LootGroup(LootGroup const&);
     LootGroup& operator=(LootGroup const&);
 };
+
+static void AppendLootCatalogItems(LootStoreItemList const& items, uint32 entry, std::vector<LootCatalogRow>& rows)
+{
+    for (LootStoreItem const* item : items)
+    {
+        // Widen before taking the magnitude of the signed reference ID.
+        int64 const reference = item->reference;
+        rows.push_back({entry, item->itemid, static_cast<uint32>(reference < 0 ? -reference : reference)});
+    }
+}
+
+void LootTemplate::LootGroup::AppendCatalogRows(uint32 entry, std::vector<LootCatalogRow>& rows) const
+{
+    AppendLootCatalogItems(ExplicitlyChanced, entry, rows);
+    AppendLootCatalogItems(EqualChanced, entry, rows);
+}
+
+void LootTemplate::AppendCatalogRows(uint32 entry, std::vector<LootCatalogRow>& rows) const
+{
+    AppendLootCatalogItems(Entries, entry, rows);
+    for (LootGroup const* group : Groups)
+        if (group)
+            group->AppendCatalogRows(entry, rows);
+}
+
+std::vector<LootCatalogRow> LootStore::CopyCatalogRows() const
+{
+    std::vector<LootCatalogRow> rows;
+    for (auto const& [entry, loot] : m_LootTemplates)
+    {
+        LootTemplate const& lootTemplate = *loot;
+        lootTemplate.AppendCatalogRows(entry, rows);
+    }
+    return rows;
+}
 
 //Remove all data and free all memory
 void LootStore::Clear()

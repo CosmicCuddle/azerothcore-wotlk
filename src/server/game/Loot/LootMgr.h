@@ -203,6 +203,13 @@ typedef std::unordered_map<uint32, LootTemplate*> LootTemplateMap;
 
 typedef std::set<uint32> LootIdSet;
 
+struct LootCatalogRow
+{
+    uint32 entry;
+    uint32 item;
+    uint32 reference;
+};
+
 class LootStore
 {
 public:
@@ -227,6 +234,9 @@ public:
 
     [[nodiscard]] LootTemplate const* GetLootFor(uint32 loot_id) const;
     [[nodiscard]] LootTemplate* GetLootForConditionFill(uint32 loot_id) const;
+
+    // Copies source rows from a stable store. Use separate evidence for load status.
+    [[nodiscard]] std::vector<LootCatalogRow> CopyCatalogRows() const;
 
     [[nodiscard]] char const* GetName() const { return m_name; }
     [[nodiscard]] char const* GetEntryName() const { return m_entryName; }
@@ -269,6 +279,9 @@ public:
     [[nodiscard]] bool isReference(uint32 id) const;
 
 private:
+    friend class LootStore;
+    void AppendCatalogRows(uint32 entry, std::vector<LootCatalogRow>& rows) const;
+
     LootStoreItemList Entries;                          // not grouped only
     LootGroups        Groups;                           // groups have own (optimised) processing, grouped entries go there
 
