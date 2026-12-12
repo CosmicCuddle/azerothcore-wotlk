@@ -23,6 +23,7 @@
 #include "ConditionMgr.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
+#include "DBCStructure.h"
 #include "GameObject.h"
 #include "ItemTemplate.h"
 #include "Log.h"
@@ -36,6 +37,8 @@
 #include "TemporarySummon.h"
 #include "Trainer.h"
 #include "VehicleDefines.h"
+#include <array>
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <map>
@@ -733,6 +736,39 @@ struct CreatureDefaultTrainerCatalogEntry
     uint32 creatureEntry;
     uint32 trainerId;
     std::optional<std::vector<uint32>> spellIds; // Disengaged when the binding's trainer definition is missing.
+};
+
+enum class OrdinaryVendorLoadState : uint8
+{
+    NotLoaded,
+    Reading,
+    QueryUnavailable,
+    RowsObserved, // Ordinary query iteration finished. Check each reference result independently.
+};
+
+struct OrdinaryVendorOffer
+{
+    uint32 sellerEntry;
+    uint32 itemId;
+    uint32 extendedCostId;
+    // Disengaged for a missing nonzero cost record. A resolved record can require zero items.
+    std::optional<std::array<uint32, MAX_ITEM_EXTENDED_COST_REQUIREMENTS>> requiredItems;
+};
+
+struct OrdinaryVendorReferenceQuery
+{
+    uint32 sellerEntry;
+    uint32 referenceId;
+    bool resultAvailable; // The existing query interface only provides evidence when it returns rows.
+};
+
+struct OrdinaryVendorCatalog
+{
+    OrdinaryVendorLoadState loadState = OrdinaryVendorLoadState::NotLoaded;
+    std::vector<OrdinaryVendorOffer> offers;
+    std::vector<OrdinaryVendorReferenceQuery> referenceQueries;
+    std::size_t rejectedRows = 0;
+    std::vector<OrdinaryVendorOffer> rejectedMissingCosts;
 };
 
 class ObjectMgr
@@ -1457,6 +1493,9 @@ public:
     // Copies bindings and spell IDs from stable trainer stores. Verify load status and placement separately.
     [[nodiscard]] std::vector<CreatureDefaultTrainerCatalogEntry> CopyCreatureDefaultTrainerCatalog() const;
 
+    // Copies evidence from the last ordinary load. Call with stable stores and verify seller placement separately.
+    [[nodiscard]] OrdinaryVendorCatalog CopyOrdinaryVendorCatalog() const;
+
     [[nodiscard]] VendorItemData const* GetNpcVendorItemList(uint32 entry) const
     {
         CacheVendorItemContainer::const_iterator iter = _cacheVendorItemStore.find(entry);
@@ -1707,7 +1746,9 @@ private:
     GossipMenuItemsLocaleContainer _gossipMenuItemsLocaleStore;
     PointOfInterestLocaleContainer _pointOfInterestLocaleStore;
 
+    int LoadReferenceVendorRows(int32 vendor, int32 item, std::set<uint32>* skipVendors, OrdinaryVendorCatalog* catalog);
     CacheVendorItemContainer _cacheVendorItemStore;
+    OrdinaryVendorCatalog _ordinaryVendorCatalog;
     std::unordered_map<uint32, Trainer::Trainer> _trainers;
     std::unordered_map<uint8, std::vector<Trainer::Trainer const*>> _classTrainers;
     std::unordered_map<uint32, uint32> _creatureDefaultTrainers;
