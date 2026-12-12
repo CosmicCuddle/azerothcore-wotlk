@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "CatalogLoadStatus.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -83,19 +84,29 @@ struct FixtureDatabase
 {
     QueryRows ordinary;
     std::unordered_map<uint32, QueryRows> references;
+    std::optional<std::uint64_t> reportedOrdinaryRows;
+    std::unordered_map<uint32, std::uint64_t> reportedReferenceRows;
     bool interrupt = false;
     unsigned writes = 0;
     WorldDatabasePreparedStatement statement;
 
-    QueryResult Query(char const*) const
+    QueryResult QueryWithRowCount(char const*, std::optional<std::uint64_t>* bufferedRows) const
     {
+        if (bufferedRows)
+            *bufferedRows = reportedOrdinaryRows;
         return ordinary.empty() ? nullptr : std::make_shared<Result>(Result{ordinary, interrupt});
     }
 
     WorldDatabasePreparedStatement* GetPreparedStatement(Statement) { return &statement; }
 
-    PreparedQueryResult Query(WorldDatabasePreparedStatement const* stmt) const
+    PreparedQueryResult QueryWithRowCount(WorldDatabasePreparedStatement const* stmt,
+                                          std::optional<std::uint64_t>* bufferedRows) const
     {
+        if (bufferedRows)
+        {
+            auto const count = reportedReferenceRows.find(stmt->args[0]);
+            *bufferedRows = count == reportedReferenceRows.end() ? std::nullopt : std::optional{count->second};
+        }
         auto const found = references.find(stmt->args[0]);
         if (found == references.end() || found->second.empty())
             return nullptr;
@@ -310,6 +321,45 @@ void TestRepeatedAndInterruptedLoads(ObjectMgr& mgr)
               next.referenceQueries.empty() && next.rejectedRows == 0 && HasOffer(next.offers, 60, 300, 0, Items{}),
           "A successful repeat load must replace prior ordinary evidence");
 }
+void TestAuthoritativeRows(ObjectMgr& mgr)
+{
+    WorldDatabase.ordinary.clear();
+    WorldDatabase.reportedOrdinaryRows = 0;
+    mgr.LoadVendors();
+    auto const empty = mgr.CopyOrdinaryVendorCatalog();
+    Check(empty.loadState == OrdinaryVendorLoadState::EmptyConfirmed && empty.status.IsComplete() &&
+              empty.offers.empty(),
+          "A driver-confirmed zero count completes an empty load");
+
+    WorldDatabase.ordinary = {{{70}, {-400}, {0}, {0}, {0}}};
+    WorldDatabase.reportedOrdinaryRows = 1;
+    WorldDatabase.reportedReferenceRows[400] = 0;
+    mgr.LoadVendors();
+    auto const emptyReference = mgr.CopyOrdinaryVendorCatalog();
+    Check(emptyReference.status.IsComplete() && emptyReference.referenceQueries.size() == 1 &&
+              emptyReference.referenceQueries.front().status.IsComplete(),
+          "A confirmed empty reference is distinct from an unavailable lookup");
+
+    WorldDatabase.reportedReferenceRows[400] = 1;
+    mgr.LoadVendors();
+    auto const shortReference = mgr.CopyOrdinaryVendorCatalog();
+    Check(shortReference.status.IsComplete() && shortReference.referenceQueries.size() == 1 &&
+              !shortReference.referenceQueries.front().status.IsComplete(),
+          "A short reference result must stay incomplete");
+
+    WorldDatabase.reportedOrdinaryRows = 2;
+    mgr.LoadVendors();
+    auto const shortRoot = mgr.CopyOrdinaryVendorCatalog();
+    Check(!shortRoot.status.IsComplete() && shortRoot.status.visitedRows == 1,
+          "A short root result must stay incomplete");
+
+    WorldDatabase.ordinary = {{{70}, {100}, {0}, {0}, {99}}};
+    WorldDatabase.reportedOrdinaryRows = 1;
+    mgr.LoadVendors();
+    auto const rejected = mgr.CopyOrdinaryVendorCatalog();
+    Check(!rejected.status.IsComplete() && rejected.status.rejectedRows == 1,
+          "A fully read query with a rejected cost must stay incomplete");
+}
 } // namespace
 
 int main()
@@ -318,6 +368,7 @@ int main()
     sObjectMgr = &mgr;
     TestOrdinaryAndEventOffers(mgr);
     TestRepeatedAndInterruptedLoads(mgr);
+    TestAuthoritativeRows(mgr);
     std::cout << checks - failures << '/' << checks << " Core vendor catalog capture checks passed\n";
     return failures ? 1 : 0;
 }

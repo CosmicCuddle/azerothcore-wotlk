@@ -72,7 +72,8 @@ def main():
             print(f"Compiling Core loot extraction with {' '.join(flags)}", flush=True)
             subprocess.run(
                 [args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic",
-                 *flags, "-I", str(scratch), str(TEST_DIR / "loot_catalog_copy.cpp"), "-o", str(executable)],
+                 *flags, "-I", str(scratch), "-I", str(GAME_DIR / "Loot"),
+                 str(TEST_DIR / "loot_catalog_copy.cpp"), "-o", str(executable)],
                 check=True,
             )
             subprocess.run([str(executable)], check=True)

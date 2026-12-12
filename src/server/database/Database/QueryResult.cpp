@@ -245,7 +245,8 @@ void ResultSet::AssertRows(std::size_t sizeRows)
     ASSERT(sizeRows == _fieldCount);
 }
 
-PreparedResultSet::PreparedResultSet(MySQLStmt* stmt, MySQLResult* result, uint64 rowCount, uint32 fieldCount) :
+PreparedResultSet::PreparedResultSet(MySQLStmt* stmt, MySQLResult* result, uint64 rowCount, uint32 fieldCount,
+                                     std::optional<uint64>* bufferedRows) :
     m_rowCount(rowCount),
     m_rowPosition(0),
     m_fieldCount(fieldCount),
@@ -326,7 +327,8 @@ PreparedResultSet::PreparedResultSet(MySQLStmt* stmt, MySQLResult* result, uint6
 
     m_rows.resize(uint32(m_rowCount) * m_fieldCount);
 
-    while (_NextRow())
+    bool truncated = false;
+    while (_NextRow(truncated))
     {
         for (uint32 fIndex = 0; fIndex < m_fieldCount; ++fIndex)
         {
@@ -371,6 +373,8 @@ PreparedResultSet::PreparedResultSet(MySQLStmt* stmt, MySQLResult* result, uint6
         m_rowPosition++;
     }
 
+    if (bufferedRows && m_fieldCount && !truncated && m_rowPosition == m_rowCount)
+        *bufferedRows = m_rowCount;
     m_rowPosition = 0;
 
     /// All data is buffered, let go of mysql c api structures
@@ -392,7 +396,7 @@ bool PreparedResultSet::NextRow()
     return true;
 }
 
-bool PreparedResultSet::_NextRow()
+bool PreparedResultSet::_NextRow(bool& truncated)
 {
     /// Only called in low-level code, namely the constructor
     /// Will iterate over every row of data and buffer it
@@ -400,6 +404,7 @@ bool PreparedResultSet::_NextRow()
         return false;
 
     int retval = mysql_stmt_fetch(m_stmt);
+    truncated |= retval == MYSQL_DATA_TRUNCATED;
     return retval == 0 || retval == MYSQL_DATA_TRUNCATED;
 }
 

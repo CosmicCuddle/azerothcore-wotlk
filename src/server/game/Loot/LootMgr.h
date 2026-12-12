@@ -19,6 +19,7 @@
 #define ACORE_LOOTMGR_H
 
 #include "ByteBuffer.h"
+#include "CatalogLoadStatus.h"
 #include "ConditionMgr.h"
 #include "ObjectGuid.h"
 #include "RefMgr.h"
@@ -237,6 +238,7 @@ public:
 
     // Copies source rows from a stable store. Use separate evidence for load status.
     [[nodiscard]] std::vector<LootCatalogRow> CopyCatalogRows() const;
+    [[nodiscard]] CatalogLoadStatus GetCatalogLoadStatus() const { return _catalogLoadStatus; }
 
     [[nodiscard]] char const* GetName() const { return m_name; }
     [[nodiscard]] char const* GetEntryName() const { return m_entryName; }
@@ -246,6 +248,7 @@ protected:
     void Clear();
 private:
     LootTemplateMap m_LootTemplates;
+    CatalogLoadStatus _catalogLoadStatus;
     char const* m_name;
     char const* m_entryName;
     bool m_ratesAllowed;

@@ -163,6 +163,7 @@ std::vector<LootCatalogRow> LootStore::CopyCatalogRows() const
 //Remove all data and free all memory
 void LootStore::Clear()
 {
+    _catalogLoadStatus = {};
     for (LootTemplateMap::const_iterator itr = m_LootTemplates.begin(); itr != m_LootTemplates.end(); ++itr)
         delete itr->second;
     m_LootTemplates.clear();
@@ -186,15 +187,21 @@ uint32 LootStore::LoadLootTable()
     Clear();
 
     //                                                  0     1            2               3         4         5             6
-    QueryResult result = WorldDatabase.Query("SELECT Entry, Item, Reference, Chance, QuestRequired, LootMode, GroupId, MinCount, MaxCount FROM {}", GetName());
+    QueryResult result = WorldDatabase.QueryWithRowCount(
+        Acore::StringFormat("SELECT Entry, Item, Reference, Chance, QuestRequired, LootMode, GroupId, MinCount, MaxCount FROM {}", GetName()),
+        &_catalogLoadStatus.bufferedRows);
 
     if (!result)
+    {
+        _catalogLoadStatus.finished = true;
         return 0;
+    }
 
     uint32 count = 0;
 
     do
     {
+        ++_catalogLoadStatus.visitedRows;
         Field* fields = result->Fetch();
 
         uint32 entry               = fields[0].Get<uint32>();
@@ -209,12 +216,14 @@ uint32 LootStore::LoadLootTable()
 
         if (maxcount > std::numeric_limits<uint8>::max())
         {
+            ++_catalogLoadStatus.rejectedRows;
             LOG_ERROR("sql.sql", "Table '{}' Entry {} Item {}: MaxCount value ({}) to large. must be less {} - skipped", GetName(), entry, item, maxcount, std::numeric_limits<uint8>::max());
             continue;                                   // error already printed to log/console.
         }
 
         if (lootmode == 0)
         {
+            ++_catalogLoadStatus.normalizedRows;
             LOG_ERROR("sql.sql", "Table '{}' Entry {} Item {}: LootMode is equal to 0, item will never drop - setting mode 1", GetName(), entry, item);
             lootmode = 1;
         }
@@ -223,6 +232,7 @@ uint32 LootStore::LoadLootTable()
 
         if (!storeitem->IsValid(*this, entry))            // Validity checks
         {
+            ++_catalogLoadStatus.rejectedRows;
             delete storeitem;
             continue;
         }
@@ -250,6 +260,7 @@ uint32 LootStore::LoadLootTable()
 
     Verify();                                           // Checks validity of the loot store
 
+    _catalogLoadStatus.finished = true;
     return count;
 }
 

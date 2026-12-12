@@ -10000,14 +10000,19 @@ void ObjectMgr::LoadTrainers()
     uint32 oldMSTime = getMSTime();
 
     // For reload case
+    _trainerCatalogLoadStatus = {};
     _trainers.clear();
     _classTrainers.clear();
 
     std::unordered_map<int32, std::vector<Trainer::Spell>> spellsByTrainer;
-    if (QueryResult trainerSpellsResult = WorldDatabase.Query("SELECT TrainerId, SpellId, MoneyCost, ReqSkillLine, ReqSkillRank, ReqAbility1, ReqAbility2, ReqAbility3, ReqLevel FROM trainer_spell"))
+    auto& spellStatus = _trainerCatalogLoadStatus.spells;
+    if (QueryResult trainerSpellsResult = WorldDatabase.QueryWithRowCount(
+        "SELECT TrainerId, SpellId, MoneyCost, ReqSkillLine, ReqSkillRank, ReqAbility1, ReqAbility2, "
+        "ReqAbility3, ReqLevel FROM trainer_spell", &spellStatus.bufferedRows))
     {
         do
         {
+            ++spellStatus.visitedRows;
             Field* fields = trainerSpellsResult->Fetch();
 
             Trainer::Spell spell;
@@ -10024,18 +10029,21 @@ void ObjectMgr::LoadTrainers()
             SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spell.SpellId);
             if (!spellInfo)
             {
+                ++spellStatus.rejectedRows;
                 LOG_ERROR("sql.sql", "Table `trainer_spell` references non-existing spell (SpellId: {}) for TrainerId {}, ignoring", spell.SpellId, trainerId);
                 continue;
             }
 
             if (GetTalentSpellCost(spell.SpellId))
             {
+                ++spellStatus.rejectedRows;
                 LOG_ERROR("sql.sql", "Table `trainer_spell` references non-existing spell (SpellId: {}) which is a talent, for TrainerId {}, ignoring", spell.SpellId, trainerId);
                 continue;
             }
 
             if (spell.ReqSkillLine && !sSkillLineStore.LookupEntry(spell.ReqSkillLine))
             {
+                ++spellStatus.rejectedRows;
                 LOG_ERROR("sql.sql", "Table `trainer_spell` references non-existing skill (ReqSkillLine: {}) for TrainerId {} and SpellId {}, ignoring",
                     spell.ReqSkillLine, spell.SpellId, trainerId);
                 continue;
@@ -10054,16 +10062,22 @@ void ObjectMgr::LoadTrainers()
             }
 
             if (!allReqValid)
+            {
+                ++spellStatus.rejectedRows;
                 continue;
+            }
 
             spellsByTrainer[trainerId].push_back(spell);
         } while (trainerSpellsResult->NextRow());
     }
 
-    if (QueryResult trainersResult = WorldDatabase.Query("SELECT Id, Type, Requirement, Greeting FROM trainer"))
+    auto& definitionStatus = _trainerCatalogLoadStatus.definitions;
+    if (QueryResult trainersResult = WorldDatabase.QueryWithRowCount(
+        "SELECT Id, Type, Requirement, Greeting FROM trainer", &definitionStatus.bufferedRows))
     {
         do
         {
+            ++definitionStatus.visitedRows;
             Field* fields = trainersResult->Fetch();
 
             uint32 trainerId = fields[0].Get<uint32>();
@@ -10083,7 +10097,10 @@ void ObjectMgr::LoadTrainers()
             if (trainerType == Trainer::Type::Class)
             {
                 if (!requirement || requirement >= MAX_CLASSES)
+                {
+                    ++definitionStatus.rejectedRows;
                     LOG_ERROR("sql.sql", "Table `trainer` has invalid class requirement for trainer {}, ignoring");
+                }
                 else
                 {
                     uint8 classId = static_cast<uint8>(requirement);
@@ -10097,6 +10114,7 @@ void ObjectMgr::LoadTrainers()
     {
         for (Trainer::Spell const& unusedSpell : unusedSpells.second)
         {
+            ++spellStatus.rejectedRows;
             LOG_ERROR("sql.sql", "Table `trainer_spell` references non-existing trainer (TrainerId: {}) for SpellId {}, ignoring", unusedSpells.first, unusedSpell.SpellId);
         }
     }
@@ -10121,6 +10139,8 @@ void ObjectMgr::LoadTrainers()
         } while (trainerLocalesResult->NextRow());
     }
 
+    spellStatus.finished = true;
+    definitionStatus.finished = true;
     LOG_INFO("server.loading", ">> Loaded {} Trainers in {} ms", _trainers.size(), GetMSTimeDiffToNow(oldMSTime));
 }
 
@@ -10128,27 +10148,35 @@ void ObjectMgr::LoadCreatureDefaultTrainers()
 {
     uint32 oldMSTime = getMSTime();
 
+    auto& status = _trainerCatalogLoadStatus.bindings;
+    status = {};
     _creatureDefaultTrainers.clear();
 
-    if (QueryResult result = WorldDatabase.Query("SELECT CreatureId, TrainerId FROM creature_default_trainer"))
+    if (QueryResult result = WorldDatabase.QueryWithRowCount(
+        "SELECT CreatureId, TrainerId FROM creature_default_trainer", &status.bufferedRows))
     {
         do
         {
+            ++status.visitedRows;
             Field* fields = result->Fetch();
             uint32 creatureId = fields[0].Get<uint32>();
             uint32 trainerId = fields[1].Get<uint32>();
 
             if (!GetCreatureTemplate(creatureId))
             {
+                ++status.rejectedRows;
                 LOG_ERROR("sql.sql", "Table `creature_default_trainer` references non-existing creature template (CreatureId: %u), ignoring", creatureId);
                 continue;
             }
 
+            if (!_trainers.contains(trainerId))
+                ++status.rejectedRows;
             _creatureDefaultTrainers[creatureId] = trainerId;
 
         } while (result->NextRow());
     }
 
+    status.finished = true;
     LOG_INFO("server.loading", ">> Loaded {} default trainers in {} ms", _creatureDefaultTrainers.size(), GetMSTimeDiffToNow(oldMSTime));
 }
 
@@ -10221,17 +10249,27 @@ int ObjectMgr::LoadReferenceVendorRows(int32 vendor, int32 item, std::set<uint32
     // find all items from the reference vendor
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_SEL_NPC_VENDOR_REF);
     stmt->SetData(0, uint32(item));
-    PreparedQueryResult result = WorldDatabase.Query(stmt);
+    CatalogLoadStatus status;
+    PreparedQueryResult result = WorldDatabase.QueryWithRowCount(stmt, catalog ? &status.bufferedRows : nullptr);
 
+    std::size_t referenceIndex = 0;
     if (catalog)
-        catalog->referenceQueries.push_back({uint32(vendor), uint32(item), bool(result)});
+    {
+        referenceIndex = catalog->referenceQueries.size();
+        catalog->referenceQueries.push_back({uint32(vendor), uint32(item), bool(result), status});
+    }
 
     if (!result)
+    {
+        if (catalog)
+            catalog->referenceQueries[referenceIndex].status.finished = true;
         return 0;
+    }
 
     uint32 count = 0;
     do
     {
+        ++status.visitedRows;
         Field* fields = result->Fetch();
 
         int32 item_id = fields[0].Get<int32>();
@@ -10247,6 +10285,7 @@ int ObjectMgr::LoadReferenceVendorRows(int32 vendor, int32 item, std::set<uint32
 
             if (!IsVendorItemValid(vendor, item_id, maxcount, incrtime, ExtendedCost, nullptr, skip_vendors))
             {
+                ++status.rejectedRows;
                 if (catalog)
                     RecordOrdinaryVendorOffer(*catalog, vendor, item_id, ExtendedCost, false);
                 continue;
@@ -10261,6 +10300,9 @@ int ObjectMgr::LoadReferenceVendorRows(int32 vendor, int32 item, std::set<uint32
         }
     } while (result->NextRow());
 
+    status.finished = true;
+    if (catalog)
+        catalog->referenceQueries[referenceIndex].status = status;
     return count;
 }
 
@@ -10277,10 +10319,15 @@ void ObjectMgr::LoadVendors()
 
     std::set<uint32> skip_vendors;
 
-    QueryResult result = WorldDatabase.Query("SELECT entry, item, maxcount, incrtime, ExtendedCost FROM npc_vendor ORDER BY entry, slot ASC, item, ExtendedCost");
+    auto& status = _ordinaryVendorCatalog.status;
+    QueryResult result = WorldDatabase.QueryWithRowCount(
+        "SELECT entry, item, maxcount, incrtime, ExtendedCost FROM npc_vendor ORDER BY entry, slot ASC, item, ExtendedCost",
+        &status.bufferedRows);
     if (!result)
     {
-        _ordinaryVendorCatalog.loadState = OrdinaryVendorLoadState::QueryUnavailable;
+        status.finished = true;
+        _ordinaryVendorCatalog.loadState = status.IsComplete() ? OrdinaryVendorLoadState::EmptyConfirmed
+                                                              : OrdinaryVendorLoadState::QueryUnavailable;
         LOG_INFO("server.loading", " ");
         LOG_WARN("server.loading", ">> Loaded 0 Vendors. DB table `npc_vendor` is empty!");
         return;
@@ -10290,6 +10337,7 @@ void ObjectMgr::LoadVendors()
 
     do
     {
+        ++status.visitedRows;
         Field* fields = result->Fetch();
 
         uint32 entry        = fields[0].Get<uint32>();
@@ -10306,6 +10354,7 @@ void ObjectMgr::LoadVendors()
 
             if (!IsVendorItemValid(entry, item_id, maxcount, incrtime, ExtendedCost, nullptr, &skip_vendors))
             {
+                ++status.rejectedRows;
                 RecordOrdinaryVendorOffer(_ordinaryVendorCatalog, entry, item_id, ExtendedCost, false);
                 continue;
             }
@@ -10318,6 +10367,7 @@ void ObjectMgr::LoadVendors()
         }
     } while (result->NextRow());
 
+    status.finished = true;
     _ordinaryVendorCatalog.loadState = OrdinaryVendorLoadState::RowsObserved;
     LOG_INFO("server.loading", ">> Loaded {} Vendors in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
