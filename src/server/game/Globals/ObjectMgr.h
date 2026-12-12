@@ -21,6 +21,7 @@
 #include "AhoCorasick.h"
 #include "Bag.h"
 #include "CatalogLoadStatus.h"
+#include "CatalogPlacements.h"
 #include "ConditionMgr.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
@@ -1288,6 +1289,9 @@ public:
             return &itr->second;
         return nullptr;
     }
+    // World owner only. Copy after the covered native loaders and use with their current generation.
+    [[nodiscard]] std::optional<CatalogPlacements> CopyCatalogPlacements() const;
+
     [[nodiscard]] CreatureDataContainer const& GetAllCreatureData() const { return _creatureDataStore; }
     [[nodiscard]] CreatureData const* GetCreatureData(ObjectGuid::LowType spawnId) const
     {
@@ -1718,6 +1722,31 @@ private:
     MapObjectGuids _mapObjectGuidsStore;
     CellObjectGuidsMap _emptyCellObjectGuidsMap;
     CellObjectGuids _emptyCellObjectGuids;
+    struct CatalogPlacementJoin
+    {
+        uint32 entry = 0;
+        uint16 mapId = 0;
+        uint8 spawnMask = 0;
+        uint32 phaseMask = 0;
+        bool consistent = true;
+        std::array<uint32, 2> alternates{};
+        CatalogPlacementMembership membership;
+
+        void Observe(SpawnData const& spawn, uint32 spawnEntry, int16 event, uint32 pool, uint32 rawPhaseMask,
+            bool absentEvent, bool absentPool);
+    };
+
+    std::unordered_map<ObjectGuid::LowType, CatalogPlacementJoin> _catalogCreaturePlacementJoins;
+    std::unordered_map<ObjectGuid::LowType, CatalogPlacementJoin> _catalogGameObjectPlacementJoins;
+    CatalogLoadStatus _catalogCreatureTemplates;
+    CatalogLoadStatus _catalogGameObjectTemplates;
+    CatalogLoadStatus _catalogItemTemplates;
+    CatalogLoadStatus _catalogCreaturePlacements;
+    CatalogLoadStatus _catalogCreatureAlternates;
+    CatalogLoadStatus _catalogGameObjectPlacements;
+    CatalogLoadStatus _catalogSpawnGroups;
+    CatalogLoadStatus _catalogLinkedRespawns;
+
     CreatureDataContainer _creatureDataStore;
     CreatureTemplateContainer _creatureTemplateStore;
     CreatureCustomIDsContainer _creatureCustomIDsStore;
