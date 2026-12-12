@@ -175,13 +175,21 @@ bool DatabaseWorkerPool<T>::PrepareStatements()
 template <class T>
 QueryResult DatabaseWorkerPool<T>::Query(std::string_view sql)
 {
+    return QueryWithRowCount(sql, nullptr);
+}
+
+template <class T>
+QueryResult DatabaseWorkerPool<T>::QueryWithRowCount(std::string_view sql, std::optional<uint64>* bufferedRows)
+{
     auto connection = GetFreeConnection();
 
-    ResultSet* result = connection->Query(sql);
+    ResultSet* result = connection->Query(sql, bufferedRows);
     connection->Unlock();
 
     if (!result || !result->GetRowCount() || !result->NextRow())
     {
+        if (bufferedRows && bufferedRows->value_or(0) != 0)
+            bufferedRows->reset();
         delete result;
         return QueryResult(nullptr);
     }
@@ -192,8 +200,15 @@ QueryResult DatabaseWorkerPool<T>::Query(std::string_view sql)
 template <class T>
 PreparedQueryResult DatabaseWorkerPool<T>::Query(PreparedStatement<T>* stmt)
 {
+    return QueryWithRowCount(stmt, nullptr);
+}
+
+template <class T>
+PreparedQueryResult DatabaseWorkerPool<T>::QueryWithRowCount(PreparedStatement<T>* stmt,
+                                                            std::optional<uint64>* bufferedRows)
+{
     auto connection = GetFreeConnection();
-    PreparedResultSet* ret = connection->Query(stmt);
+    PreparedResultSet* ret = connection->Query(stmt, bufferedRows);
     connection->Unlock();
 
     //! Delete proxy-class. Not needed anymore

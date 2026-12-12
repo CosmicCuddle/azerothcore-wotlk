@@ -16,6 +16,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "CatalogLoadStatus.h"
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>

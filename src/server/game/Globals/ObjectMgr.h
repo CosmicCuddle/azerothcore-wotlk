@@ -20,6 +20,7 @@
 
 #include "AhoCorasick.h"
 #include "Bag.h"
+#include "CatalogLoadStatus.h"
 #include "ConditionMgr.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
@@ -738,11 +739,19 @@ struct CreatureDefaultTrainerCatalogEntry
     std::optional<std::vector<uint32>> spellIds; // Disengaged when the binding's trainer definition is missing.
 };
 
+struct TrainerCatalogLoadStatus
+{
+    CatalogLoadStatus definitions;
+    CatalogLoadStatus spells;
+    CatalogLoadStatus bindings;
+};
+
 enum class OrdinaryVendorLoadState : uint8
 {
     NotLoaded,
     Reading,
     QueryUnavailable,
+    EmptyConfirmed,
     RowsObserved, // Ordinary query iteration finished. Check each reference result independently.
 };
 
@@ -760,11 +769,13 @@ struct OrdinaryVendorReferenceQuery
     uint32 sellerEntry;
     uint32 referenceId;
     bool resultAvailable; // The existing query interface only provides evidence when it returns rows.
+    CatalogLoadStatus status;
 };
 
 struct OrdinaryVendorCatalog
 {
     OrdinaryVendorLoadState loadState = OrdinaryVendorLoadState::NotLoaded;
+    CatalogLoadStatus status;
     std::vector<OrdinaryVendorOffer> offers;
     std::vector<OrdinaryVendorReferenceQuery> referenceQueries;
     std::size_t rejectedRows = 0;
@@ -1492,6 +1503,7 @@ public:
 
     // Copies bindings and spell IDs from stable trainer stores. Verify load status and placement separately.
     [[nodiscard]] std::vector<CreatureDefaultTrainerCatalogEntry> CopyCreatureDefaultTrainerCatalog() const;
+    [[nodiscard]] TrainerCatalogLoadStatus GetTrainerCatalogLoadStatus() const { return _trainerCatalogLoadStatus; }
 
     // Copies evidence from the last ordinary load. Call with stable stores and verify seller placement separately.
     [[nodiscard]] OrdinaryVendorCatalog CopyOrdinaryVendorCatalog() const;
@@ -1749,6 +1761,7 @@ private:
     int LoadReferenceVendorRows(int32 vendor, int32 item, std::set<uint32>* skipVendors, OrdinaryVendorCatalog* catalog);
     CacheVendorItemContainer _cacheVendorItemStore;
     OrdinaryVendorCatalog _ordinaryVendorCatalog;
+    TrainerCatalogLoadStatus _trainerCatalogLoadStatus;
     std::unordered_map<uint32, Trainer::Trainer> _trainers;
     std::unordered_map<uint8, std::vector<Trainer::Trainer const*>> _classTrainers;
     std::unordered_map<uint32, uint32> _creatureDefaultTrainers;

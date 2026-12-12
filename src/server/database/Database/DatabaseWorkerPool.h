@@ -22,6 +22,7 @@
 #include "Define.h"
 #include "StringFormat.h"
 #include <array>
+#include <optional>
 #include <vector>
 
 /** @file DatabaseWorkerPool.h */
@@ -142,6 +143,10 @@ public:
     //! Returns reference counted auto pointer, no need for manual memory management in upper level code.
     //! Statement must be prepared with CONNECTION_SYNCH flag.
     PreparedQueryResult Query(PreparedStatement<T>* stmt);
+
+    // A returned row count proves buffering, including zero. Consumers must also finish reading the result.
+    QueryResult QueryWithRowCount(std::string_view sql, std::optional<uint64>* bufferedRows);
+    PreparedQueryResult QueryWithRowCount(PreparedStatement<T>* stmt, std::optional<uint64>* bufferedRows);
 
     /**
         Asynchronous query (with resultset) methods.

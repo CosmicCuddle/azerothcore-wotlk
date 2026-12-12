@@ -87,7 +87,8 @@ def main():
             print(f"Compiling Core ordinary vendor capture with {' '.join(flags)}", flush=True)
             subprocess.run(
                 [args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pedantic", *flags,
-                 "-I", str(scratch), str(TEST_DIR / "vendor_catalog_copy.cpp"), "-o", str(executable)],
+                 "-I", str(scratch), "-I", str(SERVER_DIR / "game" / "Loot"),
+                 str(TEST_DIR / "vendor_catalog_copy.cpp"), "-o", str(executable)],
                 check=True,
             )
             subprocess.run([str(executable)], check=True)

@@ -321,8 +321,10 @@ bool MySQLConnection::_Query(PreparedStatementBase* stmt, MySQLPreparedStatement
     return true;
 }
 
-ResultSet* MySQLConnection::Query(std::string_view sql)
+ResultSet* MySQLConnection::Query(std::string_view sql, std::optional<uint64>* bufferedRows)
 {
+    if (bufferedRows)
+        bufferedRows->reset();
     if (sql.empty())
         return nullptr;
 
@@ -331,13 +333,14 @@ ResultSet* MySQLConnection::Query(std::string_view sql)
     uint64 rowCount = 0;
     uint32 fieldCount = 0;
 
-    if (!_Query(sql, &result, &fields, &rowCount, &fieldCount))
+    if (!_Query(sql, &result, &fields, &rowCount, &fieldCount, bufferedRows))
         return nullptr;
 
     return new ResultSet(result, fields, rowCount, fieldCount);
 }
 
-bool MySQLConnection::_Query(std::string_view sql, MySQLResult** pResult, MySQLField** pFields, uint64* pRowCount, uint32* pFieldCount)
+bool MySQLConnection::_Query(std::string_view sql, MySQLResult** pResult, MySQLField** pFields, uint64* pRowCount,
+                             uint32* pFieldCount, std::optional<uint64>* bufferedRows)
 {
     if (!m_Mysql)
         return false;
@@ -352,7 +355,7 @@ bool MySQLConnection::_Query(std::string_view sql, MySQLResult** pResult, MySQLF
             LOG_ERROR("sql.sql", "[{}] {}", lErrno, mysql_error(m_Mysql));
 
             if (_HandleMySQLErrno(lErrno, mysql_error(m_Mysql))) // If it returns true, an error was handled successfully (i.e. reconnection)
-                return _Query(sql, pResult, pFields, pRowCount, pFieldCount);    // We try again
+                return _Query(sql, pResult, pFields, pRowCount, pFieldCount, bufferedRows);    // We try again
 
             return false;
         }
@@ -366,6 +369,9 @@ bool MySQLConnection::_Query(std::string_view sql, MySQLResult** pResult, MySQLF
 
     if (!*pResult)
         return false;
+
+    if (bufferedRows && *pFieldCount && *pRowCount == mysql_num_rows(*pResult))
+        *bufferedRows = *pRowCount;
 
     if (!*pRowCount)
     {
@@ -596,8 +602,10 @@ void MySQLConnection::PrepareStatement(uint32 index, std::string_view sql, Conne
     }
 }
 
-PreparedResultSet* MySQLConnection::Query(PreparedStatementBase* stmt)
+PreparedResultSet* MySQLConnection::Query(PreparedStatementBase* stmt, std::optional<uint64>* bufferedRows)
 {
+    if (bufferedRows)
+        bufferedRows->reset();
     MySQLPreparedStatement* mysqlStmt = nullptr;
     MySQLResult* result = nullptr;
     uint64 rowCount = 0;
@@ -611,7 +619,7 @@ PreparedResultSet* MySQLConnection::Query(PreparedStatementBase* stmt)
         mysql_next_result(m_Mysql);
     }
 
-    return new PreparedResultSet(mysqlStmt->GetSTMT(), result, rowCount, fieldCount);
+    return new PreparedResultSet(mysqlStmt->GetSTMT(), result, rowCount, fieldCount, bufferedRows);
 }
 
 bool MySQLConnection::_HandleMySQLErrno(uint32 errNo, char const* err, uint8 attempts /*= 5*/)

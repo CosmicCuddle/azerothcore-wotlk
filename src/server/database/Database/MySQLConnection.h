@@ -22,6 +22,7 @@
 #include "Define.h"
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -71,9 +72,10 @@ public:
 
     bool Execute(std::string_view sql);
     bool Execute(PreparedStatementBase* stmt);
-    ResultSet* Query(std::string_view sql);
-    PreparedResultSet* Query(PreparedStatementBase* stmt);
-    bool _Query(std::string_view sql, MySQLResult** pResult, MySQLField** pFields, uint64* pRowCount, uint32* pFieldCount);
+    ResultSet* Query(std::string_view sql, std::optional<uint64>* bufferedRows = nullptr);
+    PreparedResultSet* Query(PreparedStatementBase* stmt, std::optional<uint64>* bufferedRows = nullptr);
+    bool _Query(std::string_view sql, MySQLResult** pResult, MySQLField** pFields, uint64* pRowCount,
+                uint32* pFieldCount, std::optional<uint64>* bufferedRows = nullptr);
     bool _Query(PreparedStatementBase* stmt, MySQLPreparedStatement** mysqlStmt, MySQLResult** pResult, uint64* pRowCount, uint32* pFieldCount);
 
     void BeginTransaction();

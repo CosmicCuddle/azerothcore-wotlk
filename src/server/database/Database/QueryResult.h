@@ -21,6 +21,7 @@
 #include "DatabaseEnvFwd.h"
 #include "Define.h"
 #include "Field.h"
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -98,7 +99,8 @@ private:
 class AC_DATABASE_API PreparedResultSet
 {
 public:
-    PreparedResultSet(MySQLStmt* stmt, MySQLResult* result, uint64 rowCount, uint32 fieldCount);
+    PreparedResultSet(MySQLStmt* stmt, MySQLResult* result, uint64 rowCount, uint32 fieldCount,
+                      std::optional<uint64>* bufferedRows = nullptr);
     ~PreparedResultSet();
 
     bool NextRow();
@@ -140,7 +142,7 @@ private:
     MySQLResult* m_metadataResult;    ///< Field metadata, returned by mysql_stmt_result_metadata
 
     void CleanUp();
-    bool _NextRow();
+    bool _NextRow(bool& truncated);
 
     void AssertRows(std::size_t sizeRows);
 
