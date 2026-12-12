@@ -20,6 +20,7 @@
 
 #include "AhoCorasick.h"
 #include "Bag.h"
+#include "CatalogAcquisition.h"
 #include "CatalogLoadStatus.h"
 #include "CatalogPlacements.h"
 #include "ConditionMgr.h"
@@ -1293,6 +1294,7 @@ public:
     }
     // World owner only. Copy after the covered native loaders and use with their current generation.
     [[nodiscard]] std::optional<CatalogPlacements> CopyCatalogPlacements() const;
+    [[nodiscard]] std::optional<CatalogAcquisition> CopyCatalogAcquisition() const;
 
     [[nodiscard]] CreatureDataContainer const& GetAllCreatureData() const { return _creatureDataStore; }
     [[nodiscard]] CreatureData const* GetCreatureData(ObjectGuid::LowType spawnId) const
@@ -1749,6 +1751,14 @@ private:
     CatalogLoadStatus _catalogSpawnGroups;
     CatalogLoadStatus _catalogLinkedRespawns;
     CatalogLoadStatus _catalogInstanceEncounters;
+    CatalogLoadStatus _catalogQuestTemplates;
+    CatalogLoadStatus _catalogQuestAddons;
+    CatalogLoadStatus _catalogRepOnKill;
+    std::array<CatalogLoadStatus, 2> _catalogQuestStarterStatus;
+    std::array<std::vector<CatalogQuestStarter>, 2> _catalogQuestStarters;
+    uint64 _catalogItemSpellGeneration = 0;
+    uint64 _catalogQuestSpellGeneration = 0;
+    uint64 _catalogReputationDbcGeneration = 0;
 
     CreatureDataContainer _creatureDataStore;
     CreatureTemplateContainer _creatureTemplateStore;

@@ -264,8 +264,20 @@ inline void LoadDBC(uint32& availableDbcLocales, StoreProblemList& errors, DBCSt
     }
 }
 
+namespace
+{
+uint64 catalogDbcGeneration = 0;
+uint64 catalogDbcRevision = 0;
+}
+
+uint64 GetCatalogAcquisitionDbcGeneration()
+{
+    return catalogDbcGeneration;
+}
+
 void LoadDBCStores(std::string const& dataPath)
 {
+    catalogDbcGeneration = 0;
     uint32 oldMSTime = getMSTime();
 
     std::string dbcPath = dataPath + "dbc/";
@@ -666,6 +678,7 @@ void LoadDBCStores(std::string const& dataPath)
         exit(1);
     }
 
+    catalogDbcGeneration = ++catalogDbcRevision;
     LOG_INFO("server.loading", ">> Initialized {} Data Stores in {} ms", DBCFileCount, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
 }

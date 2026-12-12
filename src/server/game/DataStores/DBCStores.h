@@ -198,5 +198,6 @@ extern DBCStorage <WMOAreaTableEntry>            sWMOAreaTableStore;
 extern DBCStorage <WorldMapOverlayEntry>         sWorldMapOverlayStore;
 
 void LoadDBCStores(std::string const& dataPath);
+[[nodiscard]] uint64 GetCatalogAcquisitionDbcGeneration();
 
 #endif

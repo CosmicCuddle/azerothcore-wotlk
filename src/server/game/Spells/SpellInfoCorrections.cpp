@@ -38,6 +38,8 @@ inline void ApplySpellFix(std::initializer_list<uint32> spellIds, void(*fix)(Spe
 
 void SpellMgr::LoadSpellInfoCorrections()
 {
+    _catalogSpellGeneration = 0;
+    _catalogSpellCorrectionsFinished = false;
     uint32 oldMSTime = getMSTime();
 
     ApplySpellFix({
@@ -5434,6 +5436,7 @@ void SpellMgr::LoadSpellInfoCorrections()
     LockEntry* key = const_cast<LockEntry*>(sLockStore.LookupEntry(36)); // 3366 Opening, allows to open without proper key
     key->Type[2] = LOCK_KEY_NONE;
 
+    _catalogSpellCorrectionsFinished = true;
     LOG_INFO("server.loading", ">> Loading spell dbc data corrections  in {} ms", GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
 }
