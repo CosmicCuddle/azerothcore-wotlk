@@ -52,6 +52,7 @@
 #include "Util.h"
 #include "Vehicle.h"
 #include "World.h"
+#include <algorithm>
 #include <boost/algorithm/string.hpp>
 #include <numeric>
 
@@ -10182,12 +10183,48 @@ std::vector<CreatureDefaultTrainerCatalogEntry> ObjectMgr::CopyCreatureDefaultTr
     return entries;
 }
 
+OrdinaryVendorCatalog ObjectMgr::CopyOrdinaryVendorCatalog() const
+{
+    return _ordinaryVendorCatalog;
+}
+
+static void RecordOrdinaryVendorOffer(OrdinaryVendorCatalog& catalog, uint32 seller, uint32 item, uint32 extendedCost,
+                                      bool accepted)
+{
+    ItemExtendedCostEntry const* cost = extendedCost ? sItemExtendedCostStore.LookupEntry(extendedCost) : nullptr;
+    if (!accepted)
+    {
+        ++catalog.rejectedRows;
+        if (extendedCost && !cost)
+            catalog.rejectedMissingCosts.push_back({seller, item, extendedCost, std::nullopt});
+        return;
+    }
+
+    OrdinaryVendorOffer offer{seller, item, extendedCost, std::nullopt};
+    if (!extendedCost || cost)
+    {
+        auto& requiredItems = offer.requiredItems.emplace();
+        if (cost)
+            std::ranges::copy(cost->reqitem, requiredItems.begin());
+    }
+    catalog.offers.push_back(std::move(offer));
+}
+
 int ObjectMgr::LoadReferenceVendor(int32 vendor, int32 item, std::set<uint32>* skip_vendors)
+{
+    return LoadReferenceVendorRows(vendor, item, skip_vendors, nullptr);
+}
+
+int ObjectMgr::LoadReferenceVendorRows(int32 vendor, int32 item, std::set<uint32>* skip_vendors,
+                                      OrdinaryVendorCatalog* catalog)
 {
     // find all items from the reference vendor
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_SEL_NPC_VENDOR_REF);
     stmt->SetData(0, uint32(item));
     PreparedQueryResult result = WorldDatabase.Query(stmt);
+
+    if (catalog)
+        catalog->referenceQueries.push_back({uint32(vendor), uint32(item), bool(result)});
 
     if (!result)
         return 0;
@@ -10201,7 +10238,7 @@ int ObjectMgr::LoadReferenceVendor(int32 vendor, int32 item, std::set<uint32>* s
 
         // if item is a negative, its a reference
         if (item_id < 0)
-            count += LoadReferenceVendor(vendor, -item_id, skip_vendors);
+            count += LoadReferenceVendorRows(vendor, -item_id, skip_vendors, catalog);
         else
         {
             uint32  maxcount    = fields[1].Get<uint32>();
@@ -10209,11 +10246,17 @@ int ObjectMgr::LoadReferenceVendor(int32 vendor, int32 item, std::set<uint32>* s
             uint32 ExtendedCost = fields[3].Get<uint32>();
 
             if (!IsVendorItemValid(vendor, item_id, maxcount, incrtime, ExtendedCost, nullptr, skip_vendors))
+            {
+                if (catalog)
+                    RecordOrdinaryVendorOffer(*catalog, vendor, item_id, ExtendedCost, false);
                 continue;
+            }
 
             VendorItemData& vList = _cacheVendorItemStore[vendor];
 
             vList.AddItem(item_id, maxcount, incrtime, ExtendedCost);
+            if (catalog)
+                RecordOrdinaryVendorOffer(*catalog, vendor, item_id, ExtendedCost, true);
             ++count;
         }
     } while (result->NextRow());
@@ -10226,6 +10269,8 @@ void ObjectMgr::LoadVendors()
     uint32 oldMSTime = getMSTime();
 
     // For reload case
+    _ordinaryVendorCatalog = {};
+    _ordinaryVendorCatalog.loadState = OrdinaryVendorLoadState::Reading;
     for (CacheVendorItemContainer::iterator itr = _cacheVendorItemStore.begin(); itr != _cacheVendorItemStore.end(); ++itr)
         itr->second.Clear();
     _cacheVendorItemStore.clear();
@@ -10235,6 +10280,7 @@ void ObjectMgr::LoadVendors()
     QueryResult result = WorldDatabase.Query("SELECT entry, item, maxcount, incrtime, ExtendedCost FROM npc_vendor ORDER BY entry, slot ASC, item, ExtendedCost");
     if (!result)
     {
+        _ordinaryVendorCatalog.loadState = OrdinaryVendorLoadState::QueryUnavailable;
         LOG_INFO("server.loading", " ");
         LOG_WARN("server.loading", ">> Loaded 0 Vendors. DB table `npc_vendor` is empty!");
         return;
@@ -10251,7 +10297,7 @@ void ObjectMgr::LoadVendors()
 
         // if item is a negative, its a reference
         if (item_id < 0)
-            count += LoadReferenceVendor(entry, -item_id, &skip_vendors);
+            count += LoadReferenceVendorRows(entry, -item_id, &skip_vendors, &_ordinaryVendorCatalog);
         else
         {
             uint32 maxcount     = fields[2].Get<uint32>();
@@ -10259,15 +10305,20 @@ void ObjectMgr::LoadVendors()
             uint32 ExtendedCost = fields[4].Get<uint32>();
 
             if (!IsVendorItemValid(entry, item_id, maxcount, incrtime, ExtendedCost, nullptr, &skip_vendors))
+            {
+                RecordOrdinaryVendorOffer(_ordinaryVendorCatalog, entry, item_id, ExtendedCost, false);
                 continue;
+            }
 
             VendorItemData& vList = _cacheVendorItemStore[entry];
 
             vList.AddItem(item_id, maxcount, incrtime, ExtendedCost);
+            RecordOrdinaryVendorOffer(_ordinaryVendorCatalog, entry, item_id, ExtendedCost, true);
             ++count;
         }
     } while (result->NextRow());
 
+    _ordinaryVendorCatalog.loadState = OrdinaryVendorLoadState::RowsObserved;
     LOG_INFO("server.loading", ">> Loaded {} Vendors in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
 }
