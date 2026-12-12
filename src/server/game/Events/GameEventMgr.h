@@ -18,6 +18,7 @@
 #ifndef ACORE_GAMEEVENT_MGR_H
 #define ACORE_GAMEEVENT_MGR_H
 
+#include "CatalogAcquisition.h"
 #include "CatalogLoadStatus.h"
 #include "Common.h"
 #include "ObjectGuid.h"
@@ -116,6 +117,11 @@ public:
         return _catalogPoolEventStatus.IsComplete() ? &_catalogPoolEvents : nullptr;
     }
 
+    [[nodiscard]] std::array<CatalogQuestEventLoad, 3> const& GetCatalogQuestEvents() const
+    {
+        return _catalogQuestEvents;
+    }
+
     void LoadFromDB();
     void LoadHolidayDates();
     uint32 Update();
@@ -193,6 +199,7 @@ private:
     GameEventQuestMap _gameEventGameObjectQuests;
     GameEventNPCVendorMap _gameEventVendors;
     GameEventModelEquipMap _gameEventModelEquip;
+    std::array<CatalogQuestEventLoad, 3> _catalogQuestEvents;
     CatalogLoadStatus _catalogPoolEventStatus;
     CatalogPoolEvents _catalogPoolEvents;
     GameEventIdMap    _gameEventPoolIds;

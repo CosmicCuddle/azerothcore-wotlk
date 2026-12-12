@@ -16,6 +16,7 @@
  */
 
 #include "SpellMgr.h"
+#include "CatalogLoadStatus.h"
 #include "Log.h"
 #include "BattlefieldMgr.h"
 #include "BattlegroundIC.h"
@@ -3060,6 +3061,11 @@ void SpellMgr::LoadSpellAreas()
     LOG_INFO("server.loading", " ");
 }
 
+uint64 SpellMgr::GetCatalogSpellGeneration() const
+{
+    return _catalogSpellDbcGeneration == GetCatalogAcquisitionDbcGeneration() ? _catalogSpellGeneration : 0;
+}
+
 void SpellMgr::LoadSpellInfoStore()
 {
     uint32 oldMSTime = getMSTime();
@@ -3086,6 +3092,7 @@ void SpellMgr::LoadSpellInfoStore()
     }
 
     LoadCreatureImmunities();
+    _catalogSpellDbcGeneration = GetCatalogAcquisitionDbcGeneration();
 
     LOG_INFO("server.loading", ">> Loaded Spell Custom Attributes in {} ms", GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -3135,6 +3142,9 @@ SpellCooldownOverride SpellMgr::GetSpellCooldownOverride(uint32 spellId) const
 
 void SpellMgr::UnloadSpellInfoStore()
 {
+    _catalogSpellGeneration = 0;
+    _catalogSpellDbcGeneration = 0;
+    _catalogSpellCorrectionsFinished = false;
     for (uint32 i = 0; i < GetSpellInfoStoreSize(); ++i)
         delete mSpellInfoMap[i];
 
@@ -3206,11 +3216,13 @@ void SpellMgr::LoadSpellJumpDistances()
 
 void SpellMgr::LoadSpellInfoCustomAttributes()
 {
+    _catalogSpellGeneration = 0;
     uint32 const oldMSTime = getMSTime();
     uint32 const customAttrTime = getMSTime();
     uint32 count;
 
-    QueryResult result = WorldDatabase.Query("SELECT spell_id, attributes FROM spell_custom_attr");
+    CatalogLoadStatus catalog;
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT spell_id, attributes FROM spell_custom_attr", &catalog.bufferedRows);
 
     if (!result)
     {
@@ -3223,6 +3235,7 @@ void SpellMgr::LoadSpellInfoCustomAttributes()
         do
         {
             ++count;
+            ++catalog.visitedRows;
 
             Field const* fields = result->Fetch();
 
@@ -3232,6 +3245,7 @@ void SpellMgr::LoadSpellInfoCustomAttributes()
             SpellInfo* spellInfo = _GetSpellInfo(spellId);
             if (!spellInfo)
             {
+                ++catalog.rejectedRows;
                 LOG_INFO("sql.sql", "Table `spell_custom_attr` has wrong spell (spell_id: {}), ignored.", spellId);
                 continue;
             }
@@ -3655,6 +3669,9 @@ void SpellMgr::LoadSpellInfoCustomAttributes()
 
     LOG_INFO("server.loading", ">> Loaded SpellInfo Custom Attributes in {} ms", GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
+    catalog.finished = true;
+    if (_catalogSpellDbcGeneration && _catalogSpellCorrectionsFinished && catalog.IsComplete())
+        _catalogSpellGeneration = ++_catalogSpellRevision;
 }
 
 void SpellMgr::LoadSpellInfoImmunities()

@@ -767,6 +767,7 @@ public:
         }
         return spellInfo;
     }
+    [[nodiscard]] uint64 GetCatalogSpellGeneration() const;
     [[nodiscard]] uint32 GetSpellInfoStoreSize() const { return mSpellInfoMap.size(); }
 
     // Talent Additional Set
@@ -843,6 +844,10 @@ private:
     SkillLineAbilityMap        mSkillLineAbilityMap;
     PetLevelupSpellMap         mPetLevelupSpellMap;
     PetDefaultSpellsMap        mPetDefaultSpellsMap;           // only spells not listed in related mPetLevelupSpellMap entry
+    uint64 _catalogSpellRevision = 0;
+    uint64 _catalogSpellGeneration = 0;
+    uint64 _catalogSpellDbcGeneration = 0;
+    bool _catalogSpellCorrectionsFinished = false;
     SpellInfoMap               mSpellInfoMap;
     SpellCooldownOverrideMap   mSpellCooldownOverrideMap;
     TalentAdditionalSet        mTalentSpellAdditionalSet;

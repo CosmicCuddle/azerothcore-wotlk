@@ -25,6 +25,7 @@
 #include "Config.h"
 #include "Containers.h"
 #include "CreatureAIFactory.h"
+#include "DBCStores.h"
 #include "DBCStructure.h"
 #include "DatabaseEnv.h"
 #include "DisableMgr.h"
@@ -56,6 +57,7 @@
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
 #include <numeric>
+#include <unordered_set>
 
 #include "ItemEnchantmentMgr.h"
 
@@ -3375,6 +3377,7 @@ ServerConfigs const qualityToSellValueConfig[MAX_ITEM_QUALITY] =
 void ObjectMgr::LoadItemTemplates()
 {
     _catalogItemTemplates = {};
+    _catalogItemSpellGeneration = 0;
     CatalogLoadStatus& catalog = _catalogItemTemplates;
     uint32 oldMSTime = getMSTime();
 
@@ -3414,6 +3417,7 @@ void ObjectMgr::LoadItemTemplates()
     if (!result)
     {
         catalog.finished = true;
+        _catalogItemSpellGeneration = sSpellMgr->GetCatalogSpellGeneration();
         catalog.rejectedRows = _itemTemplateStore.size();
         LOG_WARN("server.loading", ">> Loaded 0 item templates. DB table `item_template` is empty.");
         LOG_INFO("server.loading", " ");
@@ -3953,7 +3957,6 @@ void ObjectMgr::LoadItemTemplates()
         ++count;
     } while (result->NextRow());
 
-
     // pussywizard:
     {
         uint32 max = 0;
@@ -3994,6 +3997,7 @@ void ObjectMgr::LoadItemTemplates()
 
     catalog.finished = true;
     catalog.visitedRows = count;
+    _catalogItemSpellGeneration = sSpellMgr->GetCatalogSpellGeneration();
     if (_itemTemplateStore.size() != count)
         ++catalog.rejectedRows;
 
@@ -5150,6 +5154,10 @@ void ObjectMgr::BuildPlayerLevelInfo(uint8 race, uint8 _class, uint8 level, Play
 
 void ObjectMgr::LoadQuests()
 {
+    _catalogQuestTemplates = {};
+    _catalogQuestAddons = {};
+    _catalogQuestStarterStatus = {};
+    _catalogQuestSpellGeneration = 0;
     uint32 oldMSTime = getMSTime();
 
     // For reload case
@@ -5159,7 +5167,7 @@ void ObjectMgr::LoadQuests()
 
     mExclusiveQuestGroups.clear();
 
-    QueryResult result = WorldDatabase.Query("SELECT "
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT "
                          //0      1         2           3           4           5             6                 7            8
                          "ID, QuestType, QuestLevel, MinLevel, QuestSortID, QuestInfoID, SuggestedGroupNum, TimeAllowed, AllowableRaces,"
                          //      9                     10                   11                    12
@@ -5186,7 +5194,7 @@ void ObjectMgr::LoadQuests()
                          "RequiredItemId1, RequiredItemId2, RequiredItemId3, RequiredItemId4, RequiredItemId5, RequiredItemId6, RequiredItemCount1, RequiredItemCount2, RequiredItemCount3, RequiredItemCount4, RequiredItemCount5, RequiredItemCount6, "
                          //  99           100             101             102             103
                          "Unknown0, ObjectiveText1, ObjectiveText2, ObjectiveText3, ObjectiveText4"
-                         " FROM quest_template");
+                         " FROM quest_template", &_catalogQuestTemplates.bufferedRows);
     if (!result)
     {
         LOG_WARN("server.loading", ">> Loaded 0 quests definitions. DB table `quest_template` is empty.");
@@ -5199,6 +5207,7 @@ void ObjectMgr::LoadQuests()
     // for example set of race quests can lead to single not race specific quest
     do
     {
+        ++_catalogQuestTemplates.visitedRows;
         Field* fields = result->Fetch();
 
         Quest* newQuest = new Quest(fields);
@@ -5224,6 +5233,7 @@ void ObjectMgr::LoadQuests()
 
         _questTemplates[newQuest->GetQuestId()] = newQuest;
     } while (result->NextRow());
+    _catalogQuestTemplates.rejectedRows = _catalogQuestTemplates.visitedRows - _questTemplates.size();
 
     // pussywizard:
     {
@@ -5316,9 +5326,9 @@ void ObjectMgr::LoadQuests()
 
     // Load `quest_template_addon`
     //                                   0   1         2                 3              4            5            6               7                      8
-    result = WorldDatabase.Query("SELECT ID, MaxLevel, AllowableClasses, SourceSpellID, PrevQuestID, NextQuestID, ExclusiveGroup, BreadcrumbForQuestId, RewardMailTemplateID, "
+    result = WorldDatabase.QueryWithRowCount("SELECT ID, MaxLevel, AllowableClasses, SourceSpellID, PrevQuestID, NextQuestID, ExclusiveGroup, BreadcrumbForQuestId, RewardMailTemplateID, "
                                  //9                10               11                   12                     13                     14                   15                   16                 17                     18
-                                 "RewardMailDelay, RequiredSkillID, RequiredSkillPoints, RequiredMinRepFaction, RequiredMaxRepFaction, RequiredMinRepValue, RequiredMaxRepValue, ProvidedItemCount, RewardMailSenderEntry, SpecialFlags FROM quest_template_addon LEFT JOIN quest_mail_sender ON Id=QuestId");
+                                 "RewardMailDelay, RequiredSkillID, RequiredSkillPoints, RequiredMinRepFaction, RequiredMaxRepFaction, RequiredMinRepValue, RequiredMaxRepValue, ProvidedItemCount, RewardMailSenderEntry, SpecialFlags FROM quest_template_addon LEFT JOIN quest_mail_sender ON Id=QuestId", &_catalogQuestAddons.bufferedRows);
 
     if (!result)
     {
@@ -5326,12 +5336,16 @@ void ObjectMgr::LoadQuests()
     }
     else
     {
+        std::unordered_set<uint32> loadedAddons;
         do
         {
+            ++_catalogQuestAddons.visitedRows;
             Field* fields = result->Fetch();
             uint32 questId = fields[0].Get<uint32>();
 
             auto itr = _questTemplates.find(questId);
+            if (itr == _questTemplates.end() || !loadedAddons.insert(questId).second)
+                ++_catalogQuestAddons.rejectedRows;
             if (itr != _questTemplates.end())
                 itr->second->LoadQuestTemplateAddon(fields);
             else
@@ -5966,6 +5980,10 @@ void ObjectMgr::LoadQuests()
             }
         }
     }
+
+    _catalogQuestTemplates.finished = true;
+    _catalogQuestAddons.finished = true;
+    _catalogQuestSpellGeneration = sSpellMgr->GetCatalogSpellGeneration();
 
     LOG_INFO("server.loading", ">> Loaded {} Quests Definitions in {} ms", (unsigned long)_questTemplates.size(), GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -8360,6 +8378,8 @@ void ObjectMgr::LoadReputationRewardRate()
 
 void ObjectMgr::LoadReputationOnKill()
 {
+    _catalogRepOnKill = {};
+    _catalogReputationDbcGeneration = 0;
     uint32 oldMSTime = getMSTime();
 
     // For reload case
@@ -8368,13 +8388,15 @@ void ObjectMgr::LoadReputationOnKill()
     uint32 count = 0;
 
     //                                                0            1                     2
-    QueryResult result = WorldDatabase.Query("SELECT creature_id, RewOnKillRepFaction1, RewOnKillRepFaction2, "
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT creature_id, RewOnKillRepFaction1, RewOnKillRepFaction2, "
                          //   3             4             5                   6             7             8                   9
                          "IsTeamAward1, MaxStanding1, RewOnKillRepValue1, IsTeamAward2, MaxStanding2, RewOnKillRepValue2, TeamDependent "
-                         "FROM creature_onkill_reputation");
+                         "FROM creature_onkill_reputation", &_catalogRepOnKill.bufferedRows);
 
     if (!result)
     {
+        _catalogRepOnKill.finished = true;
+        _catalogReputationDbcGeneration = GetCatalogAcquisitionDbcGeneration();
         LOG_WARN("server.loading", ">> Loaded 0 creature award reputation definitions. DB table `creature_onkill_reputation` is empty.");
         LOG_INFO("server.loading", " ");
         return;
@@ -8382,6 +8404,7 @@ void ObjectMgr::LoadReputationOnKill()
 
     do
     {
+        ++_catalogRepOnKill.visitedRows;
         Field* fields = result->Fetch();
 
         uint32 creature_id = fields[0].Get<uint32>();
@@ -8427,6 +8450,9 @@ void ObjectMgr::LoadReputationOnKill()
 
         ++count;
     } while (result->NextRow());
+    _catalogRepOnKill.rejectedRows = _catalogRepOnKill.visitedRows - _repOnKillStore.size();
+    _catalogRepOnKill.finished = true;
+    _catalogReputationDbcGeneration = GetCatalogAcquisitionDbcGeneration();
 
     LOG_INFO("server.loading", ">> Loaded {} Creature Award Reputation Definitions in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -8959,14 +8985,25 @@ void ObjectMgr::LoadQuestRelationsHelper(QuestRelations& map, std::string const&
 {
     uint32 oldMSTime = getMSTime();
 
+    auto& catalog = _catalogQuestStarterStatus[go];
+    auto& links = _catalogQuestStarters[go];
+    if (starter)
+    {
+        catalog = {};
+        links.clear();
+    }
+
     map.clear();                                            // need for reload case
 
     uint32 count = 0;
 
-    QueryResult result = WorldDatabase.Query("SELECT id, quest, pool_entry FROM {} qr LEFT JOIN pool_quest pq ON qr.quest = pq.entry", table);
+    QueryResult result = WorldDatabase.QueryWithRowCount(Acore::StringFormat("SELECT id, quest, pool_entry FROM {} qr LEFT JOIN pool_quest pq ON qr.quest = pq.entry", table),
+        starter ? &catalog.bufferedRows : nullptr);
 
     if (!result)
     {
+        if (starter)
+            catalog.finished = true;
         LOG_WARN("server.loading", ">> Loaded 0 quest relations from `{}`, table is empty.", table);
         LOG_INFO("server.loading", " ");
         return;
@@ -8978,6 +9015,8 @@ void ObjectMgr::LoadQuestRelationsHelper(QuestRelations& map, std::string const&
 
     do
     {
+        if (starter)
+            ++catalog.visitedRows;
         uint32 id     = result->Fetch()[0].Get<uint32>();
         uint32 quest  = result->Fetch()[1].Get<uint32>();
         uint32 poolId = result->Fetch()[2].Get<uint32>();
@@ -8993,8 +9032,20 @@ void ObjectMgr::LoadQuestRelationsHelper(QuestRelations& map, std::string const&
         else if (starter)
             poolRelationMap->insert(PooledQuestRelation::value_type(quest, id));
 
+        if (starter)
+        {
+            bool const validEntry = go ? GetGameObjectTemplate(id) != nullptr : GetCreatureTemplate(id) != nullptr;
+            if (validEntry && (poolId || result->Fetch()[2].IsNull()))
+                links.push_back({quest, id, poolId, go ? CatalogQuestSourceKind::GameObject : CatalogQuestSourceKind::Creature});
+        }
+
         ++count;
     } while (result->NextRow());
+    if (starter)
+    {
+        catalog.rejectedRows = catalog.visitedRows - links.size();
+        catalog.finished = true;
+    }
 
     LOG_INFO("server.loading", ">> Loaded {} Quest Relations From {} in {} ms", count, table, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");

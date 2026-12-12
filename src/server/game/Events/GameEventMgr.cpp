@@ -35,6 +35,7 @@
 #include "WorldSessionMgr.h"
 #include "WorldState.h"
 #include "WorldStatePackets.h"
+#include <limits>
 #include <chrono>
 
 GameEventMgr* GameEventMgr::instance()
@@ -669,10 +670,12 @@ void GameEventMgr::LoadEventQuestData()
 {
     LOG_INFO("server.loading", "Loading Game Event Quest Data...");
 
+    auto& catalog = _catalogQuestEvents[0];
+    catalog = {};
     uint32 oldMSTime = getMSTime();
 
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_SEL_GAME_EVENT_QUEST_DATA);
-    PreparedQueryResult result = WorldDatabase.Query(stmt);
+    PreparedQueryResult result = WorldDatabase.QueryWithRowCount(stmt, &catalog.status.bufferedRows);
 
     if (!result)
     {
@@ -684,6 +687,7 @@ void GameEventMgr::LoadEventQuestData()
         uint32 count = 0;
         do
         {
+            ++catalog.status.visitedRows;
             Field* fields = result->Fetch();
 
             uint32 id = fields[0].Get<uint32>();
@@ -699,22 +703,28 @@ void GameEventMgr::LoadEventQuestData()
             QuestRelList& questlist = _gameEventCreatureQuests[eventId];
             questlist.push_back(QuestRelation(id, quest));
 
+            if (eventId && id && quest && fields[2].Get<uint32>() == eventId)
+                catalog.links.push_back({quest, id, eventId, CatalogQuestSourceKind::Creature});
             ++count;
         } while (result->NextRow());
 
         LOG_INFO("server.loading", ">> Loaded {} Quests Additions In Game Events in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
         LOG_INFO("server.loading", " ");
     }
+    catalog.status.rejectedRows = catalog.status.visitedRows - catalog.links.size();
+    catalog.status.finished = true;
 }
 
 void GameEventMgr::LoadEventGameObjectQuestData()
 {
     LOG_INFO("server.loading", "Loading Game Event GO Quest Data...");
 
+    auto& catalog = _catalogQuestEvents[1];
+    catalog = {};
     uint32 oldMSTime = getMSTime();
 
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_SEL_GAME_EVENT_GAMEOBJECT_QUEST_DATA);
-    PreparedQueryResult result = WorldDatabase.Query(stmt);
+    PreparedQueryResult result = WorldDatabase.QueryWithRowCount(stmt, &catalog.status.bufferedRows);
 
     if (!result)
     {
@@ -726,6 +736,7 @@ void GameEventMgr::LoadEventGameObjectQuestData()
         uint32 count = 0;
         do
         {
+            ++catalog.status.visitedRows;
             Field* fields = result->Fetch();
 
             uint32 id = fields[0].Get<uint32>();
@@ -741,12 +752,16 @@ void GameEventMgr::LoadEventGameObjectQuestData()
             QuestRelList& questlist = _gameEventGameObjectQuests[eventId];
             questlist.push_back(QuestRelation(id, quest));
 
+            if (eventId && id && quest && fields[2].Get<uint32>() == eventId)
+                catalog.links.push_back({quest, id, eventId, CatalogQuestSourceKind::GameObject});
             ++count;
         } while (result->NextRow());
 
         LOG_INFO("server.loading", ">> Loaded {} Quests Additions In Game Events in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
         LOG_INFO("server.loading", " ");
     }
+    catalog.status.rejectedRows = catalog.status.visitedRows - catalog.links.size();
+    catalog.status.finished = true;
 }
 
 void GameEventMgr::LoadEventQuestConditionData()
@@ -929,10 +944,12 @@ void GameEventMgr::LoadEventNPCFlags()
 void GameEventMgr::LoadEventSeasonalQuestRelations()
 {
     LOG_INFO("server.loading", "Loading Game Event Seasonal Quest Relations...");
+    auto& catalog = _catalogQuestEvents[2];
+    catalog = {};
     uint32 oldMSTime = getMSTime();
 
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_SEL_GAME_EVENT_QUEST_SEASONAL_RELATIONS);
-    PreparedQueryResult result = WorldDatabase.Query(stmt);
+    PreparedQueryResult result = WorldDatabase.QueryWithRowCount(stmt, &catalog.status.bufferedRows);
 
     if (!result)
     {
@@ -944,6 +961,7 @@ void GameEventMgr::LoadEventSeasonalQuestRelations()
         uint32 count = 0;
         do
         {
+            ++catalog.status.visitedRows;
             Field* fields = result->Fetch();
 
             uint32 questId = fields[0].Get<uint32>();
@@ -965,12 +983,16 @@ void GameEventMgr::LoadEventSeasonalQuestRelations()
 
             questTemplate->SetEventIdForQuest((uint16)eventEntry);
             _gameEventSeasonalQuestsMap[eventEntry].push_back(questId);
+            if (eventEntry && eventEntry <= std::numeric_limits<uint16>::max())
+                catalog.links.push_back({questId, 0, eventEntry, CatalogQuestSourceKind::Seasonal});
             ++count;
         } while (result->NextRow());
 
         LOG_INFO("server.loading", ">> Loaded {} Quests Additions In Game Events in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
         LOG_INFO("server.loading", " ");
     }
+    catalog.status.rejectedRows = catalog.status.visitedRows - catalog.links.size();
+    catalog.status.finished = true;
 }
 
 void GameEventMgr::LoadEventBattlegroundData()
