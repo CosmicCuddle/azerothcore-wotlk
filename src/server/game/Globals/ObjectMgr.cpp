@@ -524,10 +524,12 @@ void ObjectMgr::LoadPointOfInterestLocales()
 
 void ObjectMgr::LoadCreatureTemplates()
 {
+    _catalogCreatureTemplates = {};
+    CatalogLoadStatus& catalog = _catalogCreatureTemplates;
     uint32 oldMSTime = getMSTime();
 
 //                                                        0      1                   2                   3                   4            5            6     7        8
-    QueryResult result = WorldDatabase.Query("SELECT entry, difficulty_entry_1, difficulty_entry_2, difficulty_entry_3, KillCredit1, KillCredit2, name, subname, IconName, "
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT entry, difficulty_entry_1, difficulty_entry_2, difficulty_entry_3, KillCredit1, KillCredit2, name, subname, IconName, "
 //                        9               10        11        12   13       14       15          16         17          18            19               20      21
                          "gossip_menu_id, minlevel, maxlevel, exp, faction, npcflag, speed_walk, speed_run, speed_swim, speed_flight, detection_range, `rank`, dmgschool, "
 //                        22              23              24               25            26             27          28          29           30            31
@@ -540,10 +542,12 @@ void ObjectMgr::LoadCreatureTemplates()
                          "ctm.Chase, ctm.Random, ctm.InteractionPauseTimer, HoverHeight, HealthModifier, ManaModifier, ArmorModifier, ExperienceModifier, RacialLeader, movementId, RegenHealth, "
 //                       58                     59           60
                          "CreatureImmunitiesId, flags_extra, ScriptName "
-                         "FROM creature_template ct LEFT JOIN creature_template_movement ctm ON ct.entry = ctm.CreatureId ORDER BY entry DESC;");
+                         "FROM creature_template ct LEFT JOIN creature_template_movement ctm ON ct.entry = ctm.CreatureId ORDER BY entry DESC;", &catalog.bufferedRows);
 
     if (!result)
     {
+        catalog.finished = true;
+        catalog.rejectedRows = _creatureTemplateStore.size();
         LOG_WARN("server.loading", ">> Loaded 0 creature template definitions. DB table `creature_template` is empty.");
         return;
     }
@@ -573,6 +577,10 @@ void ObjectMgr::LoadCreatureTemplates()
         CheckCreatureTemplate(&itr->second);
         itr->second.InitializeQueryData();
     }
+    catalog.finished = true;
+    catalog.visitedRows = count;
+    if (_creatureTemplateStore.size() != count)
+        ++catalog.rejectedRows;
 
     LOG_INFO("server.loading", ">> Loaded {} Creature Definitions in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -586,6 +594,9 @@ void ObjectMgr::LoadCreatureTemplates()
 */
 void ObjectMgr::LoadCreatureTemplate(Field* fields, bool triggerHook)
 {
+    if (triggerHook)
+        _catalogCreatureTemplates = {};
+
     uint32 entry = fields[0].Get<uint32>();
 
     CreatureTemplate& creatureTemplate = _creatureTemplateStore[entry];
@@ -1922,21 +1933,26 @@ uint32 ObjectMgr::GetModelForShapeshift(ShapeshiftForm form, Player* player) con
 
 void ObjectMgr::LoadLinkedRespawn()
 {
+    _catalogLinkedRespawns = {};
+    CatalogLoadStatus& catalog = _catalogLinkedRespawns;
     uint32 oldMSTime = getMSTime();
 
     _linkedRespawnStore.clear();
     //                                                 0        1          2
-    QueryResult result = WorldDatabase.Query("SELECT guid, linkedGuid, linkType FROM linked_respawn ORDER BY guid ASC");
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT guid, linkedGuid, linkType FROM linked_respawn ORDER BY guid ASC", &catalog.bufferedRows);
 
     if (!result)
     {
+        catalog.finished = true;
         LOG_WARN("server.loading", ">> Loaded 0 linked respawns. DB table `linked_respawn` is empty.");
         LOG_INFO("server.loading", " ");
         return;
     }
 
+    uint64 acceptedRows = 0;
     do
     {
+        ++catalog.visitedRows;
         Field* fields = result->Fetch();
 
         ObjectGuid::LowType guidLow = fields[0].Get<uint32>();
@@ -2099,7 +2115,11 @@ void ObjectMgr::LoadLinkedRespawn()
 
         if (!error)
             _linkedRespawnStore[guid] = linkedGuid;
+        if (!error && !guid.IsEmpty() && !linkedGuid.IsEmpty())
+            ++acceptedRows;
     } while (result->NextRow());
+    catalog.finished = true;
+    catalog.rejectedRows = catalog.visitedRows - acceptedRows;
 
     LOG_INFO("server.loading", ">> Loaded {} Linked Respawns In {} ms", uint64(_linkedRespawnStore.size()), GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -2321,20 +2341,27 @@ void ObjectMgr::LoadGameObjectSummons()
 
 void ObjectMgr::LoadCreatures()
 {
+    _catalogCreaturePlacementJoins.clear();
+    _catalogCreatureAlternates = {};
+    _catalogSpawnGroups = {};
+    _catalogLinkedRespawns = {};
+    _catalogCreaturePlacements = {};
+    CatalogLoadStatus& catalog = _catalogCreaturePlacements;
     uint32 oldMSTime = getMSTime();
 
     //                                                     0         1   2        3            4           5           6            7              8             9
-    QueryResult result = WorldDatabase.Query("SELECT creature.guid, id, map, equipment_id, position_x, position_y, position_z, orientation, spawntimesecs, wander_distance, "
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT creature.guid, id, map, equipment_id, position_x, position_y, position_z, orientation, spawntimesecs, wander_distance, "
                          //      10            11       12          13           14         15         16          17             18                 19                    20
                          "currentwaypoint, curhealth, curmana, MovementType, spawnMask, phaseMask, eventEntry, pool_entry, creature.npcflag, creature.unit_flags, creature.dynamicflags, "
                          //       21
                          "creature.ScriptName "
                          "FROM creature "
                          "LEFT OUTER JOIN game_event_creature ON creature.guid = game_event_creature.guid "
-                         "LEFT OUTER JOIN pool_creature ON creature.guid = pool_creature.guid");
+                         "LEFT OUTER JOIN pool_creature ON creature.guid = pool_creature.guid", &catalog.bufferedRows);
 
     if (!result)
     {
+        catalog.finished = true;
         LOG_WARN("server.loading", ">> Loaded 0 creatures. DB table `creature` is empty.");
         LOG_INFO("server.loading", " ");
         return;
@@ -2355,6 +2382,7 @@ void ObjectMgr::LoadCreatures()
     uint32 count = 0;
     do
     {
+        ++catalog.visitedRows;
         Field* fields = result->Fetch();
 
         ObjectGuid::LowType spawnId     = fields[0].Get<uint32>();
@@ -2497,16 +2525,23 @@ void ObjectMgr::LoadCreatures()
         if (gameEvent == 0)
             AddCreatureToGrid(spawnId, &data);
 
+        _catalogCreaturePlacementJoins[spawnId].Observe(data, creatureId, gameEvent, data.poolId,
+            fields[15].Get<uint32>(), fields[16].IsNull(), fields[17].IsNull());
         ++count;
     } while (result->NextRow());
+    catalog.finished = true;
+    catalog.rejectedRows = catalog.visitedRows - count;
 
     // Load alternate entries from creature_multispawn
-    QueryResult variantResult = WorldDatabase.Query("SELECT spawnId, entry FROM creature_multispawn ORDER BY spawnId");
+    CatalogLoadStatus& alternates = _catalogCreatureAlternates;
+    QueryResult variantResult = WorldDatabase.QueryWithRowCount(
+        "SELECT spawnId, entry FROM creature_multispawn ORDER BY spawnId", &alternates.bufferedRows);
     if (variantResult)
     {
         uint32 variantCount = 0;
         do
         {
+            ++alternates.visitedRows;
             Field* fields = variantResult->Fetch();
             ObjectGuid::LowType spawnId = fields[0].Get<uint32>();
             uint32 entry = fields[1].Get<uint32>();
@@ -2552,19 +2587,26 @@ void ObjectMgr::LoadCreatures()
             if (!data->id2)
             {
                 data->id2 = entry;
+                if (auto joined = _catalogCreaturePlacementJoins.find(spawnId); joined != _catalogCreaturePlacementJoins.end())
+                    joined->second.alternates[0] = entry;
                 ++variantCount;
             }
             else if (!data->id3)
             {
                 data->id3 = entry;
+                if (auto joined = _catalogCreaturePlacementJoins.find(spawnId); joined != _catalogCreaturePlacementJoins.end())
+                    joined->second.alternates[1] = entry;
                 ++variantCount;
             }
             else
                 LOG_ERROR("sql.sql", "Table `creature_multispawn` has more than 2 variant entries for creature (SpawnId: {}), extra entry {} skipped.", spawnId, entry);
         } while (variantResult->NextRow());
 
+        alternates.rejectedRows = alternates.visitedRows - variantCount;
         LOG_INFO("server.loading", ">> Loaded {} creature spawn variants", variantCount);
     }
+
+    alternates.finished = true;
 
     LOG_INFO("server.loading", ">> Loaded {} Creatures in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -2575,6 +2617,7 @@ void ObjectMgr::LoadCreatures()
 // so this must be called first for spawns not loaded at startup.
 CreatureData const* ObjectMgr::LoadCreatureDataFromDB(ObjectGuid::LowType spawnId)
 {
+    _catalogCreaturePlacementJoins.erase(spawnId);
     CreatureData const* data = GetCreatureData(spawnId);
     if (data)
         return data;
@@ -2921,19 +2964,25 @@ ObjectGuid::LowType ObjectMgr::AddCreData(uint32 entry, uint32 mapId, float x, f
 
 void ObjectMgr::LoadGameobjects()
 {
+    _catalogGameObjectPlacementJoins.clear();
+    _catalogSpawnGroups = {};
+    _catalogLinkedRespawns = {};
+    _catalogGameObjectPlacements = {};
+    CatalogLoadStatus& catalog = _catalogGameObjectPlacements;
     uint32 oldMSTime = getMSTime();
 
     //                                                0                1   2    3           4           5           6
-    QueryResult result = WorldDatabase.Query("SELECT gameobject.guid, id, map, position_x, position_y, position_z, orientation, "
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT gameobject.guid, id, map, position_x, position_y, position_z, orientation, "
                          //   7          8          9          10         11             12            13     14         15         16          17
                          "rotation0, rotation1, rotation2, rotation3, spawntimesecs, animprogress, state, spawnMask, phaseMask, eventEntry, pool_entry, "
                          //   18
                          "ScriptName "
                          "FROM gameobject LEFT OUTER JOIN game_event_gameobject ON gameobject.guid = game_event_gameobject.guid "
-                         "LEFT OUTER JOIN pool_gameobject ON gameobject.guid = pool_gameobject.guid");
+                         "LEFT OUTER JOIN pool_gameobject ON gameobject.guid = pool_gameobject.guid", &catalog.bufferedRows);
 
     if (!result)
     {
+        catalog.finished = true;
         LOG_WARN("server.loading", ">> Loaded 0 gameobjects. DB table `gameobject` is empty.");
         LOG_INFO("server.loading", " ");
         return;
@@ -2951,8 +3000,10 @@ void ObjectMgr::LoadGameobjects()
                     spawnMasks[i] |= (1 << k);
 
     _gameObjectDataStore.rehash(result->GetRowCount());
+    uint64 acceptedRows = 0;
     do
     {
+        ++catalog.visitedRows;
         Field* fields = result->Fetch();
 
         ObjectGuid::LowType guid    = fields[0].Get<uint32>();
@@ -3099,7 +3150,13 @@ void ObjectMgr::LoadGameobjects()
 
         if (gameEvent == 0)                      // if not this is to be managed by GameEvent System
             AddGameobjectToGrid(guid, &data);
+
+        _catalogGameObjectPlacementJoins[guid].Observe(data, entry, gameEvent, data.poolId,
+            fields[15].Get<uint32>(), fields[16].IsNull(), fields[17].IsNull());
+        ++acceptedRows;
     } while (result->NextRow());
+    catalog.finished = true;
+    catalog.rejectedRows = catalog.visitedRows - acceptedRows;
 
     LOG_INFO("server.loading", ">> Loaded {} Gameobjects in {} ms", (unsigned long)_gameObjectDataStore.size(), GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -3110,6 +3167,7 @@ void ObjectMgr::LoadGameobjects()
 // so this must be called first for spawns not loaded at startup.
 GameObjectData const* ObjectMgr::LoadGameObjectDataFromDB(ObjectGuid::LowType spawnId)
 {
+    _catalogGameObjectPlacementJoins.erase(spawnId);
     GameObjectData const* data = GetGameObjectData(spawnId);
     if (data)
         return data;
@@ -3316,10 +3374,12 @@ ServerConfigs const qualityToSellValueConfig[MAX_ITEM_QUALITY] =
 
 void ObjectMgr::LoadItemTemplates()
 {
+    _catalogItemTemplates = {};
+    CatalogLoadStatus& catalog = _catalogItemTemplates;
     uint32 oldMSTime = getMSTime();
 
     //                                                 0      1       2               3              4        5        6       7          8         9        10        11           12
-    QueryResult result = WorldDatabase.Query("SELECT entry, class, subclass, SoundOverrideSubclass, name, displayid, Quality, Flags, FlagsExtra, BuyCount, BuyPrice, SellPrice, InventoryType, "
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT entry, class, subclass, SoundOverrideSubclass, name, displayid, Quality, Flags, FlagsExtra, BuyCount, BuyPrice, SellPrice, InventoryType, "
                          //     13              14           15          16             17               18                19              20
                          "AllowableClass, AllowableRace, ItemLevel, RequiredLevel, RequiredSkill, RequiredSkillRank, requiredspell, requiredhonorrank, "
                          //      21                      22                       23               24        25          26             27
@@ -3349,10 +3409,12 @@ void ObjectMgr::LoadItemTemplates()
                          //   125                 126                     127            128            129            130         131         132
                          "GemProperties, RequiredDisenchantSkill, ArmorDamageModifier, duration, ItemLimitCategory, HolidayId, ScriptName, DisenchantID, "
                          //  133        134            135          136
-                         "FoodType, minMoneyLoot, maxMoneyLoot, flagsCustom FROM item_template");
+                         "FoodType, minMoneyLoot, maxMoneyLoot, flagsCustom FROM item_template", &catalog.bufferedRows);
 
     if (!result)
     {
+        catalog.finished = true;
+        catalog.rejectedRows = _itemTemplateStore.size();
         LOG_WARN("server.loading", ">> Loaded 0 item templates. DB table `item_template` is empty.");
         LOG_INFO("server.loading", " ");
         return;
@@ -3891,6 +3953,7 @@ void ObjectMgr::LoadItemTemplates()
         ++count;
     } while (result->NextRow());
 
+
     // pussywizard:
     {
         uint32 max = 0;
@@ -3928,6 +3991,11 @@ void ObjectMgr::LoadItemTemplates()
 
     for (std::set<uint32>::const_iterator itr = notFoundOutfit.begin(); itr != notFoundOutfit.end(); ++itr)
         LOG_ERROR("sql.sql", "Item (Entry: {}) does not exist in `item_template` but is referenced in `CharStartOutfit.dbc`", *itr);
+
+    catalog.finished = true;
+    catalog.visitedRows = count;
+    if (_itemTemplateStore.size() != count)
+        ++catalog.rejectedRows;
 
     LOG_INFO("server.loading", ">> Loaded {} Item Templates in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -6618,12 +6686,16 @@ InstanceTemplate const* ObjectMgr::GetInstanceTemplate(uint32 mapID)
 
 void ObjectMgr::LoadInstanceEncounters()
 {
+    _catalogInstanceEncounters = {};
+    auto& catalog = _catalogInstanceEncounters;
     uint32 oldMSTime = getMSTime();
 
     //                                                 0         1            2                3
-    QueryResult result = WorldDatabase.Query("SELECT entry, creditType, creditEntry, lastEncounterDungeon FROM instance_encounters");
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT entry, creditType, creditEntry, lastEncounterDungeon FROM instance_encounters", &catalog.bufferedRows);
     if (!result)
     {
+        catalog.rejectedRows = _dungeonEncounterStore.size();
+        catalog.finished = true;
         LOG_WARN("server.loading", ">> Loaded 0 instance encounters, table is empty!");
         LOG_INFO("server.loading", " ");
         return;
@@ -6633,6 +6705,7 @@ void ObjectMgr::LoadInstanceEncounters()
     std::map<uint32, DungeonEncounterEntry const*> dungeonLastBosses;
     do
     {
+        ++catalog.visitedRows;
         Field* fields = result->Fetch();
         uint32 entry = fields[0].Get<uint32>();
         uint8 creditType = fields[1].Get<uint8>();
@@ -6696,6 +6769,13 @@ void ObjectMgr::LoadInstanceEncounters()
         encounters.push_back(new DungeonEncounter(dungeonEncounter, EncounterCreditType(creditType), creditEntry, lastEncounterDungeon));
         ++count;
     } while (result->NextRow());
+    catalog.rejectedRows = catalog.visitedRows - count;
+    uint64 retainedEncounterCount = 0;
+    for (auto const& [_, encounters] : _dungeonEncounterStore)
+        retainedEncounterCount += encounters.size();
+    if (retainedEncounterCount != count)
+        ++catalog.rejectedRows;
+    catalog.finished = true;
 
     LOG_INFO("server.loading", ">> Loaded {} Instance Encounters in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -7792,18 +7872,22 @@ inline void CheckGOConsumable(GameObjectTemplate const* goInfo, uint32 dataN, ui
 
 void ObjectMgr::LoadGameObjectTemplate()
 {
+    _catalogGameObjectTemplates = {};
+    CatalogLoadStatus& catalog = _catalogGameObjectTemplates;
     uint32 oldMSTime = getMSTime();
 
     //                                                 0      1      2        3       4             5          6      7
-    QueryResult result = WorldDatabase.Query("SELECT entry, type, displayId, name, IconName, castBarCaption, unk1, size, "
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT entry, type, displayId, name, IconName, castBarCaption, unk1, size, "
                          //                                          8      9      10     11     12     13     14     15     16     17     18      19      20
                          "Data0, Data1, Data2, Data3, Data4, Data5, Data6, Data7, Data8, Data9, Data10, Data11, Data12, "
                          //                                          21      22      23      24      25      26      27      28      29      30      31      32        33
                          "Data13, Data14, Data15, Data16, Data17, Data18, Data19, Data20, Data21, Data22, Data23, AIName, ScriptName "
-                         "FROM gameobject_template");
+                         "FROM gameobject_template", &catalog.bufferedRows);
 
     if (!result)
     {
+        catalog.finished = true;
+        catalog.rejectedRows = _gameObjectTemplateStore.size();
         LOG_WARN("server.loading", ">> Loaded 0 gameobject definitions. DB table `gameobject_template` is empty.");
         LOG_INFO("server.loading", " ");
         return;
@@ -7974,6 +8058,10 @@ void ObjectMgr::LoadGameObjectTemplate()
 
         ++count;
     } while (result->NextRow());
+    catalog.finished = true;
+    catalog.visitedRows = count;
+    if (_gameObjectTemplateStore.size() != count)
+        ++catalog.rejectedRows;
 
     LOG_INFO("server.loading", ">> Loaded {} Game Object Templates in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -8661,6 +8749,7 @@ void ObjectMgr::LoadNPCSpellClickSpells()
 
 void ObjectMgr::DeleteCreatureData(ObjectGuid::LowType guid)
 {
+    _catalogCreaturePlacementJoins.erase(guid);
     // remove mapid*cellid -> guid_set map
     CreatureData const* data = GetCreatureData(guid);
     if (data)
@@ -8671,6 +8760,7 @@ void ObjectMgr::DeleteCreatureData(ObjectGuid::LowType guid)
 
 void ObjectMgr::DeleteGOData(ObjectGuid::LowType guid)
 {
+    _catalogGameObjectPlacementJoins.erase(guid);
     // remove mapid*cellid -> guid_set map
     GameObjectData const* data = GetGameObjectData(guid);
     if (data)
@@ -8752,6 +8842,8 @@ void ObjectMgr::LoadSpawnGroupTemplates()
 
 void ObjectMgr::LoadSpawnGroups()
 {
+    _catalogSpawnGroups = {};
+    CatalogLoadStatus& catalog = _catalogSpawnGroups;
     uint32 oldMSTime = getMSTime();
 
     // Reset prior state for hot-reload support
@@ -8763,10 +8855,11 @@ void ObjectMgr::LoadSpawnGroups()
         data.spawnGroupId = _transportMaps.count(data.mapid) ? 1 : 0;
 
     //                                               0        1          2
-    QueryResult result = WorldDatabase.Query("SELECT groupId, spawnType, spawnId FROM spawn_group");
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT groupId, spawnType, spawnId FROM spawn_group", &catalog.bufferedRows);
 
     if (!result)
     {
+        catalog.finished = true;
         LOG_INFO("server.loading", ">> Loaded 0 spawn group members. DB table `spawn_group` is empty.");
         LOG_INFO("server.loading", " ");
         return;
@@ -8775,6 +8868,7 @@ void ObjectMgr::LoadSpawnGroups()
     uint32 numMembers = 0;
     do
     {
+        ++catalog.visitedRows;
         Field* fields = result->Fetch();
         uint32 groupId = fields[0].Get<uint32>();
         uint32 type = fields[1].Get<uint8>();
@@ -8836,6 +8930,8 @@ void ObjectMgr::LoadSpawnGroups()
             _spawnGroupMapStore.emplace(groupId, data);
         ++numMembers;
     } while (result->NextRow());
+    catalog.finished = true;
+    catalog.rejectedRows = catalog.visitedRows - numMembers;
 
     LOG_INFO("server.loading", ">> Loaded {} spawn group members in {} ms", numMembers, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
@@ -11179,6 +11275,11 @@ void ObjectMgr::LoadFactionChangeTitles()
 
 GameObjectTemplate const* ObjectMgr::GetGameObjectTemplate(uint32 entry)
 {
+    return static_cast<ObjectMgr const&>(*this).GetGameObjectTemplate(entry);
+}
+
+GameObjectTemplate const* ObjectMgr::GetGameObjectTemplate(uint32 entry) const
+{
     GameObjectTemplateContainer::const_iterator itr = _gameObjectTemplateStore.find(entry);
     if (itr != _gameObjectTemplateStore.end())
         return &(itr->second);
@@ -11202,6 +11303,11 @@ GameObjectTemplateAddon const* ObjectMgr::GetGameObjectTemplateAddon(uint32 entr
 }
 
 CreatureTemplate const* ObjectMgr::GetCreatureTemplate(uint32 entry)
+{
+    return static_cast<ObjectMgr const&>(*this).GetCreatureTemplate(entry);
+}
+
+CreatureTemplate const* ObjectMgr::GetCreatureTemplate(uint32 entry) const
 {
     return entry < _creatureTemplateStoreFast.size() ? _creatureTemplateStoreFast[entry] : nullptr;
 }

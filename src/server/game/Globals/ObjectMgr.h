@@ -21,6 +21,7 @@
 #include "AhoCorasick.h"
 #include "Bag.h"
 #include "CatalogLoadStatus.h"
+#include "CatalogPlacements.h"
 #include "ConditionMgr.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
@@ -818,6 +819,7 @@ public:
     typedef std::unordered_map<ObjectGuid::LowType, std::vector<float>> CreatureSparringContainer;
 
     GameObjectTemplate const* GetGameObjectTemplate(uint32 entry);
+    GameObjectTemplate const* GetGameObjectTemplate(uint32 entry) const;
     bool IsGameObjectStaticTransport(uint32 entry);
     [[nodiscard]] GameObjectTemplateContainer const* GetGameObjectTemplates() const { return &_gameObjectTemplateStore; }
     int LoadReferenceVendor(int32 vendor, int32 item_id, std::set<uint32>* skip_vendors);
@@ -827,6 +829,7 @@ public:
     void AddGameobjectInfo(GameObjectTemplate* goinfo);
 
     CreatureTemplate const* GetCreatureTemplate(uint32 entry);
+    CreatureTemplate const* GetCreatureTemplate(uint32 entry) const;
     [[nodiscard]] CreatureTemplateContainer const* GetCreatureTemplates() const { return &_creatureTemplateStore; }
     CreatureModelInfo const* GetCreatureModelInfo(uint32 modelId) const;
     CreatureModelInfo const* GetCreatureModelRandomGender(CreatureModel* model, CreatureTemplate const* creatureTemplate) const;
@@ -1288,6 +1291,9 @@ public:
             return &itr->second;
         return nullptr;
     }
+    // World owner only. Copy after the covered native loaders and use with their current generation.
+    [[nodiscard]] std::optional<CatalogPlacements> CopyCatalogPlacements() const;
+
     [[nodiscard]] CreatureDataContainer const& GetAllCreatureData() const { return _creatureDataStore; }
     [[nodiscard]] CreatureData const* GetCreatureData(ObjectGuid::LowType spawnId) const
     {
@@ -1718,6 +1724,32 @@ private:
     MapObjectGuids _mapObjectGuidsStore;
     CellObjectGuidsMap _emptyCellObjectGuidsMap;
     CellObjectGuids _emptyCellObjectGuids;
+    struct CatalogPlacementJoin
+    {
+        uint32 entry = 0;
+        uint16 mapId = 0;
+        uint8 spawnMask = 0;
+        uint32 phaseMask = 0;
+        bool consistent = true;
+        std::array<uint32, 2> alternates{};
+        CatalogPlacementMembership membership;
+
+        void Observe(SpawnData const& spawn, uint32 spawnEntry, int16 event, uint32 pool, uint32 rawPhaseMask,
+            bool absentEvent, bool absentPool);
+    };
+
+    std::unordered_map<ObjectGuid::LowType, CatalogPlacementJoin> _catalogCreaturePlacementJoins;
+    std::unordered_map<ObjectGuid::LowType, CatalogPlacementJoin> _catalogGameObjectPlacementJoins;
+    CatalogLoadStatus _catalogCreatureTemplates;
+    CatalogLoadStatus _catalogGameObjectTemplates;
+    CatalogLoadStatus _catalogItemTemplates;
+    CatalogLoadStatus _catalogCreaturePlacements;
+    CatalogLoadStatus _catalogCreatureAlternates;
+    CatalogLoadStatus _catalogGameObjectPlacements;
+    CatalogLoadStatus _catalogSpawnGroups;
+    CatalogLoadStatus _catalogLinkedRespawns;
+    CatalogLoadStatus _catalogInstanceEncounters;
+
     CreatureDataContainer _creatureDataStore;
     CreatureTemplateContainer _creatureTemplateStore;
     CreatureCustomIDsContainer _creatureCustomIDsStore;
