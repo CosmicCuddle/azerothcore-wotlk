@@ -87,11 +87,18 @@ enum
     FACTION_TEMPLATE_FLAG_ATTACK_PVP_ACTIVE_PLAYERS = 1, FACTION_TEMPLATE_FLAG_HATES_ALL_EXCEPT_FRIENDS = 2
 };
 struct CreatureTemplate { uint32 faction = 1, GossipMenuId = 0; };
+enum TeamId { TEAM_ALLIANCE, TEAM_HORDE, TEAM_NEUTRAL };
+struct ProgressionRequirement
+{
+    uint32 id;
+    TeamId faction;
+    bool checkLeaderOnly = false;
+};
 struct DungeonProgressionRequirements
 {
     uint8 levelMin = 0, levelMax = 0;
     uint16 reqItemLevel = 0;
-    std::vector<uint32> quests, items, achievements;
+    std::vector<ProgressionRequirement const*> quests, items, achievements;
 };
 struct Quest
 {

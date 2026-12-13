@@ -6,6 +6,8 @@
 #ifndef ACORE_CATALOG_WORLD_SOURCES_H
 #define ACORE_CATALOG_WORLD_SOURCES_H
 
+#define COSMIC_PB65_CALLER_SOURCE_CATALOG 1
+
 #include "CatalogStartupSources.h"
 #include "CatalogWorldGeneration.h"
 
@@ -35,6 +37,26 @@ struct CatalogTrainerRequirements
     uint8 level;
 };
 
+enum class CatalogEntranceFact : uint8
+{
+    Item,
+    RewardedQuest,
+    Achievement
+};
+enum class CatalogEntranceTeam : uint8
+{
+    All,
+    Alliance,
+    Horde
+};
+
+struct CatalogEntranceRequirement
+{
+    CatalogEntranceFact fact;
+    CatalogEntranceTeam team;
+    uint32 id;
+};
+
 struct CatalogLocationRequirements
 {
     uint32 map;
@@ -45,6 +67,7 @@ struct CatalogLocationRequirements
     bool constrained;
     uint8 minLevel;
     uint8 maxLevel;
+    std::vector<CatalogEntranceRequirement> personal{};
 };
 
 struct CatalogWorldSources

@@ -59,7 +59,8 @@ int main()
     startup->ordinaryVendorOffers.push_back({21, 71, 1, std::array<uint32, 5>{42}});
     fixtureObjects.trainer.spells.push_back({51, 5, 11, 75, {54, 0, 0}, 22});
     fixtureObjects.access.levelMin = 15;
-    fixtureObjects.access.items.push_back(42);
+    ProgressionRequirement const key{42, TEAM_NEUTRAL};
+    fixtureObjects.access.items.push_back(&key);
     fixtureObjects.acquisition->items.push_back({71, 0, 0, 0, 0, 0, 0, {}});
     fixtureObjects.acquisition->spells.push_back({92, 0, CatalogSpellEffectKind::CreateItem, 71});
     CatalogQuestAcquisition quest{};
@@ -74,12 +75,22 @@ int main()
     CHECK(current->vendorRequirements[0].honor == 101 && current->vendorRequirements[0].arenaRating == 1600);
     CHECK(current->trainerRequirements[0].requiredAbilities[0] == 54 && current->trainerRequirements[0].rank == 75);
     CHECK(current->questEnders[0].questId == 18 && current->questsWithExtraConditions[0] == 18);
-    CHECK(current->locations[1].constrained && current->locations[1].minLevel == 15);
+    CHECK(!current->locations[1].constrained && current->locations[1].minLevel == 15);
+    CHECK(current->locations[1].personal.size() == 1);
+    CHECK(current->locations[1].personal[0].fact == CatalogEntranceFact::Item &&
+          current->locations[1].personal[0].team == CatalogEntranceTeam::All &&
+          current->locations[1].personal[0].id == 42);
+    InvalidateCatalogWorldSources();
+    ProgressionRequirement const leader{77, TEAM_ALLIANCE, true};
+    fixtureObjects.access.quests.push_back(&leader);
+    CaptureCatalogWorldSources();
+    auto const leaderOnly = GetCatalogWorldSources();
+    CHECK(leaderOnly && leaderOnly->locations[1].constrained && leaderOnly->locations[1].personal.empty());
     CHECK(current->disabledLootItems == std::vector<uint32>{71});
     CHECK(current->disabledCraftSpells == std::vector<uint32>{92});
 
     InvalidateCatalogWorldVendorOffer(21, 99);
-    CHECK(GetCatalogWorldSources() == current);
+    CHECK(GetCatalogWorldSources() == leaderOnly);
     InvalidateCatalogWorldVendorOffer(21, 71);
     CHECK(!GetCatalogWorldSources());
 

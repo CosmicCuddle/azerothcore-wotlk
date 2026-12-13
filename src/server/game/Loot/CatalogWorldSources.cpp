@@ -59,6 +59,39 @@ OrdinaryFactionAccess ReadFactionAccess(CreatureTemplate const& creature)
     return access;
 }
 
+bool ReadPersonalEntranceRequirements(DungeonProgressionRequirements const& access,
+                                      std::vector<CatalogEntranceRequirement>& requirements)
+{
+    auto const append = [&](auto const& rows, CatalogEntranceFact fact)
+    {
+        for (auto const* row : rows)
+        {
+            if (!row || !row->id || row->checkLeaderOnly)
+                return false;
+            CatalogEntranceTeam team;
+            switch (row->faction)
+            {
+            case TEAM_NEUTRAL:
+                team = CatalogEntranceTeam::All;
+                break;
+            case TEAM_ALLIANCE:
+                team = CatalogEntranceTeam::Alliance;
+                break;
+            case TEAM_HORDE:
+                team = CatalogEntranceTeam::Horde;
+                break;
+            default:
+                return false;
+            }
+            requirements.push_back({fact, team, row->id});
+        }
+        return true;
+    };
+    return append(access.items, CatalogEntranceFact::Item) &&
+           append(access.quests, CatalogEntranceFact::RewardedQuest) &&
+           append(access.achievements, CatalogEntranceFact::Achievement);
+}
+
 bool CompleteRequirements(CatalogWorldSources& sources)
 {
     for (auto& spawn : sources.placements.creatureLoot)
@@ -147,14 +180,23 @@ bool CompleteRequirements(CatalogWorldSources& sources)
             if (!vanillaContinent && !GetMapDifficultyData(map->MapID, Difficulty(difficulty)))
                 continue;
             auto const* access = sObjectMgr->GetAccessRequirement(map->MapID, Difficulty(difficulty));
-            bool const constrained =
+            CatalogLocationRequirements location{map->MapID,
+                                                 difficulty,
+                                                 map->Expansion(),
+                                                 map->IsRaid(),
+                                                 map->IsDungeon(),
+                                                 false,
+                                                 uint8(access ? access->levelMin : 0),
+                                                 uint8(access ? access->levelMax : 0)};
+            location.constrained =
                 sDisableMgr->IsDisabledFor(DISABLE_TYPE_MAP, map->MapID, nullptr, difficulty) ||
-                (map->IsDungeon() && !map->IsRaid() && !sObjectMgr->HasCatalogVanillaDungeonEntrance(map->MapID)) ||
-                (access && (access->reqItemLevel || !access->quests.empty() || !access->items.empty() ||
-                            !access->achievements.empty()));
-            sources.locations.push_back({map->MapID, difficulty, map->Expansion(), map->IsRaid(), map->IsDungeon(),
-                                         constrained, uint8(access ? access->levelMin : 0),
-                                         uint8(access ? access->levelMax : 0)});
+                (location.dungeon && !location.raid && !sObjectMgr->HasCatalogVanillaDungeonEntrance(location.map));
+            if (access)
+                location.constrained |=
+                    access->reqItemLevel || !ReadPersonalEntranceRequirements(*access, location.personal);
+            if (location.constrained)
+                location.personal.clear();
+            sources.locations.push_back(std::move(location));
         }
     }
     return true;
