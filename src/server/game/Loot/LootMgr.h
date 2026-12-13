@@ -217,6 +217,8 @@ struct LootCatalogRow
     uint8 maxCount = 1;
 };
 
+[[nodiscard]] bool CatalogHasPositiveItemLootRate(uint32 item);
+
 class LootStore
 {
 public:

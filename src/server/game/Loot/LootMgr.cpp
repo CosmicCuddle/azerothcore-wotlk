@@ -383,6 +383,12 @@ bool LootStoreItem::Roll(bool rate, Player const* player, Loot& loot, LootStore 
     return roll_chance_f(_chance * qualityModifier);
 }
 
+bool CatalogHasPositiveItemLootRate(uint32 item)
+{
+    auto const* proto = sObjectMgr->GetItemTemplate(item);
+    return proto && (proto->Quality >= ITEM_QUALITY_HEIRLOOM || sWorld->getRate(qualityToRate[proto->Quality]) > 0.0f);
+}
+
 // Checks correctness of values
 bool LootStoreItem::IsValid(LootStore const& store, uint32 entry) const
 {

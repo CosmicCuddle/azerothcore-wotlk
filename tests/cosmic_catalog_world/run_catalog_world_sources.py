@@ -31,7 +31,9 @@ def materialize_fixture(core, target):
 using uint8 = std::uint8_t; using uint16 = std::uint16_t; using uint32 = std::uint32_t;
 using uint64 = std::uint64_t; using int16 = std::int16_t; using int32 = std::int32_t;
 """,
-        "LootMgr.h": '#pragma once\n#include "Define.h"\n' + struct(types, "LootCatalogRow"),
+        "LootMgr.h": '#pragma once\n#include "Define.h"\n' + struct(types, "LootCatalogRow") +
+        "\ninline uint32 fixtureZeroLootRateItem = 0;"
+        "\ninline bool CatalogHasPositiveItemLootRate(uint32 item) { return item != fixtureZeroLootRateItem; }",
         "ObjectMgr.h": f"""#pragma once
 #include "CatalogWorldGeneration.h"
 #include "CatalogAcquisition.h"
@@ -195,13 +197,22 @@ template <class Entry> struct FixtureDbc
 inline FixtureDbc<FactionTemplate> sFactionTemplateStore;
 inline FixtureDbc<Faction> sFactionStore;
 inline FixtureDbc<Race> sChrRacesStore;
+enum { REP_HOSTILE = 1, REP_NEUTRAL = 4 };
+struct Unit
+{
+    static int GetFactionReactionTo(FactionTemplate const* faction, FactionTemplate const*)
+    {
+        return faction->hostile ? REP_HOSTILE : REP_NEUTRAL;
+    }
+};
 """,
         "World.h": """#pragma once
-enum { RATE_DROP_ITEM_REFERENCED_AMOUNT };
+enum { RATE_DROP_ITEM_REFERENCED_AMOUNT, RATE_DROP_ITEM_REFERENCED };
 struct World
 {
     float referenceRate = 1.0f;
-    float getRate(int) const { return referenceRate; }
+    float referenceRoll = 1.0f;
+    float getRate(int rate) const { return rate == RATE_DROP_ITEM_REFERENCED ? referenceRoll : referenceRate; }
 };
 inline World fixtureWorld;
 inline auto* sWorld = &fixtureWorld;

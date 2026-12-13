@@ -70,6 +70,7 @@ struct CatalogGameObjectPlacement
     uint32 entry;
     bool questGiver = false;
     bool visibilityConditioned = false;
+    bool interactable = true;
 };
 
 struct CatalogChestLootAssociation

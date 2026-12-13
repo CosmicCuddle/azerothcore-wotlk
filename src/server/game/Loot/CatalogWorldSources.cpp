@@ -30,26 +30,33 @@ WorldCatalogState& CatalogState()
     static WorldCatalogState state;
     return state;
 }
-bool IsOpenToVanillaFactions(CreatureTemplate const& creature)
+struct OrdinaryFactionAccess
+{
+    bool interact = false;
+    bool attack = false;
+};
+
+OrdinaryFactionAccess ReadFactionAccess(CreatureTemplate const& creature)
 {
     auto const* faction = sFactionTemplateStore.LookupEntry(creature.faction);
     if (!faction || (faction->factionFlags & FACTION_TEMPLATE_FLAG_ATTACK_PVP_ACTIVE_PLAYERS))
-        return false;
+        return {};
     if (auto const* reputation = sFactionStore.LookupEntry(faction->faction);
         reputation && reputation->CanHaveReputation())
-        return false;
+        return {};
 
+    OrdinaryFactionAccess access{true, true};
     for (uint8 race = RACE_HUMAN; race <= RACE_TROLL; ++race)
     {
         auto const* raceInfo = sChrRacesStore.LookupEntry(race);
         auto const* playerFaction = raceInfo ? sFactionTemplateStore.LookupEntry(raceInfo->FactionID) : nullptr;
-        if (!playerFaction || faction->IsHostileTo(*playerFaction))
-            return false;
-        if ((faction->factionFlags & FACTION_TEMPLATE_FLAG_HATES_ALL_EXCEPT_FRIENDS) &&
-            !faction->IsFriendlyTo(*playerFaction) && !playerFaction->IsFriendlyTo(*faction))
-            return false;
+        if (!playerFaction)
+            return {};
+        auto const reaction = Unit::GetFactionReactionTo(faction, playerFaction);
+        access.interact &= reaction >= REP_NEUTRAL;
+        access.attack &= reaction <= REP_NEUTRAL && Unit::GetFactionReactionTo(playerFaction, faction) <= REP_NEUTRAL;
     }
-    return true;
+    return access;
 }
 
 bool CompleteRequirements(CatalogWorldSources& sources)
@@ -62,8 +69,9 @@ bool CompleteRequirements(CatalogWorldSources& sources)
         spawn.visibilityConditioned =
             sConditionMgr->HasCatalogVisibilityCondition(false, spawn.spawnEntry, spawn.spawnId);
         // Allow simple NPC interactions. Personal ranks or conditional gossip need caller proof.
-        if (spawn.npcFlags & (UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_VENDOR))
-            spawn.factionUnrestricted = IsOpenToVanillaFactions(*creature);
+        auto const faction = ReadFactionAccess(*creature);
+        spawn.factionUnrestricted = faction.interact;
+        spawn.attackable = spawn.attackable && faction.attack;
         if (spawn.npcFlags & UNIT_NPC_FLAG_VENDOR)
         {
             auto const menus = sObjectMgr->GetGossipMenuItemsMapBounds(creature->GossipMenuId);
@@ -108,6 +116,9 @@ bool CompleteRequirements(CatalogWorldSources& sources)
     for (auto const& item : sources.acquisition.items)
         if (sDisableMgr->HasCatalogDisable(DISABLE_TYPE_LOOT, item.itemId))
             sources.disabledLootItems.push_back(item.itemId);
+    for (auto const& item : sources.acquisition.items)
+        if (!CatalogHasPositiveItemLootRate(item.itemId))
+            sources.zeroRateLootItems.push_back(item.itemId);
     for (auto const& spell : sources.acquisition.spells)
         if (sDisableMgr->HasCatalogDisable(DISABLE_TYPE_SPELL, spell.spellId) ||
             (spell.kind == CatalogSpellEffectKind::LearnSpell &&
@@ -216,6 +227,7 @@ void CaptureCatalogWorldSources()
     if (!CompleteRequirements(sources))
         return;
     sources.referenceLootRate = sWorld->getRate(RATE_DROP_ITEM_REFERENCED_AMOUNT);
+    sources.referenceRollEnabled = sWorld->getRate(RATE_DROP_ITEM_REFERENCED) > 0.0f;
     auto candidate = std::make_shared<CatalogWorldSources const>(std::move(sources));
 
     std::lock_guard lock(state.mutex);

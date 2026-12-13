@@ -60,6 +60,8 @@ struct CatalogWorldSources
     std::vector<uint32> disabledLootItems;
     std::vector<uint32> disabledCraftSpells;
     float referenceLootRate = 0.0f;
+    bool referenceRollEnabled = false;
+    std::vector<uint32> zeroRateLootItems{};
 };
 
 #endif

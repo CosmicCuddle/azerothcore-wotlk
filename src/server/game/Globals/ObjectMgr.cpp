@@ -7228,6 +7228,7 @@ void ObjectMgr::LoadTavernAreaTriggers()
 
 void ObjectMgr::LoadAreaTriggerScripts()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     _areaTriggerScriptStore.clear();                            // need for reload case
@@ -7725,7 +7726,7 @@ bool ObjectMgr::HasCatalogVanillaDungeonEntrance(uint32 mapId)
         return false;
 
     for (auto const& [triggerId, teleport] : _areaTriggerTeleportStore)
-        if (teleport.target_mapId == mapId)
+        if (teleport.target_mapId == mapId && !GetAreaTriggerScriptId(triggerId))
             if (auto const* trigger = GetAreaTrigger(triggerId); trigger && (trigger->map == 0 || trigger->map == 1))
                 return true;
     return false;
@@ -8137,6 +8138,7 @@ void ObjectMgr::LoadGameObjectTemplate()
 
 void ObjectMgr::LoadGameObjectTemplateAddons()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     //                                                0       1       2      3        4       5        6        7        8
