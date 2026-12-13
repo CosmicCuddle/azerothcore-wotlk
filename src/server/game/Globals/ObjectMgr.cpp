@@ -1279,20 +1279,6 @@ void ObjectMgr::CheckCreatureMovement(char const* table, uint64 id, CreatureMove
     }
 }
 
-CreatureData& ObjectMgr::NewOrExistCreatureData(ObjectGuid::LowType spawnId)
-{
-    if (_creatureDataStore.contains(spawnId))
-        InvalidateCatalogWorldSources();
-    return _creatureDataStore[spawnId];
-}
-
-GameObjectData& ObjectMgr::NewGOData(ObjectGuid::LowType guid)
-{
-    if (_gameObjectDataStore.contains(guid))
-        InvalidateCatalogWorldSources();
-    return _gameObjectDataStore[guid];
-}
-
 void ObjectMgr::LoadCreatureAddons()
 {
     uint32 oldMSTime = getMSTime();
@@ -2149,7 +2135,6 @@ void ObjectMgr::LoadLinkedRespawn()
 
 bool ObjectMgr::SetCreatureLinkedRespawn(ObjectGuid::LowType guidLow, ObjectGuid::LowType linkedGuidLow)
 {
-    InvalidateCatalogWorldSources();
     if (!guidLow)
         return false;
 
@@ -2158,6 +2143,8 @@ bool ObjectMgr::SetCreatureLinkedRespawn(ObjectGuid::LowType guidLow, ObjectGuid
 
     if (!linkedGuidLow) // we're removing the linking
     {
+        if (_linkedRespawnStore.contains(guid))
+            InvalidateCatalogWorldSources();
         _linkedRespawnStore.erase(guid);
         WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_CRELINKED_RESPAWN);
         stmt->SetData(0, guidLow);
@@ -2187,6 +2174,7 @@ bool ObjectMgr::SetCreatureLinkedRespawn(ObjectGuid::LowType guidLow, ObjectGuid
 
     ObjectGuid linkedGuid = ObjectGuid::Create<HighGuid::Unit>(slave->id, linkedGuidLow);
 
+    InvalidateCatalogWorldSources();
     _linkedRespawnStore[guid] = linkedGuid;
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_REP_CREATURE_LINKED_RESPAWN);
     stmt->SetData(0, guidLow);
@@ -6681,6 +6669,7 @@ void ObjectMgr::LoadPageTextLocales()
 
 void ObjectMgr::LoadInstanceTemplate()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     //                                                0     1       2        4
@@ -7386,6 +7375,7 @@ uint32 ObjectMgr::GetTaxiMountDisplayId(uint32 id, TeamId teamId, bool allowed_a
 
 void ObjectMgr::LoadAreaTriggers()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     _areaTriggerStore.clear();
@@ -7436,6 +7426,7 @@ void ObjectMgr::LoadAreaTriggers()
 
 void ObjectMgr::LoadAreaTriggerTeleports()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     _areaTriggerTeleportStore.clear();                                  // need for reload case
@@ -7726,6 +7717,18 @@ AreaTriggerTeleport const* ObjectMgr::GetMapEntranceTrigger(uint32 Map) const
         }
     }
     return nullptr;
+}
+
+bool ObjectMgr::HasCatalogVanillaDungeonEntrance(uint32 mapId)
+{
+    if (!GetInstanceTemplate(mapId))
+        return false;
+
+    for (auto const& [triggerId, teleport] : _areaTriggerTeleportStore)
+        if (teleport.target_mapId == mapId)
+            if (auto const* trigger = GetAreaTrigger(triggerId); trigger && (trigger->map == 0 || trigger->map == 1))
+                return true;
+    return false;
 }
 
 void ObjectMgr::SetHighestGuids()
@@ -10617,6 +10620,7 @@ void ObjectMgr::LoadGossipMenu()
 
 void ObjectMgr::LoadGossipMenuItems()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     _gossipMenuItemsStore.clear();
@@ -10738,6 +10742,8 @@ bool ObjectMgr::RemoveVendorItem(uint32 entry, uint32 item, bool persist /*= tru
 
     if (persist)
         InvalidateCatalogStartupSources();
+    else
+        InvalidateCatalogWorldVendorOffer(entry, item);
     if (!iter->second.RemoveItem(item))
         return false;
 

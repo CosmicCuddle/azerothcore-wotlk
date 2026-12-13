@@ -58,6 +58,10 @@ struct CatalogCreatureLootAssociation
     uint32 npcFlags;
     std::optional<uint32> lootId; // Zero means no root. A missing declared root is unavailable.
     uint8 sourceDifficulty = 0;
+    bool visibilityConditioned = false;
+    bool factionUnrestricted = false;
+    bool vendorGossipUnrestricted = false;
+    bool attackable = false;
 };
 
 struct CatalogGameObjectPlacement
@@ -65,6 +69,7 @@ struct CatalogGameObjectPlacement
     CatalogPlacement placement;
     uint32 entry;
     bool questGiver = false;
+    bool visibilityConditioned = false;
 };
 
 struct CatalogChestLootAssociation

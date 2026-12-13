@@ -9,6 +9,7 @@
 #include "DisableMgr.h"
 #include "Player.h"
 #include "Trainer.h"
+#include "World.h"
 
 #include <algorithm>
 #include <mutex>
@@ -29,12 +30,55 @@ WorldCatalogState& CatalogState()
     static WorldCatalogState state;
     return state;
 }
+bool IsOpenToVanillaFactions(CreatureTemplate const& creature)
+{
+    auto const* faction = sFactionTemplateStore.LookupEntry(creature.faction);
+    if (!faction || (faction->factionFlags & FACTION_TEMPLATE_FLAG_ATTACK_PVP_ACTIVE_PLAYERS))
+        return false;
+    if (auto const* reputation = sFactionStore.LookupEntry(faction->faction);
+        reputation && reputation->CanHaveReputation())
+        return false;
+
+    for (uint8 race = RACE_HUMAN; race <= RACE_TROLL; ++race)
+    {
+        auto const* raceInfo = sChrRacesStore.LookupEntry(race);
+        auto const* playerFaction = raceInfo ? sFactionTemplateStore.LookupEntry(raceInfo->FactionID) : nullptr;
+        if (!playerFaction || faction->IsHostileTo(*playerFaction))
+            return false;
+        if ((faction->factionFlags & FACTION_TEMPLATE_FLAG_HATES_ALL_EXCEPT_FRIENDS) &&
+            !faction->IsFriendlyTo(*playerFaction) && !playerFaction->IsFriendlyTo(*faction))
+            return false;
+    }
+    return true;
+}
+
 bool CompleteRequirements(CatalogWorldSources& sources)
 {
+    for (auto& spawn : sources.placements.creatureLoot)
+    {
+        auto const* creature = sObjectMgr->GetCreatureTemplate(spawn.effectiveEntry);
+        if (!creature)
+            return false;
+        spawn.visibilityConditioned =
+            sConditionMgr->HasCatalogVisibilityCondition(false, spawn.spawnEntry, spawn.spawnId);
+        // Allow simple NPC interactions. Personal ranks or conditional gossip need caller proof.
+        if (spawn.npcFlags & (UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_VENDOR))
+            spawn.factionUnrestricted = IsOpenToVanillaFactions(*creature);
+        if (spawn.npcFlags & UNIT_NPC_FLAG_VENDOR)
+        {
+            auto const menus = sObjectMgr->GetGossipMenuItemsMapBounds(creature->GossipMenuId);
+            spawn.vendorGossipUnrestricted = menus.first == menus.second;
+        }
+    }
+    for (auto& spawn : sources.placements.gameObjects)
+        spawn.visibilityConditioned =
+            sConditionMgr->HasCatalogVisibilityCondition(true, spawn.entry, spawn.placement.spawnId);
+
     for (auto const& offer : sources.startup->ordinaryVendorOffers)
     {
         CatalogVendorRequirements row{offer.sellerEntry, offer.itemId, offer.extendedCostId};
-        row.conditioned = !sConditionMgr->GetConditionsForNpcVendorEvent(offer.sellerEntry, offer.itemId).empty();
+        row.conditioned = !sConditionMgr->GetConditionsForNpcVendorEvent(offer.sellerEntry, 0).empty() ||
+                          !sConditionMgr->GetConditionsForNpcVendorEvent(offer.sellerEntry, offer.itemId).empty();
         if (offer.extendedCostId)
         {
             auto const* cost = sItemExtendedCostStore.LookupEntry(offer.extendedCostId);
@@ -92,9 +136,11 @@ bool CompleteRequirements(CatalogWorldSources& sources)
             if (!vanillaContinent && !GetMapDifficultyData(map->MapID, Difficulty(difficulty)))
                 continue;
             auto const* access = sObjectMgr->GetAccessRequirement(map->MapID, Difficulty(difficulty));
-            bool const constrained = sDisableMgr->IsDisabledFor(DISABLE_TYPE_MAP, map->MapID, nullptr, difficulty) ||
-                                     (access && (access->reqItemLevel || !access->quests.empty() ||
-                                                 !access->items.empty() || !access->achievements.empty()));
+            bool const constrained =
+                sDisableMgr->IsDisabledFor(DISABLE_TYPE_MAP, map->MapID, nullptr, difficulty) ||
+                (map->IsDungeon() && !map->IsRaid() && !sObjectMgr->HasCatalogVanillaDungeonEntrance(map->MapID)) ||
+                (access && (access->reqItemLevel || !access->quests.empty() || !access->items.empty() ||
+                            !access->achievements.empty()));
             sources.locations.push_back({map->MapID, difficulty, map->Expansion(), map->IsRaid(), map->IsDungeon(),
                                          constrained, uint8(access ? access->levelMin : 0),
                                          uint8(access ? access->levelMax : 0)});
@@ -111,6 +157,18 @@ void InvalidateCatalogWorldSources()
     std::lock_guard lock(state.mutex);
     ++state.generation;
     state.published.reset();
+}
+
+void InvalidateCatalogWorldVendorOffer(uint32 seller, uint32 item)
+{
+    auto& state = CatalogState();
+    std::lock_guard lock(state.mutex);
+    if (state.published && std::ranges::any_of(state.published->startup->ordinaryVendorOffers, [&](auto const& offer)
+                                               { return offer.sellerEntry == seller && offer.itemId == item; }))
+    {
+        ++state.generation;
+        state.published.reset();
+    }
 }
 
 void RecordCatalogConditionLoad(CatalogLoadStatus const& receipt)
@@ -157,6 +215,7 @@ void CaptureCatalogWorldSources()
                                 {}};
     if (!CompleteRequirements(sources))
         return;
+    sources.referenceLootRate = sWorld->getRate(RATE_DROP_ITEM_REFERENCED_AMOUNT);
     auto candidate = std::make_shared<CatalogWorldSources const>(std::move(sources));
 
     std::lock_guard lock(state.mutex);

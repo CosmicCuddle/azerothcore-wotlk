@@ -959,6 +959,7 @@ public:
 
     [[nodiscard]] AreaTriggerTeleport const* GetGoBackTrigger(uint32 Map) const;
     [[nodiscard]] AreaTriggerTeleport const* GetMapEntranceTrigger(uint32 Map) const;
+    [[nodiscard]] bool HasCatalogVanillaDungeonEntrance(uint32 mapId);
 
     [[nodiscard]] AreaTriggerScriptContainer const& GetAllAreaTriggerScriptData() const { return _areaTriggerScriptStore; }
     uint32 GetAreaTriggerScriptId(uint32 trigger_id);
@@ -1308,7 +1309,7 @@ public:
 
     [[nodiscard]] CreatureSparringContainer const& GetSparringData() const { return _creatureSparringStore; }
 
-    CreatureData& NewOrExistCreatureData(ObjectGuid::LowType spawnId);
+    CreatureData& NewOrExistCreatureData(ObjectGuid::LowType spawnId) { return _creatureDataStore[spawnId]; }
     /**
      * @brief Loads a single creature spawn entry from the database into the data store cache.
      *
@@ -1423,7 +1424,7 @@ public:
     }
     [[nodiscard]] QuestGreeting const* GetQuestGreeting(TypeID type, uint32 id) const;
 
-    GameObjectData& NewGOData(ObjectGuid::LowType guid);
+    GameObjectData& NewGOData(ObjectGuid::LowType guid) { return _gameObjectDataStore[guid]; }
     /**
      * @brief Loads a single gameobject spawn entry from the database into the data store cache.
      *

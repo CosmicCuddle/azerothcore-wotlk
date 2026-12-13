@@ -32,6 +32,7 @@
 #include "GroupMgr.h"
 #include "Log.h"
 #include "LootMgr.h"
+#include "CatalogWorldGeneration.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Pet.h"
@@ -1414,6 +1415,7 @@ void Creature::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask)
     if (!m_spawnId)
         m_spawnId = sObjectMgr->GenerateCreatureSpawnId();
 
+    InvalidateCatalogWorldSources();
     CreatureData& data = sObjectMgr->NewOrExistCreatureData(m_spawnId);
     data.spawnId = m_spawnId;
     uint32 displayId = GetNativeDisplayId();

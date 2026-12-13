@@ -1121,6 +1121,18 @@ ConditionList ConditionMgr::GetConditionsForObjectVisibility(WorldObject const* 
     return cond;
 }
 
+bool ConditionMgr::HasCatalogVisibilityCondition(bool gameObject, uint32 entry, uint32 spawnId) const
+{
+    auto const bucket = ObjectVisibilityConditionStore.find({entry, gameObject ? 1u : 0u});
+    if (bucket == ObjectVisibilityConditionStore.end())
+        return false;
+
+    auto condition = bucket->second.find(spawnId);
+    if (condition == bucket->second.end())
+        condition = bucket->second.find(0);
+    return condition != bucket->second.end() && !condition->second.empty();
+}
+
 void ConditionMgr::LoadConditions(bool isReload)
 {
     uint32 oldMSTime = getMSTime();

@@ -49,9 +49,16 @@ struct GameObjectTemplate
 struct ItemTemplate
 {
     uint32 flags;
+    uint32 LockID = 0;
     bool HasFlag(uint32 flag) const { return flags & flag; }
 };
 
+enum
+{
+    UNIT_FLAG_NON_ATTACKABLE = 0x02,
+    UNIT_FLAG_IMMUNE_TO_PC = 0x100,
+    UNIT_FLAG_NOT_SELECTABLE = 0x02000000
+};
 struct Creature {};
 struct GameObject {};
 struct Pool {};

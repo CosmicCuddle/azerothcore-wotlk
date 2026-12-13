@@ -13,6 +13,7 @@ struct CatalogWorldSources;
 
 // Covered world-owner mutations retire the complete view before touching its backing stores.
 void InvalidateCatalogWorldSources();
+void InvalidateCatalogWorldVendorOffer(uint32 seller, uint32 item);
 void RecordCatalogConditionLoad(CatalogLoadStatus const& receipt);
 void CaptureCatalogWorldSources();
 

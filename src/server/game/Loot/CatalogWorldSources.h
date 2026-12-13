@@ -59,6 +59,7 @@ struct CatalogWorldSources
     std::vector<CatalogLocationRequirements> locations;
     std::vector<uint32> disabledLootItems;
     std::vector<uint32> disabledCraftSpells;
+    float referenceLootRate = 0.0f;
 };
 
 #endif

@@ -272,6 +272,7 @@ public:
     ConditionList GetConditionsForVehicleSpell(uint32 creatureId, uint32 spellId);
     ConditionList GetConditionsForNpcVendorEvent(uint32 creatureId, uint32 itemId);
     ConditionList GetConditionsForObjectVisibility(WorldObject const* object) const;
+    [[nodiscard]] bool HasCatalogVisibilityCondition(bool gameObject, uint32 entry, uint32 spawnId) const;
 
 private:
     bool isSourceTypeValid(Condition* cond);

@@ -183,7 +183,8 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
                 uint32 npcFlags, unitFlags, dynamicFlags;
                 ChooseCreatureFlags(resolved.info, npcFlags, unitFlags, dynamicFlags, spawn);
                 snapshot.creatureLoot.push_back({spawnId, diff, entry, resolved.info->Entry, npcFlags,
-                                                 VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid), resolved.selected});
+                                                 VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid), resolved.selected,
+                    false, false, false, !(unitFlags & (UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_IMMUNE_TO_PC))});
             }
         }
     }
@@ -229,7 +230,7 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
     }
 
     for (auto const& [entry, item] : *GetItemTemplateStore())
-        if (item.HasFlag(ITEM_FLAG_HAS_LOOT) && LootTemplates_Item.HaveLootFor(entry))
+        if (item.HasFlag(ITEM_FLAG_HAS_LOOT) && !item.LockID && LootTemplates_Item.HaveLootFor(entry))
             snapshot.containerLootItems.push_back(entry);
 
     std::ranges::sort(snapshot.creatures, {}, [](auto const& row) { return row.placement.spawnId; });

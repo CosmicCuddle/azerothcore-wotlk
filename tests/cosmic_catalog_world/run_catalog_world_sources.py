@@ -39,6 +39,7 @@ using uint64 = std::uint64_t; using int16 = std::int16_t; using int32 = std::int
 #include "Define.h"
 #include "Player.h"
 #include "Trainer.h"
+#include <utility>
 constexpr std::size_t MAX_ITEM_EXTENDED_COST_REQUIREMENTS = 5;
 {struct(objects, "CreatureDefaultTrainerCatalogEntry")}
 {struct(objects, "OrdinaryVendorOffer")}
@@ -48,6 +49,8 @@ struct ObjectMgr
     std::optional<CatalogAcquisition> acquisition;
     std::optional<std::vector<CatalogQuestStarter>> questEnders;
     Trainer::Trainer trainer;
+    CreatureTemplate creature;
+    bool entrance = true, gossip = false;
     DungeonProgressionRequirements access;
     Quest quest;
     bool completeAccess = true;
@@ -62,6 +65,9 @@ struct ObjectMgr
     auto CopyCatalogQuestEnders() const {{ return questEnders; }}
     bool HasCompleteCatalogMapRequirements() const {{ return completeAccess; }}
     auto const* GetTrainer(uint32) const {{ return &trainer; }}
+    auto const* GetCreatureTemplate(uint32) const {{ return &creature; }}
+    bool HasCatalogVanillaDungeonEntrance(uint32) const {{ return entrance; }}
+    auto GetGossipMenuItemsMapBounds(uint32) const {{ return std::pair{{0, gossip ? 1 : 0}}; }}
     auto const* GetQuestTemplate(uint32) const {{ return &quest; }}
     auto const* GetAccessRequirement(uint32 entry, Difficulty) const {{ return entry ? &access : nullptr; }}
 }};
@@ -73,6 +79,12 @@ inline auto* sObjectMgr = &fixtureObjects;
 #include <vector>
 enum Difficulty : uint8 { NORMAL, HEROIC, RAID10H, RAID25H, MAX_DIFFICULTY };
 enum { QUEST_SPECIAL_FLAGS_CAST = 32, QUEST_FLAGS_UNAVAILABLE = 0x4000 };
+enum
+{
+    RACE_HUMAN = 1, RACE_TROLL = 8, UNIT_NPC_FLAG_QUESTGIVER = 2, UNIT_NPC_FLAG_VENDOR = 0x80,
+    FACTION_TEMPLATE_FLAG_ATTACK_PVP_ACTIVE_PLAYERS = 1, FACTION_TEMPLATE_FLAG_HATES_ALL_EXCEPT_FRIENDS = 2
+};
+struct CreatureTemplate { uint32 faction = 1, GossipMenuId = 0; };
 struct DungeonProgressionRequirements
 {
     uint8 levelMin = 0, levelMax = 0;
@@ -117,8 +129,10 @@ struct Trainer
 enum { CONDITION_SOURCE_TYPE_QUEST_AVAILABLE = 19 };
 struct ConditionMgr
 {
-    bool vendor = false, quest = false;
-    std::vector<int> GetConditionsForNpcVendorEvent(uint32, uint32) const { return vendor ? std::vector{1} : std::vector<int>{}; }
+    bool vendor = false, quest = false, vendorWide = false;
+    uint32 hiddenSpawn = 0;
+    bool HasCatalogVisibilityCondition(bool, uint32, uint32 spawn) const { return hiddenSpawn == spawn; }
+    std::vector<int> GetConditionsForNpcVendorEvent(uint32, uint32 item) const { return (item ? vendor : vendorWide) ? std::vector{1} : std::vector<int>{}; }
     std::vector<int> GetConditionsForNotGroupedEntry(int, uint32) const { return quest ? std::vector{1} : std::vector<int>{}; }
 };
 inline ConditionMgr fixtureConditions;
@@ -164,11 +178,40 @@ struct ItemCostStore
     auto const* LookupEntry(uint32 id) const { return id == 1 ? &row : nullptr; }
 };
 inline ItemCostStore sItemExtendedCostStore;
+struct FactionTemplate
+{
+    uint32 faction = 1, factionFlags = 0;
+    bool hostile = false;
+    bool IsHostileTo(FactionTemplate const&) const { return hostile; }
+    bool IsFriendlyTo(FactionTemplate const&) const { return !hostile; }
+};
+struct Faction { bool CanHaveReputation() const { return false; } };
+struct Race { uint32 FactionID = 2; };
+template <class Entry> struct FixtureDbc
+{
+    Entry row;
+    auto const* LookupEntry(uint32) const { return &row; }
+};
+inline FixtureDbc<FactionTemplate> sFactionTemplateStore;
+inline FixtureDbc<Faction> sFactionStore;
+inline FixtureDbc<Race> sChrRacesStore;
+""",
+        "World.h": """#pragma once
+enum { RATE_DROP_ITEM_REFERENCED_AMOUNT };
+struct World
+{
+    float referenceRate = 1.0f;
+    float getRate(int) const { return referenceRate; }
+};
+inline World fixtureWorld;
+inline auto* sWorld = &fixtureWorld;
 """,
         "CoreFixtureState.h": """#pragma once
 #include "CatalogWorldSources.h"
 #include "ConditionMgr.h"
 #include "DisableMgr.h"
+#include "DBCStores.h"
+#include "World.h"
 inline std::shared_ptr<CatalogStartupSources const> fixtureStartup;
 """,
         "CoreFixtureState.cpp": """#include "CoreFixtureState.h"

@@ -1387,6 +1387,8 @@ void World::Update(uint32 diff)
 // Internally uses setFloatConfig. Retained for backwards compatibility
 void World::setRate(ServerConfigs index, float value)
 {
+    if (index == RATE_DROP_ITEM_REFERENCED_AMOUNT)
+        InvalidateCatalogWorldSources();
     setFloatConfig(index, value);
 }
 

@@ -78,6 +78,11 @@ int main()
     CHECK(current->disabledLootItems == std::vector<uint32>{71});
     CHECK(current->disabledCraftSpells == std::vector<uint32>{92});
 
+    InvalidateCatalogWorldVendorOffer(21, 99);
+    CHECK(GetCatalogWorldSources() == current);
+    InvalidateCatalogWorldVendorOffer(21, 71);
+    CHECK(!GetCatalogWorldSources());
+
     RecordCatalogConditionLoad({});
     CHECK(!GetCatalogWorldSources());
     CHECK(current->vendorRequirements[0].requiredCounts[0] == 3);

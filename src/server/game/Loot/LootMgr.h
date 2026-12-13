@@ -214,6 +214,7 @@ struct LootCatalogRow
     bool needsQuest = false;
     bool conditioned = false;
     float chance = 0.0f;
+    uint8 maxCount = 1;
 };
 
 class LootStore
