@@ -132,7 +132,8 @@ static void AppendLootCatalogItems(LootStoreItemList const& items, uint32 entry,
     {
         // Widen before taking the magnitude of the signed reference ID.
         int64 const reference = item->reference;
-        rows.push_back({entry, item->itemid, static_cast<uint32>(reference < 0 ? -reference : reference)});
+        rows.push_back({entry, item->itemid, static_cast<uint32>(reference < 0 ? -reference : reference),
+            item->lootmode, item->groupid, item->needs_quest, !item->conditions.empty(), item->chance, item->maxcount});
     }
 }
 
@@ -380,6 +381,12 @@ bool LootStoreItem::Roll(bool rate, Player const* player, Loot& loot, LootStore 
         qualityModifier = sWorld->getRate(qualityToRate[pProto->Quality]);
 
     return roll_chance_f(_chance * qualityModifier);
+}
+
+bool CatalogHasPositiveItemLootRate(uint32 item)
+{
+    auto const* proto = sObjectMgr->GetItemTemplate(item);
+    return proto && (proto->Quality >= ITEM_QUALITY_HEIRLOOM || sWorld->getRate(qualityToRate[proto->Quality]) > 0.0f);
 }
 
 // Checks correctness of values

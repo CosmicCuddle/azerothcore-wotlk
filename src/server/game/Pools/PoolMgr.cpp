@@ -16,6 +16,7 @@
  */
 
 #include "PoolMgr.h"
+#include "CatalogWorldGeneration.h"
 #include "Containers.h"
 #include "Log.h"
 #include "MapMgr.h"
@@ -587,6 +588,7 @@ void PoolMgr::Initialize()
 
 void PoolMgr::LoadFromDB()
 {
+    InvalidateCatalogWorldSources();
     // Pool templates
     {
         uint32 oldMSTime = getMSTime();
@@ -1039,6 +1041,7 @@ void PoolMgr::LoadFromDB()
 
 void PoolMgr::LoadQuestPools()
 {
+    InvalidateCatalogWorldSources();
 }
 
 void PoolMgr::SaveQuestsToDB(bool daily, bool weekly, bool other)

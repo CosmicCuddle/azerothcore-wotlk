@@ -70,6 +70,7 @@ struct CatalogCreatureDifficulty
 {
     CreatureTemplate const* info;
     bool valid;
+    uint8 selected;
 };
 
 // Match Creature::InitEntry for a non-pet. A broken declared template cannot supply catalog evidence,
@@ -83,7 +84,7 @@ CatalogCreatureDifficulty ResolveCatalogCreatureDifficulty(ObjectMgr const& obje
         if (uint32 entry = normal.DifficultyEntry[diff - 1])
         {
             if (auto const* info = objects.GetCreatureTemplate(entry))
-                return {info, valid};
+                return {info, valid, diff};
             valid = false;
         }
         if (diff >= RAID_DIFFICULTY_10MAN_HEROIC && raid)
@@ -91,7 +92,7 @@ CatalogCreatureDifficulty ResolveCatalogCreatureDifficulty(ObjectMgr const& obje
         else
             --diff;
     }
-    return {&normal, valid};
+    return {&normal, valid, 0};
 }
 
 std::optional<uint32> VerifyLootRoot(LootStore const& store, uint32 root)
@@ -181,8 +182,11 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
                 placedCreatureEntries.insert(resolved.info->Entry);
                 uint32 npcFlags, unitFlags, dynamicFlags;
                 ChooseCreatureFlags(resolved.info, npcFlags, unitFlags, dynamicFlags, spawn);
+                constexpr uint32 BlockingFlags = UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE |
+                    UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_NOT_ATTACKABLE_1 | UNIT_FLAG_NON_ATTACKABLE_2 | UNIT_FLAG_TAXI_FLIGHT;
                 snapshot.creatureLoot.push_back({spawnId, diff, entry, resolved.info->Entry, npcFlags,
-                                                 VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid)});
+                                                 VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid), resolved.selected,
+                    false, false, false, !(unitFlags & BlockingFlags)});
             }
         }
     }
@@ -197,7 +201,10 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
         auto const placement = copyPlacement(
             join, *spawn, spawn->id, ObjectGuid::Create<HighGuid::GameObject>(spawn->id, spawnId),
             sPoolMgr->IsPartOfAPool<GameObject>(spawnId), transport || spawn->spawntimesecs < 0 || !object->displayId);
-        snapshot.gameObjects.push_back({placement, spawn->id});
+        auto const* addon = GetGameObjectTemplateAddon(spawn->id);
+        bool const reachable = !addon || !(addon->flags & (GO_FLAG_NOT_SELECTABLE | GO_FLAG_LOCKED));
+        bool const questGiver = object->type == GAMEOBJECT_TYPE_QUESTGIVER && object->IconName != "Point";
+        snapshot.gameObjects.push_back({placement, spawn->id, questGiver, false, reachable});
         if (!transport && object->type == GAMEOBJECT_TYPE_CHEST)
             snapshot.chestLoot.push_back({spawnId, VerifyLootRoot(LootTemplates_Gameobject, object->GetLootId()),
                                           object->chest.lockId, object->chest.questId});
@@ -223,12 +230,12 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
                 return std::nullopt;
             snapshot.encounterLoot.push_back({dbc.id, dbc.mapId, dbc.difficulty, encounter->creditEntry,
                                               resolved.info->Entry,
-                                              VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid)});
+                                              VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid), resolved.selected});
         }
     }
 
     for (auto const& [entry, item] : *GetItemTemplateStore())
-        if (item.HasFlag(ITEM_FLAG_HAS_LOOT) && LootTemplates_Item.HaveLootFor(entry))
+        if (item.HasFlag(ITEM_FLAG_HAS_LOOT) && !item.LockID && LootTemplates_Item.HaveLootFor(entry))
             snapshot.containerLootItems.push_back(entry);
 
     std::ranges::sort(snapshot.creatures, {}, [](auto const& row) { return row.placement.spawnId; });

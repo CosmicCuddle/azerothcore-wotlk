@@ -26,6 +26,7 @@
 #include "GridNotifiersImpl.h"
 #include "Group.h"
 #include "GroupMgr.h"
+#include "CatalogWorldGeneration.h"
 #include "ObjectMgr.h"
 #include "OutdoorPvPMgr.h"
 #include "PoolMgr.h"
@@ -1159,6 +1160,7 @@ void GameObject::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask, bool 
         m_spawnId = sObjectMgr->GenerateGameObjectSpawnId();
 
     // update in loaded data (changing data only in this place)
+    InvalidateCatalogWorldSources();
     GameObjectData& data = sObjectMgr->NewGOData(m_spawnId);
 
     data.id = GetEntry();

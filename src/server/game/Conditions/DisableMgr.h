@@ -18,6 +18,7 @@
 #ifndef _DISABLEMGR_H
 #define _DISABLEMGR_H
 
+#include "CatalogLoadStatus.h"
 #include "Define.h"
 #include "Map.h"
 
@@ -69,6 +70,8 @@ public:
     static DisableMgr* instance();
 
     void LoadDisables();
+    [[nodiscard]] bool HasCompleteCatalogDisables() const { return _catalogDisables.IsComplete(); }
+    [[nodiscard]] static bool HasCatalogDisable(DisableType type, uint32 entry);
     void AddDisable(DisableType type, uint32 entry, uint8 flags, std::string const& param0, std::string const& param1);
     bool HandleDisableType(DisableType type, uint32 entry, uint8 flags, std::string const& params_0, std::string const& params_1, DisableData& data);
     static bool IsDisabledFor(DisableType type, uint32 entry, Unit const* unit, uint8 flags = 0);
@@ -83,6 +86,7 @@ public:
 
 private:
     static DisableMap m_DisableMap;
+    CatalogLoadStatus _catalogDisables;
 };
 
 #define sDisableMgr DisableMgr::instance()

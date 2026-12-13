@@ -16,6 +16,7 @@
  */
 
 #include "GameEventMgr.h"
+#include "CatalogWorldGeneration.h"
 #include "BattlegroundMgr.h"
 #include "Chat.h"
 #include "DisableMgr.h"
@@ -1094,6 +1095,7 @@ void GameEventMgr::LoadEventPoolData()
 
 void GameEventMgr::LoadFromDB()
 {
+    InvalidateCatalogWorldSources();
     // The order of these functions matter. Do not change
     LoadEvents();
     LoadEventSaveData();

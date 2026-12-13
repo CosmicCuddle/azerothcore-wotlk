@@ -26,6 +26,7 @@
 #include "BattlegroundMgr.h"
 #include "BigNumber.h"
 #include "CatalogStartupSources.h"
+#include "CatalogWorldGeneration.h"
 #include "CliRunnable.h"
 #include "Common.h"
 #include "Config.h"
@@ -398,6 +399,9 @@ int main(int argc, char** argv)
     LOG_INFO("server.worldserver", "{} (worldserver-daemon) ready...", GitRevision::GetFullVersion());
 
     CaptureCatalogStartupSources();
+#ifdef COSMIC_PB64_NATIVE_AUTOGEAR
+    CaptureCatalogWorldSources();
+#endif
     sScriptMgr->OnStartup();
 
     // Launch CliRunnable thread

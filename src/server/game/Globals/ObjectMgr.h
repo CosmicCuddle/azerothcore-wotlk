@@ -959,6 +959,7 @@ public:
 
     [[nodiscard]] AreaTriggerTeleport const* GetGoBackTrigger(uint32 Map) const;
     [[nodiscard]] AreaTriggerTeleport const* GetMapEntranceTrigger(uint32 Map) const;
+    [[nodiscard]] bool HasCatalogVanillaDungeonEntrance(uint32 mapId);
 
     [[nodiscard]] AreaTriggerScriptContainer const& GetAllAreaTriggerScriptData() const { return _areaTriggerScriptStore; }
     uint32 GetAreaTriggerScriptId(uint32 trigger_id);
@@ -1143,6 +1144,7 @@ public:
     void LoadAreaTriggers();
     void LoadAreaTriggerTeleports();
     void LoadAccessRequirements();
+    [[nodiscard]] bool HasCompleteCatalogMapRequirements() const { return _catalogMapRequirements.IsComplete(); }
     void LoadQuestAreaTriggers();
     void LoadQuestGreetings();
     void LoadAreaTriggerScripts();
@@ -1295,6 +1297,7 @@ public:
     // World owner only. Copy after the covered native loaders and use with their current generation.
     [[nodiscard]] std::optional<CatalogPlacements> CopyCatalogPlacements() const;
     [[nodiscard]] std::optional<CatalogAcquisition> CopyCatalogAcquisition() const;
+    [[nodiscard]] std::optional<std::vector<CatalogQuestStarter>> CopyCatalogQuestEnders() const;
 
     [[nodiscard]] CreatureDataContainer const& GetAllCreatureData() const { return _creatureDataStore; }
     [[nodiscard]] CreatureData const* GetCreatureData(ObjectGuid::LowType spawnId) const
@@ -1751,11 +1754,14 @@ private:
     CatalogLoadStatus _catalogSpawnGroups;
     CatalogLoadStatus _catalogLinkedRespawns;
     CatalogLoadStatus _catalogInstanceEncounters;
+    CatalogLoadStatus _catalogMapRequirements;
     CatalogLoadStatus _catalogQuestTemplates;
     CatalogLoadStatus _catalogQuestAddons;
     CatalogLoadStatus _catalogRepOnKill;
     std::array<CatalogLoadStatus, 2> _catalogQuestStarterStatus;
+    std::array<CatalogLoadStatus, 2> _catalogQuestEnderStatus;
     std::array<std::vector<CatalogQuestStarter>, 2> _catalogQuestStarters;
+    std::array<std::vector<CatalogQuestStarter>, 2> _catalogQuestEnders;
     uint64 _catalogItemSpellGeneration = 0;
     uint64 _catalogQuestSpellGeneration = 0;
     uint64 _catalogReputationDbcGeneration = 0;

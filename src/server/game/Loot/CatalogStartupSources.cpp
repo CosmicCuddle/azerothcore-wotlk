@@ -4,6 +4,7 @@
  */
 
 #include "CatalogStartupSources.h"
+#include "CatalogWorldGeneration.h"
 #include <algorithm>
 #include <mutex>
 #include <unordered_set>
@@ -39,6 +40,7 @@ bool ReferencesResolve(CatalogStartupSources const& sources)
 
 void CaptureCatalogStartupSources()
 {
+    InvalidateCatalogWorldSources();
     uint64 const generation = ResetStartupSources();
     for (LootStore const* store :
          {&LootTemplates_Creature, &LootTemplates_Gameobject, &LootTemplates_Item, &LootTemplates_Reference})
@@ -79,7 +81,11 @@ void CaptureCatalogStartupSources()
         startupSources = std::move(verified);
 }
 
-void InvalidateCatalogStartupSources() { ResetStartupSources(); }
+void InvalidateCatalogStartupSources()
+{
+    InvalidateCatalogWorldSources();
+    ResetStartupSources();
+}
 
 std::shared_ptr<CatalogStartupSources const> GetCatalogStartupSources()
 {

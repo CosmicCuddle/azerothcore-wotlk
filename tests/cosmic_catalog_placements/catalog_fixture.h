@@ -4,12 +4,13 @@
 #include "CatalogPlacements.h"
 #include <unordered_map>
 #include <unordered_set>
+#include <string>
 
 enum Difficulty : uint8
 {
     NORMAL, HEROIC, RAID_DIFFICULTY_10MAN_HEROIC, RAID_25_HEROIC, MAX_DIFFICULTY
 };
-enum : uint32 { PHASEMASK_NORMAL = 1, GAMEOBJECT_TYPE_CHEST = 3, ITEM_FLAG_HAS_LOOT = 4 };
+enum : uint32 { PHASEMASK_NORMAL = 1, GAMEOBJECT_TYPE_QUESTGIVER = 2, GAMEOBJECT_TYPE_CHEST = 3, ITEM_FLAG_HAS_LOOT = 4 };
 
 enum class HighGuid { Unit, GameObject };
 
@@ -44,14 +45,28 @@ struct GameObjectTemplate
 {
     uint32 type, displayId;
     struct { uint32 lootId, lockId; uint32 questId; } chest;
+    std::string IconName{};
     uint32 GetLootId() const { return chest.lootId; }
 };
 struct ItemTemplate
 {
     uint32 flags;
+    uint32 LockID = 0;
     bool HasFlag(uint32 flag) const { return flags & flag; }
 };
 
+enum
+{
+    UNIT_FLAG_NON_ATTACKABLE = 0x02,
+    UNIT_FLAG_IMMUNE_TO_PC = 0x100,
+    UNIT_FLAG_NOT_SELECTABLE = 0x02000000,
+    UNIT_FLAG_NOT_ATTACKABLE_1 = 0x00000080,
+    UNIT_FLAG_NON_ATTACKABLE_2 = 0x00010000,
+    UNIT_FLAG_TAXI_FLIGHT = 0x00100000,
+    GO_FLAG_NOT_SELECTABLE = 0x10,
+    GO_FLAG_LOCKED = 0x02
+};
+struct GameObjectTemplateAddon { uint32 flags; };
 struct Creature {};
 struct GameObject {};
 struct Pool {};
@@ -86,6 +101,7 @@ struct ObjectMgr
     auto const* GetCreatureTemplate(uint32 key) const { return Lookup(creatures, key); }
     auto const* GetCreatureData(uint32 key) const { return Lookup(creatureSpawns, key); }
     auto const* GetGameObjectTemplate(uint32 key) const { return Lookup(gameObjects, key); }
+    GameObjectTemplateAddon const* GetGameObjectTemplateAddon(uint32) const { return nullptr; }
     auto const* GetGameObjectData(uint32 key) const { return Lookup(gameObjectSpawns, key); }
     auto const* GetItemTemplateStore() const { return &items; }
     ObjectGuid GetLinkedRespawnGuid(ObjectGuid guid) const { return {linked.contains(guid.key) ? 1u : 0u}; }

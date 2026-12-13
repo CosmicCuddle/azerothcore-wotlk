@@ -20,6 +20,7 @@
 */
 
 #include "World.h"
+#include "CatalogWorldGeneration.h"
 #include "AccountMgr.h"
 #include "AchievementMgr.h"
 #include "AddonMgr.h"
@@ -169,6 +170,7 @@ void World::SetClosed(bool val)
 /// Initialize config values
 void World::LoadConfigSettings(bool reload)
 {
+    InvalidateCatalogWorldSources();
     if (reload)
     {
         if (!sConfigMgr->Reload())
@@ -1385,6 +1387,8 @@ void World::Update(uint32 diff)
 // Internally uses setFloatConfig. Retained for backwards compatibility
 void World::setRate(ServerConfigs index, float value)
 {
+    if (index >= RATE_DROP_ITEM_POOR && index <= RATE_DROP_ITEM_REFERENCED_AMOUNT)
+        InvalidateCatalogWorldSources();
     setFloatConfig(index, value);
 }
 

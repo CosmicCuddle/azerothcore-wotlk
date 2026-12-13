@@ -16,6 +16,7 @@
  */
 
 #include "DBCStores.h"
+#include "CatalogWorldGeneration.h"
 #include "BattlegroundMgr.h"
 #include "DBCFileLoader.h"
 #include "DBCfmt.h"
@@ -277,6 +278,7 @@ uint64 GetCatalogAcquisitionDbcGeneration()
 
 void LoadDBCStores(std::string const& dataPath)
 {
+    InvalidateCatalogWorldSources();
     catalogDbcGeneration = 0;
     uint32 oldMSTime = getMSTime();
 

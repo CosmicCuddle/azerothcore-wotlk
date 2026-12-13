@@ -178,6 +178,8 @@ template <typename... Args> void IgnoreLog(Args const&...) {}
 #define LOG_WARN(...) IgnoreLog(__VA_ARGS__)
 #define LOG_ERROR(...) IgnoreLog(__VA_ARGS__)
 
+void InvalidateCatalogWorldVendorOffer(uint32, uint32) {}
+
 #include "VendorCatalogFixture.inc"
 
 namespace

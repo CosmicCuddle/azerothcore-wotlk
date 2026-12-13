@@ -209,7 +209,15 @@ struct LootCatalogRow
     uint32 entry;
     uint32 item;
     uint32 reference;
+    uint16 lootMode = 0;
+    uint8 group = 0;
+    bool needsQuest = false;
+    bool conditioned = false;
+    float chance = 0.0f;
+    uint8 maxCount = 1;
 };
+
+[[nodiscard]] bool CatalogHasPositiveItemLootRate(uint32 item);
 
 class LootStore
 {
