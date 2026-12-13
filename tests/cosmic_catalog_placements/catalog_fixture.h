@@ -4,6 +4,7 @@
 #include "CatalogPlacements.h"
 #include <unordered_map>
 #include <unordered_set>
+#include <string>
 
 enum Difficulty : uint8
 {
