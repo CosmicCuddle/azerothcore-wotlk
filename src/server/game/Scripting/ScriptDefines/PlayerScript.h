@@ -242,6 +242,9 @@ enum PlayerHook
     PLAYERHOOK_ON_BEFORE_RECEIVE_SPELL_LIST_FROM_TRAINER,
     PLAYERHOOK_ON_GET_TRAINER_SPELL_STATE,
     PLAYERHOOK_ON_AFTER_TRAIN_SPELL,
+    PLAYERHOOK_ON_MODIFY_POSITIVE_RUN_RATE,
+    PLAYERHOOK_ON_MODIFY_TRAINER_OFFER,
+    PLAYERHOOK_CAN_RESET_LEARNED_SPELL,
     PLAYERHOOK_END
 };
 
@@ -521,6 +524,10 @@ public:
     virtual void OnPlayerAfterUpdateMaxPower(Player* /*player*/, Powers& /*power*/, float& /*value*/) { }
 
     virtual void OnPlayerAfterUpdateMaxHealth(Player* /*player*/, float& /*value*/) { }
+
+    // Called for unmounted players before native normalization and slows.
+    // Default: leave the positive run rate unchanged. Must not call UpdateSpeed.
+    virtual void OnPlayerModifyPositiveRunRate(Player const* /*player*/, float& /*rate*/) { }
 
     virtual void OnPlayerBeforeUpdateAttackPowerAndDamage(Player* /*player*/, float& /*level*/, float& /*val2*/, bool /*ranged*/) { }
     virtual void OnPlayerAfterUpdateAttackPowerAndDamage(Player* /*player*/, float& /*level*/, float& /*base_attPower*/, float& /*attPowerMod*/, float& /*attPowerMultiplier*/, bool /*ranged*/) { }
@@ -950,6 +957,9 @@ public:
      */
     [[nodiscard]] virtual bool OnPlayerCanLearnSpell(Player* /*player*/, uint32 /*spellId*/) { return true; }
 
+    // Called only during the explicit learned-spell reset; false retains this spell.
+    [[nodiscard]] virtual bool OnPlayerCanResetLearnedSpell(Player const* /*player*/, uint32 /*spellId*/) { return true; }
+
     /**
      * @brief This hook is called before a trainer's spell list is sent to a player, and can edit
      *        the spells the trainer window will display.
@@ -963,6 +973,10 @@ public:
      * @param trainerList The list of spells the trainer is about to display to the player
      */
     virtual void OnPlayerBeforeReceiveSpellListFromTrainer(Player* /*player*/, Creature* /*trainer*/, WorldPackets::NPC::TrainerList& /*trainerList*/) {}
+
+    // Shared NPC-specific offer policy, called for display and purchase. Default no-op.
+    // Scripts may veto but must not restore a veto; direct learning verification is opt-in.
+    virtual void OnPlayerModifyTrainerOffer(Player const* /*player*/, Creature const* /*trainer*/, uint32 /*spellId*/, uint32 /*baseCost*/, bool /*buying*/, bool& /*allowed*/, int32& /*cost*/, bool& /*verifyDirectLearning*/) {}
 
     /**
      * @brief This hook is called when a trainer resolves the state of one of its spells for a

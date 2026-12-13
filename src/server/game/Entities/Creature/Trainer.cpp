@@ -49,6 +49,13 @@ namespace Trainer
             if (!player->IsSpellFitByClassAndRace(trainerSpell.SpellId))
                 continue;
 
+            bool allowed = true;
+            bool verifyDirectLearning = false;
+            int32 moneyCost = int32(trainerSpell.MoneyCost * reputationDiscount);
+            sScriptMgr->OnPlayerModifyTrainerOffer(player, npc, trainerSpell.SpellId, trainerSpell.MoneyCost, false, allowed, moneyCost, verifyDirectLearning);
+            if (!allowed)
+                continue;
+
             SpellInfo const* trainerSpellInfo = sSpellMgr->AssertSpellInfo(trainerSpell.SpellId);
 
             bool primaryProfessionFirstRank = false;
@@ -66,7 +73,7 @@ namespace Trainer
             WorldPackets::NPC::TrainerListSpell& trainerListSpell = trainerList.Spells.back();
             trainerListSpell.SpellID = trainerSpell.SpellId;
             trainerListSpell.Usable = AsUnderlyingType(GetSpellState(player, &trainerSpell));
-            trainerListSpell.MoneyCost = int32(trainerSpell.MoneyCost * reputationDiscount);
+            trainerListSpell.MoneyCost = moneyCost;
             trainerListSpell.PointCost[0] = 0; // spells don't cost talent points
             trainerListSpell.PointCost[1] = (primaryProfessionFirstRank ? 1 : 0);
             trainerListSpell.ReqLevel = trainerSpell.ReqLevel;
@@ -100,6 +107,14 @@ namespace Trainer
 
         float reputationDiscount = player->GetReputationPriceDiscount(npc);
         int32 moneyCost = int32(trainerSpell->MoneyCost * reputationDiscount);
+        bool allowed = true;
+        bool verifyDirectLearning = false;
+        sScriptMgr->OnPlayerModifyTrainerOffer(player, npc, spellId, trainerSpell->MoneyCost, true, allowed, moneyCost, verifyDirectLearning);
+        if (!allowed || (verifyDirectLearning && (moneyCost < 0 || trainerSpell->IsCastable() || player->HasSpell(spellId))))
+        {
+            SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
+            return;
+        }
         if (!player->HasEnoughMoney(moneyCost))
         {
             SendTeachFailure(npc, player, spellId, FailReason::NotEnoughMoney);
@@ -118,6 +133,13 @@ namespace Trainer
             player->learnSpell(trainerSpell->SpellId, false);
         else if (sScriptMgr->OnPlayerCanLearnSpell(player, trainerSpell->SpellId))
             player->CastSpell(player, trainerSpell->SpellId, true);
+
+        if (verifyDirectLearning && !player->HasSpell(spellId))
+        {
+            player->ModifyMoney(moneyCost);
+            SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
+            return;
+        }
 
         SendTeachSucceeded(npc, player, spellId);
 

@@ -12115,7 +12115,14 @@ void Player::resetSpells()
     PlayerSpellMap spellMap = GetSpellMap();
 
     for (PlayerSpellMap::const_iterator iter = spellMap.begin(); iter != spellMap.end(); ++iter)
+    {
+        // Re-read the live map: earlier removals may invalidate copied spell pointers.
+        auto current = m_spells.find(iter->first);
+        if (current != m_spells.end() && current->second->State != PLAYERSPELL_TEMPORARY &&
+            !sScriptMgr->OnPlayerCanResetLearnedSpell(this, iter->first))
+            continue;
         removeSpell(iter->first, SPEC_MASK_ALL, false);
+    }
 
     LearnDefaultSkills();
     LearnCustomSpells();

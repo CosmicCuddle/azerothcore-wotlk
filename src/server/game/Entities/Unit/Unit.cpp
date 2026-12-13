@@ -11027,6 +11027,10 @@ void Unit::UpdateSpeed(UnitMoveType mtype, bool forced)
     if (main_speed_mod)
         AddPct(speed, main_speed_mod);
 
+    if (mtype == MOVE_RUN && !IsMounted())
+        if (Player const* player = ToPlayer())
+            sScriptMgr->OnPlayerModifyPositiveRunRate(player, speed);
+
     switch (mtype)
     {
         case MOVE_RUN:

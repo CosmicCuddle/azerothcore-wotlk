@@ -392,6 +392,7 @@ public: /* PlayerScript */
     void OnPlayerAfterStoreOrEquipNewItem(Player* player, uint32 vendorslot, Item* item, uint8 count, uint8 bag, uint8 slot, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore);
     void OnPlayerAfterUpdateMaxPower(Player* player, Powers& power, float& value);
     void OnPlayerAfterUpdateMaxHealth(Player* player, float& value);
+    void OnPlayerModifyPositiveRunRate(Player const* player, float& rate);
     void OnPlayerBeforeUpdateAttackPowerAndDamage(Player* player, float& level, float& val2, bool ranged);
     void OnPlayerAfterUpdateAttackPowerAndDamage(Player* player, float& level, float& base_attPower, float& attPowerMod, float& attPowerMultiplier, bool ranged);
     void OnPlayerBeforeInitTalentForLevel(Player* player, uint8& level, uint32& talentPointsForLevel);
@@ -492,7 +493,9 @@ public: /* PlayerScript */
     void OnPlayerBeforeGetLevelForXPGain(Player const* player, uint8& level);
     void OnPlayerAfterTakeItemFromMail(Player* player, Item* item, uint32 count);
     bool OnPlayerCanLearnSpell(Player* player, uint32 spellId);
+    bool OnPlayerCanResetLearnedSpell(Player const* player, uint32 spellId);
     void OnPlayerBeforeReceiveSpellListFromTrainer(Player* player, Creature* trainer, WorldPackets::NPC::TrainerList& trainerList);
+    void OnPlayerModifyTrainerOffer(Player const* player, Creature const* trainer, uint32 spellId, uint32 baseCost, bool buying, bool& allowed, int32& cost, bool& verifyDirectLearning);
     void OnPlayerGetTrainerSpellState(Player const* player, uint32 trainerId, uint32 spellId, Trainer::SpellState& state);
     void OnPlayerAfterTrainSpell(Player* player, Creature* trainer, uint32 spellId);
 
