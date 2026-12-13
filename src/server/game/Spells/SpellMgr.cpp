@@ -16,6 +16,7 @@
  */
 
 #include "SpellMgr.h"
+#include "CatalogWorldGeneration.h"
 #include "CatalogLoadStatus.h"
 #include "Log.h"
 #include "BattlefieldMgr.h"
@@ -3068,6 +3069,7 @@ uint64 SpellMgr::GetCatalogSpellGeneration() const
 
 void SpellMgr::LoadSpellInfoStore()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     UnloadSpellInfoStore();
@@ -3216,6 +3218,7 @@ void SpellMgr::LoadSpellJumpDistances()
 
 void SpellMgr::LoadSpellInfoCustomAttributes()
 {
+    InvalidateCatalogWorldSources();
     _catalogSpellGeneration = 0;
     uint32 const oldMSTime = getMSTime();
     uint32 const customAttrTime = getMSTime();

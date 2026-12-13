@@ -132,7 +132,8 @@ static void AppendLootCatalogItems(LootStoreItemList const& items, uint32 entry,
     {
         // Widen before taking the magnitude of the signed reference ID.
         int64 const reference = item->reference;
-        rows.push_back({entry, item->itemid, static_cast<uint32>(reference < 0 ? -reference : reference)});
+        rows.push_back({entry, item->itemid, static_cast<uint32>(reference < 0 ? -reference : reference),
+            item->lootmode, item->groupid, item->needs_quest, !item->conditions.empty(), item->chance});
     }
 }
 

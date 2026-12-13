@@ -16,6 +16,7 @@
  */
 
 #include "DBCStores.h"
+#include "CatalogWorldGeneration.h"
 #include "DBCStructure.h"
 #include "GameGraveyard.h"
 #include "SpellInfo.h"
@@ -38,6 +39,7 @@ inline void ApplySpellFix(std::initializer_list<uint32> spellIds, void(*fix)(Spe
 
 void SpellMgr::LoadSpellInfoCorrections()
 {
+    InvalidateCatalogWorldSources();
     _catalogSpellGeneration = 0;
     _catalogSpellCorrectionsFinished = false;
     uint32 oldMSTime = getMSTime();

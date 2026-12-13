@@ -16,6 +16,7 @@
  */
 
 #include "DisableMgr.h"
+#include "CatalogWorldGeneration.h"
 #include "GameEventMgr.h"
 #include "ObjectMgr.h"
 #include "OutdoorPvP.h"
@@ -40,18 +41,23 @@ DisableMgr* DisableMgr::instance()
 
 void DisableMgr::LoadDisables()
 {
+    InvalidateCatalogWorldSources();
+    _catalogDisables = {};
     uint32 oldMSTime = getMSTime();
 
     // reload case
     for (DisableTypeMap& disableTypeMap : m_DisableMap)
         disableTypeMap.clear();
 
-    QueryResult result = WorldDatabase.Query("SELECT sourceType, entry, flags, params_0, params_1 FROM disables");
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT sourceType, entry, flags, params_0, params_1 FROM disables",
+        &_catalogDisables.bufferedRows);
 
     uint32 total_count = 0;
+    uint64 retained = 0;
 
     if (!result)
     {
+        _catalogDisables.finished = true;
         LOG_WARN("server.loading", ">> Loaded 0 disables. DB table `disables` is empty!");
         LOG_INFO("server.loading", " ");
         return;
@@ -60,6 +66,7 @@ void DisableMgr::LoadDisables()
     Field* fields;
     do
     {
+        ++_catalogDisables.visitedRows;
         fields = result->Fetch();
         DisableType type = DisableType(fields[0].Get<uint32>());
         if (type >= MAX_DISABLE_TYPES)
@@ -79,10 +86,12 @@ void DisableMgr::LoadDisables()
         if (!HandleDisableType(type, entry, flags, params_0, params_1, data))
             continue;
 
-        m_DisableMap[type].insert(DisableTypeMap::value_type(entry, data));
+        retained += m_DisableMap[type].insert(DisableTypeMap::value_type(entry, data)).second;
         ++total_count;
     } while (result->NextRow());
 
+    _catalogDisables.rejectedRows = _catalogDisables.visitedRows - retained;
+    _catalogDisables.finished = true;
     LOG_INFO("server.loading", ">> Loaded {} Disables in {} ms", total_count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
 }
@@ -110,7 +119,13 @@ void DisableMgr::AddDisable(DisableType type, uint32 entry, uint8 flags, std::st
     if (!HandleDisableType(type, entry, flags, param0, param1, data))
         return;
 
+    InvalidateCatalogWorldSources();
     m_DisableMap[type].insert(DisableTypeMap::value_type(entry, data));
+}
+
+bool DisableMgr::HasCatalogDisable(DisableType type, uint32 entry)
+{
+    return type >= MAX_DISABLE_TYPES || m_DisableMap[type].contains(entry);
 }
 
 bool DisableMgr::HandleDisableType(DisableType type, uint32 entry, uint8 flags, std::string const& params_0, std::string const& params_1, DisableData& data)
@@ -301,6 +316,7 @@ bool DisableMgr::HandleDisableType(DisableType type, uint32 entry, uint8 flags, 
 
 void DisableMgr::CheckQuestDisables()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     uint32 count = m_DisableMap[DISABLE_TYPE_QUEST].size();

@@ -36,7 +36,7 @@ def fixture_sources():
     objects = (SERVER / "game/Globals/ObjectMgr.cpp").read_text(encoding="utf-8")
     loot_mgr = (loot / "LootMgr.cpp").read_text(encoding="utf-8")
     startup = (SERVER / "apps/worldserver/Main.cpp").read_text(encoding="utf-8")
-    assert "CaptureCatalogStartupSources();\n    sScriptMgr->OnStartup();" in startup
+    assert "CaptureCatalogStartupSources();\n#ifdef COSMIC_PB64_NATIVE_AUTOGEAR\n    CaptureCatalogWorldSources();\n#endif\n    sScriptMgr->OnStartup();" in startup
     for source, function, first_mutation in (
         (loot_mgr, "uint32 LootStore::LoadLootTable(", "Clear();"),
         (objects, "void ObjectMgr::LoadVendors(", "_ordinaryVendorCatalog = {};"),

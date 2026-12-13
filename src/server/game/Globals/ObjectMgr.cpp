@@ -16,6 +16,7 @@
  */
 
 #include "ObjectMgr.h"
+#include "CatalogWorldGeneration.h"
 #include "AchievementMgr.h"
 #include "ArenaTeamMgr.h"
 #include "CatalogStartupSources.h"
@@ -526,6 +527,7 @@ void ObjectMgr::LoadPointOfInterestLocales()
 
 void ObjectMgr::LoadCreatureTemplates()
 {
+    InvalidateCatalogWorldSources();
     _catalogCreatureTemplates = {};
     CatalogLoadStatus& catalog = _catalogCreatureTemplates;
     uint32 oldMSTime = getMSTime();
@@ -597,7 +599,10 @@ void ObjectMgr::LoadCreatureTemplates()
 void ObjectMgr::LoadCreatureTemplate(Field* fields, bool triggerHook)
 {
     if (triggerHook)
+    {
+        InvalidateCatalogWorldSources();
         _catalogCreatureTemplates = {};
+    }
 
     uint32 entry = fields[0].Get<uint32>();
 
@@ -1274,6 +1279,20 @@ void ObjectMgr::CheckCreatureMovement(char const* table, uint64 id, CreatureMove
     }
 }
 
+CreatureData& ObjectMgr::NewOrExistCreatureData(ObjectGuid::LowType spawnId)
+{
+    if (_creatureDataStore.contains(spawnId))
+        InvalidateCatalogWorldSources();
+    return _creatureDataStore[spawnId];
+}
+
+GameObjectData& ObjectMgr::NewGOData(ObjectGuid::LowType guid)
+{
+    if (_gameObjectDataStore.contains(guid))
+        InvalidateCatalogWorldSources();
+    return _gameObjectDataStore[guid];
+}
+
 void ObjectMgr::LoadCreatureAddons()
 {
     uint32 oldMSTime = getMSTime();
@@ -1935,6 +1954,7 @@ uint32 ObjectMgr::GetModelForShapeshift(ShapeshiftForm form, Player* player) con
 
 void ObjectMgr::LoadLinkedRespawn()
 {
+    InvalidateCatalogWorldSources();
     _catalogLinkedRespawns = {};
     CatalogLoadStatus& catalog = _catalogLinkedRespawns;
     uint32 oldMSTime = getMSTime();
@@ -2129,6 +2149,7 @@ void ObjectMgr::LoadLinkedRespawn()
 
 bool ObjectMgr::SetCreatureLinkedRespawn(ObjectGuid::LowType guidLow, ObjectGuid::LowType linkedGuidLow)
 {
+    InvalidateCatalogWorldSources();
     if (!guidLow)
         return false;
 
@@ -2343,6 +2364,7 @@ void ObjectMgr::LoadGameObjectSummons()
 
 void ObjectMgr::LoadCreatures()
 {
+    InvalidateCatalogWorldSources();
     _catalogCreaturePlacementJoins.clear();
     _catalogCreatureAlternates = {};
     _catalogSpawnGroups = {};
@@ -2619,6 +2641,7 @@ void ObjectMgr::LoadCreatures()
 // so this must be called first for spawns not loaded at startup.
 CreatureData const* ObjectMgr::LoadCreatureDataFromDB(ObjectGuid::LowType spawnId)
 {
+    InvalidateCatalogWorldSources();
     _catalogCreaturePlacementJoins.erase(spawnId);
     CreatureData const* data = GetCreatureData(spawnId);
     if (data)
@@ -2966,6 +2989,7 @@ ObjectGuid::LowType ObjectMgr::AddCreData(uint32 entry, uint32 mapId, float x, f
 
 void ObjectMgr::LoadGameobjects()
 {
+    InvalidateCatalogWorldSources();
     _catalogGameObjectPlacementJoins.clear();
     _catalogSpawnGroups = {};
     _catalogLinkedRespawns = {};
@@ -3169,6 +3193,7 @@ void ObjectMgr::LoadGameobjects()
 // so this must be called first for spawns not loaded at startup.
 GameObjectData const* ObjectMgr::LoadGameObjectDataFromDB(ObjectGuid::LowType spawnId)
 {
+    InvalidateCatalogWorldSources();
     _catalogGameObjectPlacementJoins.erase(spawnId);
     GameObjectData const* data = GetGameObjectData(spawnId);
     if (data)
@@ -3376,6 +3401,7 @@ ServerConfigs const qualityToSellValueConfig[MAX_ITEM_QUALITY] =
 
 void ObjectMgr::LoadItemTemplates()
 {
+    InvalidateCatalogWorldSources();
     _catalogItemTemplates = {};
     _catalogItemSpellGeneration = 0;
     CatalogLoadStatus& catalog = _catalogItemTemplates;
@@ -5154,9 +5180,11 @@ void ObjectMgr::BuildPlayerLevelInfo(uint8 race, uint8 _class, uint8 level, Play
 
 void ObjectMgr::LoadQuests()
 {
+    InvalidateCatalogWorldSources();
     _catalogQuestTemplates = {};
     _catalogQuestAddons = {};
     _catalogQuestStarterStatus = {};
+    _catalogQuestEnderStatus = {};
     _catalogQuestSpellGeneration = 0;
     uint32 oldMSTime = getMSTime();
 
@@ -6704,6 +6732,7 @@ InstanceTemplate const* ObjectMgr::GetInstanceTemplate(uint32 mapID)
 
 void ObjectMgr::LoadInstanceEncounters()
 {
+    InvalidateCatalogWorldSources();
     _catalogInstanceEncounters = {};
     auto& catalog = _catalogInstanceEncounters;
     uint32 oldMSTime = getMSTime();
@@ -7468,6 +7497,9 @@ void ObjectMgr::LoadAreaTriggerTeleports()
 
 void ObjectMgr::LoadAccessRequirements()
 {
+    InvalidateCatalogWorldSources();
+    _catalogMapRequirements = {};
+    auto& catalog = _catalogMapRequirements;
     uint32 oldMSTime = getMSTime();
 
     if (!_accessRequirementStore.empty())
@@ -7499,9 +7531,10 @@ void ObjectMgr::LoadAccessRequirements()
         _accessRequirementStore.clear();                                  // need for reload case
     }
     //                                                               0       1            2           3          4            5
-    QueryResult access_template_result = WorldDatabase.Query("SELECT id, map_id, difficulty, min_level, max_level, min_avg_item_level FROM dungeon_access_template");
+    QueryResult access_template_result = WorldDatabase.QueryWithRowCount("SELECT id, map_id, difficulty, min_level, max_level, min_avg_item_level FROM dungeon_access_template", &catalog.bufferedRows);
     if (!access_template_result)
     {
+        catalog.finished = true;
         LOG_WARN("server.loading", ">> Loaded 0 access requirement definitions. DB table `dungeon_access_template` is empty.");
         LOG_INFO("server.loading", " ");
         return;
@@ -7512,6 +7545,7 @@ void ObjectMgr::LoadAccessRequirements()
 
     do
     {
+        ++catalog.visitedRows;
         Field* fields = access_template_result->Fetch();
 
         //Get the common variables for the access requirements
@@ -7526,11 +7560,15 @@ void ObjectMgr::LoadAccessRequirements()
         ar->reqItemLevel = fields[5].Get<uint16>();
 
         //                                                                              0                 1               2                 3        4         6
-        QueryResult progression_requirements_results = WorldDatabase.Query("SELECT requirement_type, requirement_id, requirement_note, faction, priority, leader_only FROM dungeon_access_requirements where dungeon_access_id = {}", dungeon_access_id);
+        CatalogLoadStatus requirements;
+        QueryResult progression_requirements_results = WorldDatabase.QueryWithRowCount(
+            Acore::StringFormat("SELECT requirement_type, requirement_id, requirement_note, faction, priority, leader_only FROM dungeon_access_requirements where dungeon_access_id = {}", dungeon_access_id),
+            &requirements.bufferedRows);
         if (progression_requirements_results)
         {
             do
             {
+                ++requirements.visitedRows;
                 Field* progression_requirement_row = progression_requirements_results->Fetch();
 
                 const uint8 requirement_type             = progression_requirement_row[0].Get<uint8>();
@@ -7596,6 +7634,7 @@ void ObjectMgr::LoadAccessRequirements()
                 //Check if array is valid and delete the progression requirement
                 if (!currentRequirementsList)
                 {
+                    ++requirements.rejectedRows;
                     delete progression_requirement;
                     continue;
                 }
@@ -7613,6 +7652,12 @@ void ObjectMgr::LoadAccessRequirements()
             } while (progression_requirements_results->NextRow());
         }
 
+        requirements.finished = true;
+        if (!requirements.IsComplete() || !sMapStore.LookupEntry(mapid) || difficulty >= MAX_DIFFICULTY ||
+            fields[0].Get<uint32>() != dungeon_access_id ||
+            (_accessRequirementStore.contains(mapid) && _accessRequirementStore.at(mapid).contains(difficulty)))
+            ++catalog.rejectedRows;
+
         //Sort all arrays for priority
         auto sortFunction = [](ProgressionRequirement const* const a, ProgressionRequirement const* const b) {return a->priority > b->priority; };
         std::sort(ar->achievements.begin(), ar->achievements.end(), sortFunction);
@@ -7627,6 +7672,7 @@ void ObjectMgr::LoadAccessRequirements()
         _accessRequirementStore[mapid][difficulty] = ar;
     } while (access_template_result->NextRow());
 
+    catalog.finished = true;
     LOG_INFO("server.loading", ">> Loaded {} Rows From dungeon_access_template And {} Rows From dungeon_access_requirements in {} ms", count, countProgressionRequirements, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
 }
@@ -7890,6 +7936,7 @@ inline void CheckGOConsumable(GameObjectTemplate const* goInfo, uint32 dataN, ui
 
 void ObjectMgr::LoadGameObjectTemplate()
 {
+    InvalidateCatalogWorldSources();
     _catalogGameObjectTemplates = {};
     CatalogLoadStatus& catalog = _catalogGameObjectTemplates;
     uint32 oldMSTime = getMSTime();
@@ -8290,6 +8337,7 @@ uint32 ObjectMgr::GeneratePetNumber()
 
 void ObjectMgr::LoadReputationRewardRate()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     _repRewardRateStore.clear();                             // for reload case
@@ -8378,6 +8426,7 @@ void ObjectMgr::LoadReputationRewardRate()
 
 void ObjectMgr::LoadReputationOnKill()
 {
+    InvalidateCatalogWorldSources();
     _catalogRepOnKill = {};
     _catalogReputationDbcGeneration = 0;
     uint32 oldMSTime = getMSTime();
@@ -8460,6 +8509,7 @@ void ObjectMgr::LoadReputationOnKill()
 
 void ObjectMgr::LoadReputationSpilloverTemplate()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     _repSpilloverTemplateStore.clear();                      // for reload case
@@ -8775,6 +8825,7 @@ void ObjectMgr::LoadNPCSpellClickSpells()
 
 void ObjectMgr::DeleteCreatureData(ObjectGuid::LowType guid)
 {
+    InvalidateCatalogWorldSources();
     _catalogCreaturePlacementJoins.erase(guid);
     // remove mapid*cellid -> guid_set map
     CreatureData const* data = GetCreatureData(guid);
@@ -8786,6 +8837,7 @@ void ObjectMgr::DeleteCreatureData(ObjectGuid::LowType guid)
 
 void ObjectMgr::DeleteGOData(ObjectGuid::LowType guid)
 {
+    InvalidateCatalogWorldSources();
     _catalogGameObjectPlacementJoins.erase(guid);
     // remove mapid*cellid -> guid_set map
     GameObjectData const* data = GetGameObjectData(guid);
@@ -8810,6 +8862,7 @@ SpawnData const* ObjectMgr::GetSpawnData(SpawnObjectType type, ObjectGuid::LowTy
 
 void ObjectMgr::LoadSpawnGroupTemplates()
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
     _spawnGroupDataStore.clear();
@@ -8868,6 +8921,7 @@ void ObjectMgr::LoadSpawnGroupTemplates()
 
 void ObjectMgr::LoadSpawnGroups()
 {
+    InvalidateCatalogWorldSources();
     _catalogSpawnGroups = {};
     CatalogLoadStatus& catalog = _catalogSpawnGroups;
     uint32 oldMSTime = getMSTime();
@@ -8983,27 +9037,24 @@ void ObjectMgr::OnDeleteSpawnData(SpawnData const* data)
 
 void ObjectMgr::LoadQuestRelationsHelper(QuestRelations& map, std::string const& table, bool starter, bool go)
 {
+    InvalidateCatalogWorldSources();
     uint32 oldMSTime = getMSTime();
 
-    auto& catalog = _catalogQuestStarterStatus[go];
-    auto& links = _catalogQuestStarters[go];
-    if (starter)
-    {
-        catalog = {};
-        links.clear();
-    }
+    auto& catalog = starter ? _catalogQuestStarterStatus[go] : _catalogQuestEnderStatus[go];
+    auto& links = starter ? _catalogQuestStarters[go] : _catalogQuestEnders[go];
+    catalog = {};
+    links.clear();
 
     map.clear();                                            // need for reload case
 
     uint32 count = 0;
 
     QueryResult result = WorldDatabase.QueryWithRowCount(Acore::StringFormat("SELECT id, quest, pool_entry FROM {} qr LEFT JOIN pool_quest pq ON qr.quest = pq.entry", table),
-        starter ? &catalog.bufferedRows : nullptr);
+        &catalog.bufferedRows);
 
     if (!result)
     {
-        if (starter)
-            catalog.finished = true;
+        catalog.finished = true;
         LOG_WARN("server.loading", ">> Loaded 0 quest relations from `{}`, table is empty.", table);
         LOG_INFO("server.loading", " ");
         return;
@@ -9015,8 +9066,7 @@ void ObjectMgr::LoadQuestRelationsHelper(QuestRelations& map, std::string const&
 
     do
     {
-        if (starter)
-            ++catalog.visitedRows;
+        ++catalog.visitedRows;
         uint32 id     = result->Fetch()[0].Get<uint32>();
         uint32 quest  = result->Fetch()[1].Get<uint32>();
         uint32 poolId = result->Fetch()[2].Get<uint32>();
@@ -9032,23 +9082,26 @@ void ObjectMgr::LoadQuestRelationsHelper(QuestRelations& map, std::string const&
         else if (starter)
             poolRelationMap->insert(PooledQuestRelation::value_type(quest, id));
 
-        if (starter)
-        {
-            bool const validEntry = go ? GetGameObjectTemplate(id) != nullptr : GetCreatureTemplate(id) != nullptr;
-            if (validEntry && (poolId || result->Fetch()[2].IsNull()))
-                links.push_back({quest, id, poolId, go ? CatalogQuestSourceKind::GameObject : CatalogQuestSourceKind::Creature});
-        }
+        bool const validEntry = go ? GetGameObjectTemplate(id) != nullptr : GetCreatureTemplate(id) != nullptr;
+        if (validEntry && (poolId || result->Fetch()[2].IsNull()))
+            links.push_back({quest, id, poolId, go ? CatalogQuestSourceKind::GameObject : CatalogQuestSourceKind::Creature});
 
         ++count;
     } while (result->NextRow());
-    if (starter)
-    {
-        catalog.rejectedRows = catalog.visitedRows - links.size();
-        catalog.finished = true;
-    }
+    catalog.rejectedRows = catalog.visitedRows - links.size();
+    catalog.finished = true;
 
     LOG_INFO("server.loading", ">> Loaded {} Quest Relations From {} in {} ms", count, table, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
+}
+
+std::optional<std::vector<CatalogQuestStarter>> ObjectMgr::CopyCatalogQuestEnders() const
+{
+    if (!_catalogQuestEnderStatus[0].IsComplete() || !_catalogQuestEnderStatus[1].IsComplete())
+        return std::nullopt;
+    auto links = _catalogQuestEnders[0];
+    links.insert(links.end(), _catalogQuestEnders[1].begin(), _catalogQuestEnders[1].end());
+    return links;
 }
 
 void ObjectMgr::LoadGameobjectQuestStarters()

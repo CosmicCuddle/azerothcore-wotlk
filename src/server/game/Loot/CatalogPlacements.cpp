@@ -70,6 +70,7 @@ struct CatalogCreatureDifficulty
 {
     CreatureTemplate const* info;
     bool valid;
+    uint8 selected;
 };
 
 // Match Creature::InitEntry for a non-pet. A broken declared template cannot supply catalog evidence,
@@ -83,7 +84,7 @@ CatalogCreatureDifficulty ResolveCatalogCreatureDifficulty(ObjectMgr const& obje
         if (uint32 entry = normal.DifficultyEntry[diff - 1])
         {
             if (auto const* info = objects.GetCreatureTemplate(entry))
-                return {info, valid};
+                return {info, valid, diff};
             valid = false;
         }
         if (diff >= RAID_DIFFICULTY_10MAN_HEROIC && raid)
@@ -91,7 +92,7 @@ CatalogCreatureDifficulty ResolveCatalogCreatureDifficulty(ObjectMgr const& obje
         else
             --diff;
     }
-    return {&normal, valid};
+    return {&normal, valid, 0};
 }
 
 std::optional<uint32> VerifyLootRoot(LootStore const& store, uint32 root)
@@ -182,7 +183,7 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
                 uint32 npcFlags, unitFlags, dynamicFlags;
                 ChooseCreatureFlags(resolved.info, npcFlags, unitFlags, dynamicFlags, spawn);
                 snapshot.creatureLoot.push_back({spawnId, diff, entry, resolved.info->Entry, npcFlags,
-                                                 VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid)});
+                                                 VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid), resolved.selected});
             }
         }
     }
@@ -197,7 +198,7 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
         auto const placement = copyPlacement(
             join, *spawn, spawn->id, ObjectGuid::Create<HighGuid::GameObject>(spawn->id, spawnId),
             sPoolMgr->IsPartOfAPool<GameObject>(spawnId), transport || spawn->spawntimesecs < 0 || !object->displayId);
-        snapshot.gameObjects.push_back({placement, spawn->id});
+        snapshot.gameObjects.push_back({placement, spawn->id, object->type == GAMEOBJECT_TYPE_QUESTGIVER});
         if (!transport && object->type == GAMEOBJECT_TYPE_CHEST)
             snapshot.chestLoot.push_back({spawnId, VerifyLootRoot(LootTemplates_Gameobject, object->GetLootId()),
                                           object->chest.lockId, object->chest.questId});
@@ -223,7 +224,7 @@ std::optional<CatalogPlacements> ObjectMgr::CopyCatalogPlacements() const
                 return std::nullopt;
             snapshot.encounterLoot.push_back({dbc.id, dbc.mapId, dbc.difficulty, encounter->creditEntry,
                                               resolved.info->Entry,
-                                              VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid)});
+                                              VerifyLootRoot(LootTemplates_Creature, resolved.info->lootid), resolved.selected});
         }
     }
 

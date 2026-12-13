@@ -1143,6 +1143,7 @@ public:
     void LoadAreaTriggers();
     void LoadAreaTriggerTeleports();
     void LoadAccessRequirements();
+    [[nodiscard]] bool HasCompleteCatalogMapRequirements() const { return _catalogMapRequirements.IsComplete(); }
     void LoadQuestAreaTriggers();
     void LoadQuestGreetings();
     void LoadAreaTriggerScripts();
@@ -1295,6 +1296,7 @@ public:
     // World owner only. Copy after the covered native loaders and use with their current generation.
     [[nodiscard]] std::optional<CatalogPlacements> CopyCatalogPlacements() const;
     [[nodiscard]] std::optional<CatalogAcquisition> CopyCatalogAcquisition() const;
+    [[nodiscard]] std::optional<std::vector<CatalogQuestStarter>> CopyCatalogQuestEnders() const;
 
     [[nodiscard]] CreatureDataContainer const& GetAllCreatureData() const { return _creatureDataStore; }
     [[nodiscard]] CreatureData const* GetCreatureData(ObjectGuid::LowType spawnId) const
@@ -1306,7 +1308,7 @@ public:
 
     [[nodiscard]] CreatureSparringContainer const& GetSparringData() const { return _creatureSparringStore; }
 
-    CreatureData& NewOrExistCreatureData(ObjectGuid::LowType spawnId) { return _creatureDataStore[spawnId]; }
+    CreatureData& NewOrExistCreatureData(ObjectGuid::LowType spawnId);
     /**
      * @brief Loads a single creature spawn entry from the database into the data store cache.
      *
@@ -1421,7 +1423,7 @@ public:
     }
     [[nodiscard]] QuestGreeting const* GetQuestGreeting(TypeID type, uint32 id) const;
 
-    GameObjectData& NewGOData(ObjectGuid::LowType guid) { return _gameObjectDataStore[guid]; }
+    GameObjectData& NewGOData(ObjectGuid::LowType guid);
     /**
      * @brief Loads a single gameobject spawn entry from the database into the data store cache.
      *
@@ -1751,11 +1753,14 @@ private:
     CatalogLoadStatus _catalogSpawnGroups;
     CatalogLoadStatus _catalogLinkedRespawns;
     CatalogLoadStatus _catalogInstanceEncounters;
+    CatalogLoadStatus _catalogMapRequirements;
     CatalogLoadStatus _catalogQuestTemplates;
     CatalogLoadStatus _catalogQuestAddons;
     CatalogLoadStatus _catalogRepOnKill;
     std::array<CatalogLoadStatus, 2> _catalogQuestStarterStatus;
+    std::array<CatalogLoadStatus, 2> _catalogQuestEnderStatus;
     std::array<std::vector<CatalogQuestStarter>, 2> _catalogQuestStarters;
+    std::array<std::vector<CatalogQuestStarter>, 2> _catalogQuestEnders;
     uint64 _catalogItemSpellGeneration = 0;
     uint64 _catalogQuestSpellGeneration = 0;
     uint64 _catalogReputationDbcGeneration = 0;

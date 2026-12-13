@@ -16,6 +16,7 @@
  */
 
 #include "ConditionMgr.h"
+#include "CatalogWorldGeneration.h"
 #include "AchievementMgr.h"
 #include "GameEventMgr.h"
 #include "GameObject.h"
@@ -1124,6 +1125,8 @@ void ConditionMgr::LoadConditions(bool isReload)
 {
     uint32 oldMSTime = getMSTime();
 
+    RecordCatalogConditionLoad({});
+    CatalogLoadStatus catalog;
     Clean();
 
     // must clear all custom handled cases (groupped types) before reload
@@ -1152,11 +1155,13 @@ void ConditionMgr::LoadConditions(bool isReload)
         sSpellMgr->UnloadSpellInfoImplicitTargetConditionLists();
     }
 
-    QueryResult result = WorldDatabase.Query("SELECT SourceTypeOrReferenceId, SourceGroup, SourceEntry, SourceId, ElseGroup, ConditionTypeOrReference, ConditionTarget, "
-                                             " ConditionValue1, ConditionValue2, ConditionValue3, NegativeCondition, ErrorType, ErrorTextId, ScriptName FROM conditions");
+    QueryResult result = WorldDatabase.QueryWithRowCount("SELECT SourceTypeOrReferenceId, SourceGroup, SourceEntry, SourceId, ElseGroup, ConditionTypeOrReference, ConditionTarget, "
+                                             " ConditionValue1, ConditionValue2, ConditionValue3, NegativeCondition, ErrorType, ErrorTextId, ScriptName FROM conditions", &catalog.bufferedRows);
 
     if (!result)
     {
+        catalog.finished = true;
+        RecordCatalogConditionLoad(catalog);
         LOG_WARN("server.loading", ">> Loaded 0 conditions. DB table `conditions` is empty!");
         return;
     }
@@ -1165,6 +1170,7 @@ void ConditionMgr::LoadConditions(bool isReload)
 
     do
     {
+        ++catalog.visitedRows;
         Field* fields = result->Fetch();
 
         Condition* cond                     = new Condition();
@@ -1400,6 +1406,10 @@ void ConditionMgr::LoadConditions(bool isReload)
         ConditionStore[cond->SourceType][cond->SourceEntry].push_back(cond);
         ++count;
     } while (result->NextRow());
+
+    catalog.rejectedRows = catalog.visitedRows - count;
+    catalog.finished = true;
+    RecordCatalogConditionLoad(catalog);
 
     LOG_INFO("server.loading", ">> Loaded {} conditions in {} ms", count, GetMSTimeDiffToNow(oldMSTime));
     LOG_INFO("server.loading", " ");
