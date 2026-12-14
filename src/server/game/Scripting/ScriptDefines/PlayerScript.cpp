@@ -705,6 +705,11 @@ void ScriptMgr::OnPlayerGetFeralApBonus(Player* player, int32& feral_bonus, int3
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GET_FERAL_AP_BONUS, script->OnPlayerGetFeralApBonus(player, feral_bonus, dpsMod, proto, ssv));
 }
 
+void ScriptMgr::OnPlayerCalculateAdditionalFeralWeaponAP(Player* player, float appliedDps, uint32& additionalAP)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_CALCULATE_ADDITIONAL_FERAL_WEAPON_AP, script->OnPlayerCalculateAdditionalFeralWeaponAP(player, appliedDps, additionalAP));
+}
+
 bool ScriptMgr::OnPlayerCanApplyWeaponDependentAuraDamageMod(Player* player, Item* item, WeaponAttackType attackType, AuraEffect const* aura, bool apply)
 {
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_APPLY_WEAPON_DEPENDENT_AURA_DAMAGE_MOD, !script->OnPlayerCanApplyWeaponDependentAuraDamageMod(player, item, attackType, aura, apply));
