@@ -6827,6 +6827,21 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
     if (only_level_scale && !ssv)
         return;
 
+    // Track the applied stat contribution, not the equipment pointer: removal
+    // and breakage remove bonuses before the pointer/durability changes.
+    bool feralWeaponInputChanged = false;
+    if (!only_level_scale && slot == EQUIPMENT_SLOT_MAINHAND && IsClass(CLASS_DRUID, CLASS_CONTEXT_STATS))
+    {
+        float nextDps = 0.0f;
+        if (apply && !proto->ScalingStatDistribution && !ScalingStatValue &&
+            proto->Class == ITEM_CLASS_WEAPON &&
+            (proto->InventoryType == INVTYPE_WEAPON || proto->InventoryType == INVTYPE_2HWEAPON ||
+             proto->InventoryType == INVTYPE_WEAPONMAINHAND))
+            nextDps = proto->getDPS();
+        feralWeaponInputChanged = m_appliedFeralWeaponDps != nextDps;
+        m_appliedFeralWeaponDps = nextDps;
+    }
+
     for (uint8 i = 0; i < MAX_ITEM_PROTO_STATS; ++i)
     {
         uint32 statType = 0;
@@ -7098,6 +7113,8 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
         sScriptMgr->OnPlayerGetFeralApBonus(this, feral_bonus, dpsMod, proto, ssv);
         if (feral_bonus)
             ApplyFeralAPBonus(feral_bonus, apply);
+        else if (feralWeaponInputChanged)
+            UpdateAttackPowerAndDamage();
     }
 }
 
