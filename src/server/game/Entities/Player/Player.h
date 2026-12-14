@@ -1977,6 +1977,8 @@ public:
     void UpdateMaxHealth() override;
     void UpdateMaxPower(Powers power) override;
     void ApplyFeralAPBonus(int32 amount, bool apply);
+    float GetAppliedFeralWeaponDps() const { return m_appliedFeralWeaponDps; }
+    uint32 GetAppliedAdditionalFeralWeaponAP() const { return m_appliedAdditionalFeralWeaponAP; }
     void UpdateAttackPowerAndDamage(bool ranged = false) override;
     void UpdateShieldBlockValue();
     void ApplySpellPowerBonus(int32 amount, bool apply);
@@ -2897,6 +2899,9 @@ protected:
     uint32 m_baseSpellDamage;
     uint32 m_baseSpellHealing;
     uint32 m_baseFeralAP;
+    // Separate transient input/output for optional additional feral weapon scaling.
+    float m_appliedFeralWeaponDps = 0.0f;
+    uint32 m_appliedAdditionalFeralWeaponAP = 0;
     uint32 m_baseManaRegen;
     uint32 m_baseHealthRegen;
     int32 m_spellPenetrationItemMod;
