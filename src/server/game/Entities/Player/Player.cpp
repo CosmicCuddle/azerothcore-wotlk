@@ -6803,6 +6803,49 @@ void Player::_ApplyItemMods(Item* item, uint8 slot, bool apply)
     LOG_DEBUG("entities.player.items", "_ApplyItemMods complete.");
 }
 
+// Keep hypothetical and applied ordinary-weapon eligibility identical.
+// Dynamic scaling supplied by another script is excluded at application time.
+static float GetOrdinaryFeralWeaponDps(ItemTemplate const* proto)
+{
+    if (!proto || proto->ScalingStatDistribution || proto->ScalingStatValue ||
+        proto->Class != ITEM_CLASS_WEAPON)
+        return 0.0f;
+
+    switch (proto->SubClass)
+    {
+        case ITEM_SUBCLASS_WEAPON_MACE:
+        case ITEM_SUBCLASS_WEAPON_MACE2:
+        case ITEM_SUBCLASS_WEAPON_POLEARM:
+        case ITEM_SUBCLASS_WEAPON_STAFF:
+        case ITEM_SUBCLASS_WEAPON_FIST:
+        case ITEM_SUBCLASS_WEAPON_DAGGER:
+            break;
+        default:
+            return 0.0f;
+    }
+
+    if (proto->InventoryType != INVTYPE_WEAPON && proto->InventoryType != INVTYPE_2HWEAPON &&
+        proto->InventoryType != INVTYPE_WEAPONMAINHAND)
+        return 0.0f;
+
+    return proto->getDPS();
+}
+
+uint32 Player::CalculateAdditionalFeralWeaponAPForItem(ItemTemplate const* proto, int32 slot)
+{
+    // No equipped item/form dependency and no item application or stat update.
+    // Unknown slot is deliberately not assumed to be mainhand. Do not call
+    // mutation-capable scaling-stat hooks while evaluating a hypothetical item.
+    if (slot != EQUIPMENT_SLOT_MAINHAND || !IsClass(CLASS_DRUID, CLASS_CONTEXT_STATS))
+        return 0;
+
+    float const dps = GetOrdinaryFeralWeaponDps(proto);
+    uint32 additionalAP = 0;
+    if (dps > 0.0f)
+        sScriptMgr->OnPlayerCalculateAdditionalFeralWeaponAP(this, dps, additionalAP);
+    return additionalAP;
+}
+
 void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply, bool only_level_scale /*= false*/)
 {
     if (slot >= INVENTORY_SLOT_BAG_END || !proto)
@@ -6832,15 +6875,7 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
     bool feralWeaponInputChanged = false;
     if (!only_level_scale && slot == EQUIPMENT_SLOT_MAINHAND && IsClass(CLASS_DRUID, CLASS_CONTEXT_STATS))
     {
-        float nextDps = 0.0f;
-        if (apply && !proto->ScalingStatDistribution && !ScalingStatValue &&
-            proto->Class == ITEM_CLASS_WEAPON &&
-            (proto->SubClass == ITEM_SUBCLASS_WEAPON_MACE || proto->SubClass == ITEM_SUBCLASS_WEAPON_MACE2 ||
-             proto->SubClass == ITEM_SUBCLASS_WEAPON_POLEARM || proto->SubClass == ITEM_SUBCLASS_WEAPON_STAFF ||
-             proto->SubClass == ITEM_SUBCLASS_WEAPON_FIST || proto->SubClass == ITEM_SUBCLASS_WEAPON_DAGGER) &&
-            (proto->InventoryType == INVTYPE_WEAPON || proto->InventoryType == INVTYPE_2HWEAPON ||
-             proto->InventoryType == INVTYPE_WEAPONMAINHAND))
-            nextDps = proto->getDPS();
+        float const nextDps = apply && !ScalingStatValue ? GetOrdinaryFeralWeaponDps(proto) : 0.0f;
         feralWeaponInputChanged = m_appliedFeralWeaponDps != nextDps;
         m_appliedFeralWeaponDps = nextDps;
     }
