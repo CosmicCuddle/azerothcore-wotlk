@@ -349,6 +349,9 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
     float val2 = 0.0f;
     float level = float(GetLevel());
 
+    if (!ranged)
+        m_appliedAdditionalFeralWeaponAP = 0;
+
     sScriptMgr->OnPlayerBeforeUpdateAttackPowerAndDamage(this, level, val2, ranged);
 
     UnitMods unitMod = ranged ? UNIT_MOD_ATTACK_POWER_RANGED : UNIT_MOD_ATTACK_POWER;
@@ -405,6 +408,12 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
             // Check if Predatory Strikes is skilled
             float mLevelMult = 0.0f;
             float weapon_bonus = 0.0f;
+            uint32 additionalFeralAP = 0;
+            ShapeshiftForm const form = GetShapeshiftForm();
+            if (m_appliedFeralWeaponDps > 0.0f &&
+                (form == FORM_CAT || form == FORM_BEAR || form == FORM_DIREBEAR))
+                sScriptMgr->OnPlayerCalculateAdditionalFeralWeaponAP(this, m_appliedFeralWeaponDps, additionalFeralAP);
+            m_appliedAdditionalFeralWeaponAP = additionalFeralAP;
             if (IsInFeralForm())
             {
                 Unit::AuraEffectList const& mDummy = GetAuraEffectsByType(SPELL_AURA_DUMMY);
@@ -454,7 +463,7 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
                                             ap += spellproto->Effects[j].CalcValue();
                                 }
 
-                                weapon_bonus = CalculatePct(float(ap), aurEff->GetAmount());
+                                weapon_bonus = CalculatePct(float(ap) + float(additionalFeralAP), aurEff->GetAmount());
                             }
                             break;
                         default:
@@ -467,11 +476,11 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
             switch (GetShapeshiftForm())
             {
             case FORM_CAT:
-                val2 = (GetLevel() * mLevelMult) + GetStat(STAT_STRENGTH) * 2.0f + GetStat(STAT_AGILITY) - 20.0f + weapon_bonus + m_baseFeralAP;
+                val2 = (GetLevel() * mLevelMult) + GetStat(STAT_STRENGTH) * 2.0f + GetStat(STAT_AGILITY) - 20.0f + weapon_bonus + m_baseFeralAP + additionalFeralAP;
                 break;
             case FORM_BEAR:
             case FORM_DIREBEAR:
-                val2 = (GetLevel() * mLevelMult) + GetStat(STAT_STRENGTH) * 2.0f - 20.0f + weapon_bonus + m_baseFeralAP;
+                val2 = (GetLevel() * mLevelMult) + GetStat(STAT_STRENGTH) * 2.0f - 20.0f + weapon_bonus + m_baseFeralAP + additionalFeralAP;
                 break;
             case FORM_MOONKIN:
                 val2 = (GetLevel() * mLevelMult) + GetStat(STAT_STRENGTH) * 2.0f - 20.0f + m_baseFeralAP;
