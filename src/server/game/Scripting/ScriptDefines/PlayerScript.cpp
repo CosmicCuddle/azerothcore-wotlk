@@ -500,6 +500,11 @@ void ScriptMgr::OnPlayerAfterUpdateMaxHealth(Player* player, float& value)
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_AFTER_UPDATE_MAX_HEALTH, script->OnPlayerAfterUpdateMaxHealth(player, value));
 }
 
+void ScriptMgr::OnPlayerModifyPositiveRunRate(Player const* player, float& rate)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_MODIFY_POSITIVE_RUN_RATE, script->OnPlayerModifyPositiveRunRate(player, rate));
+}
+
 void ScriptMgr::OnPlayerBeforeUpdateAttackPowerAndDamage(Player* player, float& level, float& val2, bool ranged)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_BEFORE_UPDATE_ATTACK_POWER_AND_DAMAGE, script->OnPlayerBeforeUpdateAttackPowerAndDamage(player, level, val2, ranged));
@@ -1007,9 +1012,19 @@ bool ScriptMgr::OnPlayerCanLearnSpell(Player* player, uint32 spellId)
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_LEARN_SPELL, !script->OnPlayerCanLearnSpell(player, spellId));
 }
 
+bool ScriptMgr::OnPlayerCanResetLearnedSpell(Player const* player, uint32 spellId)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_RESET_LEARNED_SPELL, !script->OnPlayerCanResetLearnedSpell(player, spellId));
+}
+
 void ScriptMgr::OnPlayerBeforeReceiveSpellListFromTrainer(Player* player, Creature* trainer, WorldPackets::NPC::TrainerList& trainerList)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_BEFORE_RECEIVE_SPELL_LIST_FROM_TRAINER, script->OnPlayerBeforeReceiveSpellListFromTrainer(player, trainer, trainerList));
+}
+
+void ScriptMgr::OnPlayerModifyTrainerOffer(Player const* player, Creature const* trainer, uint32 spellId, uint32 baseCost, bool buying, bool& allowed, int32& cost, bool& verifyDirectLearning)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_MODIFY_TRAINER_OFFER, script->OnPlayerModifyTrainerOffer(player, trainer, spellId, baseCost, buying, allowed, cost, verifyDirectLearning));
 }
 
 void ScriptMgr::OnPlayerGetTrainerSpellState(Player const* player, uint32 trainerId, uint32 spellId, Trainer::SpellState& state)
