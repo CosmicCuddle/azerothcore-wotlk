@@ -245,6 +245,7 @@ enum PlayerHook
     PLAYERHOOK_ON_MODIFY_POSITIVE_RUN_RATE,
     PLAYERHOOK_ON_MODIFY_TRAINER_OFFER,
     PLAYERHOOK_CAN_RESET_LEARNED_SPELL,
+    PLAYERHOOK_ON_CALCULATE_ADDITIONAL_FERAL_WEAPON_AP,
     PLAYERHOOK_END
 };
 
@@ -631,6 +632,9 @@ public:
     [[nodiscard]] virtual bool OnPlayerCanArmorDamageModifier(Player* /*player*/) { return true; }
 
     virtual void OnPlayerGetFeralApBonus(Player* /*player*/, int32& /*feral_bonus*/, int32 /*dpsMod*/, ItemTemplate const* /*proto*/, ScalingStatValuesEntry const* /*ssv*/) { }
+
+    // Optional additional AP for the currently applied mainhand in feral forms.
+    virtual void OnPlayerCalculateAdditionalFeralWeaponAP(Player* /*player*/, float /*appliedDps*/, uint32& /*additionalAP*/) { }
 
     [[nodiscard]] virtual bool OnPlayerCanApplyWeaponDependentAuraDamageMod(Player* /*player*/, Item* /*item*/, WeaponAttackType /*attackType*/, AuraEffect const* /*aura*/, bool /*apply*/) { return true; }
 
