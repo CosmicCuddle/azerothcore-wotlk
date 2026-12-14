@@ -1980,6 +1980,8 @@ public:
     float GetAppliedFeralWeaponDps() const { return m_appliedFeralWeaponDps; }
     uint32 GetAppliedAdditionalFeralWeaponAP() const { return m_appliedAdditionalFeralWeaponAP; }
     uint32 CalculateAdditionalFeralWeaponAP();
+    // Read-only evaluation of an unequipped mainhand candidate. Caller supplies the intended slot.
+    uint32 CalculateAdditionalFeralWeaponAPForItem(ItemTemplate const* proto, int32 slot);
     void UpdateAttackPowerAndDamage(bool ranged = false) override;
     void UpdateShieldBlockValue();
     void ApplySpellPowerBonus(int32 amount, bool apply);
