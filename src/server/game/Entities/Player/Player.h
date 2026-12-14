@@ -1979,6 +1979,7 @@ public:
     void ApplyFeralAPBonus(int32 amount, bool apply);
     float GetAppliedFeralWeaponDps() const { return m_appliedFeralWeaponDps; }
     uint32 GetAppliedAdditionalFeralWeaponAP() const { return m_appliedAdditionalFeralWeaponAP; }
+    uint32 CalculateAdditionalFeralWeaponAP();
     void UpdateAttackPowerAndDamage(bool ranged = false) override;
     void UpdateShieldBlockValue();
     void ApplySpellPowerBonus(int32 amount, bool apply);
