@@ -6835,6 +6835,9 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
         float nextDps = 0.0f;
         if (apply && !proto->ScalingStatDistribution && !ScalingStatValue &&
             proto->Class == ITEM_CLASS_WEAPON &&
+            (proto->SubClass == ITEM_SUBCLASS_WEAPON_MACE || proto->SubClass == ITEM_SUBCLASS_WEAPON_MACE2 ||
+             proto->SubClass == ITEM_SUBCLASS_WEAPON_POLEARM || proto->SubClass == ITEM_SUBCLASS_WEAPON_STAFF ||
+             proto->SubClass == ITEM_SUBCLASS_WEAPON_FIST || proto->SubClass == ITEM_SUBCLASS_WEAPON_DAGGER) &&
             (proto->InventoryType == INVTYPE_WEAPON || proto->InventoryType == INVTYPE_2HWEAPON ||
              proto->InventoryType == INVTYPE_WEAPONMAINHAND))
             nextDps = proto->getDPS();
@@ -7113,7 +7116,7 @@ void Player::_ApplyItemBonuses(ItemTemplate const* proto, uint8 slot, bool apply
         sScriptMgr->OnPlayerGetFeralApBonus(this, feral_bonus, dpsMod, proto, ssv);
         if (feral_bonus)
             ApplyFeralAPBonus(feral_bonus, apply);
-        else if (feralWeaponInputChanged)
+        else if (feralWeaponInputChanged && CalculateAdditionalFeralWeaponAP() != m_appliedAdditionalFeralWeaponAP)
             UpdateAttackPowerAndDamage();
     }
 }
