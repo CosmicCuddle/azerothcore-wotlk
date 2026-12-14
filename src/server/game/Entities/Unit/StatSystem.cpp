@@ -344,6 +344,16 @@ void Player::ApplyFeralAPBonus(int32 amount, bool apply)
     UpdateAttackPowerAndDamage();
 }
 
+uint32 Player::CalculateAdditionalFeralWeaponAP()
+{
+    uint32 additionalAP = 0;
+    auto const form = GetShapeshiftForm();
+    if (m_appliedFeralWeaponDps > 0.0f && IsClass(CLASS_DRUID, CLASS_CONTEXT_STATS) &&
+        (form == FORM_CAT || form == FORM_BEAR || form == FORM_DIREBEAR))
+        sScriptMgr->OnPlayerCalculateAdditionalFeralWeaponAP(this, m_appliedFeralWeaponDps, additionalAP);
+    return additionalAP;
+}
+
 void Player::UpdateAttackPowerAndDamage(bool ranged)
 {
     float val2 = 0.0f;
@@ -408,11 +418,7 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
             // Check if Predatory Strikes is skilled
             float mLevelMult = 0.0f;
             float weapon_bonus = 0.0f;
-            uint32 additionalFeralAP = 0;
-            ShapeshiftForm const form = GetShapeshiftForm();
-            if (m_appliedFeralWeaponDps > 0.0f &&
-                (form == FORM_CAT || form == FORM_BEAR || form == FORM_DIREBEAR))
-                sScriptMgr->OnPlayerCalculateAdditionalFeralWeaponAP(this, m_appliedFeralWeaponDps, additionalFeralAP);
+            uint32 const additionalFeralAP = CalculateAdditionalFeralWeaponAP();
             m_appliedAdditionalFeralWeaponAP = additionalFeralAP;
             if (IsInFeralForm())
             {
