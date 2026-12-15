@@ -1,0 +1,11 @@
+# Optional native spell retirement receipt
+
+Owner: CosmicCuddle. Dedicated Dynamic Playerbot Buffing workstream. Base 8f3cb2b254c821d9833a3b3027e498889accece2. Review only; no native compilation, merge or deployment authorised.
+
+The optional one-shot receipt is attached to the exact Spell allocated by WorldObject::CastSpell. It contains only an atomic enum. No callback, game object reference, retained spell pointer in a consumer, timer or global registry. Fresh -> Pending on claim; a non-OK prepare result marks Rejected, exact spell destruction marks Retired. The first terminal observation wins. Reuse of an already claimed receipt is refused. Early lookup/target errors before claim leave Fresh; the synchronous return is the caller's rejection evidence. Terminal means no further effect from that cast, not that the spell hit or applied an aura.
+
+Existing callers pass no receipt and retain their ordinary cast flags, cost, timing, script, event and return behaviour. The change adds a nullable shared_ptr field to CastSpellExtraArgs and Spell; no receipt allocation for ordinary calls, but ABI/layout, memory and build compatibility require a pinned native review. No scripts or gameplay rules changed. The existing early CanPrepare rejection path predates this work; any underlying native spell ownership/cleanup concern is separate and not changed here.
+
+Playerbots must reserve before calling, hold a shared receipt while unresolved, and settle on its owning execution domain only after the receipt becomes terminal (or synchronous rejection before claim). Preserve pending records over logout/map teardown or globally coordinate until retirement; do not expire by time or retain game pointers. Existing Core event destruction calls cancel on unfinished spells and deletes the exact Spell when deletable. No assumption that SPELL_CAST_OK equals terminal. Actual native event lifetime, script veto, cancellation, failed prepare, immediate cast, delayed completion, shutdown, map transfer, reentrant dispatch, duplicate claim and normal caller regression need tests after owner approval.
+
+No DBC, SQL or config change. Rollback by reverting this isolated package alongside the dependent Playerbots receipt adapter; never mix ABI-incompatible binaries/modules. No production installation.
