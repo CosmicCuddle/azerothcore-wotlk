@@ -821,7 +821,9 @@ public:
             return false;
         }
 
-        target->GetReputationMgr().SetOneFactionReputation(factionEntry, float(amount), false);
+        ReputationRewardContext context{ReputationRewardKind::Administrative, 0, factionId};
+        target->GetReputationMgr().SetOneFactionReputationWithContext(factionEntry, float(amount), false, context);
+
         target->GetReputationMgr().SendState(target->GetReputationMgr().GetState(factionEntry));
 
         handler->PSendSysMessage(LANG_COMMAND_MODIFY_REP, factionEntry->name[handler->GetSessionDbcLocale()], factionId,

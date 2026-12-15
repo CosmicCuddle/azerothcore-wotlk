@@ -4986,7 +4986,8 @@ void Spell::EffectReputation(SpellEffIndex effIndex)
         return;
 
     repChange = player->CalculateReputationGain(REPUTATION_SOURCE_SPELL, 0, repChange, factionId);
-    player->GetReputationMgr().ModifyReputation(factionEntry, repChange);
+    ReputationRewardContext context{ReputationRewardKind::Spell, m_spellInfo->Id, factionId};
+    player->GetReputationMgr().ModifyReputationWithContext(factionEntry, repChange, context);
 }
 
 void Spell::EffectQuestComplete(SpellEffIndex effIndex)

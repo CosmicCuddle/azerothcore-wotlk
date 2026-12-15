@@ -294,9 +294,18 @@ void ReputationMgr::Initialize()
     }
 }
 
-bool ReputationMgr::SetReputation(FactionEntry const* factionEntry, float standing, bool incremental, bool noSpillOver, Optional<ReputationRank> repMaxCap)
+bool ReputationMgr::SetReputation(FactionEntry const* factionEntry, float standing, bool incremental, bool noSpillOver, Optional<ReputationRank> repMaxCap, ReputationRewardContext const& context)
 {
     bool res = false;
+    if (!sScriptMgr->OnPlayerEvaluateReputationReward(_player, context, factionEntry->ID, factionEntry->ID, incremental, false, standing))
+        return false;
+
+    auto applySpillover = [&](FactionEntry const* destination, float amount)
+    {
+        if (!destination || !sScriptMgr->OnPlayerEvaluateReputationReward(_player, context, factionEntry->ID, destination->ID, incremental, true, amount))
+            return false;
+        return ApplyOneFactionReputation(destination, amount, incremental);
+    };
 
     if (!noSpillOver)
     {
@@ -311,7 +320,7 @@ bool ReputationMgr::SetReputation(FactionEntry const* factionEntry, float standi
                     {
                         // bonuses are already given, so just modify standing by rate
                         float spilloverRep = standing * repTemplate->faction_rate[i];
-                        SetOneFactionReputation(sFactionStore.LookupEntry(repTemplate->faction[i]), spilloverRep, incremental);
+                        applySpillover(sFactionStore.LookupEntry(repTemplate->faction[i]), spilloverRep);
                     }
                 }
             }
@@ -331,7 +340,7 @@ bool ReputationMgr::SetReputation(FactionEntry const* factionEntry, float standi
                     // some team factions have own reputation standing, in this case do not spill to other sub-factions
                     if (parentState != _factions.end() && (parentState->second.Flags & FACTION_FLAG_SPECIAL))
                     {
-                        SetOneFactionReputation(parent, spillOverRepOut, incremental);
+                        applySpillover(parent, spillOverRepOut);
                     }
                     else // spill to "sister" factions
                     {
@@ -350,7 +359,7 @@ bool ReputationMgr::SetReputation(FactionEntry const* factionEntry, float standi
                             continue;
                         float spilloverRep = spillOverRepOut * factionEntryCalc->spilloverRateIn;
                         if (spilloverRep != 0 || !incremental)
-                            res = SetOneFactionReputation(factionEntryCalc, spilloverRep, incremental);
+                            res = applySpillover(factionEntryCalc, spilloverRep);
                     }
                 }
             }
@@ -366,7 +375,7 @@ bool ReputationMgr::SetReputation(FactionEntry const* factionEntry, float standi
         // Xinef: if we update spillover only, do not update main reputation (rank exceeds creature reward rate)
         if (!spillOverOnly)
         {
-            res = SetOneFactionReputation(factionEntry, standing, incremental, repMaxCap);
+            res = ApplyOneFactionReputation(factionEntry, standing, incremental, repMaxCap);
         }
 
         // only this faction gets reported to client, even if it has no own visible standing
@@ -376,6 +385,18 @@ bool ReputationMgr::SetReputation(FactionEntry const* factionEntry, float standi
 }
 
 bool ReputationMgr::SetOneFactionReputation(FactionEntry const* factionEntry, float stand, bool incremental, Optional<ReputationRank> repMaxCap)
+{
+    return SetOneFactionReputationWithContext(factionEntry, stand, incremental, {}, repMaxCap);
+}
+
+bool ReputationMgr::SetOneFactionReputationWithContext(FactionEntry const* factionEntry, float stand, bool incremental, ReputationRewardContext const& context, Optional<ReputationRank> repMaxCap)
+{
+    if (!factionEntry || !sScriptMgr->OnPlayerEvaluateReputationReward(_player, context, factionEntry->ID, factionEntry->ID, incremental, false, stand))
+        return false;
+    return ApplyOneFactionReputation(factionEntry, stand, incremental, repMaxCap);
+}
+
+bool ReputationMgr::ApplyOneFactionReputation(FactionEntry const* factionEntry, float stand, bool incremental, Optional<ReputationRank> repMaxCap)
 {
     FactionStateList::iterator itr = _factions.find(factionEntry->reputationListID);
     if (itr != _factions.end())
