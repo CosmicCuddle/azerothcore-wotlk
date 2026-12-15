@@ -6175,7 +6175,7 @@ void Player::RewardReputation(Unit* victim)
         FactionEntry const* factionEntry1 = sFactionStore.LookupEntry(ChampioningFaction ? ChampioningFaction : Rep->RepFaction1);
         if (factionEntry1)
         {
-            ReputationRewardContext context{ReputationRewardKind::Creature, victim->ToCreature()->GetCreatureTemplate()->Entry, uint32(Rep->RepFaction1), victim->FindMap() ? victim->FindMap()->GetId() : 0u, victim->ToCreature()->GetSpawnId(), uint8(victim->FindMap() ? uint8(victim->FindMap()->GetDifficulty()) : 0), victim->FindMap() != nullptr, false};
+            ReputationRewardContext context{ReputationRewardKind::Creature, victim->ToCreature()->GetCreatureTemplate()->Entry, uint32(Rep->RepFaction1), victim->FindMap() ? victim->FindMap()->GetId() : 0u, victim->ToCreature()->GetSpawnId(), uint8(victim->FindMap() ? uint8(victim->FindMap()->GetDifficulty()) : 0), victim->FindMap() != nullptr, false, victim->FindMap() ? victim->FindMap()->GetInstanceId() : 0u};
             GetReputationMgr().ModifyReputationWithContext(factionEntry1, donerep1, context, false, static_cast<ReputationRank>(Rep->ReputationMaxCap1));
         }
     }
@@ -6188,7 +6188,7 @@ void Player::RewardReputation(Unit* victim)
         FactionEntry const* factionEntry2 = sFactionStore.LookupEntry(ChampioningFaction ? ChampioningFaction : Rep->RepFaction2);
         if (factionEntry2)
         {
-            ReputationRewardContext context{ReputationRewardKind::Creature, victim->ToCreature()->GetCreatureTemplate()->Entry, uint32(Rep->RepFaction2), victim->FindMap() ? victim->FindMap()->GetId() : 0u, victim->ToCreature()->GetSpawnId(), uint8(victim->FindMap() ? uint8(victim->FindMap()->GetDifficulty()) : 0), victim->FindMap() != nullptr, false};
+            ReputationRewardContext context{ReputationRewardKind::Creature, victim->ToCreature()->GetCreatureTemplate()->Entry, uint32(Rep->RepFaction2), victim->FindMap() ? victim->FindMap()->GetId() : 0u, victim->ToCreature()->GetSpawnId(), uint8(victim->FindMap() ? uint8(victim->FindMap()->GetDifficulty()) : 0), victim->FindMap() != nullptr, false, victim->FindMap() ? victim->FindMap()->GetInstanceId() : 0u};
             GetReputationMgr().ModifyReputationWithContext(factionEntry2, donerep2, context, false, static_cast<ReputationRank>(Rep->ReputationMaxCap2));
         }
     }

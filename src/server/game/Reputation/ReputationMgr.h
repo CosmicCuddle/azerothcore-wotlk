@@ -65,6 +65,7 @@ struct ReputationRewardContext
     uint8 Difficulty = 0;
     bool HasCreatureLocation = false;
     bool GreyQuest = false;
+    uint32 InstanceId = 0;
 };
 
 class ReputationMgr
