@@ -16,6 +16,7 @@
  */
 
 #include "Player.h"
+#include "PlrDialogueGate.h"
 #include "StringConvert.h"
 #include "Tokenize.h"
 #include "CharacterDatabase.h"
@@ -219,4 +220,34 @@ void Player::UpdatePlayerSetting(std::string const& source, uint32 index, uint32
 
         settings[index].value = value;
     }
+}
+
+// Regional dialogue receipt is distinct from the trial reward and the parent blessing.
+// A read never creates a setting row; previously accepted trials retain eligibility.
+bool Player::HasPlrTrialDialogue(uint32 questId) const
+{
+    auto const bit = PlrDialogueGate::TrialBit(questId);
+    if (!bit)
+        return false;
+    if (GetQuestRewardStatus(questId) || GetQuestStatus(questId) != QUEST_STATUS_NONE)
+        return true;
+    if (!sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED))
+        return false;
+    auto const it = m_charSettingsMap.find("naxx_plr_dialogue");
+    return it != m_charSettingsMap.end() && !it->second.empty() &&
+        PlrDialogueGate::IsUnlocked(it->second[0].value, questId);
+}
+
+bool Player::RecordPlrTrialDialogue(uint32 questId)
+{
+    auto const bit = PlrDialogueGate::TrialBit(questId);
+    if (!bit || !sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED) ||
+        getRace(true) != RACE_TAUREN || GetLevel() < 40 ||
+        GetQuestStatus(91003) != QUEST_STATUS_INCOMPLETE || GetQuestRewardStatus(91003))
+        return false;
+    auto const it = m_charSettingsMap.find("naxx_plr_dialogue");
+    auto const current = it != m_charSettingsMap.end() && !it->second.empty() ? it->second[0].value : 0u;
+    if (!PlrDialogueGate::IsUnlocked(current, questId))
+        UpdatePlayerSetting("naxx_plr_dialogue", 0, current | bit);
+    return true;
 }

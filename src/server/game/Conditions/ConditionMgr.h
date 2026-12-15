@@ -91,7 +91,8 @@ enum ConditionTypes
     CONDITION_PLAYER_QUEUED_RANDOM_DUNGEON = 105,       // checkDifficulty  difficulty     0                  true if player is queued for a random dungeon via RDF
     CONDITION_UNIT_IN_COMBAT           = 106,           // 0                0              0                  true if unit is engaged in combat
 
-    CONDITION_AC_END                   = 107            // placeholder
+    CONDITION_PLR_DIALOGUE              = 107,           // quest_id         0              0                  regional pilgrimage dialogue completed
+    CONDITION_AC_END                   = 108            // placeholder
 };
 
 /*! Documentation on implementing a new ConditionSourceType:

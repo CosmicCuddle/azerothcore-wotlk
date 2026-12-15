@@ -597,6 +597,21 @@ bool Condition::Meets(ConditionSourceInfo& sourceInfo)
             condMeets = unit->IsInCombat();
         break;
     }
+    case CONDITION_PLR_DIALOGUE:
+    {
+        // Restricted to the three PLR trial quest availability rows.
+        if (Player* player = object->ToPlayer())
+            condMeets = !NegativeCondition && SourceType == CONDITION_SOURCE_TYPE_QUEST_AVAILABLE &&
+                !SourceGroup && !SourceId && !ConditionTarget && SourceEntry == ConditionValue1 &&
+                !ConditionValue2 && !ConditionValue3 && player->HasPlrTrialDialogue(ConditionValue1);
+        // Do not allow negation to turn a malformed gate into an offer.
+        if (NegativeCondition)
+        {
+            sourceInfo.mLastFailedCondition = this;
+            return false;
+        }
+        break;
+    }
     case CONDITION_WORLD_SCRIPT:
     {
         condMeets = sWorldState->IsConditionFulfilled(ConditionValue1, ConditionValue2);
@@ -812,6 +827,9 @@ uint32 Condition::GetSearcherTypeMaskForCondition()
         break;
     case CONDITION_UNIT_IN_COMBAT:
         mask |= GRID_MAP_TYPE_MASK_CREATURE | GRID_MAP_TYPE_MASK_PLAYER;
+        break;
+    case CONDITION_PLR_DIALOGUE:
+        mask |= GRID_MAP_TYPE_MASK_PLAYER;
         break;
     case CONDITION_PLAYER_QUEUED_RANDOM_DUNGEON:
         mask |= GRID_MAP_TYPE_MASK_PLAYER;
@@ -2002,6 +2020,16 @@ bool ConditionMgr::isConditionTypeValid(Condition* cond)
     }
     switch (cond->ConditionType)
     {
+    case CONDITION_PLR_DIALOGUE:
+        if (cond->SourceType != CONDITION_SOURCE_TYPE_QUEST_AVAILABLE || cond->SourceGroup || cond->SourceId ||
+            cond->ConditionTarget || cond->NegativeCondition || cond->ConditionValue2 || cond->ConditionValue3 ||
+            cond->SourceEntry != cond->ConditionValue1 || cond->ConditionValue1 < 91004 || cond->ConditionValue1 > 91006 ||
+            !sObjectMgr->GetQuestTemplate(cond->ConditionValue1))
+        {
+            LOG_ERROR("sql.sql", "Invalid PLR dialogue quest condition for entry {}", cond->SourceEntry);
+            return false;
+        }
+        break;
     case CONDITION_TERRAIN_SWAP:
         LOG_ERROR("sql.sql", "SourceEntry {} in `condition` table has a ConditionType that is not supported on 3.3.5a ({}), ignoring.", cond->SourceEntry, uint32(cond->ConditionType));
         return false;
