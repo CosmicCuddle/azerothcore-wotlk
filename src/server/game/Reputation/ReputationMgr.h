@@ -66,6 +66,10 @@ struct ReputationRewardContext
     bool HasCreatureLocation = false;
     bool GreyQuest = false;
     uint32 InstanceId = 0;
+    // Spell provenance only: absent item/effect or non-self cast is not proof of access.
+    uint8 SpellEffectIndex = 255;
+    uint32 CastItemEntry = 0;
+    bool DirectSelfCast = false;
 };
 
 class ReputationMgr
