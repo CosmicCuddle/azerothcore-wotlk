@@ -5,6 +5,12 @@
 
 namespace ReputationQuestItemEvidence
 {
+// This is a candidate check only; native CanCompleteRepeatableQuest must still pass.
+constexpr bool IsUnloggedRepeatableCandidate(bool logged, bool statusNone, bool methodZero,
+    bool repeatable, bool periodic, bool itemOnly)
+{
+    return !logged && statusNone && methodZero && repeatable && !periodic && itemOnly;
+}
 template <std::size_t N, class HasItem>
 bool ItemsPresent(std::uint32_t const (&ids)[N], std::uint32_t const (&counts)[N], HasItem hasItem)
 {

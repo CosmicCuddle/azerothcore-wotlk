@@ -681,18 +681,30 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
 
     uint32 quest_id = quest->GetQuestId();
 
-    // Observe a normal logged NPC turn-in before the native removal of items.
-    // This is provenance only: never veto a quest or alter its reward here.
+    // Observe a logged NPC turn-in or native-eligible unlogged repeatable item
+    // turn-in before consumption. Provenance only: never veto a quest here.
     uint32 turnInCreatureEntry = 0;
     bool requiredItemsPresent = false;
-    if (IsInWorld() && !isLFGReward && questGiver && questGiver->ToCreature() &&
-        GetQuestStatus(quest_id) == QUEST_STATUS_COMPLETE)
+    if (IsInWorld() && !isLFGReward && questGiver && questGiver->ToCreature())
     {
         uint16 const evidenceSlot = FindQuestSlot(quest_id);
-        if (evidenceSlot < MAX_QUEST_LOG_SIZE && GetQuestSlotQuestId(evidenceSlot) == quest_id)
+        bool const logged = evidenceSlot < MAX_QUEST_LOG_SIZE && GetQuestSlotQuestId(evidenceSlot) == quest_id;
+        QuestStatus const status = GetQuestStatus(quest_id);
+        bool const completed = logged && status == QUEST_STATUS_COMPLETE;
+        bool itemOnly = quest->GetReqItemsCount() && quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_DELIVER) &&
+            !quest->GetPlayersSlain() && !quest->GetRepObjectiveFaction() && !quest->GetRepObjectiveFaction2() &&
+            !quest->GetTimeAllowed() && !quest->GetSrcItemId() && !quest->GetSrcSpell();
+        for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+            if (quest->RequiredNpcOrGo[i] || quest->RequiredNpcOrGoCount[i])
+                itemOnly = false;
+        bool const unloggedCandidate = ReputationQuestItemEvidence::IsUnloggedRepeatableCandidate(
+            logged, status == QUEST_STATUS_NONE, !quest->GetQuestMethod(), quest->IsRepeatable(),
+            quest->IsDaily() || quest->IsWeekly() || quest->IsMonthly() || quest->IsSeasonal(), itemOnly);
+        if (completed || unloggedCandidate)
         {
             Creature* giver = GetNPCIfCanInteractWith(questGiver->GetGUID(), UNIT_NPC_FLAG_QUESTGIVER);
-            if (giver && giver == questGiver->ToCreature() && giver->hasInvolvedQuest(quest_id))
+            if (giver && giver == questGiver->ToCreature() && giver->hasInvolvedQuest(quest_id) &&
+                (completed || CanCompleteRepeatableQuest(quest)))
             {
                 turnInCreatureEntry = giver->GetEntry();
                 requiredItemsPresent = ReputationQuestItemEvidence::ItemsPresent(
