@@ -19,6 +19,7 @@
 #define AZEROTHCORE_TEMPSUMMON_H
 
 #include "Creature.h"
+#include "CreatureSummonReputationOrigin.h"
 #include "G3D/Quat.h"
 
 enum SummonerType
@@ -65,6 +66,7 @@ public:
     [[nodiscard]] GameObject* GetSummonerGameObject() const;
     ObjectGuid GetSummonerGUID() const { return m_summonerGUID; }
     TempSummonType GetSummonType() const { return m_type; }
+    [[nodiscard]] CreatureSummonReputation::Origin const& GetReputationSummonOrigin() const { return _reputationSummonOrigin; }
     uint32 GetTimer() { return m_timer; }
     void SetTimer(uint32 t) { m_timer = t; }
 
@@ -76,6 +78,8 @@ public:
     std::string GetDebugInfo() const override;
 
 private:
+    friend class Spell;
+    CreatureSummonReputation::Origin _reputationSummonOrigin;
     TempSummonType m_type;
     uint32 m_timer;
     uint32 m_lifetime;

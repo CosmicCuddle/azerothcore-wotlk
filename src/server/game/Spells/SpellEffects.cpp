@@ -2625,6 +2625,24 @@ void Spell::EffectSummonType(SpellEffIndex effIndex)
 
                             summon->SetTempSummonType(summonType);
 
+                            // REP observation only. Do not change native creation fields,
+                            // summon behavior, or spell/reagent handling.
+                            if (CreatureSummonReputation::IsReviewedPair(m_spellInfo->Id, entry) &&
+                                summon->IsInWorld())
+                            {
+                                if (Map const* originMap = summon->FindMap())
+                                    if (originMap->GetId() == 530)
+                                        summon->_reputationSummonOrigin = CreatureSummonReputation::Capture(
+                                            m_spellInfo->Id, summon->GetEntry(), properties->Id, originMap->GetId(),
+                                            originMap->GetZoneId(summon->GetPhaseMask(), pos.GetPositionX(),
+                                                pos.GetPositionY(), pos.GetPositionZ()), uint8(effIndex),
+                                            unitCaster && unitCaster->IsPlayer() && m_caster == unitCaster &&
+                                                summoner == unitCaster && m_targets.GetUnitTargetGUID() == unitCaster->GetGUID(),
+                                            !HasTriggeredCastFlag(TRIGGERED_IGNORE_POWER_AND_REAGENT_COST),
+                                            summon->GetEntry() == entry && !summon->GetSpawnId() &&
+                                                unitCaster && summon->GetSummonerGUID() == unitCaster->GetGUID());
+                            }
+
                             if (properties->Category == SUMMON_CATEGORY_ALLY)
                             {
                                 summon->SetOwnerGUID(summoner->GetGUID());
