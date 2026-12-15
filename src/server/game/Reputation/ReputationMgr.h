@@ -77,6 +77,8 @@ struct ReputationRewardContext
     // Quest turn-in evidence captured before native item consumption.
     uint32 QuestTurnInCreatureEntry = 0;
     bool QuestRequiredItemsPresent = false;
+    // Outdoor reward origin, resolved from the actual victim's map position.
+    uint32 CreatureZoneId = 0;
 };
 
 class ReputationMgr

@@ -6170,6 +6170,10 @@ void Player::RewardReputation(Unit* victim)
     {
         context.CreatureBaseEntry = victim->GetEntry();
         context.CreaturePhaseMask = victim->GetPhaseMask();
+        if (context.MapId == 530 && victim->IsInWorld())
+            if (Map const* sourceMap = victim->FindMap())
+                context.CreatureZoneId = sourceMap->GetZoneId(victim->GetPhaseMask(),
+                    victim->GetPositionX(), victim->GetPositionY(), victim->GetPositionZ());
         if (victim->ToCreature()->IsSummon())
         {
             ObjectGuid const summoner = victim->ToCreature()->GetSummonerGUID();
