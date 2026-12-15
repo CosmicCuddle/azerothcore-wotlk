@@ -803,6 +803,8 @@ public:
     TriggerCastFlags _triggeredCastFlags;
     bool _fromPreDeathAura{false};
     bool _suppressCastItemConsumption{false};
+    // REP identity captured at prepare; TakeCastItem may clear m_CastItem before impact.
+    uint32 _repPreparedCastItemEntry{0};
 
     // if need this can be replaced by Aura copy
     // we can't store original aura link to prevent access to deleted auras

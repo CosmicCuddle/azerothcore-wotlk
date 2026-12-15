@@ -3565,6 +3565,7 @@ bool Spell::UpdateChanneledTargetList()
 SpellCastResult Spell::prepare(SpellCastTargets const* targets, AuraEffect const* triggeredByAura)
 {
     Unit* unitCaster = m_caster->ToUnit();
+    _repPreparedCastItemEntry = m_CastItem ? m_CastItem->GetEntry() : 0;
     if (m_CastItem)
     {
         m_castItemGUID = m_CastItem->GetGUID();

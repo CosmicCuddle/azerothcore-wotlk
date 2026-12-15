@@ -4988,7 +4988,7 @@ void Spell::EffectReputation(SpellEffIndex effIndex)
     repChange = player->CalculateReputationGain(REPUTATION_SOURCE_SPELL, 0, repChange, factionId);
     ReputationRewardContext context{ReputationRewardKind::Spell, m_spellInfo->Id, factionId};
     context.SpellEffectIndex = uint8(effIndex);
-    context.CastItemEntry = m_CastItem ? m_CastItem->GetEntry() : 0;
+    context.CastItemEntry = _repPreparedCastItemEntry;
     context.DirectSelfCast = m_caster == player && GetOriginalCaster() == player;
     player->GetReputationMgr().ModifyReputationWithContext(factionEntry, repChange, context);
 }
