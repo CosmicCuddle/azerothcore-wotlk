@@ -1977,6 +1977,11 @@ public:
     void UpdateMaxHealth() override;
     void UpdateMaxPower(Powers power) override;
     void ApplyFeralAPBonus(int32 amount, bool apply);
+    float GetAppliedFeralWeaponDps() const { return m_appliedFeralWeaponDps; }
+    uint32 GetAppliedAdditionalFeralWeaponAP() const { return m_appliedAdditionalFeralWeaponAP; }
+    uint32 CalculateAdditionalFeralWeaponAP();
+    // Read-only evaluation of an unequipped mainhand candidate. Caller supplies the intended slot.
+    uint32 CalculateAdditionalFeralWeaponAPForItem(ItemTemplate const* proto, int32 slot);
     void UpdateAttackPowerAndDamage(bool ranged = false) override;
     void UpdateShieldBlockValue();
     void ApplySpellPowerBonus(int32 amount, bool apply);
@@ -2679,6 +2684,9 @@ public:
     // Settings
     [[nodiscard]] PlayerSetting GetPlayerSetting(std::string const& source, uint32 index);
     void UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value);
+    [[nodiscard]] bool HasPlrTrialDialogue(uint32 questId) const;
+    [[nodiscard]] bool RecordPlrTrialDialogue(uint32 questId);
+    void RefreshPlrQuestGiverStatus() { SendQuestGiverStatusMultiple(); }
 
     void SendSystemMessage(std::string_view msg, bool escapeCharacters = false);
 
@@ -2897,6 +2905,9 @@ protected:
     uint32 m_baseSpellDamage;
     uint32 m_baseSpellHealing;
     uint32 m_baseFeralAP;
+    // Separate transient input/output for optional additional feral weapon scaling.
+    float m_appliedFeralWeaponDps = 0.0f;
+    uint32 m_appliedAdditionalFeralWeaponAP = 0;
     uint32 m_baseManaRegen;
     uint32 m_baseHealthRegen;
     int32 m_spellPenetrationItemMod;
