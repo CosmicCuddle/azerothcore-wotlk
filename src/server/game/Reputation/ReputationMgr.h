@@ -70,6 +70,10 @@ struct ReputationRewardContext
     uint8 SpellEffectIndex = 255;
     uint32 CastItemEntry = 0;
     bool DirectSelfCast = false;
+    // Creature source identity, including temporary summons with no DB spawn.
+    uint32 CreatureBaseEntry = 0;
+    uint32 SummonerCreatureEntry = 0;
+    uint32 CreaturePhaseMask = 0;
 };
 
 class ReputationMgr

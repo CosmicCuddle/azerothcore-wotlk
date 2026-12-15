@@ -6165,6 +6165,19 @@ void Player::RewardReputation(Unit* victim)
                     ChampioningFaction = GetChampioningFaction();
     }
 
+    // Capture provenance from the actual victim; do not change reward amounts.
+    auto bindCreatureOrigin = [victim](ReputationRewardContext& context)
+    {
+        context.CreatureBaseEntry = victim->GetEntry();
+        context.CreaturePhaseMask = victim->GetPhaseMask();
+        if (victim->ToCreature()->IsSummon())
+        {
+            ObjectGuid const summoner = victim->ToCreature()->GetSummonerGUID();
+            if (summoner.IsCreature())
+                context.SummonerCreatureEntry = summoner.GetEntry();
+        }
+    };
+
     TeamId teamId = GetTeamId(true); // Always check player original reputation when rewarding
 
     if (Rep->RepFaction1 && (!Rep->TeamDependent || teamId == TEAM_ALLIANCE))
@@ -6176,6 +6189,7 @@ void Player::RewardReputation(Unit* victim)
         if (factionEntry1)
         {
             ReputationRewardContext context{ReputationRewardKind::Creature, victim->ToCreature()->GetCreatureTemplate()->Entry, uint32(Rep->RepFaction1), victim->FindMap() ? victim->FindMap()->GetId() : 0u, victim->ToCreature()->GetSpawnId(), uint8(victim->FindMap() ? uint8(victim->FindMap()->GetDifficulty()) : 0), victim->FindMap() != nullptr, false, victim->FindMap() ? victim->FindMap()->GetInstanceId() : 0u};
+            bindCreatureOrigin(context);
             GetReputationMgr().ModifyReputationWithContext(factionEntry1, donerep1, context, false, static_cast<ReputationRank>(Rep->ReputationMaxCap1));
         }
     }
@@ -6189,6 +6203,7 @@ void Player::RewardReputation(Unit* victim)
         if (factionEntry2)
         {
             ReputationRewardContext context{ReputationRewardKind::Creature, victim->ToCreature()->GetCreatureTemplate()->Entry, uint32(Rep->RepFaction2), victim->FindMap() ? victim->FindMap()->GetId() : 0u, victim->ToCreature()->GetSpawnId(), uint8(victim->FindMap() ? uint8(victim->FindMap()->GetDifficulty()) : 0), victim->FindMap() != nullptr, false, victim->FindMap() ? victim->FindMap()->GetInstanceId() : 0u};
+            bindCreatureOrigin(context);
             GetReputationMgr().ModifyReputationWithContext(factionEntry2, donerep2, context, false, static_cast<ReputationRank>(Rep->ReputationMaxCap2));
         }
     }
