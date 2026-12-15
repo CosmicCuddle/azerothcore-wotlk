@@ -6223,7 +6223,7 @@ FactionTemplateEntry const* GetAnyFactionTemplateForFaction(uint32 factionId)
 }
 
 // Calculate how many reputation points player gain with the quest
-void Player::RewardReputation(Quest const* quest)
+void Player::RewardReputation(Quest const* quest, uint32 turnInCreatureEntry, bool requiredItemsPresent)
 {
     for (uint8 i = 0; i < QUEST_REPUTATIONS_COUNT; ++i)
     {
@@ -6294,6 +6294,8 @@ void Player::RewardReputation(Quest const* quest)
 
         ReputationRewardContext context{ReputationRewardKind::Quest, quest->GetQuestId(), quest->RewardFactionId[i]};
         context.GreyQuest = GetQuestLevel(quest) <= Acore::XP::GetGrayLevel(GetLevel());
+        context.QuestTurnInCreatureEntry = turnInCreatureEntry;
+        context.QuestRequiredItemsPresent = requiredItemsPresent;
         GetReputationMgr().ModifyReputationWithContext(factionEntry, rep, context, quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_NO_REP_SPILLOVER));
     }
 }

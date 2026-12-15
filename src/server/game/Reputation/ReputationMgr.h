@@ -74,6 +74,9 @@ struct ReputationRewardContext
     uint32 CreatureBaseEntry = 0;
     uint32 SummonerCreatureEntry = 0;
     uint32 CreaturePhaseMask = 0;
+    // Quest turn-in evidence captured before native item consumption.
+    uint32 QuestTurnInCreatureEntry = 0;
+    bool QuestRequiredItemsPresent = false;
 };
 
 class ReputationMgr

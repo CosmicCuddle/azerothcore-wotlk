@@ -28,6 +28,7 @@
 #include "PoolMgr.h"
 #include "QuestPackets.h"
 #include "ReputationMgr.h"
+#include "ReputationQuestItemEvidence.h"
 #include "ScriptMgr.h"
 #include "SpellAuraEffects.h"
 #include "SpellMgr.h"
@@ -680,6 +681,27 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
 
     uint32 quest_id = quest->GetQuestId();
 
+    // Observe a normal logged NPC turn-in before the native removal of items.
+    // This is provenance only: never veto a quest or alter its reward here.
+    uint32 turnInCreatureEntry = 0;
+    bool requiredItemsPresent = false;
+    if (IsInWorld() && !isLFGReward && questGiver && questGiver->ToCreature() &&
+        GetQuestStatus(quest_id) == QUEST_STATUS_COMPLETE)
+    {
+        uint16 const evidenceSlot = FindQuestSlot(quest_id);
+        if (evidenceSlot < MAX_QUEST_LOG_SIZE && GetQuestSlotQuestId(evidenceSlot) == quest_id)
+        {
+            Creature* giver = GetNPCIfCanInteractWith(questGiver->GetGUID(), UNIT_NPC_FLAG_QUESTGIVER);
+            if (giver && giver == questGiver->ToCreature() && giver->hasInvolvedQuest(quest_id))
+            {
+                turnInCreatureEntry = giver->GetEntry();
+                requiredItemsPresent = ReputationQuestItemEvidence::ItemsPresent(
+                    quest->RequiredItemId, quest->RequiredItemCount,
+                    [this](uint32 item, uint32 count) { return HasItemCount(item, count, false); });
+            }
+        }
+    }
+
     for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
     {
         if (ItemTemplate const* itemTemplate = sObjectMgr->GetItemTemplate(quest->RequiredItemId[i]))
@@ -750,7 +772,7 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
         SendItemRetrievalMail(problematicItems);
     }
 
-    RewardReputation(quest);
+    RewardReputation(quest, turnInCreatureEntry, requiredItemsPresent);
 
     uint16 log_slot = FindQuestSlot(quest_id);
     if (log_slot < MAX_QUEST_LOG_SIZE)

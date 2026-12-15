@@ -2163,7 +2163,7 @@ public:
     [[nodiscard]] ReputationMgr const& GetReputationMgr() const { return *m_reputationMgr; }
     [[nodiscard]] ReputationRank GetReputationRank(uint32 faction_id) const;
     void RewardReputation(Unit* victim);
-    void RewardReputation(Quest const* quest);
+    void RewardReputation(Quest const* quest, uint32 turnInCreatureEntry = 0, bool requiredItemsPresent = false);
 
     float CalculateReputationGain(ReputationSource source, uint32 creatureOrQuestLevel, float rep, int32 faction, bool noQuestBonus = false);
 
