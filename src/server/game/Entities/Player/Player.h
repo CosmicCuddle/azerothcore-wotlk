@@ -2684,6 +2684,9 @@ public:
     // Settings
     [[nodiscard]] PlayerSetting GetPlayerSetting(std::string const& source, uint32 index);
     void UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value);
+    [[nodiscard]] bool HasPlrTrialDialogue(uint32 questId) const;
+    [[nodiscard]] bool RecordPlrTrialDialogue(uint32 questId);
+    void RefreshPlrQuestGiverStatus() { SendQuestGiverStatusMultiple(); }
 
     void SendSystemMessage(std::string_view msg, bool escapeCharacters = false);
 
