@@ -2632,6 +2632,7 @@ void Spell::EffectSummonType(SpellEffIndex effIndex)
                             {
                                 if (Map const* originMap = summon->FindMap())
                                     if (originMap->GetId() == 530)
+                                    {
                                         summon->_reputationSummonOrigin = CreatureSummonReputation::Capture(
                                             m_spellInfo->Id, summon->GetEntry(), properties->Id, originMap->GetId(),
                                             originMap->GetZoneId(summon->GetPhaseMask(), pos.GetPositionX(),
@@ -2641,6 +2642,9 @@ void Spell::EffectSummonType(SpellEffIndex effIndex)
                                             !HasTriggeredCastFlag(TRIGGERED_IGNORE_POWER_AND_REAGENT_COST),
                                             summon->GetEntry() == entry && !summon->GetSpawnId() &&
                                                 unitCaster && summon->GetSummonerGUID() == unitCaster->GetGUID());
+                                        if (summon->_reputationSummonOrigin.spell)
+                                            summon->_reputationSummonOrigin.reagents = _repSummonReagents;
+                                    }
                             }
 
                             if (properties->Category == SUMMON_CATEGORY_ALLY)
