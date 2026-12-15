@@ -79,6 +79,8 @@ struct ReputationRewardContext
     bool QuestRequiredItemsPresent = false;
     // Outdoor reward origin, resolved from the actual victim's map position.
     uint32 CreatureZoneId = 0;
+    // Set only by the native KillRewarder path, not by ordinary script callers.
+    bool NativeCreatureKillCredit = false;
 };
 
 class ReputationMgr

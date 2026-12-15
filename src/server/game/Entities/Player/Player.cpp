@@ -6143,6 +6143,11 @@ float Player::CalculateReputationGain(ReputationSource source, uint32 creatureOr
 // Calculates how many reputation points player gains in victim's enemy factions
 void Player::RewardReputation(Unit* victim)
 {
+    RewardCreatureReputation(victim, false);
+}
+
+void Player::RewardCreatureReputation(Unit* victim, bool nativeKillCredit)
+{
     if (!victim || victim->IsPlayer())
         return;
 
@@ -6166,8 +6171,9 @@ void Player::RewardReputation(Unit* victim)
     }
 
     // Capture provenance from the actual victim; do not change reward amounts.
-    auto bindCreatureOrigin = [victim](ReputationRewardContext& context)
+    auto bindCreatureOrigin = [victim, nativeKillCredit](ReputationRewardContext& context)
     {
+        context.NativeCreatureKillCredit = nativeKillCredit;
         context.CreatureBaseEntry = victim->GetEntry();
         context.CreaturePhaseMask = victim->GetPhaseMask();
         if (context.MapId == 530 && victim->IsInWorld())
