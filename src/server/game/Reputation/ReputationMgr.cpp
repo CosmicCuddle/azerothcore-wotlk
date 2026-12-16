@@ -16,6 +16,7 @@
  */
 
 #include "ReputationMgr.h"
+#include "CapitalStartingReputation.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
 #include "ObjectMgr.h"
@@ -258,6 +259,31 @@ void ReputationMgr::SendVisible(FactionState const* faction) const
     WorldPacket data(SMSG_SET_FACTION_VISIBLE, 4);
     data << faction->ReputationListID;
     _player->SendDirectMessage(&data);
+}
+
+void ReputationMgr::InitializeForNewCharacter()
+{
+    // Creation only. Never reinitialize a populated manager or run from LoadFromDB.
+    if (!_factions.empty())
+        return;
+
+    Initialize();
+    for (auto& [index, state] : _factions)
+    {
+        FactionEntry const* faction = sFactionStore.LookupEntry(state.ID);
+        if (!faction)
+            continue;
+
+        int32 const base = GetBaseReputation(faction);
+        int32 const target = CapitalStartingReputation::Target(_player->getRace(true), faction->ID, base);
+        // Preserve the original lazy persistence of unaffected factions.
+        state.needSave = target != base;
+        if (!state.needSave)
+            continue;
+
+        state.Standing = target - base;
+        UpdateRankCounters(ReputationToRank(base), ReputationToRank(target));
+    }
 }
 
 void ReputationMgr::Initialize()
