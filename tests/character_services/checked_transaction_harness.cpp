@@ -1,0 +1,89 @@
+// Deferred real database regression. Never compile/run without approval.
+// Use fresh disposable ip_paid_harness and a least-privilege harness account.
+#include "DatabaseEnv.h"
+#include "MySQLThreading.h"
+#include "QueryResult.h"
+#include "Field.h"
+#include <cstdio>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static unsigned failures=0;
+static void Check(bool ok,char const* text)
+{
+    std::printf("%s: %s\n",ok?"PASS":"FAIL",text);
+    if (!ok) ++failures;
+}
+static bool SafeConnection(std::string const& connection)
+{
+    std::istringstream in(connection);
+    std::vector<std::string> fields;
+    std::string field;
+    while (std::getline(in,field,';')) fields.push_back(field);
+    return fields.size()==5 && fields[0]=="127.0.0.1" &&
+        fields[2]=="harness" && fields[4]=="ip_paid_harness";
+}
+static bool Predicate(std::string const& sql)
+{
+    auto r=CharacterDatabase.Query("SELECT IF(({}),1,0)",sql);
+    return r && r->Fetch()[0].Get<uint32>()==1;
+}
+static bool Once(CharacterDatabaseTransaction tx)
+{
+    return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get();
+}
+static void Gold(CharacterDatabaseTransaction& tx,uint32 amount)
+{
+    auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
+    stmt->SetData(0,amount);
+    stmt->SetData(1,1220u);
+    tx->Append(stmt);
+}
+static bool State(uint32 money,uint32 value)
+{
+    return Predicate(Acore::StringFormat(
+        "EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money={})"
+        " AND EXISTS (SELECT 1 FROM harness_checked_transaction WHERE id=1 AND value={})",
+        money,value));
+}
+int main(int argc,char** argv)
+{
+    if (argc!=2 || !SafeConnection(argv[1])) return 2;
+    MySQL::Library_Init();
+    // A single worker ensures subsequent tests exercise the same connection.
+    CharacterDatabase.SetConnectionInfo(argv[1],1,1);
+    if (CharacterDatabase.Open() || !CharacterDatabase.PrepareStatements()) return 2;
+    if (!Predicate("BINARY DATABASE()=BINARY 'ip_paid_harness'") || !State(1000000,10))
+    { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
+
+    Check(!Once(CharacterDatabase.BeginTransaction()),"empty transaction refused");
+    auto ddl=CharacterDatabase.BeginTransaction();
+    Gold(ddl,1);
+    ddl->Append("CREATE TABLE harness_forbidden_ddl (id INT PRIMARY KEY) ENGINE=InnoDB");
+    Check(!Once(std::move(ddl)) && State(1000000,10),"DDL preflight refuses whole transaction");
+    Check(Predicate("NOT EXISTS (SELECT 1 FROM information_schema.tables"
+        " WHERE table_schema=DATABASE() AND table_name='harness_forbidden_ddl')"),"no forbidden table");
+    auto multi=CharacterDatabase.BeginTransaction();
+    Gold(multi,1);
+    multi->Append("UPDATE harness_checked_transaction SET value=0 WHERE id=1; COMMIT");
+    Check(!Once(std::move(multi)) && State(1000000,10),"multi-statement SQL refused");
+
+    auto fail=CharacterDatabase.BeginTransaction();
+    Gold(fail,500000);
+    fail->Append("UPDATE harness_checked_transaction SET value=20 WHERE id=1");
+    fail->Append("INSERT INTO harness_checked_transaction(id,value) VALUES (1,999)");
+    Check(!Once(std::move(fail)) && State(1000000,10),"duplicate-key failure rolls back both effects");
+    auto success=CharacterDatabase.BeginTransaction();
+    Gold(success,500000);
+    success->Append("UPDATE harness_checked_transaction SET value=20 WHERE id=1");
+    Check(Once(std::move(success)) && State(500000,20),"checked lane usable after rollback");
+
+    auto legacy=CharacterDatabase.BeginTransaction();
+    Gold(legacy,750000);
+    legacy->Append("UPDATE harness_checked_transaction SET value=30 WHERE id=1");
+    Check(CharacterDatabase.AsyncCommitTransaction(std::move(legacy)).m_future.get() &&
+        State(750000,30),"ordinary transaction still works on same connection");
+    CharacterDatabase.Close(); MySQL::Library_End();
+    return failures?1:0;
+}
