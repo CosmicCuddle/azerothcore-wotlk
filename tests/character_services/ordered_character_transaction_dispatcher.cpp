@@ -23,7 +23,7 @@ struct FakePool
     {
         return std::make_shared<FakeTransaction>();
     }
-    Result AsyncCommitTransaction(std::shared_ptr<FakeTransaction> tx)
+    Result AsyncCommitTransactionOnce(std::shared_ptr<FakeTransaction> tx)
     {
         assert(tx && tx->count);
         if (throwOnSubmit)
