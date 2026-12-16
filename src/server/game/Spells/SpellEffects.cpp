@@ -2643,7 +2643,11 @@ void Spell::EffectSummonType(SpellEffIndex effIndex)
                                             summon->GetEntry() == entry && !summon->GetSpawnId() &&
                                                 unitCaster && summon->GetSummonerGUID() == unitCaster->GetGUID());
                                         if (summon->_reputationSummonOrigin.spell)
+                                        {
                                             summon->_reputationSummonOrigin.reagents = _repSummonReagents;
+                                            if (_repSkullPile.Matches(m_spellInfo->Id))
+                                                summon->_reputationSummonOrigin.skullPile = _repSkullPile;
+                                        }
                                     }
                             }
 

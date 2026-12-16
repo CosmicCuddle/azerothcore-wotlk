@@ -16,6 +16,8 @@
  */
 
 #include "CreatureScript.h"
+#include "CreatureSummonReputationEncounter.h"
+#include "GameObject.h"
 #include "GameObjectScript.h"
 #include "Group.h"
 #include "Player.h"
@@ -550,16 +552,16 @@ public:
         switch (action)
         {
             case GOSSIP_ACTION_INFO_DEF + 1:
-                _result = player->CastSpell(player, SPELL_SUMMON_GEZZARAK_THE_HUNTRESS, false);
+                _result = CastObserved(player, go, SPELL_SUMMON_GEZZARAK_THE_HUNTRESS, action);
                 break;
             case GOSSIP_ACTION_INFO_DEF + 2:
-                _result = player->CastSpell(player, SPELL_SUMMON_DARKSCREECHER_AKKARAI, false);
+                _result = CastObserved(player, go, SPELL_SUMMON_DARKSCREECHER_AKKARAI, action);
                 break;
             case GOSSIP_ACTION_INFO_DEF + 3:
-                _result = player->CastSpell(player, SPELL_SUMMON_KARROG, false);
+                _result = CastObserved(player, go, SPELL_SUMMON_KARROG, action);
                 break;
             case GOSSIP_ACTION_INFO_DEF + 4:
-                _result = player->CastSpell(player, SPELL_SUMMON_VAKKIZ_THE_WINDRAGER, false);
+                _result = CastObserved(player, go, SPELL_SUMMON_VAKKIZ_THE_WINDRAGER, action);
                 break;
             default:
                 _result = SPELL_CAST_OK;
@@ -571,6 +573,20 @@ public:
         }
     }
 private:
+    SpellCastResult CastObserved(Player* player, GameObject* go, uint32 spellId, uint32 action)
+    {
+        // Capture the actual action on the spell instance before prepare. Do not
+        // re-enforce menu eligibility or change the native cost or cast result.
+        CreatureSummonReputation::SkullPileObservation observation{};
+        if (go->IsInWorld() && player->IsInWorld() && go->FindMap() && go->FindMap() == player->FindMap() &&
+            action > GOSSIP_ACTION_INFO_DEF && action <= GOSSIP_ACTION_INFO_DEF + 4)
+            observation = CreatureSummonReputation::ObserveSkullPile(spellId, go->GetEntry(), go->GetMapId(),
+                go->GetZoneId(), go->GetGUID().GetRawValue(), uint8(action - GOSSIP_ACTION_INFO_DEF), true,
+                player->GetQuestStatus(QUEST_ADVERSARIAL_BLOOD) == QUEST_STATUS_INCOMPLETE,
+                player->GetQuestRewardStatus(QUEST_ADVERSARIAL_BLOOD));
+        return player->CastSkullPileReputationSpell(spellId, observation);
+    }
+
     SpellCastResult _result;
 };
 

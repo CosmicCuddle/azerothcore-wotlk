@@ -1,6 +1,7 @@
 // REP Balance & Gates: observational provenance, not reward eligibility.
 #pragma once
 #include <cstdint>
+#include "CreatureSummonReputationEncounter.h"
 
 namespace CreatureSummonReputation
 {
@@ -47,6 +48,7 @@ struct Origin
     std::uint32_t spell = 0, entry = 0, properties = 0, map = 0, zone = 0;
     std::uint8_t effect = 255;
     ReagentObservation reagents{};
+    SkullPileObservation skullPile{};
 };
 
 constexpr bool IsReviewedPair(std::uint32_t spell, std::uint32_t entry)
@@ -68,6 +70,6 @@ constexpr Origin Capture(std::uint32_t spell, std::uint32_t entry,
         map != 530 || zone != 3519 || !selfPlayerCast || !normalCostPath ||
         !exactTemporarySummon)
         return {};
-    return {spell, entry, properties, map, zone, effect, {}};
+    return {spell, entry, properties, map, zone, effect, {}, {}};
 }
 }

@@ -75,6 +75,8 @@ class Vehicle;
 class TransportBase;
 class SpellCastTargets;
 class AbstractFollower;
+class go_skull_pile;
+namespace CreatureSummonReputation { struct SkullPileObservation; }
 
 typedef std::list<Unit*> UnitList;
 typedef std::list< std::pair<Aura*, uint8> > DispelChargesList;
@@ -2233,6 +2235,13 @@ protected:
     bool _instantCast;
 
 private:
+    friend class go_skull_pile;
+    SpellCastResult CastSkullPileReputationSpell(uint32 spellId, CreatureSummonReputation::SkullPileObservation const& observation);
+    SpellCastResult CastSpellWithReputationOrigin(SpellCastTargets const& targets, SpellInfo const* spellInfo,
+        CustomSpellValues const* value, TriggerCastFlags triggerFlags, Item* castItem,
+        AuraEffect const* triggeredByAura, ObjectGuid originalCaster,
+        CreatureSummonReputation::SkullPileObservation const& observation);
+
     // Legacy proc handlers removed - all procs now use AuraScripts and spell_proc table
     bool HandleAuraRaidProcFromChargeWithValue(AuraEffect* triggeredByAura);
     bool HandleAuraRaidProcFromCharge(AuraEffect* triggeredByAura);

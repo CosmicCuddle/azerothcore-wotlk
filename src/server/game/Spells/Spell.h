@@ -299,6 +299,7 @@ class Spell
 {
     friend void Unit::SetCurrentCastedSpell(Spell* pSpell);
     friend class SpellScript;
+    friend class Unit;
 public:
     Spell(WorldObject* caster, SpellInfo const* info, TriggerCastFlags triggerFlags, ObjectGuid originalCasterGUID = ObjectGuid::Empty, bool skipCheck = false);
     ~Spell();
@@ -807,6 +808,7 @@ public:
     // REP identity captured at prepare; TakeCastItem may clear m_CastItem before impact.
     uint32 _repPreparedCastItemEntry{0};
     CreatureSummonReputation::ReagentObservation _repSummonReagents{};
+    CreatureSummonReputation::SkullPileObservation _repSkullPile{};
 
     // if need this can be replaced by Aura copy
     // we can't store original aura link to prevent access to deleted auras
