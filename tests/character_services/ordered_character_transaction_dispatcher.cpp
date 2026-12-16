@@ -105,4 +105,71 @@ int main()
     std::thread outsider([&] { refused = !d.Pump(); });
     outsider.join();
     assert(refused);
+
+    // Reads and writes use ONE queue; acknowledgement alone cannot let
+    // either a snapshot or subsequent writer overtake owner reconciliation.
+    FakePool mixedPool;
+    TransactionDispatcher<FakePool> mixed(mixedPool,9002);
+    std::promise<void> snapshotPromise;
+    unsigned submitted=0;
+    auto prior=mixed.Admit({10,20},200,build);
+    auto read=mixed.AdmitSnapshot(10,201,[&](Ticket ticket)
+    {
+        assert(ticket!=0);
+        ++submitted;
+        return snapshotPromise.get_future();
+    });
+    auto later=mixed.Admit({10},202,build);
+    auto independentWrite=mixed.Admit({30},203,build);
+    assert(prior && read && later && independentWrite && mixed.Pump());
+    assert(mixedPool.promises.size()==2 && submitted==0);
+    mixedPool.promises[0].set_value(true);
+    mixedPool.promises[1].set_value(true);
+    assert(mixed.Pump() && submitted==0);
+    assert(mixed.AcceptVerifiedOutcome(*mixed.Recovery(*prior),ReconciledOutcome::VerifiedCommit));
+    auto priorDelivery=mixed.TakeDelivery(*prior);
+    assert(priorDelivery && mixed.Pump() && submitted==0);
+    assert(mixed.CompleteDelivery(*priorDelivery,true));
+    assert(mixed.Pump() && submitted==1 && mixedPool.promises.size()==2);
+    snapshotPromise.set_value();
+    assert(mixed.Pump() && mixedPool.promises.size()==2);
+    auto readProof=mixed.Recovery(*read);
+    assert(readProof && readProof->snapshot && readProof->observation==Observation::SnapshotFutureReady);
+    assert(!mixed.AcceptVerifiedOutcome(*readProof,ReconciledOutcome::VerifiedNoEffect));
+    assert(!mixed.AcceptVerifiedSnapshot(*readProof,SnapshotDisposition::ReadyForOwner,false,true));
+    assert(!mixed.AcceptVerifiedSnapshot(*readProof,SnapshotDisposition::ReadyForOwner,true,false));
+    assert(mixed.AcceptVerifiedSnapshot(*readProof,SnapshotDisposition::ReadyForOwner,true,true));
+    assert(!mixed.TakeDelivery(*read));
+    auto snapshotDelivery=mixed.TakeSnapshotDelivery(*read);
+    assert(snapshotDelivery && !mixed.TakeSnapshotDelivery(*read));
+    assert(mixed.Pump() && mixedPool.promises.size()==2);
+    assert(mixed.CompleteSnapshotDelivery(*snapshotDelivery,false));
+    assert(!mixed.CompleteSnapshotDelivery(*snapshotDelivery,true));
+    assert(mixed.Pump() && mixedPool.promises.size()==2);
+    auto retry=mixed.Recovery(*read);
+    assert(retry && retry->generation!=readProof->generation);
+    assert(!mixed.AcceptVerifiedSnapshot(*readProof,SnapshotDisposition::Discarded,true,false));
+    assert(mixed.AcceptVerifiedSnapshot(*retry,SnapshotDisposition::Discarded,true,false));
+    assert(mixed.CompleteSnapshotDelivery(*mixed.TakeSnapshotDelivery(*read),true));
+    assert(mixed.Pump() && mixedPool.promises.size()==3);
+    mixedPool.promises[2].set_value(true);
+    assert(mixed.Pump());
+    for (auto ticket:{*later,*independentWrite})
+    {
+        assert(mixed.AcceptVerifiedOutcome(*mixed.Recovery(ticket),ReconciledOutcome::VerifiedCommit));
+        assert(mixed.CompleteDelivery(*mixed.TakeDelivery(ticket),true));
+    }
+    auto broken=mixed.AdmitSnapshot(10,204,[](Ticket)
+    {
+        std::promise<void> promise;
+        return promise.get_future();
+    });
+    assert(broken && mixed.Pump() && mixed.Pump());
+    auto brokenProof=mixed.Recovery(*broken);
+    assert(brokenProof && brokenProof->observation==Observation::MissingAcknowledgement);
+    assert(!mixed.AcceptVerifiedSnapshot(*brokenProof,SnapshotDisposition::ReadyForOwner,true,true));
+    assert(!mixed.AcceptVerifiedSnapshot(*brokenProof,SnapshotDisposition::Discarded,false,false));
+    assert(mixed.AcceptVerifiedSnapshot(*brokenProof,SnapshotDisposition::Discarded,true,false));
+    assert(mixed.CompleteSnapshotDelivery(*mixed.TakeSnapshotDelivery(*broken),true));
+    assert(mixed.CloseAdmission() && mixed.Drained());
 }

@@ -2,6 +2,9 @@
 // existing durable lease fixture, not a production admission implementation.
 #include "alt_session_lease_transactions.h"
 #include "BoundLoginSnapshot.h"
+#include "OrderedCharacterTransactionDispatcher.h"
+#include <chrono>
+#include <thread>
 #include "MySQLThreading.h"
 #include "QueryResult.h"
 #include "Field.h"
@@ -60,6 +63,86 @@ static std::shared_ptr<CharacterDatabaseQueryHolder> Holder(uint32 guid)
     if (!holder->SetPreparedQuery(0,stmt))
         return {};
     return holder;
+}
+
+// Exercise the actual pool with one shared ordering lane. Exclusive
+// synthetic fixture only; owner reconciliation and writer coverage are
+// not established for the production server.
+static bool OrderedReadWrite()
+{
+    TransactionDispatcher<decltype(CharacterDatabase)> dispatcher(CharacterDatabase,9003);
+    SessionLeases leases;
+    Owner owner{1220,1,"C05C0000000000000000000000000004"};
+    if (!Execute(Claim(owner))) return false;
+    auto epoch=Epoch(owner);
+    SessionIdentity identity{owner.guid,owner.account,epoch};
+    if (!epoch || !Current(owner) || !leases.BeginLoad(identity)) return false;
+    auto holder=Holder(owner.guid);
+    BoundLoginSnapshot binding;
+    unsigned submitted=0, lateBuilt=0;
+    auto prior=dispatcher.Admit({1220},1,[](auto& tx)
+    {
+        tx->Append("UPDATE characters SET money=740000 WHERE guid=1220 AND account=1 AND money=750000");
+        return true;
+    });
+    auto snapshot=dispatcher.AdmitSnapshot(1220,2,[&](Ticket ticket)->std::future<void>
+    {
+        if (!holder || !binding.Authorize(leases,{{identity,1,ticket},Current(owner),true,true},holder))
+            return {};
+        ++submitted;
+        auto callback=CharacterDatabase.DelayQueryHolderSnapshotOnce(holder);
+        return std::move(callback.m_future);
+    });
+    auto late=dispatcher.Admit({1220},3,[&](auto& tx)
+    {
+        ++lateBuilt;
+        tx->Append("UPDATE characters SET money=750000 WHERE guid=1220 AND account=1 AND money=740000");
+        return true;
+    });
+    if (!prior || !snapshot || !late) return false;
+    auto poll=[&](Ticket ticket)
+    {
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<deadline)
+        {
+            dispatcher.Pump();
+            if (auto proof=dispatcher.Recovery(ticket)) return proof;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::optional<RecoveryRequest>{};
+    };
+    auto money=[](uint32 expected)
+    {
+        return Predicate(StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money={})",expected));
+    };
+    auto before=poll(*prior);
+    if (!before || submitted || lateBuilt || !money(740000) || !Current(owner) ||
+        !dispatcher.AcceptVerifiedOutcome(*before,ReconciledOutcome::VerifiedCommit)) return false;
+    auto priorDelivery=dispatcher.TakeDelivery(*prior);
+    if (!priorDelivery || !dispatcher.Pump() || submitted || lateBuilt ||
+        !dispatcher.CompleteDelivery(*priorDelivery,true)) return false;
+    Check(true,"ordered login waits for preceding writer reconciliation");
+    auto read=poll(*snapshot);
+    auto row=holder->GetPreparedResult(0);
+    bool const exact=read && submitted==1 && !lateBuilt && row &&
+        row->GetRowCount()==1 && row->Fetch()[8].Get<uint32>()==740000 &&
+        binding.Complete(leases,*holder,Current(owner));
+    if (!exact || !dispatcher.AcceptVerifiedSnapshot(*read,SnapshotDisposition::ReadyForOwner,true,true))
+        return false;
+    auto delivery=dispatcher.TakeSnapshotDelivery(*snapshot);
+    if (!delivery || !dispatcher.Pump() || lateBuilt ||
+        !leases.ConfirmPlayerAttached({identity,1,*snapshot},true,Current(owner))) return false;
+    Check(true,"ordered snapshot sees prior gold and holds later writer during construction");
+    if (!dispatcher.CompleteSnapshotDelivery(*delivery,true)) return false;
+    auto after=poll(*late);
+    if (!after || lateBuilt!=1 || !money(750000) || !Current(owner) ||
+        !dispatcher.AcceptVerifiedOutcome(*after,ReconciledOutcome::VerifiedCommit)) return false;
+    auto last=dispatcher.TakeDelivery(*late);
+    if (!last || !dispatcher.CompleteDelivery(*last,true) ||
+        !dispatcher.CloseAdmission() || !dispatcher.Drained()) return false;
+    Check(true,"later writer runs only after snapshot owner reconciliation");
+    return leases.BeginClose(identity) && Execute(Release(owner,1)) && Released(owner,epoch) &&
+        leases.Retire({identity,1,true,true,true,true}) && leases.Drained();
 }
 
 int main(int argc,char** argv)
@@ -144,6 +227,7 @@ int main(int argc,char** argv)
         !leases.MayAdmitOrdinaryWork(thirdId,1),"successful snapshot with retired durable fence is rejected");
     Check(leases.BeginClose(thirdId) && leases.Retire({thirdId,1,true,true,true,true}) &&
         leases.Drained(),"exact local retirement after authoritative release");
+    Check(OrderedReadWrite(),"shared read/write ordering fixture retires cleanly");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "no login fixture modifies character gold");
     CharacterDatabase.Close(); MySQL::Library_End();

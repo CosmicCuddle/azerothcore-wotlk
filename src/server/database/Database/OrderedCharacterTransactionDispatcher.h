@@ -21,7 +21,7 @@ namespace Acore::CharacterWriteOrdering
 {
     enum class Observation : std::uint8_t
     {
-        Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement
+        Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
     struct RecoveryRequest
@@ -31,12 +31,20 @@ namespace Acore::CharacterWriteOrdering
         std::uint64_t operationId;
         std::uint64_t generation;
         Observation observation;
+        bool snapshot;
     };
 
     struct Delivery
     {
         RecoveryRequest request;
         ReconciledOutcome outcome;
+    };
+
+    enum class SnapshotDisposition : std::uint8_t { ReadyForOwner, Discarded };
+    struct SnapshotDelivery
+    {
+        RecoveryRequest request;
+        SnapshotDisposition disposition;
     };
 
     // Pool supplies BeginTransaction() and AsyncCommitTransactionOnce().
@@ -49,6 +57,7 @@ namespace Acore::CharacterWriteOrdering
     public:
         using Transaction = decltype(std::declval<Pool&>().BeginTransaction());
         using Builder = std::function<bool(Transaction&)>;
+        using SnapshotSubmitter = std::function<std::future<void>(Ticket)>;
 
         explicit TransactionDispatcher(Pool& pool, std::uint64_t dispatcherEpoch,
             std::size_t limit = 256,
@@ -87,6 +96,38 @@ namespace Acore::CharacterWriteOrdering
             return ticket;
         }
 
+        // Same queue as writes: a login snapshot waits for every earlier
+        // overlapping operation, including its owner reconciliation. The
+        // submitter must bind the exact ticket/lease/holder at dispatch,
+        // submit only a read-only snapshot and return that holder's future.
+        // No raw session pointers; no blocking DB wait in live submitters.
+        std::optional<Ticket> AdmitSnapshot(Key key, std::uint64_t operationId,
+            SnapshotSubmitter submitter)
+        {
+            if (!OnOwner() || _pumping || !_dispatcherEpoch || !operationId || !submitter)
+                return std::nullopt;
+            for (auto const& [id, entry] : _pending)
+                if (entry.operationId == operationId)
+                    return std::nullopt;
+            auto ticket = _order.Admit({key});
+            if (!ticket)
+                return std::nullopt;
+            try
+            {
+                Entry entry;
+                entry.operationId = operationId;
+                entry.snapshot = true;
+                entry.submitSnapshot = std::move(submitter);
+                _pending.emplace(*ticket,std::move(entry));
+            }
+            catch (...)
+            {
+                _order.CancelQueued(*ticket);
+                throw;
+            }
+            return ticket;
+        }
+
         // Call periodically on the lifecycle owner, never on a SQL worker.
         // Nonblocking future polling, bounded new dispatch per call.
         bool Pump(std::size_t dispatchBudget = 16)
@@ -98,6 +139,23 @@ namespace Acore::CharacterWriteOrdering
 
             for (auto& [ticket, entry] : _pending)
             {
+                if (entry.snapshot)
+                {
+                    if (!entry.snapshotFuture.valid() ||
+                        entry.snapshotFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                        continue;
+                    Observation observed = Observation::MissingAcknowledgement;
+                    try
+                    {
+                        entry.snapshotFuture.get();
+                        // Future readiness alone does not attest holder
+                        // success, current fence or Player attachment.
+                        observed = Observation::SnapshotFutureReady;
+                    }
+                    catch (...) { /* require explicit drain proof */ }
+                    HoldForRecovery(ticket,entry,observed);
+                    continue;
+                }
                 if (!entry.future.valid())
                     continue;
                 if (entry.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
@@ -118,6 +176,22 @@ namespace Acore::CharacterWriteOrdering
                 if (!ticket)
                     break;
                 auto& entry = _pending.at(*ticket);
+                if (entry.snapshot)
+                {
+                    try
+                    {
+                        entry.snapshotFuture = entry.submitSnapshot(*ticket);
+                        entry.submitSnapshot = {};
+                        if (!entry.snapshotFuture.valid())
+                            HoldForRecovery(*ticket,entry,Observation::MissingAcknowledgement);
+                    }
+                    catch (...)
+                    {
+                        entry.submitSnapshot = {};
+                        HoldForRecovery(*ticket,entry,Observation::MissingAcknowledgement);
+                    }
+                    continue;
+                }
                 bool submissionAttempted = false;
                 try
                 {
@@ -170,7 +244,7 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             auto it = _pending.find(request.ticket);
             if (it == _pending.end() || !Matches(request,it->second) ||
-                it->second.generation == 0 ||
+                it->second.generation == 0 || it->second.snapshot ||
                 (outcome == ReconciledOutcome::VerifiedCommit &&
                     it->second.observation == Observation::NeverSubmitted))
                 return false;
@@ -188,7 +262,7 @@ namespace Acore::CharacterWriteOrdering
             if (!OnOwner() || _pumping || _order.State(ticket) != Phase::Delivering)
                 return std::nullopt;
             auto it = _pending.find(ticket);
-            if (it == _pending.end() || !it->second.verified || it->second.deliveryTaken)
+            if (it == _pending.end() || it->second.snapshot || !it->second.verified || it->second.deliveryTaken)
                 return std::nullopt;
             it->second.deliveryTaken = true;
             return Delivery{Request(ticket,it->second),*it->second.verified};
@@ -200,23 +274,58 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             auto it = _pending.find(delivery.request.ticket);
             if (it == _pending.end() || !Matches(delivery.request,it->second) ||
-                !it->second.deliveryTaken || it->second.verified != delivery.outcome)
+                it->second.snapshot || !it->second.deliveryTaken || it->second.verified != delivery.outcome)
                 return false;
-            if (!_order.Delivered(delivery.request.ticket,ownerStateReconciled))
+            return FinishDelivery(delivery.request.ticket,it->second,ownerStateReconciled);
+        }
+
+        // Only the adapter can verify that the exact read task has drained,
+        // and that a successful holder is valid under the current durable
+        // lease. For discarded reads require positive drain evidence too.
+        // VerifiedNoEffect is internal queue bookkeeping for read-only work,
+        // not a transaction result exposed to the caller.
+        bool AcceptVerifiedSnapshot(RecoveryRequest const& request, SnapshotDisposition disposition,
+            bool readTaskDrained, bool exactCurrentSnapshot)
+        {
+            if (!OnOwner() || _pumping || !readTaskDrained)
                 return false;
-            if (ownerStateReconciled)
-                _pending.erase(it);
-            else
-            {
-                // Saturation fails permanently closed instead of wrapping.
-                if (it->second.generation == std::numeric_limits<std::uint64_t>::max())
-                    it->second.generation = 0;
-                else
-                    ++it->second.generation;
-                it->second.verified.reset();
-                it->second.deliveryTaken = false;
-            }
+            auto it = _pending.find(request.ticket);
+            if (it == _pending.end() || !it->second.snapshot || !Matches(request,it->second) ||
+                !it->second.generation ||
+                (disposition != SnapshotDisposition::ReadyForOwner && disposition != SnapshotDisposition::Discarded) ||
+                (disposition == SnapshotDisposition::ReadyForOwner &&
+                    (request.observation != Observation::SnapshotFutureReady || !exactCurrentSnapshot)))
+                return false;
+            if (!_order.Reconciled(request.ticket,ReconciledOutcome::VerifiedNoEffect))
+                return false;
+            it->second.snapshotDisposition = disposition;
+            it->second.deliveryTaken = false;
             return true;
+        }
+
+        std::optional<SnapshotDelivery> TakeSnapshotDelivery(Ticket ticket)
+        {
+            if (!OnOwner() || _pumping || _order.State(ticket) != Phase::Delivering)
+                return std::nullopt;
+            auto it = _pending.find(ticket);
+            if (it == _pending.end() || !it->second.snapshot ||
+                !it->second.snapshotDisposition || it->second.deliveryTaken)
+                return std::nullopt;
+            it->second.deliveryTaken = true;
+            return SnapshotDelivery{Request(ticket,it->second),*it->second.snapshotDisposition};
+        }
+
+        // Keep the key held through Player attachment or authoritative
+        // cancellation/cleanup. A failed delivery is explicitly recovered.
+        bool CompleteSnapshotDelivery(SnapshotDelivery const& delivery, bool ownerStateReconciled)
+        {
+            if (!OnOwner() || _pumping)
+                return false;
+            auto it = _pending.find(delivery.request.ticket);
+            if (it == _pending.end() || !it->second.snapshot || !Matches(delivery.request,it->second) ||
+                !it->second.deliveryTaken || it->second.snapshotDisposition != delivery.disposition)
+                return false;
+            return FinishDelivery(delivery.request.ticket,it->second,ownerStateReconciled);
         }
 
         bool CloseAdmission()
@@ -238,6 +347,10 @@ namespace Acore::CharacterWriteOrdering
             std::uint64_t generation = 1;
             Builder builder;
             std::future<bool> future;
+            bool snapshot = false;
+            SnapshotSubmitter submitSnapshot;
+            std::future<void> snapshotFuture;
+            std::optional<SnapshotDisposition> snapshotDisposition;
             Observation observation = Observation::Waiting;
             std::optional<ReconciledOutcome> verified;
             bool deliveryTaken = false;
@@ -247,14 +360,34 @@ namespace Acore::CharacterWriteOrdering
 
         RecoveryRequest Request(Ticket ticket, Entry const& entry) const
         {
-            return {ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.observation};
+            return {ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.observation,entry.snapshot};
         }
 
         bool Matches(RecoveryRequest const& request, Entry const& entry) const
         {
             return request.dispatcherEpoch == _dispatcherEpoch && request.operationId == entry.operationId &&
                 request.generation == entry.generation &&
-                request.observation == entry.observation;
+                request.observation == entry.observation && request.snapshot == entry.snapshot;
+        }
+
+        bool FinishDelivery(Ticket ticket, Entry& entry, bool ownerStateReconciled)
+        {
+            if (!_order.Delivered(ticket,ownerStateReconciled))
+                return false;
+            if (ownerStateReconciled)
+                _pending.erase(ticket);
+            else
+            {
+                // Saturation fails permanently closed instead of wrapping.
+                if (entry.generation == std::numeric_limits<std::uint64_t>::max())
+                    entry.generation = 0;
+                else
+                    ++entry.generation;
+                entry.verified.reset();
+                entry.snapshotDisposition.reset();
+                entry.deliveryTaken = false;
+            }
+            return true;
         }
 
         void HoldForRecovery(Ticket ticket, Entry& entry, Observation observation)
