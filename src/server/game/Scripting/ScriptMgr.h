@@ -320,6 +320,11 @@ public: /* PlayerScript */
     bool OnPlayerCanLearnTalent(Player* player, TalentEntry const* talent, uint32 rank);
     void OnPlayerAfterSpecSlotChanged(Player* player, uint8 newSlot);
     void OnPlayerMoneyChanged(Player* player, int32& amount);
+    // Read-only diagnostic of the actual registered money hook dispatch
+    // list. Call only during normal server lifetime, never during unload.
+    // Registration is not evidence that the virtual hook is overridden.
+#define COSMIC_MONEY_HOOK_INSPECTION_API_VERSION 1
+    [[nodiscard]] bool InspectPlayerMoneyChangeHooks(std::vector<std::string>& names) const;
     void OnPlayerBeforeLootMoney(Player* player, Loot* loot);
     void OnPlayerBeforeSendLoot(Player* player, ObjectGuid lootGuid, Loot* loot);
     void OnPlayerGiveXP(Player* player, uint32& amount, Unit* victim, uint8 xpSource);

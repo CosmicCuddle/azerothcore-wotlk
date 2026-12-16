@@ -127,6 +127,26 @@ void ScriptMgr::OnPlayerAfterSpecSlotChanged(Player* player, uint8 newSlot)
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_AFTER_SPEC_SLOT_CHANGED, script->OnPlayerAfterSpecSlotChanged(player, newSlot));
 }
 
+bool ScriptMgr::InspectPlayerMoneyChangeHooks(std::vector<std::string>& names) const
+{
+    names.clear();
+    auto const& hooks = ScriptRegistry<PlayerScript>::EnabledHooks;
+    if (hooks.size() <= PLAYERHOOK_ON_MONEY_CHANGED)
+        return false;
+    auto const& registered = hooks[PLAYERHOOK_ON_MONEY_CHANGED];
+    names.reserve(registered.size());
+    for (auto const* script : registered)
+    {
+        if (!script || script->GetName().empty())
+        {
+            names.clear();
+            return false;
+        }
+        names.push_back(script->GetName());
+    }
+    return true;
+}
+
 void ScriptMgr::OnPlayerMoneyChanged(Player* player, int32& amount)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_MONEY_CHANGED, script->OnPlayerMoneyChanged(player, amount));
