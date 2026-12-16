@@ -39,7 +39,7 @@ namespace Acore::CharacterWriteOrdering
         ReconciledOutcome outcome;
     };
 
-    // Pool supplies BeginTransaction() and AsyncCommitTransaction().
+    // Pool supplies BeginTransaction() and AsyncCommitTransactionOnce().
     // Builder is called once, on the owning thread, only at dispatch time.
     // It must build SQL only, with no Player mutations or unowned pointers.
     // Acknowledgement is deliberately NOT treated as proof of purchase.
@@ -134,7 +134,7 @@ namespace Acore::CharacterWriteOrdering
                     // Core owns the submitted SQL task. Only the move-only
                     // future is retained here; no raw SQLOperation pointer.
                     submissionAttempted = true;
-                    auto result = _pool.AsyncCommitTransaction(std::move(tx));
+                    auto result = _pool.AsyncCommitTransactionOnce(std::move(tx));
                     entry.future = std::move(result.m_future);
                     if (!entry.future.valid())
                         HoldForRecovery(*ticket,entry,Observation::MissingAcknowledgement);
