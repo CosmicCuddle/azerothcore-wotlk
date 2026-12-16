@@ -57,6 +57,7 @@ int main()
     assert(leases.AuthorizeSnapshot({sn,true,true,true}));
     assert(leases.BeginClose(next)); // disconnect during pending holder
     assert(!leases.Admit({sn,true,true}));
+    assert(!leases.MayPrepareFinalSave(next,3)); // never loaded a Player
     assert(!leases.Retire({next,0,true,true,true}));
     assert(!leases.Retire({next,3,true,false,true})); // holder not drained
     assert(!leases.Retire({next,3,true,true,false})); // claim not released
@@ -76,6 +77,7 @@ int main()
     assert(!leases.BeginLoad(a));
     assert(!leases.MayAdmitOrdinaryWork(b,2));
     assert(leases.BeginClose(shutdown));
+    assert(!leases.MayPrepareFinalSave(shutdown,5));
     assert(leases.Retire({shutdown,5,true,true,true}));
     assert(leases.BeginClose(b));
     assert(leases.Retire({b,2,true,true,true}) && leases.Drained());

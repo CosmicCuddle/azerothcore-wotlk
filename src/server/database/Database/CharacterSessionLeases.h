@@ -167,7 +167,7 @@ namespace Acore::CharacterWriteOrdering
         {
             auto const* entry = Match(id);
             return entry && entry->state == LeaseState::Closing && fence &&
-                entry->fence == fence && !entry->operation;
+                entry->fence == fence && !entry->operation && !entry->queryTicket;
         }
 
         // Even canceled loading must have authoritative release evidence.
