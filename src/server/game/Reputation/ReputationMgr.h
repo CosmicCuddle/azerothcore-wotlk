@@ -19,6 +19,7 @@
 #define __ACORE_REPUTATION_MGR_H
 
 #include "DatabaseEnvFwd.h"
+#include "CreatureSummonReputationOrigin.h"
 #include "DBCStructure.h"
 #include "Language.h"
 #include "SharedDefines.h"
@@ -81,6 +82,8 @@ struct ReputationRewardContext
     uint32 CreatureZoneId = 0;
     // Set only by the native KillRewarder path, not by ordinary script callers.
     bool NativeCreatureKillCredit = false;
+    // A copy from the actual TempSummon lifetime, not a reward authorization.
+    CreatureSummonReputation::Origin SummonOrigin{};
 };
 
 class ReputationMgr

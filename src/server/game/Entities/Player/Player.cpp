@@ -81,6 +81,7 @@
 #include "SpellMgr.h"
 #include "StringConvert.h"
 #include "TicketMgr.h"
+#include "TemporarySummon.h"
 #include "Tokenize.h"
 #include "Trainer.h"
 #include "Transport.h"
@@ -6185,6 +6186,10 @@ void Player::RewardCreatureReputation(Unit* victim, bool nativeKillCredit)
             ObjectGuid const summoner = victim->ToCreature()->GetSummonerGUID();
             if (summoner.IsCreature())
                 context.SummonerCreatureEntry = summoner.GetEntry();
+            if (TempSummon const* summon = victim->ToTempSummon())
+                context.SummonOrigin = CreatureSummonReputation::ForNativeKill(
+                    summon->GetReputationSummonOrigin(), nativeKillCredit, context.SourceId,
+                    context.CreatureBaseEntry, context.MapId, context.SpawnId);
         }
     };
 
