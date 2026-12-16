@@ -98,6 +98,7 @@ constexpr bool SameObservation(Origin const& a, Origin const& b)
         a.skullPile.map == b.skullPile.map && a.skullPile.zone == b.skullPile.zone &&
         a.skullPile.altarGuid == b.skullPile.altarGuid && a.skullPile.action == b.skullPile.action &&
         a.skullPile.questIncomplete == b.skullPile.questIncomplete &&
-        a.skullPile.questRewarded == b.skullPile.questRewarded;
+        a.skullPile.questRewarded == b.skullPile.questRewarded &&
+        a.skullPile.selectedNativeMenu == b.skullPile.selectedNativeMenu;
 }
 }

@@ -10,6 +10,7 @@ struct SkullPileObservation
     std::uint64_t altarGuid = 0;
     std::uint8_t action = 0;
     bool questIncomplete = false, questRewarded = false;
+    bool selectedNativeMenu = false;
 
     constexpr bool Matches(std::uint32_t spellId) const
     {
@@ -32,12 +33,12 @@ constexpr std::uint32_t SkullPileSpell(std::uint8_t action)
 constexpr SkullPileObservation ObserveSkullPile(std::uint32_t spell,
     std::uint32_t entry, std::uint32_t map, std::uint32_t zone,
     std::uint64_t altarGuid, std::uint8_t action, bool sameLiveMap,
-    bool questIncomplete, bool questRewarded)
+    bool questIncomplete, bool questRewarded, bool selectedNativeMenu = false)
 {
     if (!spell || SkullPileSpell(action) != spell || entry != 185913 ||
         map != 530 || zone != 3519 || !altarGuid || !sameLiveMap)
         return {};
     // The original action handler does not independently enforce quest status.
-    return {spell, entry, map, zone, altarGuid, action, questIncomplete, questRewarded};
+    return {spell, entry, map, zone, altarGuid, action, questIncomplete, questRewarded, selectedNativeMenu};
 }
 }
