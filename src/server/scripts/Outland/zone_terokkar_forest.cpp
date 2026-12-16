@@ -17,6 +17,7 @@
 
 #include "CreatureScript.h"
 #include "CreatureSummonReputationEncounter.h"
+#include "TerokkReputationEvent.h"
 #include "GameObject.h"
 #include "GossipDef.h"
 #include "GameObjectScript.h"
@@ -620,16 +621,32 @@ class go_ancient_skull_pile : public GameObjectScript
 public:
     go_ancient_skull_pile() : GameObjectScript("go_ancient_skull_pile") {}
 
-    bool OnGossipSelect(Player* player, GameObject* go, uint32 sender, uint32 /*action*/) override
+    bool OnGossipSelect(Player* player, GameObject* go, uint32 sender, uint32 action) override
     {
+        auto const& menu = player->PlayerTalkClass->GetGossipMenu();
+        bool selectedNativeMenu = false;
+        if (sender == GOSSIP_SENDER_MAIN && action == 0 && menu.GetSenderGUID() == go->GetGUID())
+            for (auto const& item : menu.GetMenuItems())
+                if (item.second.Sender == sender && item.second.OptionType == action && !item.second.IsCoded)
+                {
+                    selectedNativeMenu = true;
+                    break;
+                }
+        TerokkReputation::AltarObservation observation{};
+        if (player->IsInWorld() && go->IsInWorld() && go->FindMap() && player->FindMap() == go->FindMap())
+            observation = TerokkReputation::ObserveAltar(player->GetGUID().GetRawValue(), go->GetGUID().GetRawValue(),
+                go->GetEntry(), go->GetMapId(), go->GetZoneId(), true, selectedNativeMenu);
         ClearGossipMenuFor(player);
 
         if (sender == GOSSIP_SENDER_MAIN)
         {
             CloseGossipMenuFor(player);
-            if (player->HasItemCount(ITEM_TIME_LOST_OFFERING, 1))
+            bool const hasOffering = player->HasItemCount(ITEM_TIME_LOST_OFFERING, 1);
+            if (observation.caster)
+                observation.offeringPresent = hasOffering;
+            if (hasOffering)
                 go->DespawnOrUnsummon();
-            player->CastSpell(player, SPELL_SUMMON_TEROKK);
+            player->CastTerokkReputationSpell(observation);
         }
         return true;
     }

@@ -1377,7 +1377,7 @@ void Unit::CastStop(uint32 except_spellid, bool withInstant)
 
 SpellCastResult Unit::CastSpell(SpellCastTargets const& targets, SpellInfo const* spellInfo, CustomSpellValues const* value, TriggerCastFlags triggerFlags, Item* castItem, AuraEffect const* triggeredByAura, ObjectGuid originalCaster)
 {
-    return CastSpellWithReputationOrigin(targets, spellInfo, value, triggerFlags, castItem, triggeredByAura, originalCaster, {});
+    return CastSpellWithReputationOrigin(targets, spellInfo, value, triggerFlags, castItem, triggeredByAura, originalCaster, {}, {});
 }
 
 SpellCastResult Unit::CastSkullPileReputationSpell(uint32 spellId, CreatureSummonReputation::SkullPileObservation const& observation)
@@ -1392,13 +1392,28 @@ SpellCastResult Unit::CastSkullPileReputationSpell(uint32 spellId, CreatureSummo
     SpellCastTargets targets;
     targets.SetUnitTarget(this);
     return CastSpellWithReputationOrigin(targets, spellInfo, nullptr, TRIGGERED_NONE, nullptr, nullptr,
-        ObjectGuid::Empty, observation);
+        ObjectGuid::Empty, observation, {});
+}
+
+SpellCastResult Unit::CastTerokkReputationSpell(TerokkReputation::AltarObservation const& observation)
+{
+    SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(41004);
+    if (!spellInfo)
+    {
+        LOG_ERROR("entities.unit", "CastSpell: unknown spell {} by caster {}", 41004, GetGUID().ToString());
+        return SPELL_FAILED_SPELL_UNAVAILABLE;
+    }
+
+    SpellCastTargets targets;
+    targets.SetUnitTarget(this);
+    return CastSpellWithReputationOrigin(targets, spellInfo, nullptr, TRIGGERED_NONE, nullptr, nullptr,
+        ObjectGuid::Empty, {}, observation);
 }
 
 SpellCastResult Unit::CastSpellWithReputationOrigin(SpellCastTargets const& targets, SpellInfo const* spellInfo,
     CustomSpellValues const* value, TriggerCastFlags triggerFlags, Item* castItem,
     AuraEffect const* triggeredByAura, ObjectGuid originalCaster,
-    CreatureSummonReputation::SkullPileObservation const& observation)
+    CreatureSummonReputation::SkullPileObservation const& observation, TerokkReputation::AltarObservation const& altar)
 {
     if (!spellInfo)
     {
@@ -1425,6 +1440,8 @@ SpellCastResult Unit::CastSpellWithReputationOrigin(SpellCastTargets const& targ
     spell->m_CastItem = castItem;
     if (observation.Matches(spellInfo->Id))
         spell->_repSkullPile = observation;
+    if (spellInfo->Id == 41004)
+        spell->_repTerokkAltar = altar;
     return spell->prepare(&targets, triggeredByAura);
 }
 

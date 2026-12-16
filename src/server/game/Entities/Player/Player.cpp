@@ -6187,9 +6187,14 @@ void Player::RewardCreatureReputation(Unit* victim, bool nativeKillCredit)
             if (summoner.IsCreature())
                 context.SummonerCreatureEntry = summoner.GetEntry();
             if (TempSummon const* summon = victim->ToTempSummon())
+            {
                 context.SummonOrigin = CreatureSummonReputation::ForNativeKill(
                     summon->GetReputationSummonOrigin(), nativeKillCredit, context.SourceId,
                     context.CreatureBaseEntry, context.MapId, context.SpawnId);
+                context.TerokkEvent = TerokkReputation::ForNativeKill(
+                    summon->GetReputationTerokkEvent(), nativeKillCredit, context.SourceId,
+                    context.CreatureBaseEntry, context.MapId, context.SpawnId, summon->GetSummonerGUID().GetRawValue());
+            }
         }
     };
 

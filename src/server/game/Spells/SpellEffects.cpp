@@ -1504,7 +1504,7 @@ void Spell::EffectSendEvent(SpellEffIndex effIndex)
         auto const observation = TerokkReputation::ObserveCast(m_spellInfo->Id,
             m_spellInfo->Effects[effIndex].MiscValue, eventMap->GetId(), uint8(effIndex),
             m_caster->GetGUID().GetRawValue(), m_caster->IsPlayer() && m_caster->IsInWorld(),
-            !HasTriggeredCastFlag(TRIGGERED_IGNORE_POWER_AND_REAGENT_COST));
+            !HasTriggeredCastFlag(TRIGGERED_IGNORE_POWER_AND_REAGENT_COST), _repTerokkAltar);
         eventMap->ScriptsStartWithTerokkObservation(sEventScripts, m_spellInfo->Effects[effIndex].MiscValue,
             m_caster, target, observation);
     }

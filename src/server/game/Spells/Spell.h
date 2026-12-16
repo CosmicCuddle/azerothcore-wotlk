@@ -20,6 +20,7 @@
 
 #include "ConditionMgr.h"
 #include "CreatureSummonReputationOrigin.h"
+#include "TerokkReputationEvent.h"
 #include "GridDefines.h"
 #include "LootMgr.h"
 #include "PathGenerator.h"
@@ -809,6 +810,7 @@ public:
     uint32 _repPreparedCastItemEntry{0};
     CreatureSummonReputation::ReagentObservation _repSummonReagents{};
     CreatureSummonReputation::SkullPileObservation _repSkullPile{};
+    TerokkReputation::AltarObservation _repTerokkAltar{};
 
     // if need this can be replaced by Aura copy
     // we can't store original aura link to prevent access to deleted auras
