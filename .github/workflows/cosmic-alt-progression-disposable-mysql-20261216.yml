@@ -17,7 +17,7 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: 65db293f0782ed65d15e39c33b7a1425e7b4c385
+          ref: 6cc5a10a9ad7c2c449a681bc8372cb569aef620f
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = 65db293f0782ed65d15e39c33b7a1425e7b4c385
+          test "$(git -C core rev-parse HEAD)" = 6cc5a10a9ad7c2c449a681bc8372cb569aef620f
           test "$(git -C ip rev-parse HEAD)" = ef9c1cff8307b8e88dbb2c8e631c812fe6ee8d61
           test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -180,4 +180,59 @@ jobs:
           echo 'PASS alt_bound_login_snapshot_harness'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
+      - name: Isolated syntax checks of five actual runtime translation units (no worldserver build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          # Configuration only: obtain real game/module include flags.
+          # Never build game, modules or worldserver targets, link, install,
+          # launch a server or access owner data in this step.
+          test ! -e "$GITHUB_WORKSPACE/core/modules/mod-individual-progression"
+          test ! -e "$GITHUB_WORKSPACE/core/modules/mod-character-services"
+          cp -a "$GITHUB_WORKSPACE/ip" "$GITHUB_WORKSPACE/core/modules/mod-individual-progression"
+          cp -a "$GITHUB_WORKSPACE/cs" "$GITHUB_WORKSPACE/core/modules/mod-character-services"
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-runtime-syntax" \
+            -DAPPS_BUILD=world-only -DSCRIPTS=none -DMODULES=static -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          python3 - <<'PY'
+          import concurrent.futures, json, os, pathlib, shlex, subprocess
+          root = pathlib.Path(os.environ["GITHUB_WORKSPACE"],"core").resolve()
+          build = pathlib.Path(os.environ["RUNNER_TEMP"],"alt-runtime-syntax").resolve()
+          sources = [
+              "src/server/game/Handlers/CharacterHandler.cpp",
+              "src/server/game/Entities/Player/PlayerSettings.cpp",
+              "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
+              "modules/mod-character-services/src/CharacterServices.cpp",
+          ]
+          entries = json.loads((build/"compile_commands.json").read_text())
+          def check(relative):
+              source = root/relative
+              matches = [e for e in entries if pathlib.Path(e["file"]).resolve() == source.resolve()]
+              assert len(matches) == 1, (relative,len(matches))
+              e = matches[0]
+              args = e.get("arguments") or shlex.split(e["command"])
+              assert pathlib.Path(args[0]).name == "clang++-18", args[0]
+              assert args.count("-c") == 1 and args.count("-o") == 1
+              assert "-fsyntax-only" not in args
+              output = args.index("-o")
+              del args[output:output+2]
+              args.remove("-c")
+              args.append("-fsyntax-only")
+              assert pathlib.Path(e["directory"]).resolve().is_relative_to(build)
+              print("SYNTAX CHECK",relative,flush=True)
+              result = subprocess.run(args,cwd=e["directory"],text=True,capture_output=True,timeout=300)
+              return relative,result.returncode,result.stdout,result.stderr
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+              results=list(pool.map(check,sources))
+          for relative,code,out,err in results:
+              print(out,err,sep="\n",end="\n")
+              print("PASS" if code==0 else "FAIL",relative,flush=True)
+          if any(code for _,code,_,_ in results):
+              raise SystemExit(1)
+          print("PASS five runtime syntax checks; no objects, links or server build",flush=True)
+          PY
 # Trigger approved isolated MySQL testing
