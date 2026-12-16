@@ -36,7 +36,7 @@ struct FakePool
 int main()
 {
     FakePool pool;
-    TransactionDispatcher<FakePool> d(pool,8,4,2);
+    TransactionDispatcher<FakePool> d(pool,9001,8,4,2);
     unsigned built = 0;
     auto build = [&](auto& tx) { ++built; tx->count = 1; return true; };
     auto a = d.Admit({10},100,build);
@@ -54,6 +54,8 @@ int main()
     assert(unknown && unknown->observation == Observation::MissingAcknowledgement);
     assert(acknowledged && acknowledged->observation == Observation::Acknowledged);
     assert(!d.TakeDelivery(*independent)); // true is not durable proof
+    auto wrongEpoch = *unknown; ++wrongEpoch.dispatcherEpoch;
+    assert(!d.AcceptVerifiedOutcome(wrongEpoch,ReconciledOutcome::VerifiedCommit));
     auto wrong = *unknown; ++wrong.operationId;
     assert(!d.AcceptVerifiedOutcome(wrong,ReconciledOutcome::VerifiedCommit));
     assert(d.AcceptVerifiedOutcome(*acknowledged,ReconciledOutcome::VerifiedCommit));
