@@ -1498,7 +1498,18 @@ void Spell::EffectSendEvent(SpellEffIndex effIndex)
     else if (InstanceScript* instanceScript = m_caster->GetInstanceScript())    // needed in case Player is the caster
         instanceScript->ProcessEvent(target, m_spellInfo->Effects[effIndex].MiscValue);
 
-    m_caster->GetMap()->ScriptsStart(sEventScripts, m_spellInfo->Effects[effIndex].MiscValue, m_caster, target);
+    Map* eventMap = m_caster->GetMap();
+    if (m_spellInfo->Id == 41004)
+    {
+        auto const observation = TerokkReputation::ObserveCast(m_spellInfo->Id,
+            m_spellInfo->Effects[effIndex].MiscValue, eventMap->GetId(), uint8(effIndex),
+            m_caster->GetGUID().GetRawValue(), m_caster->IsPlayer() && m_caster->IsInWorld(),
+            !HasTriggeredCastFlag(TRIGGERED_IGNORE_POWER_AND_REAGENT_COST));
+        eventMap->ScriptsStartWithTerokkObservation(sEventScripts, m_spellInfo->Effects[effIndex].MiscValue,
+            m_caster, target, observation);
+    }
+    else
+        eventMap->ScriptsStart(sEventScripts, m_spellInfo->Effects[effIndex].MiscValue, m_caster, target);
 }
 
 void Spell::EffectPowerBurn(SpellEffIndex effIndex)

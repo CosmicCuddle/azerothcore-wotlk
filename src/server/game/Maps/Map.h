@@ -19,6 +19,7 @@
 #define ACORE_MAP_H
 
 #include "Cell.h"
+#include "TerokkReputationEvent.h"
 #include "DBCStructure.h"
 #include "DataMap.h"
 #include "Define.h"
@@ -89,6 +90,7 @@ struct ScriptAction
     ObjectGuid targetGUID;
     ObjectGuid ownerGUID;                                   // owner of source if source is item
     ScriptInfo const* script;                               // pointer to static script data
+    TerokkReputation::ScheduledEvent terokk{};              // value-only, exact scheduled action
 };
 
 #define DEFAULT_HEIGHT_SEARCH     50.0f                     // default search distance to find height at nearby locations
@@ -621,6 +623,9 @@ protected:
     TransportsContainer::iterator _transportsUpdateIter;
 
 private:
+    friend class Spell;
+    void ScriptsStartWithTerokkObservation(std::map<uint32, std::multimap<uint32, ScriptInfo> > const& scripts,
+        uint32 id, Object* source, Object* target, TerokkReputation::CastEvent const& observation);
     Player* _GetScriptPlayerSourceOrTarget(Object* source, Object* target, ScriptInfo const* scriptInfo) const;
     Creature* _GetScriptCreatureSourceOrTarget(Object* source, Object* target, ScriptInfo const* scriptInfo, bool bReverse = false) const;
     Unit* _GetScriptUnit(Object* obj, bool isSource, ScriptInfo const* scriptInfo) const;

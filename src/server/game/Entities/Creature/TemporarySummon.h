@@ -20,6 +20,7 @@
 
 #include "Creature.h"
 #include "CreatureSummonReputationOrigin.h"
+#include "TerokkReputationEvent.h"
 #include "G3D/Quat.h"
 
 enum SummonerType
@@ -67,6 +68,7 @@ public:
     ObjectGuid GetSummonerGUID() const { return m_summonerGUID; }
     TempSummonType GetSummonType() const { return m_type; }
     [[nodiscard]] CreatureSummonReputation::Origin const& GetReputationSummonOrigin() const { return _reputationSummonOrigin; }
+    [[nodiscard]] TerokkReputation::SpawnEvent const& GetReputationTerokkEvent() const { return _reputationTerokkEvent; }
     uint32 GetTimer() { return m_timer; }
     void SetTimer(uint32 t) { m_timer = t; }
 
@@ -79,7 +81,9 @@ public:
 
 private:
     friend class Spell;
+    friend class Map;
     CreatureSummonReputation::Origin _reputationSummonOrigin;
+    TerokkReputation::SpawnEvent _reputationTerokkEvent{};
     TempSummonType m_type;
     uint32 m_timer;
     uint32 m_lifetime;

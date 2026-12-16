@@ -25,10 +25,17 @@
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
 #include "Transport.h"
+#include "TemporarySummon.h"
 #include "WaypointMgr.h"
 
 /// Put scripts in the execution queue
 void Map::ScriptsStart(ScriptMapMap const& scripts, uint32 id, Object* source, Object* target)
+{
+    ScriptsStartWithTerokkObservation(scripts, id, source, target, {});
+}
+
+void Map::ScriptsStartWithTerokkObservation(ScriptMapMap const& scripts, uint32 id, Object* source,
+    Object* target, TerokkReputation::CastEvent const& observation)
 {
     ///- Find the script map
     ScriptMapMap::const_iterator s = scripts.find(id);
@@ -51,6 +58,11 @@ void Map::ScriptsStart(ScriptMapMap const& scripts, uint32 id, Object* source, O
         sa.ownerGUID  = ownerGUID;
 
         sa.script = &iter->second;
+        if (observation.caster && sa.script->command == SCRIPT_COMMAND_TEMP_SUMMON_CREATURE)
+            sa.terokk = TerokkReputation::ObserveSchedule(observation, sourceGUID.GetRawValue(), GetId(),
+                sa.script->id, iter->first, sa.script->command, sa.script->TempSummonCreature.CreatureEntry,
+                sa.script->TempSummonCreature.DespawnDelay, sa.script->TempSummonCreature.CheckIfExists,
+                &scripts == &sEventScripts && id == sa.script->id, s2->size() == 1);
         m_scriptSchedule.insert(ScriptScheduleMap::value_type(time_t(GameTime::GetGameTime().count() + iter->first), sa));
         if (iter->first == 0)
             immedScript = true;
@@ -616,7 +628,15 @@ void Map::ScriptsProcess()
                                     if (trigger->FindNearestCreature(entry, 60.0f))
                                         break;
 
-                            if (!pSummoner->SummonCreature(entry, x, y, z, o, TEMPSUMMON_TIMED_OR_DEAD_DESPAWN, step.script->TempSummonCreature.DespawnDelay))
+                            if (TempSummon* summon = pSummoner->SummonCreature(entry, x, y, z, o, TEMPSUMMON_TIMED_OR_DEAD_DESPAWN, step.script->TempSummonCreature.DespawnDelay))
+                            {
+                                if (step.terokk.cast.caster && summon->IsInWorld() && summon->FindMap() == this)
+                                    summon->_reputationTerokkEvent = TerokkReputation::ObserveSpawn(step.terokk,
+                                        pSummoner->GetGUID().GetRawValue(), summon->GetSummonerGUID().GetRawValue(),
+                                        GetId(), summon->GetEntry(), summon->GetZoneId(), summon->GetSpawnId(),
+                                        pSummoner->IsPlayer() && pSummoner->IsInWorld() && pSummoner->FindMap() == this, true);
+                            }
+                            else
                                 LOG_ERROR("maps.script", "{} creature was not spawned (entry: {}).", step.script->GetDebugInfo(), step.script->TempSummonCreature.CreatureEntry);
                         }
                     }
