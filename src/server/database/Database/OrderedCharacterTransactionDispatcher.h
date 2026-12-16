@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <limits>
 #include <map>
 #include <optional>
 #include <thread>
@@ -26,6 +27,7 @@ namespace Acore::CharacterWriteOrdering
     struct RecoveryRequest
     {
         Ticket ticket;
+        std::uint64_t dispatcherEpoch;
         std::uint64_t operationId;
         std::uint64_t generation;
         Observation observation;
@@ -48,10 +50,11 @@ namespace Acore::CharacterWriteOrdering
         using Transaction = decltype(std::declval<Pool&>().BeginTransaction());
         using Builder = std::function<bool(Transaction&)>;
 
-        explicit TransactionDispatcher(Pool& pool, std::size_t limit = 256,
+        explicit TransactionDispatcher(Pool& pool, std::uint64_t dispatcherEpoch,
+            std::size_t limit = 256,
             std::size_t keyLimit = 32, std::size_t statementLimit = 512)
             : _pool(pool), _order(limit,keyLimit), _statementLimit(statementLimit),
-              _owner(std::this_thread::get_id()) {}
+              _owner(std::this_thread::get_id()), _dispatcherEpoch(dispatcherEpoch) {}
 
         TransactionDispatcher(TransactionDispatcher const&) = delete;
         TransactionDispatcher& operator=(TransactionDispatcher const&) = delete;
@@ -61,7 +64,7 @@ namespace Acore::CharacterWriteOrdering
         // Never discard pending tasks as a successful shutdown.
         std::optional<Ticket> Admit(Keys keys, std::uint64_t operationId, Builder builder)
         {
-            if (!OnOwner() || _pumping || !operationId || !builder)
+            if (!OnOwner() || _pumping || !_dispatcherEpoch || !operationId || !builder)
                 return std::nullopt;
             for (auto const& [id, entry] : _pending)
                 if (entry.operationId == operationId)
@@ -242,14 +245,14 @@ namespace Acore::CharacterWriteOrdering
 
         bool OnOwner() const { return std::this_thread::get_id() == _owner; }
 
-        static RecoveryRequest Request(Ticket ticket, Entry const& entry)
+        RecoveryRequest Request(Ticket ticket, Entry const& entry) const
         {
-            return {ticket,entry.operationId,entry.generation,entry.observation};
+            return {ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.observation};
         }
 
-        static bool Matches(RecoveryRequest const& request, Entry const& entry)
+        bool Matches(RecoveryRequest const& request, Entry const& entry) const
         {
-            return request.operationId == entry.operationId &&
+            return request.dispatcherEpoch == _dispatcherEpoch && request.operationId == entry.operationId &&
                 request.generation == entry.generation &&
                 request.observation == entry.observation;
         }
@@ -264,6 +267,8 @@ namespace Acore::CharacterWriteOrdering
         Queue _order;
         std::size_t const _statementLimit;
         std::thread::id const _owner;
+        // Non-reused epoch from the future durable admission owner.
+        std::uint64_t const _dispatcherEpoch;
         std::map<Ticket,Entry> _pending;
         bool _pumping = false;
     };
