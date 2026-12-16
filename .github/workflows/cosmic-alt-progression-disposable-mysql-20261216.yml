@@ -17,7 +17,7 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: f106198d0e1a4477f96efa292c9637b202490982
+          ref: de2b626ae3fe11bfa302d28ef6986509e22df31a
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = f106198d0e1a4477f96efa292c9637b202490982
+          test "$(git -C core rev-parse HEAD)" = de2b626ae3fe11bfa302d28ef6986509e22df31a
           test "$(git -C ip rev-parse HEAD)" = 5627e9e134aec07e25ee4f0e227d7a8a0fafb8bc
           test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -175,6 +175,9 @@ jobs:
             timeout 180 "$BIN/alt_leased_restart_harness" "$CONN" "$phase"
             echo "PASS restart $phase"
           done
-          echo 'PASS all four database test programs (controlled process boundaries, not a crash or network fault)'
+          echo 'RUN alt_bound_login_snapshot_harness'
+          timeout 180 "$BIN/alt_bound_login_snapshot_harness" "$CONN"
+          echo 'PASS alt_bound_login_snapshot_harness'
+          echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
 # Trigger approved isolated MySQL testing
