@@ -149,6 +149,7 @@ int main()
     auto retry=mixed.Recovery(*read);
     assert(retry && retry->generation!=readProof->generation);
     assert(!mixed.AcceptVerifiedSnapshot(*readProof,SnapshotDisposition::Discarded,true,false));
+    assert(!mixed.AcceptVerifiedSnapshot(*retry,SnapshotDisposition::ReadyForOwner,true,true));
     assert(mixed.AcceptVerifiedSnapshot(*retry,SnapshotDisposition::Discarded,true,false));
     assert(mixed.CompleteSnapshotDelivery(*mixed.TakeSnapshotDelivery(*read),true));
     assert(mixed.Pump() && mixedPool.promises.size()==3);

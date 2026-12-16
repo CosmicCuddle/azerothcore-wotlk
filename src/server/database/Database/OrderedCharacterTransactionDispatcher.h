@@ -294,7 +294,8 @@ namespace Acore::CharacterWriteOrdering
                 !it->second.generation ||
                 (disposition != SnapshotDisposition::ReadyForOwner && disposition != SnapshotDisposition::Discarded) ||
                 (disposition == SnapshotDisposition::ReadyForOwner &&
-                    (request.observation != Observation::SnapshotFutureReady || !exactCurrentSnapshot)))
+                    (request.observation != Observation::SnapshotFutureReady || !exactCurrentSnapshot ||
+                        it->second.snapshotReadyTaken)))
                 return false;
             if (!_order.Reconciled(request.ticket,ReconciledOutcome::VerifiedNoEffect))
                 return false;
@@ -312,6 +313,8 @@ namespace Acore::CharacterWriteOrdering
                 !it->second.snapshotDisposition || it->second.deliveryTaken)
                 return std::nullopt;
             it->second.deliveryTaken = true;
+            if (*it->second.snapshotDisposition == SnapshotDisposition::ReadyForOwner)
+                it->second.snapshotReadyTaken = true;
             return SnapshotDelivery{Request(ticket,it->second),*it->second.snapshotDisposition};
         }
 
@@ -348,6 +351,7 @@ namespace Acore::CharacterWriteOrdering
             Builder builder;
             std::future<bool> future;
             bool snapshot = false;
+            bool snapshotReadyTaken = false; // no second construction after failed delivery
             SnapshotSubmitter submitSnapshot;
             std::future<void> snapshotFuture;
             std::optional<SnapshotDisposition> snapshotDisposition;

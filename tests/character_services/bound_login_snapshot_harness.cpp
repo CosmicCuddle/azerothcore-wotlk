@@ -123,8 +123,10 @@ static bool OrderedReadWrite()
         !dispatcher.CompleteDelivery(*priorDelivery,true)) return false;
     Check(true,"ordered login waits for preceding writer reconciliation");
     auto read=poll(*snapshot);
+    if (!read || read->observation!=Observation::SnapshotFutureReady || !holder)
+        return false; // never inspect result buffers before future observation
     auto row=holder->GetPreparedResult(0);
-    bool const exact=read && submitted==1 && !lateBuilt && row &&
+    bool const exact=submitted==1 && !lateBuilt && row &&
         row->GetRowCount()==1 && row->Fetch()[8].Get<uint32>()==740000 &&
         binding.Complete(leases,*holder,Current(owner));
     if (!exact || !dispatcher.AcceptVerifiedSnapshot(*read,SnapshotDisposition::ReadyForOwner,true,true))
@@ -229,7 +231,7 @@ int main(int argc,char** argv)
         leases.Drained(),"exact local retirement after authoritative release");
     Check(OrderedReadWrite(),"shared read/write ordering fixture retires cleanly");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
-        "no login fixture modifies character gold");
+        "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
     return failures?1:0;
 }
