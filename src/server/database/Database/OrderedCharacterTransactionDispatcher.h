@@ -34,6 +34,15 @@ namespace Acore::CharacterWriteOrdering
         bool snapshot;
     };
 
+    // Non-reused process-local permit. This is NOT a durable lease,
+    // and does not authorize touching a Player on another thread.
+    struct PreparationPermit
+    {
+        Ticket ticket;
+        std::uint64_t dispatcherEpoch;
+        std::uint64_t operationId;
+    };
+
     struct Delivery
     {
         RecoveryRequest request;
@@ -94,6 +103,85 @@ namespace Acore::CharacterWriteOrdering
                 throw;
             }
             return ticket;
+        }
+
+        // Before preparing a live-state save, reserve all affected keys.
+        // If blocked, return without invoking producer code. The producer
+        // must defer at its actual owner context, NOT drop the save or
+        // mutate/clear dirty state and retry later from an old SQL image.
+        // Caller must also verify exact durable ownership and all keys.
+        std::optional<PreparationPermit> TryReservePreparation(Keys keys, std::uint64_t operationId)
+        {
+            if (!OnOwner() || _pumping || !_dispatcherEpoch || !operationId)
+                return std::nullopt;
+            for (auto const& [id, entry] : _pending)
+                if (entry.operationId == operationId)
+                    return std::nullopt;
+            auto ticket = _order.Admit(std::move(keys));
+            if (!ticket)
+                return std::nullopt;
+            try
+            {
+                Entry entry;
+                entry.operationId = operationId;
+                entry.preparing = true;
+                _pending.emplace(*ticket,std::move(entry));
+            }
+            catch (...)
+            {
+                _order.CancelQueued(*ticket);
+                throw;
+            }
+            if (!_order.TryStart(*ticket))
+            {
+                _order.CancelQueued(*ticket);
+                _pending.erase(*ticket);
+                return std::nullopt;
+            }
+            return PreparationPermit{*ticket,_dispatcherEpoch,operationId};
+        }
+
+        // Takes the prepared SQL exactly once. It must not be shared with
+        // another producer or be submitted through the ordinary pool API.
+        // False is not proof of no effect: the key remains held for
+        // recovery, including owner dirty-state reconciliation.
+        bool SubmitPrepared(PreparationPermit const& permit, Transaction tx)
+        {
+            Entry* entry = MatchPreparation(permit);
+            if (!entry)
+                return false;
+            entry->preparing = false;
+            bool attempted = false;
+            try
+            {
+                if (!tx || tx.use_count() != 1 || !tx->GetSize() ||
+                    tx->GetSize() > _statementLimit)
+                {
+                    HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
+                    return false;
+                }
+                attempted = true;
+                auto result = _pool.AsyncCommitTransactionOnce(std::move(tx));
+                entry->future = std::move(result.m_future);
+                if (entry->future.valid())
+                    return true;
+            }
+            catch (...) { /* preserve key until verified outcome */ }
+            HoldForRecovery(permit.ticket,*entry,attempted ?
+                Observation::MissingAcknowledgement : Observation::NeverSubmitted);
+            return false;
+        }
+
+        // Preparation failed, deferred or threw before SQL submission.
+        // Even a known no-submission requires explicit owner reconciliation.
+        bool AbandonPreparation(PreparationPermit const& permit)
+        {
+            Entry* entry = MatchPreparation(permit);
+            if (!entry)
+                return false;
+            entry->preparing = false;
+            HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
+            return true;
         }
 
         // Same queue as writes: a login snapshot waits for every earlier
@@ -350,6 +438,7 @@ namespace Acore::CharacterWriteOrdering
             std::uint64_t generation = 1;
             Builder builder;
             std::future<bool> future;
+            bool preparing = false;
             bool snapshot = false;
             bool snapshotReadyTaken = false; // no second construction after failed delivery
             SnapshotSubmitter submitSnapshot;
@@ -361,6 +450,18 @@ namespace Acore::CharacterWriteOrdering
         };
 
         bool OnOwner() const { return std::this_thread::get_id() == _owner; }
+
+        Entry* MatchPreparation(PreparationPermit const& permit)
+        {
+            if (!OnOwner() || _pumping || permit.dispatcherEpoch != _dispatcherEpoch ||
+                _order.State(permit.ticket) != Phase::Running)
+                return nullptr;
+            auto it = _pending.find(permit.ticket);
+            if (it == _pending.end() || !it->second.preparing ||
+                it->second.snapshot || it->second.operationId != permit.operationId)
+                return nullptr;
+            return &it->second;
+        }
 
         RecoveryRequest Request(Ticket ticket, Entry const& entry) const
         {

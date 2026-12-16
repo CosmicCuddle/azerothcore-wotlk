@@ -80,11 +80,14 @@ static bool OrderedReadWrite()
     auto holder=Holder(owner.guid);
     BoundLoginSnapshot binding;
     unsigned submitted=0, lateBuilt=0;
-    auto prior=dispatcher.Admit({1220},1,[](auto& tx)
-    {
-        tx->Append("UPDATE characters SET money=740000 WHERE guid=1220 AND account=1 AND money=750000");
-        return true;
-    });
+    // Reserve before collecting the synthetic save SQL. The real
+    // Player save producer must later do this on its actual owner context.
+    auto priorPermit=dispatcher.TryReservePreparation({1220},1);
+    if (!priorPermit) return false;
+    auto prior=std::optional<Ticket>(priorPermit->ticket);
+    auto save=CharacterDatabase.BeginTransaction();
+    save->Append("UPDATE characters SET money=740000 WHERE guid=1220 AND account=1 AND money=750000");
+    if (!dispatcher.SubmitPrepared(*priorPermit,std::move(save))) return false;
     auto snapshot=dispatcher.AdmitSnapshot(1220,2,[&](Ticket ticket)->std::future<void>
     {
         if (!holder || !binding.Authorize(leases,{{identity,1,ticket},Current(owner),true,true},holder))
@@ -99,7 +102,9 @@ static bool OrderedReadWrite()
         tx->Append("UPDATE characters SET money=750000 WHERE guid=1220 AND account=1 AND money=740000");
         return true;
     });
-    if (!prior || !snapshot || !late) return false;
+    if (!prior || !snapshot || !late ||
+        dispatcher.TryReservePreparation({1220},4)) return false;
+    Check(true,"prepared save reserves lane before later mutation admission");
     auto poll=[&](Ticket ticket)
     {
         auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);

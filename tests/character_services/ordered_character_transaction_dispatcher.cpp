@@ -173,4 +173,69 @@ int main()
     assert(mixed.AcceptVerifiedSnapshot(*brokenProof,SnapshotDisposition::Discarded,true,false));
     assert(mixed.CompleteSnapshotDelivery(*mixed.TakeSnapshotDelivery(*broken),true));
     assert(mixed.CloseAdmission() && mixed.Drained());
+
+    // A save producer must acquire the lane before clearing dirty state,
+    // changing gold or collecting its SQL preimage. No stale deferred SQL.
+    FakePool prepPool;
+    TransactionDispatcher<FakePool> prep(prepPool,9004,8,4,2);
+    auto permit=prep.TryReservePreparation({10,20},300);
+    assert(permit && !prep.TryReservePreparation({20},301));
+    std::promise<void> queuedRead;
+    auto blocked=prep.AdmitSnapshot(20,302,[&](Ticket){ return queuedRead.get_future(); });
+    auto independentPermit=prep.TryReservePreparation({30},303);
+    assert(blocked && independentPermit && prep.Pump() && prepPool.promises.empty());
+    assert(!prep.TryReservePreparation({10},304));
+    auto bad=*permit; ++bad.dispatcherEpoch;
+    assert(!prep.AbandonPreparation(bad));
+    bool wrongOwner=false;
+    std::thread otherOwner([&] { wrongOwner=!prep.AbandonPreparation(*permit); });
+    otherOwner.join();
+    assert(wrongOwner);
+    auto prepared=prepPool.BeginTransaction();
+    prepared->count=1;
+    assert(prep.SubmitPrepared(*permit,std::move(prepared)));
+    assert(!prep.AbandonPreparation(*permit));
+    assert(!prep.SubmitPrepared(*permit,prepPool.BeginTransaction()));
+    assert(prepPool.promises.size()==1);
+    assert(prep.AbandonPreparation(*independentPermit));
+    auto noSubmit=prep.Recovery(independentPermit->ticket);
+    assert(noSubmit && noSubmit->observation==Observation::NeverSubmitted);
+    assert(!prep.AcceptVerifiedOutcome(*noSubmit,ReconciledOutcome::VerifiedCommit));
+    assert(prep.AcceptVerifiedOutcome(*noSubmit,ReconciledOutcome::VerifiedNoEffect));
+    assert(prep.CompleteDelivery(*prep.TakeDelivery(independentPermit->ticket),true));
+    prepPool.promises[0].set_value(true);
+    assert(prep.Pump() && !prep.TryReservePreparation({20},305));
+    assert(prep.AcceptVerifiedOutcome(*prep.Recovery(permit->ticket),ReconciledOutcome::VerifiedCommit));
+    auto saveDelivery=prep.TakeDelivery(permit->ticket);
+    assert(saveDelivery && prep.Pump() && !prep.TryReservePreparation({20},306));
+    assert(prep.CompleteDelivery(*saveDelivery,true));
+    // Older queued snapshot still blocks the new producer, even after
+    // the earlier save is completely reconciled.
+    assert(!prep.TryReservePreparation({20},307));
+    assert(prep.Pump());
+    queuedRead.set_value();
+    assert(prep.Pump());
+    assert(prep.AcceptVerifiedSnapshot(*prep.Recovery(*blocked),SnapshotDisposition::Discarded,true,false));
+    assert(prep.CompleteSnapshotDelivery(*prep.TakeSnapshotDelivery(*blocked),true));
+    assert(prep.CloseAdmission() && prep.Drained());
+
+    FakePool aliasPool;
+    TransactionDispatcher<FakePool> aliases(aliasPool,9005);
+    auto aliasPermit=aliases.TryReservePreparation({10},400);
+    auto tx=aliasPool.BeginTransaction();
+    tx->count=1;
+    auto retained=tx;
+    assert(aliasPermit && !aliases.SubmitPrepared(*aliasPermit,std::move(tx)));
+    assert(aliasPool.promises.empty());
+    auto aliasProof=aliases.Recovery(aliasPermit->ticket);
+    assert(aliasProof && aliasProof->observation==Observation::NeverSubmitted);
+    assert(aliases.AcceptVerifiedOutcome(*aliasProof,ReconciledOutcome::VerifiedNoEffect));
+    assert(aliases.CompleteDelivery(*aliases.TakeDelivery(aliasPermit->ticket),true));
+    auto shutdownPermit=aliases.TryReservePreparation({10},401);
+    assert(shutdownPermit && aliases.CloseAdmission() && !aliases.Drained());
+    assert(!aliases.TryReservePreparation({20},402));
+    assert(aliases.AbandonPreparation(*shutdownPermit));
+    assert(aliases.AcceptVerifiedOutcome(*aliases.Recovery(shutdownPermit->ticket),ReconciledOutcome::VerifiedNoEffect));
+    assert(aliases.CompleteDelivery(*aliases.TakeDelivery(shutdownPermit->ticket),true));
+    assert(aliases.Drained());
 }

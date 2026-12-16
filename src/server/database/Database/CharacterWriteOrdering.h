@@ -64,6 +64,22 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Select a specific queued ticket before a producer is allowed to
+        // mutate owner state or build a save. Never bypass an older
+        // overlapping operation, including uncertain owner delivery.
+        bool TryStart(Ticket ticket)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto current = _entries.find(ticket);
+            if (current == _entries.end() || current->second.phase != Phase::Queued)
+                return false;
+            for (auto prior = _entries.begin(); prior != current; ++prior)
+                if (Overlap(prior->second.keys,current->second.keys))
+                    return false;
+            current->second.phase = Phase::Running;
+            return true;
+        }
+
         // Atomically take one ready operation. Every earlier overlapping
         // ticket (including queued multi-key and uncertain tickets) blocks it.
         // Independent keys can run even while an earlier key is uncertain.
