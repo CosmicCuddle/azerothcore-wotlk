@@ -195,6 +195,21 @@ bool Player::TryGetLoginPaidExpansionReceipt(std::string& raw) const
     return true;
 }
 
+bool Player::TryGetCachedPaidExpansionReceipt(std::string& raw) const
+{
+    raw.clear();
+    if (m_preserveMalformedPaidSettingsRow ||
+        !sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED))
+        return false;
+    auto const it = m_charSettingsMap.find("ip_paid_expansion");
+    // This narrow read requires exactly eight existing slots. The IP
+    // strict decoder separately checks version and flag/cost/time pairs.
+    if (it == m_charSettingsMap.end() || it->second.size() != 8)
+        return false;
+    raw = PlayerSettingsStore::SerializeSettingsData(it->second);
+    return !raw.empty();
+}
+
 PlayerSetting Player::GetPlayerSetting(std::string const& source, uint32 index)
 {
     // Normally this read auto-creates a missing source via UpdatePlayerSetting.

@@ -2686,6 +2686,11 @@ public:
     // of an ordered snapshot. False includes absent, disabled, failed, or
     // ambiguous load; never commission a missing receipt from this result.
     [[nodiscard]] bool TryGetLoginPaidExpansionReceipt(std::string& raw) const;
+
+    // Development seam: read only the existing paid receipt cache. Never
+    // create missing rows, repair malformed data or change login evidence.
+#define COSMIC_CACHED_PAID_EXPANSION_RECEIPT_API_VERSION 1
+    [[nodiscard]] bool TryGetCachedPaidExpansionReceipt(std::string& raw) const;
     [[nodiscard]] PlayerSetting GetPlayerSetting(std::string const& source, uint32 index);
     void UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value);
     [[nodiscard]] bool HasPlrTrialDialogue(uint32 questId) const;
