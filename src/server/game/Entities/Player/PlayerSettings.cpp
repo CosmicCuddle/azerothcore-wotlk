@@ -210,6 +210,23 @@ bool Player::TryGetCachedPaidExpansionReceipt(std::string& raw) const
     return !raw.empty();
 }
 
+bool Player::ReplaceCachedPaidExpansionReceipt(std::string const& expected,
+    std::string const& replacement)
+{
+    std::string current;
+    if (!TryGetCachedPaidExpansionReceipt(current) || current != expected ||
+        replacement.size() > 88 || replacement == expected)
+        return false;
+    auto next = PlayerSettingsStore::ParseSettingsData(replacement);
+    if (next.size() != 8 || PlayerSettingsStore::SerializeSettingsData(next) != replacement)
+        return false;
+    auto it = m_charSettingsMap.find("ip_paid_expansion");
+    if (it == m_charSettingsMap.end())
+        return false;
+    it->second.swap(next);
+    return true;
+}
+
 PlayerSetting Player::GetPlayerSetting(std::string const& source, uint32 index)
 {
     // Normally this read auto-creates a missing source via UpdatePlayerSetting.

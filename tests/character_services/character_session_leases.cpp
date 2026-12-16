@@ -57,6 +57,14 @@ int main()
     assert(!leases.ResolvePurchase({a,1,701,4,O::VerifiedCommit,true,true,true}));
     assert(!leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,false,true}));
     assert(!leases.ResolvePurchase({a,1,700,3,O::VerifiedCommit,true,true,true}));
+    assert(!leases.ClaimPurchaseReconciliation(next,1,700));
+    assert(!leases.ClaimPurchaseReconciliation(a,2,700));
+    assert(!leases.ClaimPurchaseReconciliation(a,1,701));
+    std::thread wrongReconcile([&] { assert(!leases.ClaimPurchaseReconciliation(a,1,700)); });
+    wrongReconcile.join();
+    assert(leases.ClaimPurchaseReconciliation(a,1,700));
+    assert(!leases.ClaimPurchaseReconciliation(a,1,700));
+    assert(!leases.MayPrepareFinalSave(a,1));
     assert(leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,true,true}));
     assert(!leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,true,true}));
     assert(!leases.MayAdmitOrdinaryWork(a,4));
@@ -115,6 +123,10 @@ int main()
     assert(!leases.ResolvePurchase({b,3,801,6,O::VerifiedNoEffect,true,true,true}));
     assert(leases.ResolvePurchase({b,3,801,5,O::VerifiedNoEffect,true,true,true}));
     assert(leases.MayAdmitOrdinaryWork(b,5));
+    assert(leases.HoldPurchase(b,5,803));
+    assert(leases.ClaimPurchaseReconciliation(b,5,803));
+    assert(!leases.ClaimPurchaseReconciliation(b,5,803));
+    assert(leases.ResolvePurchase({b,5,803,7,O::VerifiedNoEffect,true,true,true}));
     SessionIdentity shutdown{10,42,104};
     SnapshotIdentity ss{shutdown,5,804};
     assert(leases.BeginLoad(shutdown));
@@ -127,5 +139,5 @@ int main()
     assert(!leases.MayPrepareFinalSave(shutdown,5));
     assert(leases.Retire({shutdown,5,true,true,true,true}));
     assert(leases.BeginClose(b));
-    assert(leases.Retire({b,5,true,true,true,true}) && leases.Drained());
+    assert(leases.Retire({b,7,true,true,true,true}) && leases.Drained());
 }

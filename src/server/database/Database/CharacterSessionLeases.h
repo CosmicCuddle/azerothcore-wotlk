@@ -99,7 +99,7 @@ namespace Acore::CharacterWriteOrdering
             if (!OnOwner() || _closed || !id.guid || !id.account || !id.epoch ||
                 _leases.size() >= _limit || _leases.count(id.guid))
                 return false;
-            return _leases.emplace(id.guid, Entry{id,0,0,0,LeaseState::Loading,false,0,false,false}).second;
+            return _leases.emplace(id.guid, Entry{id,0,0,0,LeaseState::Loading,false,0,false,false,false}).second;
         }
 
         // Before submitting a login query holder, the durable adapter must
@@ -168,7 +168,26 @@ namespace Acore::CharacterWriteOrdering
             if (!operationId || fence > std::numeric_limits<std::uint64_t>::max()-4 ||
                 !MayAdmitOrdinaryWork(id,fence))
                 return false;
-            Match(id)->operation = operationId;
+            auto* entry = Match(id);
+            entry->operation = operationId;
+            entry->reconciliationStarted = false;
+            return true;
+        }
+
+        // Claim exactly one attempt to apply a verified purchase result to
+        // the attached owner. Failed/partial application retains the hold;
+        // do not retry this mutation. Detached recovery is a separate path.
+        // Caller still must verify durable proof and actual Player context.
+        bool ClaimPurchaseReconciliation(SessionIdentity id, std::uint64_t fence,
+            std::uint64_t operationId)
+        {
+            auto* entry = Match(id);
+            if (!entry || !fence || entry->fence != fence || !operationId ||
+                entry->operation != operationId || !entry->playerAttached ||
+                (entry->state != LeaseState::Active && entry->state != LeaseState::Closing) ||
+                entry->reconciliationStarted)
+                return false;
+            entry->reconciliationStarted = true;
             return true;
         }
 
@@ -207,6 +226,7 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             entry->fence = proof.settledRevision;
             entry->operation = 0;
+            entry->reconciliationStarted = false;
             return true;
         }
 
@@ -293,6 +313,7 @@ namespace Acore::CharacterWriteOrdering
             std::uint64_t saveId;
             bool finalSaveInFlight;
             bool finalSaveCommitted;
+            bool reconciliationStarted;
         };
 
         bool OnOwner() const { return std::this_thread::get_id() == _owner; }

@@ -2689,8 +2689,13 @@ public:
 
     // Development seam: read only the existing paid receipt cache. Never
     // create missing rows, repair malformed data or change login evidence.
-#define COSMIC_CACHED_PAID_EXPANSION_RECEIPT_API_VERSION 1
+#define COSMIC_CACHED_PAID_EXPANSION_RECEIPT_API_VERSION 2
     [[nodiscard]] bool TryGetCachedPaidExpansionReceipt(std::string& raw) const;
+    // Owner-context-only reconciliation of an already durably written
+    // receipt. Caller must validate the IP ledger and hold all writers.
+    // No database write, row creation or change to login evidence.
+    [[nodiscard]] bool ReplaceCachedPaidExpansionReceipt(std::string const& expected,
+        std::string const& replacement);
     [[nodiscard]] PlayerSetting GetPlayerSetting(std::string const& source, uint32 index);
     void UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value);
     [[nodiscard]] bool HasPlrTrialDialogue(uint32 questId) const;
