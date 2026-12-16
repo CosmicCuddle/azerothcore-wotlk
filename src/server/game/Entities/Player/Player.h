@@ -2689,8 +2689,13 @@ public:
 
     // Development seam: read only the existing paid receipt cache. Never
     // create missing rows, repair malformed data or change login evidence.
-#define COSMIC_CACHED_PAID_EXPANSION_RECEIPT_API_VERSION 2
+#define COSMIC_CACHED_PAID_EXPANSION_RECEIPT_API_VERSION 3
     [[nodiscard]] bool TryGetCachedPaidExpansionReceipt(std::string& raw) const;
+    // Experimental snapshot provenance only, NOT durable admission.
+    // The initial receipt is consumable once; rebind/worldport must not
+    // reapply historical login bytes after the live cache changes.
+    [[nodiscard]] bool HasPaidExpansionSnapshotLoad() const { return m_paidExpansionSnapshotLoad; }
+    [[nodiscard]] bool TakePaidExpansionSnapshotReceipt(std::string& raw, bool& captured);
     // Owner-context-only reconciliation of an already durably written
     // receipt. Caller must validate the IP ledger and hold all writers.
     // No database write, row creation or change to login evidence.
@@ -3112,6 +3117,8 @@ private:
     // implicit GetPlayerSetting zero-initialisation until a reviewed repair.
     bool m_preserveMalformedPaidSettingsRow = false;
     bool m_loginPaidExpansionReceiptCaptured = false;
+    bool m_paidExpansionSnapshotLoad = false;
+    bool m_paidExpansionSnapshotReceiptTaken = false;
     std::string m_loginPaidExpansionReceipt;
 
     Seconds m_creationTime;

@@ -195,6 +195,19 @@ bool Player::TryGetLoginPaidExpansionReceipt(std::string& raw) const
     return true;
 }
 
+bool Player::TakePaidExpansionSnapshotReceipt(std::string& raw, bool& captured)
+{
+    raw.clear();
+    captured = false;
+    if (!m_paidExpansionSnapshotLoad || m_paidExpansionSnapshotReceiptTaken)
+        return false;
+    m_paidExpansionSnapshotReceiptTaken = true;
+    captured = TryGetLoginPaidExpansionReceipt(raw);
+    // True identifies the initial delivery even if the receipt is absent
+    // or malformed. Never fall back to a later independent SELECT.
+    return true;
+}
+
 bool Player::TryGetCachedPaidExpansionReceipt(std::string& raw) const
 {
     raw.clear();
