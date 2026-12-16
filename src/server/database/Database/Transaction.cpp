@@ -179,6 +179,13 @@ bool TransactionWithResultTask::Execute()
     return false;
 }
 
+bool TransactionOnceTask::Execute()
+{
+    bool const acknowledged = m_conn->ExecuteTransactionOnce(_transaction);
+    _result.set_value(acknowledged);
+    return acknowledged;
+}
+
 bool TransactionCallback::InvokeIfReady()
 {
     if (m_future.valid() && m_future.wait_for(0s) == std::future_status::ready)
