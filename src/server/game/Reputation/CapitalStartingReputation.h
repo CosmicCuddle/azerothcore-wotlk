@@ -33,4 +33,32 @@ constexpr std::int32_t Target(Id race, Id faction, std::int32_t base)
         return base;
     return FriendlyCity(race, faction) ? 3000 : 0;
 }
+
+// Match the live ReputationMgr race/class slot rules, including the zero-mask exception.
+template <class Faction>
+constexpr int BaseSlot(Faction const& faction, Id race, Id playerClass)
+{
+    if (!race || race > 32 || !playerClass || playerClass > 32)
+        return -1;
+    Id const raceMask = Id{1} << (race - 1);
+    Id const classMask = Id{1} << (playerClass - 1);
+    for (int i = 0; i < 4; ++i)
+        if (((faction.BaseRepRaceMask[i] & raceMask) ||
+             (!faction.BaseRepRaceMask[i] && faction.BaseRepClassMask[i])) &&
+            ((faction.BaseRepClassMask[i] & classMask) || !faction.BaseRepClassMask[i]))
+            return i;
+    return -1;
+}
+
+constexpr bool SameTeamCity(Id oldRace, Id newRace, Id faction)
+{
+    return oldRace != newRace &&
+        ((AllianceRace(oldRace) && AllianceRace(newRace) && AllianceCity(faction)) ||
+         (HordeRace(oldRace) && HordeRace(newRace) && HordeCity(faction)));
+}
+
+constexpr std::int32_t PreserveTotalDelta(std::int32_t oldBase, std::int32_t newBase)
+{
+    return oldBase - newBase;
+}
 }
