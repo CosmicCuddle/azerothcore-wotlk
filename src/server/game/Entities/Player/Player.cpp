@@ -81,6 +81,7 @@
 #include "SpellMgr.h"
 #include "StringConvert.h"
 #include "TicketMgr.h"
+#include "TemporarySummon.h"
 #include "Tokenize.h"
 #include "Trainer.h"
 #include "Transport.h"
@@ -6143,6 +6144,11 @@ float Player::CalculateReputationGain(ReputationSource source, uint32 creatureOr
 // Calculates how many reputation points player gains in victim's enemy factions
 void Player::RewardReputation(Unit* victim)
 {
+    RewardCreatureReputation(victim, false);
+}
+
+void Player::RewardCreatureReputation(Unit* victim, bool nativeKillCredit)
+{
     if (!victim || victim->IsPlayer())
         return;
 
@@ -6165,6 +6171,37 @@ void Player::RewardReputation(Unit* victim)
                     ChampioningFaction = GetChampioningFaction();
     }
 
+    // Capture provenance from the actual victim; do not change reward amounts.
+    auto bindCreatureOrigin = [victim, nativeKillCredit](ReputationRewardContext& context)
+    {
+        context.NativeCreatureKillCredit = nativeKillCredit;
+        context.CreatureBaseEntry = victim->GetEntry();
+        context.CreaturePhaseMask = victim->GetPhaseMask();
+        if (context.MapId == 530 && victim->IsInWorld())
+            if (Map const* sourceMap = victim->FindMap())
+                context.CreatureZoneId = sourceMap->GetZoneId(victim->GetPhaseMask(),
+                    victim->GetPositionX(), victim->GetPositionY(), victim->GetPositionZ());
+        if (victim->ToCreature()->IsSummon())
+        {
+            ObjectGuid const summoner = victim->ToCreature()->GetSummonerGUID();
+            if (summoner.IsCreature())
+                context.SummonerCreatureEntry = summoner.GetEntry();
+            if (TempSummon const* summon = victim->ToTempSummon())
+            {
+                context.SummonOrigin = CreatureSummonReputation::ForNativeKill(
+                    summon->GetReputationSummonOrigin(), nativeKillCredit, context.SourceId,
+                    context.CreatureBaseEntry, context.MapId, context.SpawnId);
+                context.TerokkEvent = TerokkReputation::ForNativeKill(
+                    summon->GetReputationTerokkEvent(), nativeKillCredit, context.SourceId,
+                    context.CreatureBaseEntry, context.MapId, context.SpawnId, summon->GetSummonerGUID().GetRawValue());
+                context.MurkbloodOrigin = MurkbloodReputation::ForNativeKill(
+                    summon->GetReputationMurkbloodOrigin(), nativeKillCredit, context.SourceId,
+                    context.CreatureBaseEntry, context.MapId, context.SpawnId,
+                    context.SummonerCreatureEntry, summon->GetSummonerGUID().GetRawValue());
+            }
+        }
+    };
+
     TeamId teamId = GetTeamId(true); // Always check player original reputation when rewarding
 
     if (Rep->RepFaction1 && (!Rep->TeamDependent || teamId == TEAM_ALLIANCE))
@@ -6175,7 +6212,9 @@ void Player::RewardReputation(Unit* victim)
         FactionEntry const* factionEntry1 = sFactionStore.LookupEntry(ChampioningFaction ? ChampioningFaction : Rep->RepFaction1);
         if (factionEntry1)
         {
-            GetReputationMgr().ModifyReputation(factionEntry1, donerep1, false, static_cast<ReputationRank>(Rep->ReputationMaxCap1));
+            ReputationRewardContext context{ReputationRewardKind::Creature, victim->ToCreature()->GetCreatureTemplate()->Entry, uint32(Rep->RepFaction1), victim->FindMap() ? victim->FindMap()->GetId() : 0u, victim->ToCreature()->GetSpawnId(), uint8(victim->FindMap() ? uint8(victim->FindMap()->GetDifficulty()) : 0), victim->FindMap() != nullptr, false, victim->FindMap() ? victim->FindMap()->GetInstanceId() : 0u};
+            bindCreatureOrigin(context);
+            GetReputationMgr().ModifyReputationWithContext(factionEntry1, donerep1, context, false, static_cast<ReputationRank>(Rep->ReputationMaxCap1));
         }
     }
 
@@ -6187,7 +6226,9 @@ void Player::RewardReputation(Unit* victim)
         FactionEntry const* factionEntry2 = sFactionStore.LookupEntry(ChampioningFaction ? ChampioningFaction : Rep->RepFaction2);
         if (factionEntry2)
         {
-            GetReputationMgr().ModifyReputation(factionEntry2, donerep2, false, static_cast<ReputationRank>(Rep->ReputationMaxCap2));
+            ReputationRewardContext context{ReputationRewardKind::Creature, victim->ToCreature()->GetCreatureTemplate()->Entry, uint32(Rep->RepFaction2), victim->FindMap() ? victim->FindMap()->GetId() : 0u, victim->ToCreature()->GetSpawnId(), uint8(victim->FindMap() ? uint8(victim->FindMap()->GetDifficulty()) : 0), victim->FindMap() != nullptr, false, victim->FindMap() ? victim->FindMap()->GetInstanceId() : 0u};
+            bindCreatureOrigin(context);
+            GetReputationMgr().ModifyReputationWithContext(factionEntry2, donerep2, context, false, static_cast<ReputationRank>(Rep->ReputationMaxCap2));
         }
     }
 }
@@ -6206,7 +6247,7 @@ FactionTemplateEntry const* GetAnyFactionTemplateForFaction(uint32 factionId)
 }
 
 // Calculate how many reputation points player gain with the quest
-void Player::RewardReputation(Quest const* quest)
+void Player::RewardReputation(Quest const* quest, uint32 turnInCreatureEntry, bool requiredItemsPresent)
 {
     for (uint8 i = 0; i < QUEST_REPUTATIONS_COUNT; ++i)
     {
@@ -6275,7 +6316,11 @@ void Player::RewardReputation(Quest const* quest)
             }
         }
 
-        GetReputationMgr().ModifyReputation(factionEntry, rep, quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_NO_REP_SPILLOVER));
+        ReputationRewardContext context{ReputationRewardKind::Quest, quest->GetQuestId(), quest->RewardFactionId[i]};
+        context.GreyQuest = GetQuestLevel(quest) <= Acore::XP::GetGrayLevel(GetLevel());
+        context.QuestTurnInCreatureEntry = turnInCreatureEntry;
+        context.QuestRequiredItemsPresent = requiredItemsPresent;
+        GetReputationMgr().ModifyReputationWithContext(factionEntry, rep, context, quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_NO_REP_SPILLOVER));
     }
 }
 

@@ -162,6 +162,11 @@ void ScriptMgr::OnPlayerGiveReputation(Player* player, int32 factionID, float& a
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GIVE_REPUTATION, script->OnPlayerGiveReputation(player, factionID, amount, repSource));
 }
 
+bool ScriptMgr::OnPlayerEvaluateReputationReward(Player* player, ReputationRewardContext const& context, uint32 primaryFaction, uint32 destinationFaction, bool incremental, bool spillover, float& amount)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD, !script->OnPlayerEvaluateReputationReward(player, context, primaryFaction, destinationFaction, incremental, spillover, amount));
+}
+
 void ScriptMgr::OnPlayerLearnSpell(Player* player, uint32 spellID)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LEARN_SPELL, script->OnPlayerLearnSpell(player, spellID));

@@ -16,6 +16,10 @@
  */
 
 #include "CreatureScript.h"
+#include "CreatureSummonReputationEncounter.h"
+#include "TerokkReputationEvent.h"
+#include "GameObject.h"
+#include "GossipDef.h"
 #include "GameObjectScript.h"
 #include "Group.h"
 #include "Player.h"
@@ -518,11 +522,22 @@ public:
 
     bool OnGossipSelect(Player* player, GameObject* go, uint32 sender, uint32 action) override
     {
+        // Observe the existing server-side menu before its native clear. This
+        // does not recheck quest status or change the native selection result.
+        auto const& menu = player->PlayerTalkClass->GetGossipMenu();
+        bool selectedNativeMenu = false;
+        if (sender == GOSSIP_SENDER_MAIN && menu.GetSenderGUID() == go->GetGUID())
+            for (auto const& item : menu.GetMenuItems())
+                if (item.second.Sender == sender && item.second.OptionType == action && !item.second.IsCoded)
+                {
+                    selectedNativeMenu = true;
+                    break;
+                }
         ClearGossipMenuFor(player);
 
         if (sender == GOSSIP_SENDER_MAIN)
         {
-            SendActionMenu(player, go, action);
+            SendActionMenu(player, go, action, selectedNativeMenu);
             CloseGossipMenuFor(player);
         }
         return true;
@@ -545,21 +560,21 @@ public:
         return true;
     }
 
-    void SendActionMenu(Player* player, GameObject* go, uint32 action)
+    void SendActionMenu(Player* player, GameObject* go, uint32 action, bool selectedNativeMenu = false)
     {
         switch (action)
         {
             case GOSSIP_ACTION_INFO_DEF + 1:
-                _result = player->CastSpell(player, SPELL_SUMMON_GEZZARAK_THE_HUNTRESS, false);
+                _result = CastObserved(player, go, SPELL_SUMMON_GEZZARAK_THE_HUNTRESS, action, selectedNativeMenu);
                 break;
             case GOSSIP_ACTION_INFO_DEF + 2:
-                _result = player->CastSpell(player, SPELL_SUMMON_DARKSCREECHER_AKKARAI, false);
+                _result = CastObserved(player, go, SPELL_SUMMON_DARKSCREECHER_AKKARAI, action, selectedNativeMenu);
                 break;
             case GOSSIP_ACTION_INFO_DEF + 3:
-                _result = player->CastSpell(player, SPELL_SUMMON_KARROG, false);
+                _result = CastObserved(player, go, SPELL_SUMMON_KARROG, action, selectedNativeMenu);
                 break;
             case GOSSIP_ACTION_INFO_DEF + 4:
-                _result = player->CastSpell(player, SPELL_SUMMON_VAKKIZ_THE_WINDRAGER, false);
+                _result = CastObserved(player, go, SPELL_SUMMON_VAKKIZ_THE_WINDRAGER, action, selectedNativeMenu);
                 break;
             default:
                 _result = SPELL_CAST_OK;
@@ -571,6 +586,20 @@ public:
         }
     }
 private:
+    SpellCastResult CastObserved(Player* player, GameObject* go, uint32 spellId, uint32 action, bool selectedNativeMenu)
+    {
+        // Capture the actual action on the spell instance before prepare. Do not
+        // re-enforce menu eligibility or change the native cost or cast result.
+        CreatureSummonReputation::SkullPileObservation observation{};
+        if (go->IsInWorld() && player->IsInWorld() && go->FindMap() && go->FindMap() == player->FindMap() &&
+            action > GOSSIP_ACTION_INFO_DEF && action <= GOSSIP_ACTION_INFO_DEF + 4)
+            observation = CreatureSummonReputation::ObserveSkullPile(spellId, go->GetEntry(), go->GetMapId(),
+                go->GetZoneId(), go->GetGUID().GetRawValue(), uint8(action - GOSSIP_ACTION_INFO_DEF), true,
+                player->GetQuestStatus(QUEST_ADVERSARIAL_BLOOD) == QUEST_STATUS_INCOMPLETE,
+                player->GetQuestRewardStatus(QUEST_ADVERSARIAL_BLOOD), selectedNativeMenu);
+        return player->CastSkullPileReputationSpell(spellId, observation);
+    }
+
     SpellCastResult _result;
 };
 
@@ -592,16 +621,32 @@ class go_ancient_skull_pile : public GameObjectScript
 public:
     go_ancient_skull_pile() : GameObjectScript("go_ancient_skull_pile") {}
 
-    bool OnGossipSelect(Player* player, GameObject* go, uint32 sender, uint32 /*action*/) override
+    bool OnGossipSelect(Player* player, GameObject* go, uint32 sender, uint32 action) override
     {
+        auto const& menu = player->PlayerTalkClass->GetGossipMenu();
+        bool selectedNativeMenu = false;
+        if (sender == GOSSIP_SENDER_MAIN && action == 0 && menu.GetSenderGUID() == go->GetGUID())
+            for (auto const& item : menu.GetMenuItems())
+                if (item.second.Sender == sender && item.second.OptionType == action && !item.second.IsCoded)
+                {
+                    selectedNativeMenu = true;
+                    break;
+                }
+        TerokkReputation::AltarObservation observation{};
+        if (player->IsInWorld() && go->IsInWorld() && go->FindMap() && player->FindMap() == go->FindMap())
+            observation = TerokkReputation::ObserveAltar(player->GetGUID().GetRawValue(), go->GetGUID().GetRawValue(),
+                go->GetEntry(), go->GetMapId(), go->GetZoneId(), true, selectedNativeMenu);
         ClearGossipMenuFor(player);
 
         if (sender == GOSSIP_SENDER_MAIN)
         {
             CloseGossipMenuFor(player);
-            if (player->HasItemCount(ITEM_TIME_LOST_OFFERING, 1))
+            bool const hasOffering = player->HasItemCount(ITEM_TIME_LOST_OFFERING, 1);
+            if (observation.caster)
+                observation.offeringPresent = hasOffering;
+            if (hasOffering)
                 go->DespawnOrUnsummon();
-            player->CastSpell(player, SPELL_SUMMON_TEROKK);
+            player->CastTerokkReputationSpell(observation);
         }
         return true;
     }

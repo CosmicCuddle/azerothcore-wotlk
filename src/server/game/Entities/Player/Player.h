@@ -1086,6 +1086,9 @@ class Player : public Unit, public GridObject<Player>
 {
     friend class WorldSession;
     friend class CinematicMgr;
+    friend class KillRewarder;
+    // Native kill reward provenance; keep the existing public reputation API.
+    void RewardCreatureReputation(Unit* victim, bool nativeKillCredit);
     friend void Item::AddToUpdateQueueOf(Player* player);
     friend void Item::RemoveFromUpdateQueueOf(Player* player);
 public:
@@ -2163,7 +2166,7 @@ public:
     [[nodiscard]] ReputationMgr const& GetReputationMgr() const { return *m_reputationMgr; }
     [[nodiscard]] ReputationRank GetReputationRank(uint32 faction_id) const;
     void RewardReputation(Unit* victim);
-    void RewardReputation(Quest const* quest);
+    void RewardReputation(Quest const* quest, uint32 turnInCreatureEntry = 0, bool requiredItemsPresent = false);
 
     float CalculateReputationGain(ReputationSource source, uint32 creatureOrQuestLevel, float rep, int32 faction, bool noQuestBonus = false);
 

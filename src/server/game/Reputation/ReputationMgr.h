@@ -19,6 +19,9 @@
 #define __ACORE_REPUTATION_MGR_H
 
 #include "DatabaseEnvFwd.h"
+#include "CreatureSummonReputationOrigin.h"
+#include "TerokkReputationEvent.h"
+#include "MurkbloodReputationOrigin.h"
 #include "DBCStructure.h"
 #include "Language.h"
 #include "SharedDefines.h"
@@ -52,6 +55,40 @@ typedef std::map<RepListID, FactionState> FactionStateList;
 typedef std::map<uint32, ReputationRank> ForcedReactions;
 
 class Player;
+
+// Original reward identity; never inferred from the destination faction.
+enum class ReputationRewardKind : uint8 { Unknown, Quest, Creature, Spell, AccountSharing, BotSeed, Administrative };
+struct ReputationRewardContext
+{
+    ReputationRewardKind Kind = ReputationRewardKind::Unknown;
+    uint32 SourceId = 0;
+    uint32 OriginalFaction = 0;
+    uint32 MapId = 0;
+    uint64 SpawnId = 0;
+    uint8 Difficulty = 0;
+    bool HasCreatureLocation = false;
+    bool GreyQuest = false;
+    uint32 InstanceId = 0;
+    // Spell provenance only: absent item/effect or non-self cast is not proof of access.
+    uint8 SpellEffectIndex = 255;
+    uint32 CastItemEntry = 0;
+    bool DirectSelfCast = false;
+    // Creature source identity, including temporary summons with no DB spawn.
+    uint32 CreatureBaseEntry = 0;
+    uint32 SummonerCreatureEntry = 0;
+    uint32 CreaturePhaseMask = 0;
+    // Quest turn-in evidence captured before native item consumption.
+    uint32 QuestTurnInCreatureEntry = 0;
+    bool QuestRequiredItemsPresent = false;
+    // Outdoor reward origin, resolved from the actual victim's map position.
+    uint32 CreatureZoneId = 0;
+    // Set only by the native KillRewarder path, not by ordinary script callers.
+    bool NativeCreatureKillCredit = false;
+    // A copy from the actual TempSummon lifetime, not a reward authorization.
+    CreatureSummonReputation::Origin SummonOrigin{};
+    TerokkReputation::SpawnEvent TerokkEvent{};
+    MurkbloodReputation::Origin MurkbloodOrigin{};
+};
 
 class ReputationMgr
 {
@@ -119,6 +156,15 @@ public:                                                 // modifiers
         return SetReputation(factionEntry, standing, true, noSpillOver, repMaxCap);
     }
 
+    bool ModifyReputationWithContext(FactionEntry const* factionEntry, float standing, ReputationRewardContext const& context, bool noSpillOver = false, Optional<ReputationRank> repMaxCap = {})
+    {
+        return SetReputation(factionEntry, standing, true, noSpillOver, repMaxCap, context);
+    }
+    bool SetReputationWithContext(FactionEntry const* factionEntry, float standing, ReputationRewardContext const& context)
+    {
+        return SetReputation(factionEntry, standing, false, false, {}, context);
+    }
+
     void SetVisible(FactionTemplateEntry const* factionTemplateEntry);
     void SetVisible(FactionEntry const* factionEntry);
     void SetAtWar(RepListID repListID, bool on);
@@ -128,6 +174,10 @@ public:                                                 // modifiers
 
     //! Public for chat command needs
     bool SetOneFactionReputation(FactionEntry const* factionEntry, float standing, bool incremental, Optional<ReputationRank> repMaxCap = { });
+    bool SetOneFactionReputationWithContext(FactionEntry const* factionEntry, float standing, bool incremental,
+        ReputationRewardContext const& context, Optional<ReputationRank> repMaxCap = {});
+
+    // Context-free external callers retain their existing interface and are marked Unknown.
 
 public:                                                 // senders
     void SendInitialReputations();
@@ -138,7 +188,8 @@ public:                                                 // senders
 private:                                                // internal helper functions
     void Initialize();
     uint32 GetDefaultStateFlags(FactionEntry const* factionEntry) const;
-    bool SetReputation(FactionEntry const* factionEntry, float standing, bool incremental, bool noSpillOver = false, Optional<ReputationRank> repMaxCap = { });
+    bool SetReputation(FactionEntry const* factionEntry, float standing, bool incremental, bool noSpillOver = false, Optional<ReputationRank> repMaxCap = { }, ReputationRewardContext const& context = {});
+    bool ApplyOneFactionReputation(FactionEntry const* factionEntry, float standing, bool incremental, Optional<ReputationRank> repMaxCap = {});
     void SetVisible(FactionState* faction);
     void SetAtWar(FactionState* faction, bool atWar) const;
     void SetInactive(FactionState* faction, bool inactive) const;

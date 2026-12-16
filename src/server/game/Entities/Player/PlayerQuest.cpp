@@ -28,6 +28,7 @@
 #include "PoolMgr.h"
 #include "QuestPackets.h"
 #include "ReputationMgr.h"
+#include "ReputationQuestItemEvidence.h"
 #include "ScriptMgr.h"
 #include "SpellAuraEffects.h"
 #include "SpellMgr.h"
@@ -680,6 +681,42 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
 
     uint32 quest_id = quest->GetQuestId();
 
+    // Observe a logged NPC turn-in or native-eligible unlogged method-zero item
+    // turn-in before consumption. Provenance only: never veto a quest here.
+    uint32 turnInCreatureEntry = 0;
+    bool requiredItemsPresent = false;
+    if (IsInWorld() && !isLFGReward && questGiver && questGiver->ToCreature())
+    {
+        uint16 const evidenceSlot = FindQuestSlot(quest_id);
+        bool const logged = evidenceSlot < MAX_QUEST_LOG_SIZE && GetQuestSlotQuestId(evidenceSlot) == quest_id;
+        QuestStatus const status = GetQuestStatus(quest_id);
+        bool const completed = logged && status == QUEST_STATUS_COMPLETE;
+        bool itemOnly = quest->GetReqItemsCount() && quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_DELIVER) &&
+            !quest->GetPlayersSlain() && !quest->GetRepObjectiveFaction() && !quest->GetRepObjectiveFaction2() &&
+            !quest->GetTimeAllowed() && !quest->GetSrcItemId() && !quest->GetSrcSpell();
+        for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+            if (quest->RequiredNpcOrGo[i] || quest->RequiredNpcOrGoCount[i])
+                itemOnly = false;
+        bool const periodic = quest->IsDaily() || quest->IsWeekly() || quest->IsMonthly() || quest->IsSeasonal();
+        bool const unloggedCandidate = ReputationQuestItemEvidence::IsUnloggedRepeatableCandidate(
+            logged, status == QUEST_STATUS_NONE, !quest->GetQuestMethod(), quest->IsRepeatable(),
+            periodic, itemOnly) || ReputationQuestItemEvidence::IsUnloggedOneTimeCandidate(
+            logged, status == QUEST_STATUS_NONE, !quest->GetQuestMethod(), quest->IsRepeatable(),
+            periodic, itemOnly, quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT));
+        if (completed || unloggedCandidate)
+        {
+            Creature* giver = GetNPCIfCanInteractWith(questGiver->GetGUID(), UNIT_NPC_FLAG_QUESTGIVER);
+            if (giver && giver == questGiver->ToCreature() && giver->hasInvolvedQuest(quest_id) &&
+                (completed || CanCompleteRepeatableQuest(quest)))
+            {
+                turnInCreatureEntry = giver->GetEntry();
+                requiredItemsPresent = ReputationQuestItemEvidence::ItemsPresent(
+                    quest->RequiredItemId, quest->RequiredItemCount,
+                    [this](uint32 item, uint32 count) { return HasItemCount(item, count, false); });
+            }
+        }
+    }
+
     for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
     {
         if (ItemTemplate const* itemTemplate = sObjectMgr->GetItemTemplate(quest->RequiredItemId[i]))
@@ -750,7 +787,7 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
         SendItemRetrievalMail(problematicItems);
     }
 
-    RewardReputation(quest);
+    RewardReputation(quest, turnInCreatureEntry, requiredItemsPresent);
 
     uint16 log_slot = FindQuestSlot(quest_id);
     if (log_slot < MAX_QUEST_LOG_SIZE)

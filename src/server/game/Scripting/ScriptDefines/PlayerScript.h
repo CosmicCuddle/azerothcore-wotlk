@@ -37,6 +37,8 @@ namespace WorldPackets::NPC
     class TrainerList;
 }
 
+struct ReputationRewardContext;
+
 enum PlayerHook
 {
     PLAYERHOOK_ON_PLAYER_JUST_DIED,
@@ -246,6 +248,7 @@ enum PlayerHook
     PLAYERHOOK_ON_MODIFY_TRAINER_OFFER,
     PLAYERHOOK_CAN_RESET_LEARNED_SPELL,
     PLAYERHOOK_ON_CALCULATE_ADDITIONAL_FERAL_WEAPON_AP,
+    PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD,
     PLAYERHOOK_END
 };
 
@@ -332,6 +335,10 @@ public:
 
     // Called when a player gains Reputation (before anything is given)
     virtual void OnPlayerGiveReputation(Player* /*player*/, int32 /*factionID*/, float& /*amount*/, ReputationSource /*repSource*/) { }
+
+    // Before primary or derived reputation is applied. Default preserves native behavior.
+    // Amount is a delta for incremental rewards, an absolute target otherwise.
+    virtual bool OnPlayerEvaluateReputationReward(Player* /*player*/, ReputationRewardContext const& /*context*/, uint32 /*primaryFaction*/, uint32 /*destinationFaction*/, bool /*incremental*/, bool /*spillover*/, float& /*amount*/) { return true; }
 
     // Called when a player learned new spell
     virtual void OnPlayerLearnSpell(Player* /*player*/, uint32 /*spellID*/) {}

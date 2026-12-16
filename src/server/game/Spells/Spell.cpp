@@ -3565,6 +3565,7 @@ bool Spell::UpdateChanneledTargetList()
 SpellCastResult Spell::prepare(SpellCastTargets const* targets, AuraEffect const* triggeredByAura)
 {
     Unit* unitCaster = m_caster->ToUnit();
+    _repPreparedCastItemEntry = m_CastItem ? m_CastItem->GetEntry() : 0;
     if (m_CastItem)
     {
         m_castItemGUID = m_CastItem->GetGUID();
@@ -5760,6 +5761,10 @@ void Spell::TakeRunePower(bool didHit)
 
 void Spell::TakeReagents()
 {
+    bool const observeRepSummon = CreatureSummonReputation::IsReviewedSpell(m_spellInfo->Id);
+    if (observeRepSummon)
+        _repSummonReagents.Begin();
+
     Unit* unitCaster = m_caster->ToUnit();
     if (!unitCaster)
         return;
@@ -5807,7 +5812,11 @@ void Spell::TakeReagents()
         if (m_targets.GetItemTargetEntry() == itemid)
             m_targets.SetItemTarget(nullptr);
 
+        // Observe the actual native removal, never remove an extra item.
+        uint32 const before = observeRepSummon ? p_caster->GetItemCount(itemid) : 0;
         p_caster->DestroyItemCount(itemid, itemcount, true);
+        if (observeRepSummon)
+            _repSummonReagents.Record(itemid, itemcount, before, p_caster->GetItemCount(itemid));
     }
 }
 

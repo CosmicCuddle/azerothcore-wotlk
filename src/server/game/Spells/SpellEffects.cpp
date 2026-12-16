@@ -1498,7 +1498,18 @@ void Spell::EffectSendEvent(SpellEffIndex effIndex)
     else if (InstanceScript* instanceScript = m_caster->GetInstanceScript())    // needed in case Player is the caster
         instanceScript->ProcessEvent(target, m_spellInfo->Effects[effIndex].MiscValue);
 
-    m_caster->GetMap()->ScriptsStart(sEventScripts, m_spellInfo->Effects[effIndex].MiscValue, m_caster, target);
+    Map* eventMap = m_caster->GetMap();
+    if (m_spellInfo->Id == 41004)
+    {
+        auto const observation = TerokkReputation::ObserveCast(m_spellInfo->Id,
+            m_spellInfo->Effects[effIndex].MiscValue, eventMap->GetId(), uint8(effIndex),
+            m_caster->GetGUID().GetRawValue(), m_caster->IsPlayer() && m_caster->IsInWorld(),
+            !HasTriggeredCastFlag(TRIGGERED_IGNORE_POWER_AND_REAGENT_COST), _repTerokkAltar);
+        eventMap->ScriptsStartWithTerokkObservation(sEventScripts, m_spellInfo->Effects[effIndex].MiscValue,
+            m_caster, target, observation);
+    }
+    else
+        eventMap->ScriptsStart(sEventScripts, m_spellInfo->Effects[effIndex].MiscValue, m_caster, target);
 }
 
 void Spell::EffectPowerBurn(SpellEffIndex effIndex)
@@ -2624,6 +2635,32 @@ void Spell::EffectSummonType(SpellEffIndex effIndex)
                                 continue;
 
                             summon->SetTempSummonType(summonType);
+
+                            // REP observation only. Do not change native creation fields,
+                            // summon behavior, or spell/reagent handling.
+                            if (CreatureSummonReputation::IsReviewedPair(m_spellInfo->Id, entry) &&
+                                summon->IsInWorld())
+                            {
+                                if (Map const* originMap = summon->FindMap())
+                                    if (originMap->GetId() == 530)
+                                    {
+                                        summon->_reputationSummonOrigin = CreatureSummonReputation::Capture(
+                                            m_spellInfo->Id, summon->GetEntry(), properties->Id, originMap->GetId(),
+                                            originMap->GetZoneId(summon->GetPhaseMask(), pos.GetPositionX(),
+                                                pos.GetPositionY(), pos.GetPositionZ()), uint8(effIndex),
+                                            unitCaster && unitCaster->IsPlayer() && m_caster == unitCaster &&
+                                                summoner == unitCaster && m_targets.GetUnitTargetGUID() == unitCaster->GetGUID(),
+                                            !HasTriggeredCastFlag(TRIGGERED_IGNORE_POWER_AND_REAGENT_COST),
+                                            summon->GetEntry() == entry && !summon->GetSpawnId() &&
+                                                unitCaster && summon->GetSummonerGUID() == unitCaster->GetGUID());
+                                        if (summon->_reputationSummonOrigin.spell)
+                                        {
+                                            summon->_reputationSummonOrigin.reagents = _repSummonReagents;
+                                            if (_repSkullPile.Matches(m_spellInfo->Id))
+                                                summon->_reputationSummonOrigin.skullPile = _repSkullPile;
+                                        }
+                                    }
+                            }
 
                             if (properties->Category == SUMMON_CATEGORY_ALLY)
                             {
@@ -4986,7 +5023,11 @@ void Spell::EffectReputation(SpellEffIndex effIndex)
         return;
 
     repChange = player->CalculateReputationGain(REPUTATION_SOURCE_SPELL, 0, repChange, factionId);
-    player->GetReputationMgr().ModifyReputation(factionEntry, repChange);
+    ReputationRewardContext context{ReputationRewardKind::Spell, m_spellInfo->Id, factionId};
+    context.SpellEffectIndex = uint8(effIndex);
+    context.CastItemEntry = _repPreparedCastItemEntry;
+    context.DirectSelfCast = m_caster == player && GetOriginalCaster() == player;
+    player->GetReputationMgr().ModifyReputationWithContext(factionEntry, repChange, context);
 }
 
 void Spell::EffectQuestComplete(SpellEffIndex effIndex)

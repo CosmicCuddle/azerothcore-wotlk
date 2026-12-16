@@ -19,6 +19,8 @@
 #define __SPELL_H
 
 #include "ConditionMgr.h"
+#include "CreatureSummonReputationOrigin.h"
+#include "TerokkReputationEvent.h"
 #include "GridDefines.h"
 #include "LootMgr.h"
 #include "PathGenerator.h"
@@ -298,6 +300,7 @@ class Spell
 {
     friend void Unit::SetCurrentCastedSpell(Spell* pSpell);
     friend class SpellScript;
+    friend class Unit;
 public:
     Spell(WorldObject* caster, SpellInfo const* info, TriggerCastFlags triggerFlags, ObjectGuid originalCasterGUID = ObjectGuid::Empty, bool skipCheck = false);
     ~Spell();
@@ -803,6 +806,11 @@ public:
     TriggerCastFlags _triggeredCastFlags;
     bool _fromPreDeathAura{false};
     bool _suppressCastItemConsumption{false};
+    // REP identity captured at prepare; TakeCastItem may clear m_CastItem before impact.
+    uint32 _repPreparedCastItemEntry{0};
+    CreatureSummonReputation::ReagentObservation _repSummonReagents{};
+    CreatureSummonReputation::SkullPileObservation _repSkullPile{};
+    TerokkReputation::AltarObservation _repTerokkAltar{};
 
     // if need this can be replaced by Aura copy
     // we can't store original aura link to prevent access to deleted auras
