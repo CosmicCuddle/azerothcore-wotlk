@@ -64,6 +64,7 @@ class Map;
 class MotionTransport;
 class OutdoorPvP;
 class Player;
+struct ReputationRewardContext;
 class Quest;
 class ScriptMgr;
 class Spell;
@@ -326,6 +327,7 @@ public: /* PlayerScript */
     bool OnPlayerReputationChange(Player* player, uint32 factionID, int32& standing, bool incremental);
     void OnPlayerReputationRankChange(Player* player, uint32 factionID, ReputationRank newRank, ReputationRank oldRank, bool increased);
     void OnPlayerGiveReputation(Player* player, int32 factionID, float& amount, ReputationSource repSource);
+    bool OnPlayerEvaluateReputationReward(Player* player, ReputationRewardContext const& context, uint32 primaryFaction, uint32 destinationFaction, bool incremental, bool spillover, float& amount);
     void OnPlayerLearnSpell(Player* player, uint32 spellID);
     void OnPlayerForgotSpell(Player* player, uint32 spellID);
     void OnPlayerDuelRequest(Player* target, Player* challenger);
