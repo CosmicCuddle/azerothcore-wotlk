@@ -11,6 +11,14 @@ constexpr bool IsUnloggedRepeatableCandidate(bool logged, bool statusNone, bool 
 {
     return !logged && statusNone && methodZero && repeatable && !periodic && itemOnly;
 }
+// One-time native method-zero item hand-in: evidence only, never quest access.
+// Native CanCompleteRepeatableQuest must still pass (also used by the native
+// method-zero quest menu). Exclude event and periodic quests.
+constexpr bool IsUnloggedOneTimeCandidate(bool logged, bool statusNone, bool methodZero,
+    bool repeatable, bool periodic, bool itemOnly, bool event)
+{
+    return !logged && statusNone && methodZero && !repeatable && !periodic && itemOnly && !event;
+}
 template <std::size_t N, class HasItem>
 bool ItemsPresent(std::uint32_t const (&ids)[N], std::uint32_t const (&counts)[N], HasItem hasItem)
 {

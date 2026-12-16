@@ -681,7 +681,7 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
 
     uint32 quest_id = quest->GetQuestId();
 
-    // Observe a logged NPC turn-in or native-eligible unlogged repeatable item
+    // Observe a logged NPC turn-in or native-eligible unlogged method-zero item
     // turn-in before consumption. Provenance only: never veto a quest here.
     uint32 turnInCreatureEntry = 0;
     bool requiredItemsPresent = false;
@@ -697,9 +697,12 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
         for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
             if (quest->RequiredNpcOrGo[i] || quest->RequiredNpcOrGoCount[i])
                 itemOnly = false;
+        bool const periodic = quest->IsDaily() || quest->IsWeekly() || quest->IsMonthly() || quest->IsSeasonal();
         bool const unloggedCandidate = ReputationQuestItemEvidence::IsUnloggedRepeatableCandidate(
             logged, status == QUEST_STATUS_NONE, !quest->GetQuestMethod(), quest->IsRepeatable(),
-            quest->IsDaily() || quest->IsWeekly() || quest->IsMonthly() || quest->IsSeasonal(), itemOnly);
+            periodic, itemOnly) || ReputationQuestItemEvidence::IsUnloggedOneTimeCandidate(
+            logged, status == QUEST_STATUS_NONE, !quest->GetQuestMethod(), quest->IsRepeatable(),
+            periodic, itemOnly, quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT));
         if (completed || unloggedCandidate)
         {
             Creature* giver = GetNPCIfCanInteractWith(questGiver->GetGUID(), UNIT_NPC_FLAG_QUESTGIVER);
