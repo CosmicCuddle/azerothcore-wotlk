@@ -153,7 +153,9 @@ public:
 static uint64 Scalar(MySQLConnection& connection, std::string const& sql)
 {
     std::unique_ptr<ResultSet> row(connection.Query(sql));
-    return row && row->GetRowCount()==1 ? row->Fetch()[0].Get<uint64>() : 0;
+    // Direct MySQLConnection::Query returns an unpositioned text result.
+    // Unlike DatabaseWorkerPool::Query, it does not call NextRow().
+    return row && row->GetRowCount()==1 && row->NextRow() ? row->Fetch()[0].Get<uint64>() : 0;
 }
 static bool ProbeValue(SQLQueryHolder<SnapshotProbeConnection> const& holder,
                        std::size_t index,uint32 expected)
@@ -233,11 +235,24 @@ static void CheckInterleavedSnapshot(std::string const& connection,bool interrup
     // and preimage. The named locks and optional KILL are fixture-only.
     MySQLConnectionInfo info(connection);
     SnapshotProbeConnection writer(info);
-    if (writer.Open() || !writer.PrepareStatements() ||
-        Scalar(writer,"SELECT IF(DATABASE()='ip_paid_harness',1,0)")!=1 ||
-        Scalar(writer,"SELECT GET_LOCK('cosmic_alt_probe_gate',0)")!=1)
+    if (writer.Open())
     {
-        Check(false,"snapshot probe setup");
+        Check(false,"snapshot probe opens dedicated connection");
+        return;
+    }
+    if (!writer.PrepareStatements())
+    {
+        Check(false,"snapshot probe prepares dedicated catalogue");
+        return;
+    }
+    if (Scalar(writer,"SELECT IF(DATABASE()='ip_paid_harness',1,0)")!=1)
+    {
+        Check(false,"snapshot probe confirms exact disposable schema");
+        return;
+    }
+    if (Scalar(writer,"SELECT GET_LOCK('cosmic_alt_probe_gate',0)")!=1)
+    {
+        Check(false,"snapshot probe acquires test gate");
         return;
     }
     std::promise<uint64> identity;
