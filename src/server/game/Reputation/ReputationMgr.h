@@ -71,6 +71,7 @@ public:                                                 // constructors and glob
         _visibleFactionCount(0), _honoredFactionCount(0), _reveredFactionCount(0), _exaltedFactionCount(0), _sendFactionIncreased(false) {}
     ~ReputationMgr() {}
 
+    void InitializeForNewCharacter();
     void SaveToDB(CharacterDatabaseTransaction trans);
     void LoadFromDB(PreparedQueryResult result);
 public:                                                 // statics
