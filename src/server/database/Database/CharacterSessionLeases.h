@@ -20,7 +20,7 @@ namespace Acore::CharacterWriteOrdering
         std::uint64_t epoch; // globally non-reused durable admission epoch
     };
 
-    enum class LeaseState : std::uint8_t { Loading, SnapshotPending, Active, Closing };
+    enum class LeaseState : std::uint8_t { Loading, SnapshotPending, ConstructingPlayer, Active, Closing };
 
     // A process-local ordered query ticket is not a durable lease fence.
     // The adapter must bind it to exactly one submitted holder.
@@ -63,6 +63,7 @@ namespace Acore::CharacterWriteOrdering
         bool finalSaveSettled;
         bool noEarlierOrPendingWriters;
         bool durableAdmissionReleased;
+        bool ownerDetached; // positive evidence: no Player remains attached
     };
 
     class SessionLeases
@@ -81,7 +82,7 @@ namespace Acore::CharacterWriteOrdering
             if (!OnOwner() || _closed || !id.guid || !id.account || !id.epoch ||
                 _leases.size() >= _limit || _leases.count(id.guid))
                 return false;
-            return _leases.emplace(id.guid, Entry{id,0,0,0,LeaseState::Loading}).second;
+            return _leases.emplace(id.guid, Entry{id,0,0,0,LeaseState::Loading,false}).second;
         }
 
         // Before submitting a login query holder, the durable adapter must
@@ -112,7 +113,25 @@ namespace Acore::CharacterWriteOrdering
                 entry->queryTicket != proof.snapshot.queryTicket ||
                 !proof.orderedLoginSnapshot || !proof.durableFenceStillCurrent)
                 return false;
+            // Successful snapshot authorizes construction, not an active
+            // Player. LoadFromDB may still fail or be canceled.
+            entry->state = LeaseState::ConstructingPlayer;
+            return true;
+        }
+
+        // Only after successful construction on the owning context. The
+        // adapter must also account for any initialization writers before
+        // admission or cleanup. A canceled construction cannot activate.
+        bool ConfirmPlayerAttached(SnapshotIdentity const& snapshot,
+            bool exactPlayerAttached, bool durableFenceStillCurrent)
+        {
+            Entry* entry = Match(snapshot.owner);
+            if (!entry || _closed || entry->state != LeaseState::ConstructingPlayer ||
+                entry->fence != snapshot.fence || entry->queryTicket != snapshot.queryTicket ||
+                !exactPlayerAttached || !durableFenceStillCurrent)
+                return false;
             entry->queryTicket = 0;
+            entry->playerAttached = true;
             entry->state = LeaseState::Active;
             return true;
         }
@@ -167,7 +186,7 @@ namespace Acore::CharacterWriteOrdering
         {
             auto const* entry = Match(id);
             return entry && entry->state == LeaseState::Closing && fence &&
-                entry->fence == fence && !entry->operation && !entry->queryTicket;
+                entry->fence == fence && entry->playerAttached && !entry->operation && !entry->queryTicket;
         }
 
         // Even canceled loading must have authoritative release evidence.
@@ -180,7 +199,7 @@ namespace Acore::CharacterWriteOrdering
             if (!entry || entry->state != LeaseState::Closing ||
                 entry->fence != proof.fence || entry->operation ||
                 !proof.finalSaveSettled || !proof.noEarlierOrPendingWriters ||
-                !proof.durableAdmissionReleased)
+                !proof.durableAdmissionReleased || !proof.ownerDetached)
                 return false;
             _leases.erase(proof.identity.guid);
             return true;
@@ -203,6 +222,7 @@ namespace Acore::CharacterWriteOrdering
             std::uint64_t operation;
             std::uint64_t queryTicket;
             LeaseState state;
+            bool playerAttached;
         };
 
         bool OnOwner() const { return std::this_thread::get_id() == _owner; }

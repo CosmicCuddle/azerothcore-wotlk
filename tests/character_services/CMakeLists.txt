@@ -51,5 +51,8 @@ alt_progression_test(alt_checked_transaction
 foreach(name alt_session_lease_harness alt_leased_purchase_lifecycle_harness alt_leased_restart_harness)
   alt_progression_test(${name} "${ALT_PROGRESSION_IP_SOURCE}/tests/db_harness/${name}.cpp" TRUE)
 endforeach()
+alt_progression_test(alt_bound_login_snapshot_harness
+  "${CMAKE_CURRENT_LIST_DIR}/bound_login_snapshot_harness.cpp" TRUE)
 add_custom_target(alt_progression_db_build DEPENDS alt_checked_transaction
-  alt_session_lease_harness alt_leased_purchase_lifecycle_harness alt_leased_restart_harness)
+  alt_session_lease_harness alt_leased_purchase_lifecycle_harness alt_leased_restart_harness
+  alt_bound_login_snapshot_harness)

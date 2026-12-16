@@ -1,0 +1,151 @@
+// Disposable hosted MySQL only. Connects the real snapshot holder to the
+// existing durable lease fixture, not a production admission implementation.
+#include "alt_session_lease_transactions.h"
+#include "BoundLoginSnapshot.h"
+#include "MySQLThreading.h"
+#include "QueryResult.h"
+#include "Field.h"
+#include <cstdio>
+#include <sstream>
+#include <vector>
+
+using namespace AltSessionHarness;
+using namespace Acore::CharacterWriteOrdering;
+static unsigned failures=0;
+static void Check(bool ok,char const* text)
+{
+    std::printf("%s: %s\n",ok?"PASS":"FAIL",text);
+    if (!ok) ++failures;
+}
+static bool SafeConnection(std::string const& connection)
+{
+    std::istringstream in(connection);
+    std::vector<std::string> fields;
+    std::string field;
+    while (std::getline(in,field,';')) fields.push_back(field);
+    return fields.size()==5 && fields[0]=="127.0.0.1" &&
+        fields[2]=="harness" && fields[4]=="ip_paid_harness";
+}
+static bool Predicate(std::string const& sql)
+{
+    auto row=CharacterDatabase.Query("SELECT IF(({}),1,0)",sql);
+    return row && row->Fetch()[0].Get<uint32>()==1;
+}
+static bool Execute(CharacterDatabaseTransaction tx)
+{
+    return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get();
+}
+static uint64 Epoch(Owner const& owner)
+{
+    auto row=CharacterDatabase.Query(ExactEpoch(owner));
+    return row ? row->Fetch()[0].Get<uint64>() : 0;
+}
+static bool Current(Owner const& owner)
+{
+    return Predicate(OwnedActive(owner,1)+" AND "+ClearOperation(owner));
+}
+static bool Released(Owner const& owner,uint64 epoch)
+{
+    return Predicate(StringFormat(
+        "EXISTS (SELECT 1 FROM harness_alt_lease_release WHERE epoch={} AND guid={} AND account_id={} AND final_revision=1)"
+        " AND NOT EXISTS (SELECT 1 FROM harness_alt_lease_active WHERE guid={})",
+        epoch,owner.guid,owner.account,owner.guid));
+}
+static std::shared_ptr<CharacterDatabaseQueryHolder> Holder(uint32 guid)
+{
+    auto holder=std::make_shared<CharacterDatabaseQueryHolder>();
+    holder->SetSize(1);
+    auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER);
+    stmt->SetData(0,guid);
+    if (!holder->SetPreparedQuery(0,stmt))
+        return {};
+    return holder;
+}
+
+int main(int argc,char** argv)
+{
+    if (argc!=2 || !SafeConnection(argv[1])) return 2;
+    MySQL::Library_Init();
+    CharacterDatabase.SetConnectionInfo(argv[1],2,1);
+    if (CharacterDatabase.Open() || !CharacterDatabase.PrepareStatements()) return 2;
+    if (!Predicate("BINARY DATABASE()=BINARY 'ip_paid_harness'"
+        " AND EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"
+        " AND NOT EXISTS (SELECT 1 FROM harness_alt_lease_active WHERE guid=1220)"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1220)"))
+    { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
+
+    SessionLeases leases;
+    // Synthetic fixture is exclusive apart from controlled test operations.
+    // Earlier writer drain and detached-player proofs are fixture assumptions,
+    // NOT assertions about a real WorldSession or production writers.
+    Owner first{1220,1,"C05C0000000000000000000000000001"};
+    bool const claimed=Execute(Claim(first));
+    auto epoch=Epoch(first);
+    SessionIdentity id{first.guid,first.account,epoch};
+    SnapshotIdentity identity{id,1,1};
+    auto exact=Holder(first.guid), other=Holder(first.guid);
+    BoundLoginSnapshot binding;
+    bool const ready=claimed && epoch && Current(first) && leases.BeginLoad(id) &&
+        binding.Authorize(leases,{identity,true,true,true},exact);
+    Check(ready,"durable claim authorizes exact holder before submission");
+    if (!ready || !other) { CharacterDatabase.Close(); MySQL::Library_End(); return 1; }
+    auto otherRead=CharacterDatabase.DelayQueryHolderSnapshotOnce(other);
+    otherRead.m_future.get();
+    Check(other->HasCompletedReadOnlySnapshot() && !binding.Complete(leases,*other,Current(first)),
+        "different successful holder cannot activate exact binding");
+    auto read=CharacterDatabase.DelayQueryHolderSnapshotOnce(exact);
+    read.m_future.get();
+    Check(binding.Complete(leases,*exact,Current(first)) &&
+        !binding.Complete(leases,*exact,Current(first)) &&
+        !leases.MayAdmitOrdinaryWork(id,1),"exact snapshot accepted once but not active during construction");
+    Check(leases.BeginClose(id) && !leases.MayPrepareFinalSave(id,1),
+        "failed construction cannot prepare final Player save");
+    Check(Execute(Release(first,1)) && Released(first,epoch) &&
+        leases.Retire({id,1,true,true,true,true}),"failed construction retires only after durable release");
+
+    Owner second{1220,1,"C05C0000000000000000000000000002"};
+    bool const secondClaim=Execute(Claim(second));
+    auto nextEpoch=Epoch(second);
+    SessionIdentity next{second.guid,second.account,nextEpoch};
+    SnapshotIdentity nextIdentity{next,1,2};
+    auto pending=Holder(second.guid);
+    BoundLoginSnapshot nextBinding;
+    bool const nextReady=secondClaim && nextEpoch>epoch && Current(second) &&
+        leases.BeginLoad(next) && nextBinding.Authorize(leases,{nextIdentity,true,true,true},pending);
+    Check(nextReady,"successor receives distinct durable epoch and query identity");
+    if (!nextReady) { CharacterDatabase.Close(); MySQL::Library_End(); return 1; }
+    auto pendingRead=CharacterDatabase.DelayQueryHolderSnapshotOnce(pending);
+    Check(leases.BeginClose(next),"cancel while holder is in flight");
+    pendingRead.m_future.get();
+    Check(pending->HasCompletedReadOnlySnapshot() &&
+        !nextBinding.Complete(leases,*pending,Current(second)) &&
+        !leases.MayPrepareFinalSave(next,1),"late successful canceled holder cannot activate");
+    Check(Execute(Release(second,1)) && Released(second,nextEpoch) &&
+        leases.Retire({next,1,true,true,true,true}),"drained canceled holder releases exact lease");
+
+    Owner third{1220,1,"C05C0000000000000000000000000003"};
+    bool const thirdClaim=Execute(Claim(third));
+    auto thirdEpoch=Epoch(third);
+    SessionIdentity thirdId{third.guid,third.account,thirdEpoch};
+    SnapshotIdentity thirdIdentity{thirdId,1,3};
+    auto stale=Holder(third.guid);
+    BoundLoginSnapshot staleBinding;
+    bool const thirdReady=thirdClaim && thirdEpoch>nextEpoch && Current(third) &&
+        leases.BeginLoad(thirdId) && staleBinding.Authorize(leases,{thirdIdentity,true,true,true},stale);
+    Check(thirdReady,"third exact lease acquired");
+    if (!thirdReady) { CharacterDatabase.Close(); MySQL::Library_End(); return 1; }
+    auto staleRead=CharacterDatabase.DelayQueryHolderSnapshotOnce(stale);
+    staleRead.m_future.get();
+    // Explicit test injection: retire durable claim before delivery, so the
+    // post-query fence check must reject even a successful SQL snapshot.
+    Check(Execute(Release(third,1)) && Released(third,thirdEpoch),"inject retired durable fence");
+    Check(stale->HasCompletedReadOnlySnapshot() && !Current(third) &&
+        !staleBinding.Complete(leases,*stale,Current(third)) &&
+        !leases.MayAdmitOrdinaryWork(thirdId,1),"successful snapshot with retired durable fence is rejected");
+    Check(leases.BeginClose(thirdId) && leases.Retire({thirdId,1,true,true,true,true}) &&
+        leases.Drained(),"exact local retirement after authoritative release");
+    Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
+        "no login fixture modifies character gold");
+    CharacterDatabase.Close(); MySQL::Library_End();
+    return failures?1:0;
+}

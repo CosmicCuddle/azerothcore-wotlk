@@ -31,6 +31,13 @@ int main()
     wrongThread.join();
     assert(leases.Admit({sa,true,true}));
     assert(!leases.Admit({sa,true,true})); // replayed holder
+    assert(!leases.MayAdmitOrdinaryWork(a,1)); // construction is not active
+    assert(!leases.HoldPurchase(a,1,700));
+    assert(!leases.ConfirmPlayerAttached(sa,false,true));
+    assert(!leases.ConfirmPlayerAttached(sa,true,false));
+    assert(!leases.ConfirmPlayerAttached({a,1,801},true,true));
+    assert(leases.ConfirmPlayerAttached(sa,true,true));
+    assert(!leases.ConfirmPlayerAttached(sa,true,true));
     assert(leases.MayAdmitOrdinaryWork(a,1));
     assert(!leases.MayAdmitOrdinaryWork(next,1));
     assert(leases.HoldPurchase(a,1,700));
@@ -39,10 +46,11 @@ int main()
     assert(leases.BeginLoad(b));
     assert(leases.AuthorizeSnapshot({sb,true,true,true}));
     assert(leases.Admit({sb,true,true}));
+    assert(leases.ConfirmPlayerAttached(sb,true,true));
     assert(leases.MayAdmitOrdinaryWork(b,2));
     assert(leases.BeginClose(a) && !leases.BeginLoad(next));
     assert(!leases.MayPrepareFinalSave(a,1));
-    assert(!leases.Retire({a,1,true,true,true}));
+    assert(!leases.Retire({a,1,true,true,true,true}));
     assert(!leases.ResolvePurchase({next,1,700,true,true,true}));
     assert(!leases.ResolvePurchase({a,2,700,true,true,true}));
     assert(!leases.ResolvePurchase({a,1,701,true,true,true}));
@@ -50,24 +58,36 @@ int main()
     assert(leases.ResolvePurchase({a,1,700,true,true,true}));
     assert(!leases.MayAdmitOrdinaryWork(a,1));
     assert(leases.MayPrepareFinalSave(a,1));
-    assert(!leases.Retire({a,1,false,true,true}));
-    assert(leases.Retire({a,1,true,true,true}));
+    assert(!leases.Retire({a,1,false,true,true,true}));
+    assert(!leases.Retire({a,1,true,true,true,false})); // still attached
+    assert(leases.Retire({a,1,true,true,true,true}));
     assert(leases.BeginLoad(next));
     assert(!leases.Admit({sa,true,true})); // old holder callback
     assert(leases.AuthorizeSnapshot({sn,true,true,true}));
     assert(leases.BeginClose(next)); // disconnect during pending holder
     assert(!leases.Admit({sn,true,true}));
     assert(!leases.MayPrepareFinalSave(next,3)); // never loaded a Player
-    assert(!leases.Retire({next,0,true,true,true}));
-    assert(!leases.Retire({next,3,true,false,true})); // holder not drained
-    assert(!leases.Retire({next,3,true,true,false})); // claim not released
-    assert(leases.Retire({next,3,true,true,true}));
+    assert(!leases.Retire({next,0,true,true,true,true}));
+    assert(!leases.Retire({next,3,true,false,true,true})); // holder not drained
+    assert(!leases.Retire({next,3,true,true,false,true})); // claim not released
+    assert(leases.Retire({next,3,true,true,true,true}));
     SessionIdentity cancel{10,42,103};
     assert(leases.BeginLoad(cancel));
     assert(leases.BeginClose(cancel)); // cancellation before authorization
     assert(!leases.AuthorizeSnapshot({{cancel,4,803},true,true,true}));
-    assert(!leases.Retire({cancel,0,true,true,false}));
-    assert(leases.Retire({cancel,0,true,true,true}));
+    assert(!leases.Retire({cancel,0,true,true,false,true}));
+    assert(leases.Retire({cancel,0,true,true,true,true}));
+    SessionIdentity failedLoad{10,42,105};
+    SnapshotIdentity failedSnapshot{failedLoad,6,805};
+    assert(leases.BeginLoad(failedLoad));
+    assert(leases.AuthorizeSnapshot({failedSnapshot,true,true,true}));
+    assert(leases.Admit({failedSnapshot,true,true}));
+    assert(leases.BeginClose(failedLoad)); // LoadFromDB failed
+    assert(!leases.ConfirmPlayerAttached(failedSnapshot,true,true));
+    assert(!leases.MayPrepareFinalSave(failedLoad,6));
+    assert(!leases.Retire({failedLoad,6,true,false,true,true})); // init writes not drained
+    assert(!leases.Retire({failedLoad,6,true,true,true,false})); // detach not verified
+    assert(leases.Retire({failedLoad,6,true,true,true,true}));
     SessionIdentity shutdown{10,42,104};
     SnapshotIdentity ss{shutdown,5,804};
     assert(leases.BeginLoad(shutdown));
@@ -78,7 +98,7 @@ int main()
     assert(!leases.MayAdmitOrdinaryWork(b,2));
     assert(leases.BeginClose(shutdown));
     assert(!leases.MayPrepareFinalSave(shutdown,5));
-    assert(leases.Retire({shutdown,5,true,true,true}));
+    assert(leases.Retire({shutdown,5,true,true,true,true}));
     assert(leases.BeginClose(b));
-    assert(leases.Retire({b,2,true,true,true}) && leases.Drained());
+    assert(leases.Retire({b,2,true,true,true,true}) && leases.Drained());
 }
