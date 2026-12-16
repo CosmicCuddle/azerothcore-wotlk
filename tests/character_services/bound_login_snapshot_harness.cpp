@@ -1,6 +1,7 @@
 // Disposable hosted MySQL only. Connects the real snapshot holder to the
 // existing durable lease fixture, not a production admission implementation.
 #include "alt_session_lease_transactions.h"
+#include "fenced_character_save_fixture.h"
 #include "BoundLoginSnapshot.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 #include <chrono>
@@ -152,6 +153,63 @@ static bool OrderedReadWrite()
         leases.Retire({identity,1,true,true,true,true}) && leases.Drained();
 }
 
+// Exercise actual durable save fencing, independently of in-memory
+// permits. All writes are synthetic and use the same active lease row as IP.
+static bool FencedSaves()
+{
+    using namespace AltSaveHarness;
+    Owner owner{1220,1,"C05C0000000000000000000000000005"};
+    if (!Execute(Claim(owner))) return false;
+    auto const epoch=Epoch(owner);
+    if (!epoch || !Current(owner)) return false;
+    Save initial{owner,epoch,1,10001,750000,720000};
+    Check(!Execute(Settle(initial,true,true)) && Current(owner) &&
+        Predicate(Money(initial,750000)+" AND NOT EXISTS (SELECT 1 FROM harness_alt_save_journal WHERE save_id=10001)"),
+        "save effect and fence roll back together after injected failure");
+    Check(Execute(Settle(initial,false)) && Predicate(Proof(initial,false)),
+        "positive no-effect resolution advances original save fence");
+    Check(!Execute(Settle(initial,true)) && Predicate(Proof(initial,false)),
+        "late save cannot apply after durable no-effect resolution");
+
+    Save normal{owner,epoch,2,10002,750000,730000};
+    Check(Execute(Settle(normal,true)) && Predicate(Proof(normal,true)),
+        "ordinary save commits gold fence and exact journal together");
+    Check(!Execute(Settle(normal,true)) && Predicate(Proof(normal,true)),
+        "duplicate ordinary save cannot repeat effects");
+    auto wrong=normal;
+    ++wrong.id;
+    ++wrong.revision;
+    wrong.owner.account=2;
+    Check(!Execute(Settle(wrong,true)) && Predicate(Proof(normal,true)),
+        "wrong account cannot advance active save fence");
+
+    Save race{owner,epoch,3,10003,730000,750000};
+    auto effect=CharacterDatabase.AsyncCommitTransactionOnce(Settle(race,true));
+    auto reject=CharacterDatabase.AsyncCommitTransactionOnce(Settle(race,false));
+    bool const applied=effect.m_future.get(), rejected=reject.m_future.get();
+    Check(applied!=rejected && Predicate(Proof(race,applied)) &&
+        !Predicate(Proof(race,!applied)),"concurrent save and no-effect resolution have one durable winner");
+    if (!Predicate(Proof(race,applied))) return false;
+    // A late transaction built under this old epoch but not yet submitted.
+    Save stale{owner,epoch,4,10004,applied?750000u:730000u,1};
+    auto staleTx=Settle(stale,true);
+    if (!Execute(Release(owner,4))) return false;
+    Owner successor{1220,1,"C05C0000000000000000000000000006"};
+    if (!Execute(Claim(successor))) return false;
+    auto const newer=Epoch(successor);
+    Check(newer>epoch && Current(successor) && !Execute(std::move(staleTx)) &&
+        Current(successor) && Predicate(Money(stale,stale.before)),
+        "previous session save cannot overwrite successor gold or revision");
+    Save restore{successor,newer,1,10005,stale.before,750000};
+    if (!Execute(Settle(restore,true)) || !Predicate(Proof(restore,true))) return false;
+    Check(!Execute(Release(owner,4)) && Predicate(Proof(restore,true)),
+        "old session retirement cannot release successor save fence");
+    return Execute(Release(successor,2)) &&
+        Predicate(StringFormat("EXISTS (SELECT 1 FROM harness_alt_lease_release WHERE epoch={} AND guid=1220 AND account_id=1 AND final_revision=2)"
+            " AND NOT EXISTS (SELECT 1 FROM harness_alt_lease_active WHERE guid=1220)",newer)) &&
+        Predicate(Money(restore,750000));
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -235,6 +293,7 @@ int main(int argc,char** argv)
     Check(leases.BeginClose(thirdId) && leases.Retire({thirdId,1,true,true,true,true}) &&
         leases.Drained(),"exact local retirement after authoritative release");
     Check(OrderedReadWrite(),"shared read/write ordering fixture retires cleanly");
+    Check(FencedSaves(),"durable ordinary save fence fixture retires cleanly");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
