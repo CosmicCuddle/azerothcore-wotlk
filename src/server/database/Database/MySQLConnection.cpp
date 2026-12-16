@@ -432,10 +432,10 @@ bool MySQLConnection::ExecuteTransactionOnce(std::shared_ptr<TransactionBase> co
         else if (data.type == SQL_ELEMENT_PREPARED)
         {
             auto const* stmt = std::get_if<PreparedStatementBase*>(&data.element);
-            if (!stmt || !*stmt)
+            if (!stmt || !*stmt || (*stmt)->GetIndex() >= m_stmts.size())
                 return false;
             auto* prepared = GetPreparedStatement((*stmt)->GetIndex());
-            if (!prepared || !IsCheckedTransactionDml(prepared->getQueryString()))
+            if (!prepared || !IsCheckedTransactionDml(prepared->m_queryString))
                 return false;
         }
         else
