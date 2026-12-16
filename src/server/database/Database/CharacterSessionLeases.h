@@ -75,7 +75,7 @@ namespace Acore::CharacterWriteOrdering
         bool Admit(AdmissionEvidence const& proof)
         {
             Entry* entry = Match(proof.identity);
-            if (_closed || !entry || entry->state != LeaseState::Loading ||
+            if (!entry || _closed || entry->state != LeaseState::Loading ||
                 !proof.fence || !proof.ownershipVerified ||
                 !proof.earlierWritersDrained || !proof.unresolvedSlotClear ||
                 !proof.orderedLoginSnapshot)
@@ -88,7 +88,7 @@ namespace Acore::CharacterWriteOrdering
         bool MayAdmitOrdinaryWork(SessionIdentity id, std::uint64_t fence) const
         {
             auto const* entry = Match(id);
-            return !_closed && entry && entry->state == LeaseState::Active &&
+            return entry && !_closed && entry->state == LeaseState::Active &&
                 fence && entry->fence == fence && !entry->operation;
         }
 
