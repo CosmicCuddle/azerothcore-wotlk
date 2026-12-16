@@ -756,6 +756,9 @@ bool Player::Create(ObjectGuid::LowType guidlow, CharacterCreateInfo* createInfo
 
     CheckAllAchievementCriteria();
 
+    // CosmicCuddle: persist the racial capital baseline before the initial character save.
+    m_reputationMgr->InitializeForNewCharacter();
+
     return true;
 }
 
