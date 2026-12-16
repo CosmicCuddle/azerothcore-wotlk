@@ -1,0 +1,121 @@
+name: Cosmic Alt Progression - isolated MySQL tests only
+on:
+  push:
+    branches:
+      - test/alt-progression-disposable-mysql-20261216
+    paths:
+      - .github/workflows/cosmic-alt-progression-disposable-mysql-20261216.yml
+
+permissions:
+  contents: read
+jobs:
+  disposable-mysql:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout pinned Core
+        uses: actions/checkout@v4
+        with:
+          ref: 2f397eaa6692c748e38abbee95b3132d250f06af
+          path: core
+          persist-credentials: false
+      - name: Checkout pinned Individual Progression
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 5627e9e134aec07e25ee4f0e227d7a8a0fafb8bc
+          path: ip
+          persist-credentials: false
+      - name: Checkout pinned Character Services
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
+          path: cs
+          persist-credentials: false
+      - name: Verify exact revisions and install isolated runner dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C core rev-parse HEAD)" = 2f397eaa6692c748e38abbee95b3132d250f06af
+          test "$(git -C ip rev-parse HEAD)" = 5627e9e134aec07e25ee4f0e227d7a8a0fafb8bc
+          test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+      - name: Configure and compile only the approved test targets (-j8)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-build" \
+            -DAPPS_BUILD=auth-only -DSCRIPTS=none -DMODULES=none -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
+            -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
+            -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs"
+          cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_policy_build -j8
+          cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_db_build -j8
+      - name: Execute the eight standalone tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/alt-build/alt-progression-tests"
+          for test in alt_character_write_ordering alt_ordered_character_transaction_dispatcher alt_character_session_leases alt_purchase_contract alt_purchase_readback alt_tariff_policy alt_travel_policy alt_reference_policy; do
+            echo "RUN $test"
+            timeout 60 "$BIN/$test"
+            echo "PASS $test"
+          done
+      - name: Create fresh disposable MySQL and run real database tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          # Unique fresh container. No host DB, mounted data, secrets, or owner backup.
+          DB="alt-progression-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker run -d --name "$DB" -e MYSQL_ROOT_PASSWORD=fixture-root-only \
+            -p 127.0.0.1::3306 mysql:8.4
+          trap 'docker logs --tail 80 "$DB" || true; docker rm -f -v "$DB" >/dev/null || true' EXIT
+          mysql_root() { docker exec -i -e MYSQL_PWD=fixture-root-only "$DB" mysql --protocol=socket -uroot "$@"; }
+          ready=0
+          for i in $(seq 1 90); do
+            if mysql_root -N -e 'SELECT 1' >/dev/null 2>&1; then ready=1; break; fi
+            sleep 2
+          done
+          test "$ready" = 1
+          docker inspect --format '{{.Image}}' "$DB"
+          mysql_root -e 'SELECT VERSION(), @@sql_mode, @@port'
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='ip_paid_harness'")" = 0
+          mysql_root <<'SQL'
+          CREATE DATABASE ip_paid_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER 'harness'@'%' IDENTIFIED BY 'harness';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'%';
+          SQL
+          # Historical base dump includes DROP TABLE, but the just-created
+          # schema is empty and exists only inside this disposable container.
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ip_paid_harness'")" = 0
+          for f in "$GITHUB_WORKSPACE"/core/data/sql/base/db_characters/*.sql; do
+            mysql_root ip_paid_harness < "$f"
+          done
+          H="$GITHUB_WORKSPACE/ip/tests/db_harness"
+          for f in harness_setup.sql alt_purchase_schema_candidate.sql alt_purchase_assertions.sql alt_purchase_fixtures.sql alt_session_lease_schema.sql alt_session_lease_fixtures.sql alt_leased_effect_schema.sql alt_leased_purchase_fixtures.sql alt_leased_restart_fixtures.sql; do
+            echo "LOAD $f"
+            mysql_root ip_paid_harness < "$H/$f"
+          done
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
+          port="$(docker port "$DB" 3306/tcp | sed -n 's/^127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p')"
+          test -n "$port"
+          CONN="127.0.0.1;$port;harness;harness;ip_paid_harness"
+          BIN="$RUNNER_TEMP/alt-build/alt-progression-tests"
+          for test in alt_checked_transaction alt_session_lease_harness alt_leased_purchase_lifecycle_harness; do
+            echo "RUN $test"
+            timeout 180 "$BIN/$test" "$CONN"
+            echo "PASS $test"
+          done
+          for phase in seed resolve-only retire-only resume; do
+            echo "RUN alt_leased_restart_harness $phase"
+            timeout 180 "$BIN/alt_leased_restart_harness" "$CONN" "$phase"
+            echo "PASS restart $phase"
+          done
+          echo 'PASS all four database test programs (controlled process boundaries, not a crash or network fault)'
