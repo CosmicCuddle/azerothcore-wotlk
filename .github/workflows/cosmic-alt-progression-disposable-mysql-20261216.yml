@@ -72,29 +72,32 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          # Unique fresh container. No host DB, mounted data, secrets, or owner backup.
-          DB="alt-progression-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          docker run -d --name "$DB" -e MYSQL_ROOT_PASSWORD=fixture-root-only \
-            -p 127.0.0.1::3306 mysql:8.4
-          trap 'docker logs --tail 80 "$DB" || true; docker rm -f -v "$DB" >/dev/null || true' EXIT
-          mysql_root() { docker exec -i -e MYSQL_PWD=fixture-root-only "$DB" mysql --protocol=socket -uroot "$@"; }
-          ready=0
-          for i in $(seq 1 90); do
-            if mysql_root -N -e 'SELECT 1' >/dev/null 2>&1; then ready=1; break; fi
-            sleep 2
-          done
-          test "$ready" = 1
-          docker inspect --format '{{.Image}}' "$DB"
-          mysql_root -e 'SELECT VERSION(), @@sql_mode, @@port'
+          # Ubuntu-hosted runner is disposable; never connect to an external DB.
+          # Use its packaged MySQL, avoiding Docker Hub authentication entirely.
+          sudo systemctl start mysql
+          ROOT=(sudo mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          if ! "${ROOT[@]}" -N -e 'SELECT 1' >/dev/null 2>&1; then
+            # Standard GitHub Ubuntu runner's synthetic local root password.
+            ROOT=(env MYSQL_PWD=root mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          fi
+          mysql_root() { "${ROOT[@]}" "$@"; }
+          mysql_root -e 'SELECT VERSION(), @@sql_mode, @@port, @@bind_address'
+          test "$(mysql_root -N -e 'SELECT VERSION()' | cut -d. -f1-2)" = 8.0
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          port="$(mysql_root -N -e 'SELECT @@port')"
+          [[ "$port" =~ ^[0-9]+$ ]]
           test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='ip_paid_harness'")" = 0
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM mysql.user WHERE User='harness'")" = 0
           mysql_root <<'SQL'
           CREATE DATABASE ip_paid_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-          CREATE USER 'harness'@'%' IDENTIFIED BY 'harness';
-          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'%';
+          CREATE USER 'harness'@'127.0.0.1' IDENTIFIED BY 'harness';
+          CREATE USER 'harness'@'localhost' IDENTIFIED BY 'harness';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'127.0.0.1';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'localhost';
           SQL
-          # Historical base dump includes DROP TABLE, but the just-created
-          # schema is empty and exists only inside this disposable container.
+          # The base schema may contain DROP TABLE; require empty new schema.
           test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ip_paid_harness'")" = 0
+          MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -e 'SELECT CURRENT_USER(), DATABASE(), VERSION()'
           for f in "$GITHUB_WORKSPACE"/core/data/sql/base/db_characters/*.sql; do
             mysql_root ip_paid_harness < "$f"
           done
@@ -104,8 +107,6 @@ jobs:
             mysql_root ip_paid_harness < "$H/$f"
           done
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
-          port="$(docker port "$DB" 3306/tcp | sed -n 's/^127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p')"
-          test -n "$port"
           CONN="127.0.0.1;$port;harness;harness;ip_paid_harness"
           BIN="$RUNNER_TEMP/alt-build/alt-progression-tests"
           for test in alt_checked_transaction alt_session_lease_harness alt_leased_purchase_lifecycle_harness; do
@@ -119,4 +120,5 @@ jobs:
             echo "PASS restart $phase"
           done
           echo 'PASS all four database test programs (controlled process boundaries, not a crash or network fault)'
+          # Fresh hosted runner is discarded after the job; no live DB cleanup.
 # Trigger approved isolated MySQL testing
