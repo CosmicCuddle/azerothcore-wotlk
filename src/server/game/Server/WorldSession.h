@@ -303,6 +303,11 @@ public:
     bool Initialize();
 
 private:
+    friend class WorldSession;
+    // Bound at shared submission; never consult a reloaded option at
+    // completion. Only the session callback may consume this result.
+    bool _requireExperimentalSnapshot = false;
+    mutable bool _experimentalSnapshotConsumed = false;
     uint32 _accountId;
     ObjectGuid _guid;
 };

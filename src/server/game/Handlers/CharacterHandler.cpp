@@ -26,6 +26,7 @@
 #include "CharacterPackets.h"
 #include "Chat.h"
 #include "Common.h"
+#include "Config.h"
 #include "DatabaseEnv.h"
 #include "GameTime.h"
 #include "GitRevision.h"
@@ -801,14 +802,36 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
 
 SQLQueryHolderCallback& WorldSession::QueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder)
 {
-    // This is a shared routing boundary only. Do not advertise durable
-    // admission until the ordered query/lease adapter is connected here.
-    // Keep the original session-owned callback processor for both callers.
+    // Development-only experiment. This is NOT durable admission and
+    // must not enable purchases or bypass the future writer/lease fence.
+    // Fresh one-shot login holders only; legacy mode remains default.
+    holder->_requireExperimentalSnapshot =
+        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false);
+    if (holder->_requireExperimentalSnapshot)
+        return AddQueryHolderCallback(CharacterDatabase.DelayQueryHolderSnapshotOnce(std::move(holder)));
     return AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(std::move(holder)));
 }
 
 void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
 {
+    // A failed or repeated experimental holder never constructs a Player
+    // or runs login script effects. The bot callback already defers cleanup
+    // if no Player is loaded. No retry through the legacy path.
+    if (holder._requireExperimentalSnapshot)
+    {
+        if (holder._experimentalSnapshotConsumed)
+            return;
+        holder._experimentalSnapshotConsumed = true;
+        if (!holder.HasCompletedReadOnlySnapshot() ||
+            holder.GetBufferStatus() != QueryHolderBufferStatus::Complete ||
+            holder.GetAccountId() != GetAccountId() ||
+            !holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_FROM))
+        {
+            m_playerLoading = false;
+            KickPlayer("Experimental character login snapshot rejected");
+            return;
+        }
+    }
     m_playerLoading = true; // Set here for direct callers.
     ObjectGuid playerGuid = holder.GetGuid();
 

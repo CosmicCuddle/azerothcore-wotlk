@@ -142,6 +142,22 @@ bool SQLQueryHolderCallback::InvokeIfReady()
 {
     if (m_future.valid() && m_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
     {
+        if (m_mode != QueryHolderMode::Legacy)
+        {
+            // Observe the producer outcome exactly once before delivering.
+            // A broken promise must not look like a successful snapshot.
+            try
+            {
+                m_future.get();
+            }
+            catch (...)
+            {
+                m_holder->m_bufferStatus = QueryHolderBufferStatus::Failed;
+                m_holder->m_readOnlySnapshot = false;
+                for (auto& query : m_holder->m_queries)
+                    query.second.reset();
+            }
+        }
         m_callback(*m_holder);
         return true;
     }

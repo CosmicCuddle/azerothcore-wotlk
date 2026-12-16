@@ -400,6 +400,47 @@ int main(int argc,char** argv)
         deniedSnapshot->GetBufferStatus()==QueryHolderBufferStatus::Failed &&
         State(1000000,10),"snapshot refuses DML without touching gold");
 
+    // Callback delivery is single-use and observes broken futures.
+    auto callbackHolder = std::make_shared<CharacterDatabaseQueryHolder>();
+    callbackHolder->SetSize(1);
+    auto* callbackStmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER);
+    callbackStmt->SetData(0,1220u);
+    if (!callbackHolder->SetPreparedQuery(0,callbackStmt))
+    { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
+    auto callback = CharacterDatabase.DelayQueryHolderSnapshotOnce(callbackHolder);
+    unsigned deliveries=0;
+    bool deliveredSnapshot=false;
+    callback.AfterComplete([&](SQLQueryHolderBase const& loaded)
+    {
+        ++deliveries;
+        deliveredSnapshot=loaded.HasCompletedReadOnlySnapshot() &&
+            loaded.GetBufferStatus()==QueryHolderBufferStatus::Complete;
+    });
+    callback.m_future.wait();
+    Check(callback.InvokeIfReady() && !callback.InvokeIfReady() &&
+        deliveries==1 && deliveredSnapshot,"snapshot callback consumes successful future once");
+
+    auto abandoned = std::make_shared<CharacterDatabaseQueryHolder>();
+    abandoned->SetSize(1);
+    QueryResultHolderFuture abandonedFuture;
+    {
+        QueryResultHolderPromise promise;
+        abandonedFuture=promise.get_future();
+    }
+    SQLQueryHolderCallback abandonedCallback(std::move(abandoned),std::move(abandonedFuture),
+        QueryHolderMode::ReadOnlySnapshot);
+    unsigned failuresDelivered=0;
+    bool deliveredFailure=false;
+    abandonedCallback.AfterComplete([&](SQLQueryHolderBase const& loaded)
+    {
+        ++failuresDelivered;
+        deliveredFailure=!loaded.HasCompletedReadOnlySnapshot() &&
+            loaded.GetBufferStatus()==QueryHolderBufferStatus::Failed &&
+            !loaded.GetPreparedResult(0);
+    });
+    Check(abandonedCallback.InvokeIfReady() && !abandonedCallback.InvokeIfReady() &&
+        failuresDelivered==1 && deliveredFailure,"broken snapshot promise delivered as failure once");
+
     CheckFullLoginCatalogue();
     CheckInterleavedSnapshot(argv[1],false);
     CheckInterleavedSnapshot(argv[1],true);

@@ -29,6 +29,7 @@ enum class QueryHolderMode : uint8 { Legacy, Checked, ReadOnlySnapshot };
 class AC_DATABASE_API SQLQueryHolderBase
 {
 friend class SQLQueryHolderTask;
+friend class SQLQueryHolderCallback;
 friend class MySQLConnection;
 
 public:
@@ -79,8 +80,9 @@ private:
 class AC_DATABASE_API SQLQueryHolderCallback
 {
 public:
-    SQLQueryHolderCallback(std::shared_ptr<SQLQueryHolderBase>&& holder, QueryResultHolderFuture&& future)
-        : m_holder(std::move(holder)), m_future(std::move(future)) { }
+    SQLQueryHolderCallback(std::shared_ptr<SQLQueryHolderBase>&& holder, QueryResultHolderFuture&& future,
+        QueryHolderMode mode = QueryHolderMode::Legacy)
+        : m_holder(std::move(holder)), m_future(std::move(future)), m_mode(mode) { }
 
     SQLQueryHolderCallback(SQLQueryHolderCallback&&) = default;
     SQLQueryHolderCallback& operator=(SQLQueryHolderCallback&&) = default;
@@ -95,6 +97,9 @@ public:
     std::shared_ptr<SQLQueryHolderBase> m_holder;
     QueryResultHolderFuture m_future;
     std::function<void(SQLQueryHolderBase const&)> m_callback;
+
+private:
+    QueryHolderMode m_mode;
 };
 
 #endif
