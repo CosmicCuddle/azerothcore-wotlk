@@ -53,6 +53,17 @@ typedef std::map<uint32, ReputationRank> ForcedReactions;
 
 class Player;
 
+// Shared REP hook contract; only capital-only source fields are populated here.
+#define COSMIC_REP_CAPITAL_HOOK_VERSION 1
+enum class ReputationRewardKind : uint8 { Unknown, Quest, Creature, Spell, AccountSharing, BotSeed, Administrative };
+struct ReputationRewardContext
+{
+    ReputationRewardKind Kind = ReputationRewardKind::Unknown;
+    uint32 SourceId = 0;
+    uint32 OriginalFaction = 0;
+    bool GreyQuest = false;
+};
+
 class ReputationMgr
 {
 public:                                                 // constructors and global modifiers
@@ -60,6 +71,7 @@ public:                                                 // constructors and glob
         _visibleFactionCount(0), _honoredFactionCount(0), _reveredFactionCount(0), _exaltedFactionCount(0), _sendFactionIncreased(false) {}
     ~ReputationMgr() {}
 
+    void InitializeForNewCharacter();
     void SaveToDB(CharacterDatabaseTransaction trans);
     void LoadFromDB(PreparedQueryResult result);
 public:                                                 // statics
@@ -119,6 +131,15 @@ public:                                                 // modifiers
         return SetReputation(factionEntry, standing, true, noSpillOver, repMaxCap);
     }
 
+    bool ModifyReputationWithContext(FactionEntry const* factionEntry, float standing, ReputationRewardContext const& context, bool noSpillOver = false, Optional<ReputationRank> repMaxCap = {})
+    {
+        return SetReputation(factionEntry, standing, true, noSpillOver, repMaxCap, context);
+    }
+    bool SetReputationWithContext(FactionEntry const* factionEntry, float standing, ReputationRewardContext const& context)
+    {
+        return SetReputation(factionEntry, standing, false, false, {}, context);
+    }
+
     void SetVisible(FactionTemplateEntry const* factionTemplateEntry);
     void SetVisible(FactionEntry const* factionEntry);
     void SetAtWar(RepListID repListID, bool on);
@@ -128,6 +149,10 @@ public:                                                 // modifiers
 
     //! Public for chat command needs
     bool SetOneFactionReputation(FactionEntry const* factionEntry, float standing, bool incremental, Optional<ReputationRank> repMaxCap = { });
+    bool SetOneFactionReputationWithContext(FactionEntry const* factionEntry, float standing, bool incremental,
+        ReputationRewardContext const& context, Optional<ReputationRank> repMaxCap = {});
+
+    // Context-free external callers retain their existing interface and are marked Unknown.
 
 public:                                                 // senders
     void SendInitialReputations();
@@ -138,7 +163,8 @@ public:                                                 // senders
 private:                                                // internal helper functions
     void Initialize();
     uint32 GetDefaultStateFlags(FactionEntry const* factionEntry) const;
-    bool SetReputation(FactionEntry const* factionEntry, float standing, bool incremental, bool noSpillOver = false, Optional<ReputationRank> repMaxCap = { });
+    bool SetReputation(FactionEntry const* factionEntry, float standing, bool incremental, bool noSpillOver = false, Optional<ReputationRank> repMaxCap = { }, ReputationRewardContext const& context = {});
+    bool ApplyOneFactionReputation(FactionEntry const* factionEntry, float standing, bool incremental, Optional<ReputationRank> repMaxCap = {});
     void SetVisible(FactionState* faction);
     void SetAtWar(FactionState* faction, bool atWar) const;
     void SetInactive(FactionState* faction, bool inactive) const;
