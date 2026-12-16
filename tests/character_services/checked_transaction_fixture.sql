@@ -34,3 +34,15 @@ CREATE TABLE harness_alt_save_journal (
     CHECK (prior_revision>0 AND settled_revision=prior_revision+1),
     CHECK (outcome IN (1,2))
 ) ENGINE=InnoDB;
+
+-- Dedicated save -> TBC purchase -> final save -> relog regression identities.
+-- Never seed on owner DB. Preserve raw stage 7 and exact eight-slot receipt.
+INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId) VALUES
+(1231,1,'AltTest1231',1,1,0,60,40000000,'',0),
+(1232,1,'AltTest1232',1,1,0,60,40000000,'',0);
+INSERT INTO character_settings(guid,source,data) VALUES
+(1231,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),
+(1232,'ip_paid_expansion','0 0 0 1 0 0 0 0 ');
+INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES
+(1231,66001,1),(1231,66002,1),(1231,66003,1),(1231,66004,1),(1231,66005,1),(1231,66006,1),(1231,66007,1),
+(1232,66001,1),(1232,66002,1),(1232,66003,1),(1232,66004,1),(1232,66005,1),(1232,66006,1),(1232,66007,1);

@@ -2,6 +2,7 @@
 // existing durable lease fixture, not a production admission implementation.
 #include "alt_session_lease_transactions.h"
 #include "fenced_character_save_fixture.h"
+#include "alt_leased_purchase_lifecycle.h"
 #include "BoundLoginSnapshot.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 #include <chrono>
@@ -246,6 +247,127 @@ static bool FencedSaves()
         Predicate(Money(restore,750000));
 }
 
+// Real fixture: ordinary save, TBC purchase (commit or verified rejection),
+// final save and relog under one advancing ownership revision. No actual
+// Player, runtime gossip, quest reward, or production producer is exercised.
+static bool SavePurchaseRelog(bool commit)
+{
+    using namespace AltSaveHarness;
+    using O=MutationOutcome;
+    constexpr uint32 purchaseEpoch=1800000000;
+    uint32 const guid=commit?1231:1232;
+    uint64 const op=commit?10101:10102;
+    Owner owner{guid,1,commit?"C05C0000000000000000000000000031":"C05C0000000000000000000000000032"};
+    if (!Execute(Claim(owner))) return false;
+    auto const epoch=Epoch(owner);
+    SessionIdentity id{guid,1,epoch};
+    SessionLeases local;
+    auto holder=Holder(guid);
+    BoundLoginSnapshot binding;
+    SnapshotIdentity snapshot{id,1,101};
+    if (!epoch || !holder || !local.BeginLoad(id) ||
+        !binding.Authorize(local,{snapshot,Current(owner),true,true},holder)) return false;
+    auto load=CharacterDatabase.DelayQueryHolderSnapshotOnce(holder);
+    load.m_future.get();
+    if (!binding.Complete(local,*holder,Current(owner)) ||
+        !local.ConfirmPlayerAttached(snapshot,true,Current(owner))) return false;
+
+    Save prior{owner,epoch,1,op+100,40000000,39000000};
+    if (!local.HoldSave(id,1,prior.id,false) ||
+        local.HoldPurchase(id,1,op) ||
+        !Execute(Settle(prior,true))) return false;
+    bool const saved=Predicate(Proof(prior,true));
+    if (!local.ResolveSave({id,1,prior.id,2,O::VerifiedCommit,saved,true,saved}))
+        return false;
+    Check(local.MayAdmitOrdinaryWork(id,2),"ordinary save advances ownership before TBC purchase");
+
+    P::Quote q{op,guid,1,epoch,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
+    P::Snapshot before{guid,1,39000000,127,0,0,true,"0 0 0 1 0 0 0 0 "};
+    auto expected=P::ExpectedAfter(q,before,purchaseEpoch);
+    if (!expected || !Predicate(H::SnapshotPredicate(before)) ||
+        !local.HoldPurchase(id,2,op) || !Execute(Reserve(owner,2,q,before,purchaseEpoch)))
+        return false;
+    Save blocked{owner,epoch,3,op+200,before.money,40000000};
+    Check(!local.HoldSave(id,2,blocked.id,false) &&
+        !Execute(Settle(blocked,true)) &&
+        Predicate(OwnedActive(owner,3)+" AND "+H::SnapshotPredicate(before)),
+        "active TBC reservation rejects both local and durable ordinary saves");
+
+    // Capture a stale pre-purchase transaction and execute only AFTER
+    // settlement. It must not restore gold or overwrite the new revision.
+    Save stale{owner,epoch,2,op+300,before.money,40000000};
+    auto staleTx=Settle(stale,true);
+    bool const ack=Execute(Apply(owner,3,q,before,purchaseEpoch,!commit));
+    Check(ack==commit,"TBC effect has expected transaction result");
+    auto const result=commit?*expected:before;
+    auto const settled=commit?5u:4u;
+    auto const outcome=commit?P::Outcome::VerifiedCommit:P::Outcome::VerifiedNoEffect;
+    if (!Predicate(OwnedActive(owner,commit?4:3)+" AND "+H::SnapshotPredicate(result)) ||
+        !local.BeginClose(id) || local.MayPrepareFinalSave(id,2) ||
+        !Execute(ResolveFixture(owner,3,q,before,purchaseEpoch,outcome,true))) return false;
+    auto const exact=Predicate(OwnedActive(owner,settled)+" AND "+ClearOperation(owner)+" AND "+
+        H::SnapshotPredicate(result)+" AND "+
+        (commit?ExactEffect(owner,q,3):"NOT ("+ExactEffect(owner,q,3)+")")+" AND "+
+        StringFormat("EXISTS (SELECT 1 FROM ip_alt_resolution WHERE operation_id={} AND buyer_guid={}"
+            " AND outcome={} AND write_fence={} AND write_sequence=4 AND write_token=UNHEX('{}'))",
+            op,guid,commit?1:2,epoch,owner.token));
+    if (!exact || !local.ResolvePurchase({id,2,op,settled,
+        commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact})) return false;
+    Check(!local.MayPrepareFinalSave(id,2) && local.MayPrepareFinalSave(id,settled),
+        "purchase reconciliation advances exact local revision while closing");
+    Check(!Execute(std::move(staleTx)) && Predicate(H::SnapshotPredicate(result)),
+        "stale pre-purchase save cannot restore gold or change receipt");
+    Check(!Execute(Apply(owner,3,q,before,purchaseEpoch)) &&
+        Predicate(H::SnapshotPredicate(result)),"resolved TBC purchase cannot charge twice");
+
+    // Save only new synthetic gold; all progression/receipt fields must
+    // remain identical. Full live Player save coverage is still separate.
+    Save final{owner,epoch,settled,op+400,result.money,result.money+10000};
+    auto persisted=result;
+    persisted.money=final.requested;
+    if (!local.HoldSave(id,settled,final.id,true) || !Execute(Settle(final,true))) return false;
+    bool const finalProof=Predicate(Proof(final,true)+" AND "+H::SnapshotPredicate(persisted));
+    if (!local.ResolveSave({id,settled,final.id,settled+1,O::VerifiedCommit,
+        finalProof,true,finalProof})) return false;
+    Check(!local.MayPrepareFinalSave(id,settled+1) &&
+        !Execute(Settle(final,true)) && Predicate(H::SnapshotPredicate(persisted)),
+        "final save preserves exact TBC receipt and cannot repeat");
+    if (!Execute(Release(owner,settled+1)) ||
+        !Predicate(StringFormat("EXISTS (SELECT 1 FROM harness_alt_lease_release WHERE epoch={} AND final_revision={})",
+            epoch,settled+1)) ||
+        !local.Retire({id,settled+1,true,true,true,true})) return false;
+
+    Owner successor{guid,1,commit?"C05C0000000000000000000000000041":"C05C0000000000000000000000000042"};
+    if (!Execute(Claim(successor))) return false;
+    auto nextEpoch=Epoch(successor);
+    SessionIdentity next{guid,1,nextEpoch};
+    auto relog=Holder(guid);
+    BoundLoginSnapshot nextBinding;
+    SnapshotIdentity nextSnapshot{next,1,102};
+    if (!relog || nextEpoch<=epoch || !local.BeginLoad(next)) return false;
+    auto* settings=CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_SETTINGS);
+    settings->SetData(0,guid);
+    // SetSize preserves existing index 0. Bind only after the entire
+    // catalogue is configured and before any submission.
+    relog->SetSize(2);
+    if (!relog->SetPreparedQuery(1,settings) ||
+        !nextBinding.Authorize(local,{nextSnapshot,Current(successor),true,true},relog)) return false;
+    auto nextLoad=CharacterDatabase.DelayQueryHolderSnapshotOnce(relog);
+    nextLoad.m_future.get();
+    auto row=relog->GetPreparedResult(0);
+    auto receipt=relog->GetPreparedResult(1);
+    bool const relogProof=nextBinding.Complete(local,*relog,Current(successor)) &&
+        row && row->GetRowCount()==1 && row->Fetch()[8].Get<uint32>()==persisted.money &&
+        receipt && receipt->GetRowCount()==1 &&
+        receipt->Fetch()[0].Get<std::string>()=="ip_paid_expansion" &&
+        receipt->Fetch()[1].Get<std::string>()==persisted.expansionRaw &&
+        Predicate(H::SnapshotPredicate(persisted));
+    Check(relogProof,commit?"relog preserves paid TBC receipt and exact gold":
+        "relog preserves unpaid receipt and gold after verified rejection");
+    return relogProof && local.BeginClose(next) && Execute(Release(successor,1)) &&
+        Released(successor,nextEpoch) && local.Retire({next,1,true,true,true,true}) && local.Drained();
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -330,6 +452,8 @@ int main(int argc,char** argv)
         leases.Drained(),"exact local retirement after authoritative release");
     Check(OrderedReadWrite(),"shared read/write ordering fixture retires cleanly");
     Check(FencedSaves(),"durable ordinary save fence fixture retires cleanly");
+    Check(SavePurchaseRelog(true),"combined committed TBC purchase and save lifecycle");
+    Check(SavePurchaseRelog(false),"combined rejected TBC purchase and save lifecycle");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
