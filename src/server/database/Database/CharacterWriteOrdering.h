@@ -50,6 +50,18 @@ namespace Acore::CharacterWriteOrdering
             return ticket;
         }
 
+        // Admission bookkeeping failed before the ticket was published to
+        // the dispatcher. No SQL task or owner callback may exist yet.
+        bool CancelQueued(Ticket ticket)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it = _entries.find(ticket);
+            if (it == _entries.end() || it->second.phase != Phase::Queued)
+                return false;
+            _entries.erase(it);
+            return true;
+        }
+
         // Atomically take one ready operation. Every earlier overlapping
         // ticket (including queued multi-key and uncertain tickets) blocks it.
         // Independent keys can run even while an earlier key is uncertain.
