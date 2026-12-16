@@ -48,6 +48,7 @@
 #include "RaceMgr.h"
 #include "Realm.h"
 #include "ReputationMgr.h"
+#include "CapitalStartingReputation.h"
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
 #include "SocialMgr.h"
@@ -2235,6 +2236,39 @@ void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<Charact
             }
 
             trans->Append(stmt);
+        }
+
+        // Same-team race changes preserve absolute capital standings, including
+        // characters whose previous base standing had no persisted row.
+        // Do not grant a fresh creation baseline or alter faction-change mappings.
+        if (!factionChangeInfo->FactionChange)
+        {
+            for (uint32 factionId : {47u, 54u, 68u, 69u, 72u, 76u, 81u, 530u, 911u, 930u})
+            {
+                if (!CapitalStartingReputation::SameTeamCity(oldRace, factionChangeInfo->Race, factionId))
+                    continue;
+
+                FactionEntry const* faction = sFactionStore.LookupEntry(factionId);
+                if (!faction || !faction->CanHaveReputation())
+                    continue;
+
+                int const oldSlot = CapitalStartingReputation::BaseSlot(*faction, oldRace, playerClass);
+                int const newSlot = CapitalStartingReputation::BaseSlot(*faction, factionChangeInfo->Race, playerClass);
+                int32 const oldBase = oldSlot >= 0 ? faction->BaseRepValue[oldSlot] : 0;
+                int32 const newBase = newSlot >= 0 ? faction->BaseRepValue[newSlot] : 0;
+                int32 const delta = CapitalStartingReputation::PreserveTotalDelta(oldBase, newBase);
+                if (!delta)
+                    continue;
+
+                uint16 const flags = newSlot >= 0 ? uint16(faction->ReputationFlags[newSlot]) : 0;
+                stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPSERT_CHAR_CAPITAL_RACE_REP);
+                stmt->SetData(0, lowGuid);
+                stmt->SetData(1, uint16(factionId));
+                stmt->SetData(2, delta);
+                stmt->SetData(3, flags);
+                stmt->SetData(4, delta);
+                trans->Append(stmt);
+            }
         }
 
         if (factionChangeInfo->FactionChange)
