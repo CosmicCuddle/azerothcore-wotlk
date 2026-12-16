@@ -161,6 +161,10 @@ public:
     //! The return value is then processed in ProcessQueryCallback methods.
     //! Any prepared statements added to this holder need to be prepared with the CONNECTION_ASYNC flag.
     SQLQueryHolderCallback DelayQueryHolder(std::shared_ptr<SQLQueryHolder<T>> holder);
+    // Diagnostic opt-in for fresh holders containing reviewed SELECTs only.
+    // Completion requires GetBufferStatus() == Complete. Not a snapshot,
+    // no ordering/lease guarantee; legacy reconnect/retry policy applies.
+    SQLQueryHolderCallback DelayQueryHolderChecked(std::shared_ptr<SQLQueryHolder<T>> holder);
 
     /**
         Transaction context methods.

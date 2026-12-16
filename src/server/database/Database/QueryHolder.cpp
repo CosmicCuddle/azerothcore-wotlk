@@ -76,10 +76,46 @@ SQLQueryHolderTask::~SQLQueryHolderTask() = default;
 
 bool SQLQueryHolderTask::Execute()
 {
-    /// execute all queries in the holder and pass the results
+    if (!m_checkBuffers)
+    {
+        // Preserve legacy holder behaviour for all existing callers.
+        for (std::size_t i = 0; i < m_holder->m_queries.size(); ++i)
+            if (PreparedStatementBase* stmt = m_holder->m_queries[i].first)
+                m_holder->SetPreparedResult(i, m_conn->Query(stmt));
+        m_result.set_value();
+        return true;
+    }
+
+    // A valid empty SELECT result is not a failed query. Inspect the
+    // result object before SetPreparedResult normalizes empty rows to null.
+    // Only one-shot holders containing reviewed SELECTs are supported by
+    // this diagnostic mode; it does not itself validate SQL or a lease.
+    m_holder->m_bufferStatus = QueryHolderBufferStatus::Failed;
+    bool sawQuery = false;
+    bool complete = true;
+    for (auto& query : m_holder->m_queries)
+        query.second.reset();
+
     for (std::size_t i = 0; i < m_holder->m_queries.size(); ++i)
+    {
         if (PreparedStatementBase* stmt = m_holder->m_queries[i].first)
-            m_holder->SetPreparedResult(i, m_conn->Query(stmt));
+        {
+            sawQuery = true;
+            std::unique_ptr<PreparedResultSet> result(m_conn->Query(stmt));
+            if (!result || !result->IsFullyBuffered())
+            {
+                complete = false;
+                break;
+            }
+            m_holder->SetPreparedResult(i, result.release());
+        }
+    }
+
+    if (sawQuery && complete)
+        m_holder->m_bufferStatus = QueryHolderBufferStatus::Complete;
+    else
+        for (auto& query : m_holder->m_queries)
+            query.second.reset(); // never expose a partial checked holder
 
     m_result.set_value();
     return true;

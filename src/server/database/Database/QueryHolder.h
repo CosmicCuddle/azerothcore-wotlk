@@ -21,6 +21,10 @@
 #include "SQLOperation.h"
 #include <vector>
 
+// A complete buffer is not an ordered or transactionally consistent
+// snapshot. Legacy query retries and connection recovery remain unchanged.
+enum class QueryHolderBufferStatus : uint8 { NotChecked, Complete, Failed };
+
 class AC_DATABASE_API SQLQueryHolderBase
 {
 friend class SQLQueryHolderTask;
@@ -29,6 +33,7 @@ public:
     SQLQueryHolderBase() = default;
     virtual ~SQLQueryHolderBase();
     void SetSize(std::size_t size);
+    [[nodiscard]] QueryHolderBufferStatus GetBufferStatus() const { return m_bufferStatus; }
     PreparedQueryResult GetPreparedResult(std::size_t index) const;
     void SetPreparedResult(std::size_t index, PreparedResultSet* result);
 
@@ -37,6 +42,7 @@ protected:
 
 private:
     std::vector<std::pair<PreparedStatementBase*, PreparedQueryResult>> m_queries;
+    QueryHolderBufferStatus m_bufferStatus = QueryHolderBufferStatus::NotChecked;
 };
 
 template<typename T>
@@ -52,8 +58,8 @@ public:
 class AC_DATABASE_API SQLQueryHolderTask : public SQLOperation
 {
 public:
-    explicit SQLQueryHolderTask(std::shared_ptr<SQLQueryHolderBase> holder)
-        : m_holder(std::move(holder)) { }
+    explicit SQLQueryHolderTask(std::shared_ptr<SQLQueryHolderBase> holder, bool checkBuffers = false)
+        : m_holder(std::move(holder)), m_checkBuffers(checkBuffers) { }
 
     ~SQLQueryHolderTask();
 
@@ -63,6 +69,7 @@ public:
 private:
     std::shared_ptr<SQLQueryHolderBase> m_holder;
     QueryResultHolderPromise m_result;
+    bool const m_checkBuffers;
 };
 
 class AC_DATABASE_API SQLQueryHolderCallback

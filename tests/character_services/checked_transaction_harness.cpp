@@ -57,6 +57,40 @@ int main(int argc,char** argv)
     if (!Predicate("BINARY DATABASE()=BINARY 'ip_paid_harness'") || !State(1000000,10))
     { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
 
+    // The checked holder distinguishes successful empty SELECTs from a
+    // missing/failed buffer. This is not a durable login snapshot test.
+    auto holder = std::make_shared<CharacterDatabaseQueryHolder>();
+    holder->SetSize(3);
+    auto* present = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER);
+    present->SetData(0,1220u);
+    auto* absent = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_SETTINGS);
+    absent->SetData(0,0u);
+    bool const configured = holder->SetPreparedQuery(0,present) &&
+        holder->SetPreparedQuery(2,absent);
+    if (!configured) { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
+    auto checked = CharacterDatabase.DelayQueryHolderChecked(holder);
+    checked.m_future.get();
+    Check(holder->GetBufferStatus()==QueryHolderBufferStatus::Complete &&
+        holder->GetPreparedResult(0) && holder->GetPreparedResult(0)->IsFullyBuffered() &&
+        !holder->GetPreparedResult(1) && !holder->GetPreparedResult(2),
+        "checked holder accepts populated and empty SELECTs and unused index");
+    auto empty = std::make_shared<CharacterDatabaseQueryHolder>();
+    empty->SetSize(1);
+    auto emptyChecked = CharacterDatabase.DelayQueryHolderChecked(empty);
+    emptyChecked.m_future.get();
+    Check(empty->GetBufferStatus()==QueryHolderBufferStatus::Failed &&
+        !empty->GetPreparedResult(0),"checked holder rejects no submitted queries");
+    auto legacyHolder = std::make_shared<CharacterDatabaseQueryHolder>();
+    legacyHolder->SetSize(1);
+    auto* legacyQuery = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER);
+    legacyQuery->SetData(0,1220u);
+    if (!legacyHolder->SetPreparedQuery(0,legacyQuery))
+    { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
+    auto legacyRead = CharacterDatabase.DelayQueryHolder(legacyHolder);
+    legacyRead.m_future.get();
+    Check(legacyHolder->GetBufferStatus()==QueryHolderBufferStatus::NotChecked &&
+        legacyHolder->GetPreparedResult(0),"legacy holder remains available");
+
     Check(!Once(CharacterDatabase.BeginTransaction()),"empty transaction refused");
     auto ddl=CharacterDatabase.BeginTransaction();
     Gold(ddl,1);
