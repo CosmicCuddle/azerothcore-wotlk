@@ -80,6 +80,9 @@ public:
     void RollbackTransaction();
     void CommitTransaction();
     int ExecuteTransaction(std::shared_ptr<TransactionBase> transaction);
+    // Opt-in single attempt for reviewed transactional DML only.
+    // False includes unknown outcome; a true acknowledgement is not durable proof.
+    bool ExecuteTransactionOnce(std::shared_ptr<TransactionBase> const& transaction);
     std::size_t EscapeString(char* to, char const* from, std::size_t length);
     void Ping();
 
