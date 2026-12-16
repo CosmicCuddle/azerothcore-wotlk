@@ -21,6 +21,7 @@
 #include "MySQLConnection.h"
 #include "PreparedStatement.h"
 #include "QueryResult.h"
+#include <memory>
 
 bool SQLQueryHolderBase::SetPreparedQueryImpl(std::size_t index, PreparedStatementBase* stmt)
 {
@@ -95,6 +96,15 @@ bool SQLQueryHolderTask::Execute()
     bool complete = true;
     for (auto& query : m_holder->m_queries)
         query.second.reset();
+
+    // Preflight the entire holder before issuing any query. Prefix checking
+    // is only a guardrail: the adapter must still review SELECT side effects.
+    for (auto const& query : m_holder->m_queries)
+        if (query.first && !m_conn->CanCheckQueryBuffer(query.first))
+        {
+            m_result.set_value();
+            return true;
+        }
 
     for (std::size_t i = 0; i < m_holder->m_queries.size(); ++i)
     {

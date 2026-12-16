@@ -73,6 +73,8 @@ public:
     bool Execute(PreparedStatementBase* stmt);
     ResultSet* Query(std::string_view sql);
     PreparedResultSet* Query(PreparedStatementBase* stmt);
+    // Guardrail for reviewed SELECT-only checked holders, not a SQL parser.
+    bool CanCheckQueryBuffer(PreparedStatementBase* stmt);
     bool _Query(std::string_view sql, MySQLResult** pResult, MySQLField** pFields, uint64* pRowCount, uint32* pFieldCount);
     bool _Query(PreparedStatementBase* stmt, MySQLPreparedStatement** mysqlStmt, MySQLResult** pResult, uint64* pRowCount, uint32* pFieldCount);
 

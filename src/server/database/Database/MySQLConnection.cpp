@@ -410,6 +410,21 @@ namespace
     }
 }
 
+bool MySQLConnection::CanCheckQueryBuffer(PreparedStatementBase* stmt)
+{
+    if (!stmt || !m_Mysql || stmt->GetIndex() >= m_stmts.size())
+        return false;
+    auto* prepared = GetPreparedStatement(stmt->GetIndex());
+    if (!prepared)
+        return false;
+    std::string_view sql = prepared->m_queryString;
+    auto first = sql.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos || sql.find(';') != std::string_view::npos)
+        return false;
+    sql.remove_prefix(first);
+    return sql.rfind("SELECT ", 0) == 0;
+}
+
 bool MySQLConnection::ExecuteTransactionOnce(std::shared_ptr<TransactionBase> const& transaction)
 {
     // Refuse a missing/dirty connection instead of beginning over unknown

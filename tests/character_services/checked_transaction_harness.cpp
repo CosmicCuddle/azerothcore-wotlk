@@ -3,6 +3,7 @@
 #include "DatabaseEnv.h"
 #include "MySQLThreading.h"
 #include "QueryResult.h"
+#include "QueryHolder.h"
 #include "Field.h"
 #include <cstdio>
 #include <sstream>
@@ -80,6 +81,21 @@ int main(int argc,char** argv)
     emptyChecked.m_future.get();
     Check(empty->GetBufferStatus()==QueryHolderBufferStatus::Failed &&
         !empty->GetPreparedResult(0),"checked holder rejects no submitted queries");
+    auto refused = std::make_shared<CharacterDatabaseQueryHolder>();
+    refused->SetSize(2);
+    auto* before = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER);
+    before->SetData(0,1220u);
+    auto* write = CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
+    write->SetData(0,1u);
+    write->SetData(1,1220u);
+    if (!refused->SetPreparedQuery(0,before) || !refused->SetPreparedQuery(1,write))
+    { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
+    auto refusedRead = CharacterDatabase.DelayQueryHolderChecked(refused);
+    refusedRead.m_future.get();
+    Check(refused->GetBufferStatus()==QueryHolderBufferStatus::Failed &&
+        !refused->GetPreparedResult(0) && !refused->GetPreparedResult(1) &&
+        State(1000000,10),"checked holder refuses DML before executing any query");
+
     auto legacyHolder = std::make_shared<CharacterDatabaseQueryHolder>();
     legacyHolder->SetSize(1);
     auto* legacyQuery = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER);
