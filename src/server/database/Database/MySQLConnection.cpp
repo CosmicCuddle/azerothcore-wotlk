@@ -16,6 +16,7 @@
  */
 
 #include "MySQLConnection.h"
+#include "QueryHolder.h"
 #include "DatabaseWorker.h"
 #include "Log.h"
 #include "MySQLHacks.h"
@@ -289,11 +290,16 @@ bool MySQLConnection::_Query(PreparedStatementBase* stmt, MySQLPreparedStatement
     if (mysql_stmt_bind_param(msql_STMT, msql_BIND))
 #endif
     {
-        uint32 lErrno = mysql_errno(m_Mysql);
+        uint32 lErrno = mysql_stmt_errno(msql_STMT);
+        if (!lErrno)
+            lErrno = mysql_errno(m_Mysql);
         LOG_ERROR("sql.sql", "SQL(p): {}\n [ERROR]: [{}] {}", m_mStmt->getQueryString(), lErrno, mysql_stmt_error(msql_STMT));
 
         if (_HandleMySQLErrno(lErrno, mysql_stmt_error(msql_STMT)))  // If it returns true, an error was handled successfully (i.e. reconnection)
             return _Query(stmt, mysqlStmt, pResult, pRowCount, pFieldCount);       // Try again
+
+        if (m_lostTransactionError)
+            return false; // reconnect replaced the original prepared statement
 
         m_mStmt->ClearParameters();
         return false;
@@ -301,11 +307,16 @@ bool MySQLConnection::_Query(PreparedStatementBase* stmt, MySQLPreparedStatement
 
     if (mysql_stmt_execute(msql_STMT))
     {
-        uint32 lErrno = mysql_errno(m_Mysql);
+        uint32 lErrno = mysql_stmt_errno(msql_STMT);
+        if (!lErrno)
+            lErrno = mysql_errno(m_Mysql);
         LOG_ERROR("sql.sql", "SQL(p): {}\n [ERROR]: [{}] {}", m_mStmt->getQueryString(), lErrno, mysql_stmt_error(msql_STMT));
 
         if (_HandleMySQLErrno(lErrno, mysql_stmt_error(msql_STMT)))  // If it returns true, an error was handled successfully (i.e. reconnection)
             return _Query(stmt, mysqlStmt, pResult, pRowCount, pFieldCount);      // Try again
+
+        if (m_lostTransactionError)
+            return false; // reconnect replaced the original prepared statement
 
         m_mStmt->ClearParameters();
         return false;
@@ -423,6 +434,90 @@ bool MySQLConnection::CanCheckQueryBuffer(PreparedStatementBase* stmt)
         return false;
     sql.remove_prefix(first);
     return sql.rfind("SELECT ", 0) == 0;
+}
+
+bool MySQLConnection::ReadQueryHolderSnapshotOnce(SQLQueryHolderBase& holder)
+{
+    holder.m_readOnlySnapshot = false;
+    holder.m_bufferStatus = QueryHolderBufferStatus::Failed;
+    for (auto& query : holder.m_queries)
+        query.second.reset();
+
+    if (!m_Mysql || m_inTransaction || m_lostTransactionError ||
+        (m_Mysql->server_status & SERVER_STATUS_IN_TRANS) ||
+        !(m_Mysql->server_status & SERVER_STATUS_AUTOCOMMIT))
+        return false;
+
+    bool sawQuery = false;
+    for (auto const& query : holder.m_queries)
+        if (query.first)
+        {
+            sawQuery = true;
+            if (!CanCheckQueryBuffer(query.first))
+                return false;
+        }
+    if (!sawQuery)
+        return false;
+
+    // Scope the isolation setting to the next transaction only. Mark the
+    // attempt first so legacy reconnect handling cannot replay a statement
+    // outside the original transaction. All failures discard the holder.
+    auto const connectionId = mysql_thread_id(m_Mysql);
+    m_inTransaction = true;
+    auto current = [&]()
+    {
+        return m_Mysql && m_inTransaction && !m_lostTransactionError &&
+            mysql_thread_id(m_Mysql) == connectionId &&
+            (m_Mysql->server_status & SERVER_STATUS_IN_TRANS) &&
+            (m_Mysql->server_status & SERVER_STATUS_IN_TRANS_READONLY);
+    };
+    auto abandon = [&]()
+    {
+        for (auto& query : holder.m_queries)
+            query.second.reset();
+        // Replace the connection on failure, including failed START after
+        // SET TRANSACTION or failed result buffering. Do not leak pending
+        // isolation settings, bound results or open read work to the pool.
+        // Existing reconnect/fatal policy applies; never replay the holder.
+        if (!m_lostTransactionError)
+            _HandleMySQLErrno(CR_SERVER_GONE_ERROR, "Checked snapshot cleanup");
+        m_inTransaction = false;
+        m_lostTransactionError = 0;
+        return false;
+    };
+
+    try
+    {
+        if (!Execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") ||
+            !m_Mysql || m_lostTransactionError ||
+            !Execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY") ||
+            !current() || mysql_warning_count(m_Mysql))
+            return abandon();
+
+        for (std::size_t i = 0; i < holder.m_queries.size(); ++i)
+            if (auto* stmt = holder.m_queries[i].first)
+            {
+                std::unique_ptr<PreparedResultSet> result(Query(stmt));
+                if (!result || !result->IsFullyBuffered() || !current())
+                    return abandon();
+                holder.SetPreparedResult(i, result.release());
+            }
+
+        if (!Execute("COMMIT") || !m_Mysql || m_lostTransactionError ||
+            mysql_thread_id(m_Mysql) != connectionId ||
+            (m_Mysql->server_status & SERVER_STATUS_IN_TRANS) ||
+            !(m_Mysql->server_status & SERVER_STATUS_AUTOCOMMIT))
+            return abandon();
+
+        m_inTransaction = false;
+        holder.m_bufferStatus = QueryHolderBufferStatus::Complete;
+        holder.m_readOnlySnapshot = true;
+        return true;
+    }
+    catch (...)
+    {
+        return abandon();
+    }
 }
 
 bool MySQLConnection::ExecuteTransactionOnce(std::shared_ptr<TransactionBase> const& transaction)

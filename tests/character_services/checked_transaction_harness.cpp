@@ -107,6 +107,36 @@ int main(int argc,char** argv)
     Check(legacyHolder->GetBufferStatus()==QueryHolderBufferStatus::NotChecked &&
         legacyHolder->GetPreparedResult(0),"legacy holder remains available");
 
+    auto snapshot = std::make_shared<CharacterDatabaseQueryHolder>();
+    snapshot->SetSize(2);
+    auto* snapshotChar = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER);
+    snapshotChar->SetData(0,1220u);
+    auto* snapshotEmpty = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_SETTINGS);
+    snapshotEmpty->SetData(0,0u);
+    if (!snapshot->SetPreparedQuery(0,snapshotChar) || !snapshot->SetPreparedQuery(1,snapshotEmpty))
+    { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
+    auto snapshotRead = CharacterDatabase.DelayQueryHolderSnapshotOnce(snapshot);
+    snapshotRead.m_future.get();
+    Check(snapshot->HasCompletedReadOnlySnapshot() &&
+        snapshot->GetBufferStatus()==QueryHolderBufferStatus::Complete &&
+        snapshot->GetPreparedResult(0) && !snapshot->GetPreparedResult(1),
+        "read-only consistent snapshot returns populated and empty results");
+    Check(!holder->HasCompletedReadOnlySnapshot() && !legacyHolder->HasCompletedReadOnlySnapshot(),
+        "ordinary and checked holders never attest a snapshot");
+
+    auto deniedSnapshot = std::make_shared<CharacterDatabaseQueryHolder>();
+    deniedSnapshot->SetSize(1);
+    auto* deniedWrite = CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
+    deniedWrite->SetData(0,1u);
+    deniedWrite->SetData(1,1220u);
+    if (!deniedSnapshot->SetPreparedQuery(0,deniedWrite))
+    { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
+    auto deniedRead = CharacterDatabase.DelayQueryHolderSnapshotOnce(deniedSnapshot);
+    deniedRead.m_future.get();
+    Check(!deniedSnapshot->HasCompletedReadOnlySnapshot() &&
+        deniedSnapshot->GetBufferStatus()==QueryHolderBufferStatus::Failed &&
+        State(1000000,10),"snapshot refuses DML without touching gold");
+
     Check(!Once(CharacterDatabase.BeginTransaction()),"empty transaction refused");
     auto ddl=CharacterDatabase.BeginTransaction();
     Gold(ddl,1);

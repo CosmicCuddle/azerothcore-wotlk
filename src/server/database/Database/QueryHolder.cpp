@@ -77,7 +77,14 @@ SQLQueryHolderTask::~SQLQueryHolderTask() = default;
 
 bool SQLQueryHolderTask::Execute()
 {
-    if (!m_checkBuffers)
+    if (m_mode == QueryHolderMode::ReadOnlySnapshot)
+    {
+        m_conn->ReadQueryHolderSnapshotOnce(*m_holder);
+        m_result.set_value();
+        return true;
+    }
+
+    if (m_mode == QueryHolderMode::Legacy)
     {
         // Preserve legacy holder behaviour for all existing callers.
         for (std::size_t i = 0; i < m_holder->m_queries.size(); ++i)

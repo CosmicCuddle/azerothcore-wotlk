@@ -241,7 +241,16 @@ SQLQueryHolderCallback DatabaseWorkerPool<T>::DelayQueryHolder(std::shared_ptr<S
 template <class T>
 SQLQueryHolderCallback DatabaseWorkerPool<T>::DelayQueryHolderChecked(std::shared_ptr<SQLQueryHolder<T>> holder)
 {
-    SQLQueryHolderTask* task = new SQLQueryHolderTask(holder, true);
+    SQLQueryHolderTask* task = new SQLQueryHolderTask(holder, QueryHolderMode::Checked);
+    QueryResultHolderFuture result = task->GetFuture();
+    Enqueue(task);
+    return { std::move(holder), std::move(result) };
+}
+
+template <class T>
+SQLQueryHolderCallback DatabaseWorkerPool<T>::DelayQueryHolderSnapshotOnce(std::shared_ptr<SQLQueryHolder<T>> holder)
+{
+    SQLQueryHolderTask* task = new SQLQueryHolderTask(holder, QueryHolderMode::ReadOnlySnapshot);
     QueryResultHolderFuture result = task->GetFuture();
     Enqueue(task);
     return { std::move(holder), std::move(result) };

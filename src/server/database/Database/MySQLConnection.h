@@ -31,6 +31,7 @@ class ProducerConsumerQueue;
 class DatabaseWorker;
 class MySQLPreparedStatement;
 class SQLOperation;
+class SQLQueryHolderBase;
 
 enum ConnectionFlags
 {
@@ -75,6 +76,9 @@ public:
     PreparedResultSet* Query(PreparedStatementBase* stmt);
     // Guardrail for reviewed SELECT-only checked holders, not a SQL parser.
     bool CanCheckQueryBuffer(PreparedStatementBase* stmt);
+    // Single read-only repeatable-read snapshot for reviewed InnoDB SELECTs.
+    // No durable character ownership or ordering is implied.
+    bool ReadQueryHolderSnapshotOnce(SQLQueryHolderBase& holder);
     bool _Query(std::string_view sql, MySQLResult** pResult, MySQLField** pFields, uint64* pRowCount, uint32* pFieldCount);
     bool _Query(PreparedStatementBase* stmt, MySQLPreparedStatement** mysqlStmt, MySQLResult** pResult, uint64* pRowCount, uint32* pFieldCount);
 

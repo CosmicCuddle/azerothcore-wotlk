@@ -165,6 +165,8 @@ public:
     // Completion requires GetBufferStatus() == Complete. Not a snapshot,
     // no ordering/lease guarantee; legacy reconnect/retry policy applies.
     SQLQueryHolderCallback DelayQueryHolderChecked(std::shared_ptr<SQLQueryHolder<T>> holder);
+    // A fresh holder of reviewed InnoDB non-locking SELECTs only.
+    SQLQueryHolderCallback DelayQueryHolderSnapshotOnce(std::shared_ptr<SQLQueryHolder<T>> holder);
 
     /**
         Transaction context methods.
