@@ -290,6 +290,9 @@ enum CharterTypes
     ARENA_TEAM_CHARTER_5v5_TYPE                   = 5
 };
 
+// Shared login-query submission API for the matched Playerbots adapter.
+#define COSMIC_SHARED_CHARACTER_LOGIN_QUERY_API_VERSION 1
+
 class LoginQueryHolder : public CharacterDatabaseQueryHolder
 {
 public:
@@ -698,6 +701,9 @@ public:                                                 // opcodes handlers
     void HandleCharCreateOpcode(WorldPacket& recvPacket);
     void HandlePlayerLoginOpcode(WorldPacket& recvPacket);
     void HandleCharEnum(PreparedQueryResult result);
+    // Common submission boundary for normal and bot character loads.
+    // Version 1 deliberately retains legacy ordering and callback ownership.
+    SQLQueryHolderCallback& QueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder);
     void HandlePlayerLoginFromDB(LoginQueryHolder const& holder);
     void HandlePlayerLoginToCharInWorld(Player* pCurrChar);
     void HandlePlayerLoginToCharOutOfWorld(Player* pCurrChar);

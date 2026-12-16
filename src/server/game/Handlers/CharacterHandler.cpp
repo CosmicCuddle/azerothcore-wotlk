@@ -793,10 +793,18 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
         return;
 
     m_playerLoading = true;
-    AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(holder)).AfterComplete([this](SQLQueryHolderBase const& holder)
+    QueueCharacterLoginQuery(holder).AfterComplete([this](SQLQueryHolderBase const& holder)
     {
         HandlePlayerLoginFromDB(static_cast<LoginQueryHolder const&>(holder));
     });
+}
+
+SQLQueryHolderCallback& WorldSession::QueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder)
+{
+    // This is a shared routing boundary only. Do not advertise durable
+    // admission until the ordered query/lease adapter is connected here.
+    // Keep the original session-owned callback processor for both callers.
+    return AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(std::move(holder)));
 }
 
 void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
