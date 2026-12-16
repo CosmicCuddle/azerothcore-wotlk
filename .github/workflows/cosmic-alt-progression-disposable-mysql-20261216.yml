@@ -17,7 +17,7 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: 8e22c9b1043a16518a0035eb523e13c0fae93857
+          ref: 0d094770633bbe224bb53aab70e1f827e9ae1af6
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = 8e22c9b1043a16518a0035eb523e13c0fae93857
+          test "$(git -C core rev-parse HEAD)" = 0d094770633bbe224bb53aab70e1f827e9ae1af6
           test "$(git -C ip rev-parse HEAD)" = 5627e9e134aec07e25ee4f0e227d7a8a0fafb8bc
           test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
