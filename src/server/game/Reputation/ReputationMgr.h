@@ -21,6 +21,7 @@
 #include "DatabaseEnvFwd.h"
 #include "CreatureSummonReputationOrigin.h"
 #include "TerokkReputationEvent.h"
+#include "MurkbloodReputationOrigin.h"
 #include "DBCStructure.h"
 #include "Language.h"
 #include "SharedDefines.h"
@@ -86,6 +87,7 @@ struct ReputationRewardContext
     // A copy from the actual TempSummon lifetime, not a reward authorization.
     CreatureSummonReputation::Origin SummonOrigin{};
     TerokkReputation::SpawnEvent TerokkEvent{};
+    MurkbloodReputation::Origin MurkbloodOrigin{};
 };
 
 class ReputationMgr

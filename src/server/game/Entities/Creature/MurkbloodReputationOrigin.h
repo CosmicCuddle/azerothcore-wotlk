@@ -48,4 +48,27 @@ constexpr Origin Capture(Encounter const& e, std::uint32_t requestedEntry,
         return {};
     return {e, actualEntry, duration, birthZone};
 }
+
+// Preserve only the actual temporary victim's reviewed encounter record.
+constexpr Origin ForNativeKill(Origin const& o, bool nativeKill, std::uint32_t source,
+    std::uint32_t victim, std::uint32_t map, std::uint64_t spawn,
+    std::uint32_t summonerEntry, std::uint64_t summonerGuid)
+{
+    if (!nativeKill || spawn || source != victim || source != o.entry ||
+        map != o.encounter.map || summonerEntry != o.encounter.captive ||
+        summonerGuid != o.encounter.captiveGuid || o.birthZone != 3518 ||
+        !MatchesWave(o.encounter, o.entry, o.duration))
+        return {};
+    return o;
+}
+
+constexpr bool SameObservation(Origin const& a, Origin const& b)
+{
+    auto const& x = a.encounter;
+    auto const& y = b.encounter;
+    return x.captiveGuid == y.captiveGuid && x.starterGuid == y.starterGuid &&
+        x.captiveSpawn == y.captiveSpawn && x.captive == y.captive && x.quest == y.quest &&
+        x.wave == y.wave && x.map == y.map && a.entry == b.entry &&
+        a.duration == b.duration && a.birthZone == b.birthZone;
+}
 }

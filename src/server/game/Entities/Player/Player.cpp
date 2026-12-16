@@ -6194,6 +6194,10 @@ void Player::RewardCreatureReputation(Unit* victim, bool nativeKillCredit)
                 context.TerokkEvent = TerokkReputation::ForNativeKill(
                     summon->GetReputationTerokkEvent(), nativeKillCredit, context.SourceId,
                     context.CreatureBaseEntry, context.MapId, context.SpawnId, summon->GetSummonerGUID().GetRawValue());
+                context.MurkbloodOrigin = MurkbloodReputation::ForNativeKill(
+                    summon->GetReputationMurkbloodOrigin(), nativeKillCredit, context.SourceId,
+                    context.CreatureBaseEntry, context.MapId, context.SpawnId,
+                    context.SummonerCreatureEntry, summon->GetSummonerGUID().GetRawValue());
             }
         }
     };
