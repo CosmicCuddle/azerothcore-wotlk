@@ -119,3 +119,4 @@ jobs:
             echo "PASS restart $phase"
           done
           echo 'PASS all four database test programs (controlled process boundaries, not a crash or network fault)'
+# Trigger approved isolated MySQL testing
