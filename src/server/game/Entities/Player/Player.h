@@ -2682,6 +2682,10 @@ public:
     std::string GetPlayerName();
 
     // Settings
+    // Original bytes from the login holder, not a live entitlement or proof
+    // of an ordered snapshot. False includes absent, disabled, failed, or
+    // ambiguous load; never commission a missing receipt from this result.
+    [[nodiscard]] bool TryGetLoginPaidExpansionReceipt(std::string& raw) const;
     [[nodiscard]] PlayerSetting GetPlayerSetting(std::string const& source, uint32 index);
     void UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value);
     [[nodiscard]] bool HasPlrTrialDialogue(uint32 questId) const;
@@ -3097,6 +3101,8 @@ private:
     // A paid-expansion RAW settings row was malformed at login. Block even
     // implicit GetPlayerSetting zero-initialisation until a reviewed repair.
     bool m_preserveMalformedPaidSettingsRow = false;
+    bool m_loginPaidExpansionReceiptCaptured = false;
+    std::string m_loginPaidExpansionReceipt;
 
     Seconds m_creationTime;
 
