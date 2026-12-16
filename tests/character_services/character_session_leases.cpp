@@ -1,24 +1,44 @@
-// Deferred source cases. No native build approved.
+// Isolated owner-thread policy tests; no runtime database adapter.
 #include "../../src/server/database/Database/CharacterSessionLeases.h"
 #include <cassert>
+#include <thread>
 using namespace Acore::CharacterWriteOrdering;
+
 int main()
 {
     SessionLeases leases(2);
     SessionIdentity a{10,42,100}, next{10,42,101}, b{20,42,102};
+    SnapshotIdentity sa{a,1,800}, sb{b,2,801}, sn{next,3,802};
     assert(leases.BeginLoad(a) && !leases.BeginLoad(next));
     assert(!leases.MayAdmitOrdinaryWork(a,1));
-    AdmissionEvidence proof{a,1,true,true,false,true};
-    assert(!leases.Admit(proof)); // pending purchase on restart
-    proof.unresolvedSlotClear = true;
-    assert(leases.Admit(proof));
+    assert(!leases.Admit({sa,true,true})); // no pre-query admission
+    assert(!leases.AuthorizeSnapshot({{a,0,800},true,true,true}));
+    assert(!leases.AuthorizeSnapshot({{a,1,0},true,true,true}));
+    assert(!leases.AuthorizeSnapshot({sa,false,true,true}));
+    assert(!leases.AuthorizeSnapshot({sa,true,false,true}));
+    assert(!leases.AuthorizeSnapshot({sa,true,true,false}));
+    assert(leases.AuthorizeSnapshot({sa,true,true,true}));
+    assert(!leases.AuthorizeSnapshot({sa,true,true,true})); // one submission
+    assert(!leases.MayAdmitOrdinaryWork(a,1));
+    assert(!leases.HoldPurchase(a,1,700));
+    assert(!leases.Admit({{next,1,800},true,true}));
+    assert(!leases.Admit({{{10,43,100},1,800},true,true}));
+    assert(!leases.Admit({{a,2,800},true,true}));
+    assert(!leases.Admit({{a,1,801},true,true}));
+    assert(!leases.Admit({sa,false,true}));
+    assert(!leases.Admit({sa,true,false}));
+    std::thread wrongThread([&] { assert(!leases.Admit({sa,true,true})); });
+    wrongThread.join();
+    assert(leases.Admit({sa,true,true}));
+    assert(!leases.Admit({sa,true,true})); // replayed holder
     assert(leases.MayAdmitOrdinaryWork(a,1));
     assert(!leases.MayAdmitOrdinaryWork(next,1));
     assert(leases.HoldPurchase(a,1,700));
     assert(!leases.HoldPurchase(a,1,701));
     assert(!leases.MayAdmitOrdinaryWork(a,1));
     assert(leases.BeginLoad(b));
-    assert(leases.Admit({b,2,true,true,true,true}));
+    assert(leases.AuthorizeSnapshot({sb,true,true,true}));
+    assert(leases.Admit({sb,true,true}));
     assert(leases.MayAdmitOrdinaryWork(b,2));
     assert(leases.BeginClose(a) && !leases.BeginLoad(next));
     assert(!leases.MayPrepareFinalSave(a,1));
@@ -33,13 +53,30 @@ int main()
     assert(!leases.Retire({a,1,false,true,true}));
     assert(leases.Retire({a,1,true,true,true}));
     assert(leases.BeginLoad(next));
-    assert(!leases.Admit(proof)); // old holder callback
-    assert(leases.BeginClose(next));
-    assert(!leases.Retire({next,0,true,true,false}));
-    assert(leases.Retire({next,0,true,true,true}));
+    assert(!leases.Admit({sa,true,true})); // old holder callback
+    assert(leases.AuthorizeSnapshot({sn,true,true,true}));
+    assert(leases.BeginClose(next)); // disconnect during pending holder
+    assert(!leases.Admit({sn,true,true}));
+    assert(!leases.Retire({next,0,true,true,true}));
+    assert(!leases.Retire({next,3,true,false,true})); // holder not drained
+    assert(!leases.Retire({next,3,true,true,false})); // claim not released
+    assert(leases.Retire({next,3,true,true,true}));
+    SessionIdentity cancel{10,42,103};
+    assert(leases.BeginLoad(cancel));
+    assert(leases.BeginClose(cancel)); // cancellation before authorization
+    assert(!leases.AuthorizeSnapshot({{cancel,4,803},true,true,true}));
+    assert(!leases.Retire({cancel,0,true,true,false}));
+    assert(leases.Retire({cancel,0,true,true,true}));
+    SessionIdentity shutdown{10,42,104};
+    SnapshotIdentity ss{shutdown,5,804};
+    assert(leases.BeginLoad(shutdown));
+    assert(leases.AuthorizeSnapshot({ss,true,true,true}));
     assert(leases.CloseAdmission() && !leases.Drained());
+    assert(!leases.Admit({ss,true,true})); // shutdown before callback
     assert(!leases.BeginLoad(a));
     assert(!leases.MayAdmitOrdinaryWork(b,2));
+    assert(leases.BeginClose(shutdown));
+    assert(leases.Retire({shutdown,5,true,true,true}));
     assert(leases.BeginClose(b));
     assert(leases.Retire({b,2,true,true,true}) && leases.Drained());
 }

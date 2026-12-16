@@ -20,16 +20,30 @@ namespace Acore::CharacterWriteOrdering
         std::uint64_t epoch; // globally non-reused durable admission epoch
     };
 
-    enum class LeaseState : std::uint8_t { Loading, Active, Closing };
+    enum class LeaseState : std::uint8_t { Loading, SnapshotPending, Active, Closing };
+
+    // A process-local ordered query ticket is not a durable lease fence.
+    // The adapter must bind it to exactly one submitted holder.
+    struct SnapshotIdentity
+    {
+        SessionIdentity owner;
+        std::uint64_t fence;
+        std::uint64_t queryTicket;
+    };
 
     struct AdmissionEvidence
     {
-        SessionIdentity identity;
-        std::uint64_t fence;
+        SnapshotIdentity snapshot;
         bool ownershipVerified;
         bool earlierWritersDrained;
         bool unresolvedSlotClear;
+    };
+
+    struct SnapshotEvidence
+    {
+        SnapshotIdentity snapshot;
         bool orderedLoginSnapshot;
+        bool durableFenceStillCurrent;
     };
 
     struct PurchaseEvidence
@@ -67,20 +81,38 @@ namespace Acore::CharacterWriteOrdering
             if (!OnOwner() || _closed || !id.guid || !id.account || !id.epoch ||
                 _leases.size() >= _limit || _leases.count(id.guid))
                 return false;
-            return _leases.emplace(id.guid, Entry{id,0,0,LeaseState::Loading}).second;
+            return _leases.emplace(id.guid, Entry{id,0,0,0,LeaseState::Loading}).second;
         }
 
-        // Only the current loading attempt can become active. A fresh process
-        // must still check the durable unresolved slot and acquire a new fence.
-        bool Admit(AdmissionEvidence const& proof)
+        // Before submitting a login query holder, the durable adapter must
+        // establish admission and reserve the exact ordered query ticket.
+        // The caller may submit only on this one-shot transition succeeding.
+        bool AuthorizeSnapshot(AdmissionEvidence const& proof)
         {
-            Entry* entry = Match(proof.identity);
+            Entry* entry = Match(proof.snapshot.owner);
             if (!entry || _closed || entry->state != LeaseState::Loading ||
-                !proof.fence || !proof.ownershipVerified ||
-                !proof.earlierWritersDrained || !proof.unresolvedSlotClear ||
-                !proof.orderedLoginSnapshot)
+                !proof.snapshot.fence || !proof.snapshot.queryTicket ||
+                !proof.ownershipVerified || !proof.earlierWritersDrained ||
+                !proof.unresolvedSlotClear)
                 return false;
-            entry->fence = proof.fence;
+            entry->fence = proof.snapshot.fence;
+            entry->queryTicket = proof.snapshot.queryTicket;
+            entry->state = LeaseState::SnapshotPending;
+            return true;
+        }
+
+        // At completion, before Player construction or script effects.
+        // A canceled, replayed, wrong-owner or stale-fence holder cannot
+        // activate the lease. Failure retains it for explicit retirement.
+        bool Admit(SnapshotEvidence const& proof)
+        {
+            Entry* entry = Match(proof.snapshot.owner);
+            if (!entry || _closed || entry->state != LeaseState::SnapshotPending ||
+                entry->fence != proof.snapshot.fence ||
+                entry->queryTicket != proof.snapshot.queryTicket ||
+                !proof.orderedLoginSnapshot || !proof.durableFenceStillCurrent)
+                return false;
+            entry->queryTicket = 0;
             entry->state = LeaseState::Active;
             return true;
         }
@@ -139,8 +171,9 @@ namespace Acore::CharacterWriteOrdering
         }
 
         // Even canceled loading must have authoritative release evidence.
-        // For a loading attempt without an admitted fence, the durable adapter
-        // must prove its claim is gone and use fence zero for this local entry.
+        // Pending holders must be drained/canceled before retirement, with
+        // the recorded fence. If authorization never completed, use fence
+        // zero locally only after proving that exact owner's claim is gone.
         bool Retire(CloseEvidence const& proof)
         {
             Entry* entry = Match(proof.identity);
@@ -168,6 +201,7 @@ namespace Acore::CharacterWriteOrdering
             SessionIdentity identity;
             std::uint64_t fence;
             std::uint64_t operation;
+            std::uint64_t queryTicket;
             LeaseState state;
         };
 
