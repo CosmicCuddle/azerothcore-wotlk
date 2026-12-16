@@ -134,6 +134,9 @@ void Player::_LoadCharacterSettings(PreparedQueryResult result)
 {
     m_charSettingsMap.clear();
     m_preserveMalformedPaidSettingsRow = false;
+    m_loginPaidExpansionReceiptCaptured = false;
+    m_loginPaidExpansionReceipt.clear();
+    bool sawPaidExpansionReceipt = false;
 
     if (!sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED))
         return;
@@ -146,6 +149,24 @@ void Player::_LoadCharacterSettings(PreparedQueryResult result)
         Field* fields = result->Fetch();
         std::string source = fields[0].Get<std::string>();
         std::string data = fields[1].Get<std::string>();
+
+        // Capture only a single non-NULL bounded original row. Valid v1
+        // needs at most 88 bytes (eight uint32 decimal fields and spaces).
+        // A missing or oversized row is unknown, never a free entitlement.
+        if (source == "ip_paid_expansion")
+        {
+            if (!sawPaidExpansionReceipt && !fields[1].IsNull() && data.size() <= 128)
+            {
+                m_loginPaidExpansionReceipt = data;
+                m_loginPaidExpansionReceiptCaptured = true;
+            }
+            else
+            {
+                m_loginPaidExpansionReceipt.clear();
+                m_loginPaidExpansionReceiptCaptured = false;
+            }
+            sawPaidExpansionReceipt = true;
+        }
 
         if (!PlayerSettingsStore::IsCanonicalPaidReceiptRow(source, data))
         {
@@ -162,6 +183,16 @@ void Player::_LoadCharacterSettings(PreparedQueryResult result)
         m_charSettingsMap.emplace(std::move(source), std::move(settings));
 
     } while (result->NextRow());
+}
+
+bool Player::TryGetLoginPaidExpansionReceipt(std::string& raw) const
+{
+    raw.clear();
+    if (!m_loginPaidExpansionReceiptCaptured ||
+        !sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED))
+        return false;
+    raw = m_loginPaidExpansionReceipt;
+    return true;
 }
 
 PlayerSetting Player::GetPlayerSetting(std::string const& source, uint32 index)
