@@ -2,6 +2,12 @@
 // Use fresh disposable ip_paid_harness and a least-privilege harness account.
 #include "DatabaseEnv.h"
 #include "MySQLThreading.h"
+#include "MySQLConnection.h"
+#include "MySQLPreparedStatement.h"
+#include <mysql.h>
+#include <chrono>
+#include <future>
+#include <thread>
 #include "QueryResult.h"
 #include "QueryHolder.h"
 #include "Field.h"
@@ -125,6 +131,171 @@ static void CheckFullLoginCatalogue()
         "full 34-query login catalogue snapshot and character money preimage");
 }
 
+// Test-only prepared catalogue. Named locks are deterministic inter-connection
+// barriers, never part of a real login query. The production statement catalogue
+// and production snapshot API are unchanged.
+class SnapshotProbeConnection final : public MySQLConnection
+{
+public:
+    explicit SnapshotProbeConnection(MySQLConnectionInfo& info) : MySQLConnection(info) {}
+    void DoPrepareStatements() override
+    {
+        if (!m_reconnecting)
+            m_stmts.resize(5);
+        PrepareStatement(0,"SELECT money FROM characters WHERE guid=1220 AND account=1",CONNECTION_SYNCH);
+        PrepareStatement(1,"SELECT CAST(GET_LOCK('cosmic_alt_probe_ready',0) AS UNSIGNED)",CONNECTION_SYNCH);
+        PrepareStatement(2,"SELECT CAST(GET_LOCK('cosmic_alt_probe_gate',20) AS UNSIGNED)",CONNECTION_SYNCH);
+        PrepareStatement(3,"SELECT money FROM characters WHERE guid=1220 AND account=1",CONNECTION_SYNCH);
+        PrepareStatement(4,"SELECT value FROM harness_checked_transaction WHERE id=1",CONNECTION_SYNCH);
+    }
+};
+
+static uint64 Scalar(MySQLConnection& connection, std::string const& sql)
+{
+    std::unique_ptr<ResultSet> row(connection.Query(sql));
+    return row && row->GetRowCount()==1 ? row->Fetch()[0].Get<uint64>() : 0;
+}
+static bool ProbeValue(SQLQueryHolder<SnapshotProbeConnection> const& holder,
+                       std::size_t index,uint32 expected)
+{
+    auto row=holder.GetPreparedResult(index);
+    return row && row->GetRowCount()==1 && row->Fetch()[0].Get<uint32>()==expected;
+}
+static bool ProbeLock(SQLQueryHolder<SnapshotProbeConnection> const& holder,std::size_t index)
+{
+    auto row=holder.GetPreparedResult(index);
+    return row && row->GetRowCount()==1 && row->Fetch()[0].Get<uint64>()==1;
+}
+
+struct ProbeResult { bool expectedOutcome=false; bool subsequentRead=false; };
+static ProbeResult RunSnapshotReader(std::string const& connection,
+                                    std::promise<uint64>& identity,bool interrupt)
+{
+    // Every connection is constructed, used and destroyed on its own thread.
+    if (mysql_thread_init())
+    {
+        identity.set_value(0);
+        return {};
+    }
+    struct ThreadEnd { ~ThreadEnd() { mysql_thread_end(); } } end;
+    MySQLConnectionInfo info(connection);
+    SnapshotProbeConnection reader(info);
+    if (reader.Open() || !reader.PrepareStatements())
+    {
+        identity.set_value(0);
+        return {};
+    }
+    uint64 const id=Scalar(reader,"SELECT CONNECTION_ID()");
+    identity.set_value(id);
+    if (!id) return {};
+
+    SQLQueryHolder<SnapshotProbeConnection> holder;
+    holder.SetSize(5);
+    for (uint32 i=0;i<5;++i)
+        if (!holder.SetPreparedQuery(i,new PreparedStatement<SnapshotProbeConnection>(i,0)))
+            return {};
+    bool const completed=reader.ReadQueryHolderSnapshotOnce(holder);
+    bool expected=false;
+    if (interrupt)
+    {
+        expected=!completed && !holder.HasCompletedReadOnlySnapshot() &&
+            holder.GetBufferStatus()==QueryHolderBufferStatus::Failed;
+        for (uint32 i=0;i<5;++i)
+            expected=expected && !holder.GetPreparedResult(i);
+    }
+    else
+    {
+        expected=completed && holder.HasCompletedReadOnlySnapshot() &&
+            holder.GetBufferStatus()==QueryHolderBufferStatus::Complete &&
+            ProbeValue(holder,0,1000000) && ProbeLock(holder,1) && ProbeLock(holder,2) &&
+            ProbeValue(holder,3,1000000) && ProbeValue(holder,4,10);
+        // Named locks survive COMMIT. Release on this test connection only.
+        expected=Scalar(reader,"SELECT RELEASE_LOCK('cosmic_alt_probe_gate')")==1 && expected;
+        expected=Scalar(reader,"SELECT RELEASE_LOCK('cosmic_alt_probe_ready')")==1 && expected;
+    }
+
+    // A second snapshot on the same connection object must see fresh data,
+    // or recover cleanly after the deliberately lost connection.
+    SQLQueryHolder<SnapshotProbeConnection> fresh;
+    fresh.SetSize(2);
+    bool const configured=fresh.SetPreparedQuery(0,new PreparedStatement<SnapshotProbeConnection>(0,0)) &&
+        fresh.SetPreparedQuery(1,new PreparedStatement<SnapshotProbeConnection>(4,0));
+    bool const next=configured && reader.ReadQueryHolderSnapshotOnce(fresh) &&
+        fresh.HasCompletedReadOnlySnapshot() &&
+        ProbeValue(fresh,0,interrupt?1000000u:900000u) &&
+        ProbeValue(fresh,1,interrupt?10u:11u);
+    return {expected,next && (!interrupt || Scalar(reader,"SELECT CONNECTION_ID()")!=id)};
+}
+
+static void CheckInterleavedSnapshot(std::string const& connection,bool interrupt)
+{
+    // main() already checked the exact disposable connection string/schema
+    // and preimage. The named locks and optional KILL are fixture-only.
+    MySQLConnectionInfo info(connection);
+    SnapshotProbeConnection writer(info);
+    if (writer.Open() || !writer.PrepareStatements() ||
+        Scalar(writer,"SELECT IF(DATABASE()='ip_paid_harness',1,0)")!=1 ||
+        Scalar(writer,"SELECT GET_LOCK('cosmic_alt_probe_gate',0)")!=1)
+    {
+        Check(false,"snapshot probe setup");
+        return;
+    }
+    std::promise<uint64> identity;
+    auto idFuture=identity.get_future();
+    auto worker=std::async(std::launch::async,RunSnapshotReader,
+                           std::cref(connection),std::ref(identity),interrupt);
+    uint64 const readerId=idFuture.get();
+    bool ready=false;
+    auto const deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (readerId && std::chrono::steady_clock::now()<deadline)
+    {
+        if (Scalar(writer,"SELECT IS_USED_LOCK('cosmic_alt_probe_ready')")==readerId)
+        {
+            ready=true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    // Reader holds the ready lock only after its first gold SELECT, while
+    // this connection still holds the gate. No timing-only race assumption.
+    Check(ready,"reader reached deterministic snapshot barrier");
+    bool effect=false;
+    if (ready && interrupt)
+    {
+        // Kill ONLY the exact dedicated reader connection owned by the
+        // synthetic harness user, never a pool worker or an arbitrary ID.
+        effect=readerId!=Scalar(writer,"SELECT CONNECTION_ID()") &&
+            writer.Execute("KILL CONNECTION "+std::to_string(readerId));
+    }
+    else if (ready)
+    {
+        effect=writer.Execute("START TRANSACTION") &&
+            writer.Execute("UPDATE characters SET money=900000 WHERE guid=1220 AND account=1 AND money=1000000") &&
+            writer.Execute("UPDATE harness_checked_transaction SET value=11 WHERE id=1 AND value=10") &&
+            writer.Execute("COMMIT") && State(900000,11);
+        if (!effect) writer.Execute("ROLLBACK");
+    }
+    Check(effect,interrupt?"dedicated reader connection killed":"concurrent writer committed gold and marker");
+    Check(Scalar(writer,"SELECT RELEASE_LOCK('cosmic_alt_probe_gate')")==1,"writer releases test gate");
+    auto const result=worker.get();
+    Check(ready && effect && result.expectedOutcome,
+          interrupt?"lost connection discards entire partial snapshot":"snapshot retains pre-commit gold and marker");
+    Check(result.subsequentRead,
+          interrupt?"same connection object reconnects and reads fresh snapshot":"next snapshot sees committed gold and marker");
+    if (!interrupt)
+    {
+        // Restore only this exact synthetic fixture for existing tests.
+        bool const restored=writer.Execute("START TRANSACTION") &&
+            writer.Execute("UPDATE characters SET money=1000000 WHERE guid=1220 AND account=1 AND money=900000") &&
+            writer.Execute("UPDATE harness_checked_transaction SET value=10 WHERE id=1 AND value=11") &&
+            writer.Execute("COMMIT") && State(1000000,10);
+        if (!restored) writer.Execute("ROLLBACK");
+        Check(restored,"restore exact synthetic fixture preimage");
+    }
+    else
+        Check(State(1000000,10),"interrupted read leaves gold and marker unchanged");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -215,6 +386,8 @@ int main(int argc,char** argv)
         State(1000000,10),"snapshot refuses DML without touching gold");
 
     CheckFullLoginCatalogue();
+    CheckInterleavedSnapshot(argv[1],false);
+    CheckInterleavedSnapshot(argv[1],true);
 
     Check(!Once(CharacterDatabase.BeginTransaction()),"empty transaction refused");
     auto ddl=CharacterDatabase.BeginTransaction();
