@@ -107,6 +107,49 @@ jobs:
             mysql_root ip_paid_harness < "$H/$f"
           done
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
+          # The real pool prepares its entire 485-statement catalogue, not just
+          # the statements used by these tests. Diagnose preparation without
+          # executing any of those statements or weakening safety guards.
+          export ALT_TEST_PORT="$port"
+          python3 - <<'PY'
+          import ast, os, pathlib, re, subprocess, sys
+          source = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "core/src/server/database/Database/Implementation/CharacterDatabase.cpp"
+          text = source.read_text()
+          pattern = r'PrepareStatement\(\s*(\w+)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),\s*(CONNECTION_\w+)\s*\);'
+          entries = re.findall(pattern, text)
+          assert len(entries) == text.count("PrepareStatement(") == 485, "unexpected statement catalogue"
+          command = ["mysql", "--no-defaults", "--protocol=tcp", "-h127.0.0.1", "-P"+os.environ["ALT_TEST_PORT"], "-uharness", "ip_paid_harness"]
+          env = dict(os.environ, MYSQL_PWD="harness")
+          permitted = {"CHAR_DEL_GUILD_MEMBER_WITHDRAW": "guild_member_withdraw", "CHAR_DEL_ALL_GM_TICKETS": "gm_ticket"}
+          missing = []
+          failures = []
+          for name, literal, flags in entries:
+              sql = "".join(ast.literal_eval(x) for x in re.findall(r'"(?:[^"\\]|\\.)*"', literal))
+              probe = "SET @probe=CONVERT(0x"+sql.encode().hex()+" USING utf8mb4); PREPARE probe FROM @probe; DEALLOCATE PREPARE probe;"
+              result = subprocess.run(command, input=probe, text=True, capture_output=True, env=env, timeout=10)
+              if result.returncode:
+                  print(f"PREPARE FAILED {name}: {result.stderr.strip()}", flush=True)
+                  if name in permitted and re.search(r"ERROR 1142 .*DROP command denied", result.stderr, re.I):
+                      missing.append(permitted[name])
+                  else:
+                      failures.append(name)
+          if failures:
+              print("Unresolved prepare failures:", failures, flush=True)
+              sys.exit(1)
+          pathlib.Path(os.environ["RUNNER_TEMP"], "alt_prepare_missing_drop").write_text("\n".join(missing)+"\n" if missing else "")
+          print(f"Prepared {len(entries)-len(missing)}/{len(entries)} statements; {len(missing)} expected table-specific permission omissions.", flush=True)
+          PY
+          # TRUNCATE requires DROP on its specific table. Only add the two
+          # known missing grants if the real PREPARE probe proves this error.
+          # Never grant schema-wide DROP, CREATE, ALTER or administrative rights.
+          while IFS= read -r table; do
+            case "$table" in guild_member_withdraw|gm_ticket) ;; *) exit 2;; esac
+            mysql_root -e "GRANT DROP ON ip_paid_harness.$table TO 'harness'@'127.0.0.1', 'harness'@'localhost'"
+            MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -e "PREPARE probe FROM 'TRUNCATE TABLE $table'; DEALLOCATE PREPARE probe;"
+            echo "PASS prepare-only permission correction: $table"
+          done < "$RUNNER_TEMP/alt_prepare_missing_drop"
+          # Confirm the exact first harness preimage before using the real pool.
+          test "$(MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -N -e "SELECT IF(BINARY DATABASE()=BINARY 'ip_paid_harness' AND EXISTS(SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=1000000) AND EXISTS(SELECT 1 FROM harness_checked_transaction WHERE id=1 AND value=10),1,0)")" = 1
           CONN="127.0.0.1;$port;harness;harness;ip_paid_harness"
           BIN="$RUNNER_TEMP/alt-build/alt-progression-tests"
           for test in alt_checked_transaction alt_session_lease_harness alt_leased_purchase_lifecycle_harness; do
