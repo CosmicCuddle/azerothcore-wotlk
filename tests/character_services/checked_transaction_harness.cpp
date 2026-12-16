@@ -48,6 +48,83 @@ static bool State(uint32 money,uint32 value)
         " AND EXISTS (SELECT 1 FROM harness_checked_transaction WHERE id=1 AND value={})",
         money,value));
 }
+// Exact statement catalogue from LoginQueryHolder::Initialize at 8e22c9b1.
+// Include the optional declined-name query; Playerbots inherits this holder.
+// Keep this fixture in sync with the runtime holder (not a WorldSession test).
+static void CheckFullLoginCatalogue()
+{
+    Check(Predicate(
+        "(SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND engine='InnoDB' AN"
+        "D table_name IN ('characters','character_aura','character_spell','character_queststatus','character_"
+        "queststatus_daily','character_queststatus_weekly','character_queststatus_monthly','character_questst"
+        "atus_seasonal','character_reputation','character_inventory','item_instance','character_action','char"
+        "acter_social','character_homebind','character_spell_cooldown','character_declinedname','character_ac"
+        "hievement','character_achievement_progress','character_equipmentsets','character_entry_point','chara"
+        "cter_glyphs','character_talent','character_skills','character_battleground_random','character_banned"
+        "','character_queststatus_rewarded','account_instance_times','character_brew_of_the_month','mail_item"
+        "s','mail','character_account_data','corpse','character_achievement_offline_updates','character_pet',"
+        "'character_settings'))=35"
+        ),"all 35 login source tables are InnoDB in disposable schema");
+
+    struct Entry { CharacterDatabaseStatements statement; uint32 key; };
+    Entry const queries[] = {
+        {CHAR_SEL_CHARACTER, 1220u},
+        {CHAR_SEL_CHARACTER_AURAS, 1220u},
+        {CHAR_SEL_CHARACTER_SPELL, 1220u},
+        {CHAR_SEL_CHARACTER_QUESTSTATUS, 1220u},
+        {CHAR_SEL_CHARACTER_DAILYQUESTSTATUS, 1220u},
+        {CHAR_SEL_CHARACTER_WEEKLYQUESTSTATUS, 1220u},
+        {CHAR_SEL_CHARACTER_MONTHLYQUESTSTATUS, 1220u},
+        {CHAR_SEL_CHARACTER_SEASONALQUESTSTATUS, 1220u},
+        {CHAR_SEL_CHARACTER_REPUTATION, 1220u},
+        {CHAR_SEL_CHARACTER_INVENTORY, 1220u},
+        {CHAR_SEL_CHARACTER_ACTIONS, 1220u},
+        {CHAR_SEL_MAIL, 1220u},
+        {CHAR_SEL_MAILITEMS, 1220u},
+        {CHAR_SEL_CHARACTER_SOCIALLIST, 1220u},
+        {CHAR_SEL_CHARACTER_HOMEBIND, 1220u},
+        {CHAR_SEL_CHARACTER_SPELLCOOLDOWNS, 1220u},
+        {CHAR_SEL_CHARACTER_DECLINEDNAMES, 1220u},
+        {CHAR_SEL_CHARACTER_ACHIEVEMENTS, 1220u},
+        {CHAR_SEL_CHARACTER_CRITERIAPROGRESS, 1220u},
+        {CHAR_SEL_CHARACTER_EQUIPMENTSETS, 1220u},
+        {CHAR_SEL_CHARACTER_ENTRY_POINT, 1220u},
+        {CHAR_SEL_CHARACTER_GLYPHS, 1220u},
+        {CHAR_SEL_CHARACTER_TALENTS, 1220u},
+        {CHAR_SEL_PLAYER_ACCOUNT_DATA, 1220u},
+        {CHAR_SEL_CHARACTER_SKILLS, 1220u},
+        {CHAR_SEL_CHARACTER_RANDOMBG, 1220u},
+        {CHAR_SEL_CHARACTER_BANNED, 1220u},
+        {CHAR_SEL_CHARACTER_QUESTSTATUSREW, 1220u},
+        {CHAR_SEL_BREW_OF_THE_MONTH, 1220u},
+        {CHAR_SEL_ACCOUNT_INSTANCELOCKTIMES, 1u},
+        {CHAR_SEL_CORPSE_LOCATION, 1220u},
+        {CHAR_SEL_CHAR_SETTINGS, 1220u},
+        {CHAR_SEL_CHAR_PETS, 1220u},
+        {CHAR_SEL_CHAR_ACHIEVEMENT_OFFLINE_UPDATES, 1220u},
+    };
+    auto holder = std::make_shared<CharacterDatabaseQueryHolder>();
+    holder->SetSize(sizeof(queries)/sizeof(queries[0]));
+    for (std::size_t i=0; i<sizeof(queries)/sizeof(queries[0]); ++i)
+    {
+        auto* stmt = CharacterDatabase.GetPreparedStatement(queries[i].statement);
+        stmt->SetData(0,queries[i].key);
+        if (!holder->SetPreparedQuery(i,stmt))
+        {
+            Check(false,"full login catalogue configuration");
+            return;
+        }
+    }
+    auto read = CharacterDatabase.DelayQueryHolderSnapshotOnce(holder);
+    read.m_future.get();
+    auto row = holder->GetPreparedResult(0);
+    Check(holder->HasCompletedReadOnlySnapshot() &&
+        holder->GetBufferStatus()==QueryHolderBufferStatus::Complete &&
+        row && row->GetRowCount()==1 && row->Fetch()[0].Get<uint32>()==1220u &&
+        row->Fetch()[1].Get<uint32>()==1u && row->Fetch()[8].Get<uint32>()==1000000u,
+        "full 34-query login catalogue snapshot and character money preimage");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -136,6 +213,8 @@ int main(int argc,char** argv)
     Check(!deniedSnapshot->HasCompletedReadOnlySnapshot() &&
         deniedSnapshot->GetBufferStatus()==QueryHolderBufferStatus::Failed &&
         State(1000000,10),"snapshot refuses DML without touching gold");
+
+    CheckFullLoginCatalogue();
 
     Check(!Once(CharacterDatabase.BeginTransaction()),"empty transaction refused");
     auto ddl=CharacterDatabase.BeginTransaction();
