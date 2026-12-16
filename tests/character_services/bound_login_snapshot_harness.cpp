@@ -162,18 +162,50 @@ static bool FencedSaves()
     if (!Execute(Claim(owner))) return false;
     auto const epoch=Epoch(owner);
     if (!epoch || !Current(owner)) return false;
+    SessionLeases local;
+    SessionIdentity identity{owner.guid,owner.account,epoch};
+    auto holder=Holder(owner.guid);
+    BoundLoginSnapshot binding;
+    SnapshotIdentity snapshot{identity,1,100};
+    if (!holder || !local.BeginLoad(identity) ||
+        !binding.Authorize(local,{snapshot,Current(owner),true,true},holder)) return false;
+    auto read=CharacterDatabase.DelayQueryHolderSnapshotOnce(holder);
+    read.m_future.get();
+    if (!binding.Complete(local,*holder,Current(owner)) ||
+        !local.ConfirmPlayerAttached(snapshot,true,Current(owner))) return false;
+    using O=MutationOutcome;
+    // Owner-memory and attached-player evidence is simulated, not live.
+    auto hold=[&](Save const& s)
+    {
+        return local.HoldSave(identity,s.revision,s.id,false);
+    };
+    auto reconcile=[&](Save const& s,bool applied)
+    {
+        bool const proof=Predicate(Proof(s,applied));
+        return local.ResolveSave({identity,s.revision,s.id,s.revision+1,
+            applied?O::VerifiedCommit:O::VerifiedNoEffect,proof,true,proof});
+    };
     Save initial{owner,epoch,1,10001,750000,720000};
+    if (!hold(initial)) return false;
+    Check(!local.HoldPurchase(identity,1,20001),"pending ordinary save blocks local purchase");
     Check(!Execute(Settle(initial,true,true)) && Current(owner) &&
         Predicate(Money(initial,750000)+" AND NOT EXISTS (SELECT 1 FROM harness_alt_save_journal WHERE save_id=10001)"),
         "save effect and fence roll back together after injected failure");
-    Check(Execute(Settle(initial,false)) && Predicate(Proof(initial,false)),
-        "positive no-effect resolution advances original save fence");
+    Check(!reconcile(initial,false) && !local.MayAdmitOrdinaryWork(identity,1),
+        "unsettled failure retains local hold");
+    if (!Execute(Settle(initial,false)) || !reconcile(initial,false)) return false;
+    Check(!local.MayAdmitOrdinaryWork(identity,1) && local.MayAdmitOrdinaryWork(identity,2),
+        "verified no-effect advances local and durable revision together");
     Check(!Execute(Settle(initial,true)) && Predicate(Proof(initial,false)),
         "late save cannot apply after durable no-effect resolution");
 
     Save normal{owner,epoch,2,10002,750000,730000};
-    Check(Execute(Settle(normal,true)) && Predicate(Proof(normal,true)),
-        "ordinary save commits gold fence and exact journal together");
+    if (!hold(normal) || !Execute(Settle(normal,true))) return false;
+    Check(!local.MayAdmitOrdinaryWork(identity,2) && !local.MayAdmitOrdinaryWork(identity,3),
+        "acknowledged save alone does not advance local ownership");
+    if (!reconcile(normal,true)) return false;
+    Check(!reconcile(normal,true) && local.MayAdmitOrdinaryWork(identity,3),
+        "ordinary save advances local revision once after journal proof");
     Check(!Execute(Settle(normal,true)) && Predicate(Proof(normal,true)),
         "duplicate ordinary save cannot repeat effects");
     auto wrong=normal;
@@ -184,16 +216,20 @@ static bool FencedSaves()
         "wrong account cannot advance active save fence");
 
     Save race{owner,epoch,3,10003,730000,750000};
+    if (!hold(race)) return false;
     auto effect=CharacterDatabase.AsyncCommitTransactionOnce(Settle(race,true));
     auto reject=CharacterDatabase.AsyncCommitTransactionOnce(Settle(race,false));
     bool const applied=effect.m_future.get(), rejected=reject.m_future.get();
     Check(applied!=rejected && Predicate(Proof(race,applied)) &&
         !Predicate(Proof(race,!applied)),"concurrent save and no-effect resolution have one durable winner");
-    if (!Predicate(Proof(race,applied))) return false;
+    if (!reconcile(race,applied) || !local.BeginClose(identity) ||
+        !local.MayPrepareFinalSave(identity,4)) return false;
     // A late transaction built under this old epoch but not yet submitted.
     Save stale{owner,epoch,4,10004,applied?750000u:730000u,1};
     auto staleTx=Settle(stale,true);
-    if (!Execute(Release(owner,4))) return false;
+    if (!Execute(Release(owner,4)) ||
+        !Predicate(StringFormat("EXISTS (SELECT 1 FROM harness_alt_lease_release WHERE epoch={} AND final_revision=4)",epoch)) ||
+        !local.Retire({identity,4,true,true,true,true})) return false;
     Owner successor{1220,1,"C05C0000000000000000000000000006"};
     if (!Execute(Claim(successor))) return false;
     auto const newer=Epoch(successor);

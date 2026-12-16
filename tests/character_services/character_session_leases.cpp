@@ -51,16 +51,32 @@ int main()
     assert(leases.BeginClose(a) && !leases.BeginLoad(next));
     assert(!leases.MayPrepareFinalSave(a,1));
     assert(!leases.Retire({a,1,true,true,true,true}));
-    assert(!leases.ResolvePurchase({next,1,700,true,true,true}));
-    assert(!leases.ResolvePurchase({a,2,700,true,true,true}));
-    assert(!leases.ResolvePurchase({a,1,701,true,true,true}));
-    assert(!leases.ResolvePurchase({a,1,700,true,false,true}));
-    assert(leases.ResolvePurchase({a,1,700,true,true,true}));
-    assert(!leases.MayAdmitOrdinaryWork(a,1));
-    assert(leases.MayPrepareFinalSave(a,1));
-    assert(!leases.Retire({a,1,false,true,true,true}));
-    assert(!leases.Retire({a,1,true,true,true,false})); // still attached
-    assert(leases.Retire({a,1,true,true,true,true}));
+    using O=MutationOutcome;
+    assert(!leases.ResolvePurchase({next,1,700,4,O::VerifiedCommit,true,true,true}));
+    assert(!leases.ResolvePurchase({a,2,700,5,O::VerifiedCommit,true,true,true}));
+    assert(!leases.ResolvePurchase({a,1,701,4,O::VerifiedCommit,true,true,true}));
+    assert(!leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,false,true}));
+    assert(!leases.ResolvePurchase({a,1,700,3,O::VerifiedCommit,true,true,true}));
+    assert(leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,true,true}));
+    assert(!leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,true,true}));
+    assert(!leases.MayAdmitOrdinaryWork(a,4));
+    assert(!leases.MayPrepareFinalSave(a,1));
+    assert(leases.MayPrepareFinalSave(a,4));
+    assert(leases.HoldSave(a,4,710,true));
+    assert(!leases.HoldSave(a,4,711,true));
+    assert(!leases.Retire({a,4,true,true,true,true}));
+    assert(!leases.ResolveSave({next,4,710,5,O::VerifiedCommit,true,true,true}));
+    assert(!leases.ResolveSave({a,4,710,6,O::VerifiedCommit,true,true,true}));
+    assert(!leases.ResolveSave({a,4,710,5,O::VerifiedCommit,true,false,true}));
+    assert(leases.ResolveSave({a,4,710,5,O::VerifiedNoEffect,true,true,true}));
+    assert(!leases.MayPrepareFinalSave(a,4));
+    assert(leases.HoldSave(a,5,711,true)); // fresh, explicit save after reconciliation
+    assert(leases.ResolveSave({a,5,711,6,O::VerifiedCommit,true,true,true}));
+    assert(!leases.MayPrepareFinalSave(a,6)); // no repeat committed final save
+    assert(!leases.Retire({a,5,true,true,true,true}));
+    assert(!leases.Retire({a,6,false,true,true,true}));
+    assert(!leases.Retire({a,6,true,true,true,false})); // still attached
+    assert(leases.Retire({a,6,true,true,true,true}));
     assert(leases.BeginLoad(next));
     assert(!leases.Admit({sa,true,true})); // old holder callback
     assert(leases.AuthorizeSnapshot({sn,true,true,true}));
@@ -88,6 +104,17 @@ int main()
     assert(!leases.Retire({failedLoad,6,true,false,true,true})); // init writes not drained
     assert(!leases.Retire({failedLoad,6,true,true,true,false})); // detach not verified
     assert(leases.Retire({failedLoad,6,true,true,true,true}));
+    assert(leases.HoldSave(b,2,800,false));
+    assert(!leases.MayAdmitOrdinaryWork(b,2));
+    assert(!leases.HoldPurchase(b,2,801));
+    assert(!leases.ResolveSave({b,2,800,3,O::VerifiedCommit,true,true,false}));
+    assert(leases.ResolveSave({b,2,800,3,O::VerifiedCommit,true,true,true}));
+    assert(!leases.MayAdmitOrdinaryWork(b,2) && leases.MayAdmitOrdinaryWork(b,3));
+    assert(leases.HoldPurchase(b,3,801));
+    assert(!leases.HoldSave(b,3,802,false));
+    assert(!leases.ResolvePurchase({b,3,801,6,O::VerifiedNoEffect,true,true,true}));
+    assert(leases.ResolvePurchase({b,3,801,5,O::VerifiedNoEffect,true,true,true}));
+    assert(leases.MayAdmitOrdinaryWork(b,5));
     SessionIdentity shutdown{10,42,104};
     SnapshotIdentity ss{shutdown,5,804};
     assert(leases.BeginLoad(shutdown));
@@ -100,5 +127,5 @@ int main()
     assert(!leases.MayPrepareFinalSave(shutdown,5));
     assert(leases.Retire({shutdown,5,true,true,true,true}));
     assert(leases.BeginClose(b));
-    assert(leases.Retire({b,2,true,true,true,true}) && leases.Drained());
+    assert(leases.Retire({b,5,true,true,true,true}) && leases.Drained());
 }

@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <thread>
 
@@ -46,14 +47,30 @@ namespace Acore::CharacterWriteOrdering
         bool durableFenceStillCurrent;
     };
 
+    enum class MutationOutcome : std::uint8_t { VerifiedCommit, VerifiedNoEffect };
+
     struct PurchaseEvidence
     {
         SessionIdentity identity;
-        std::uint64_t fence;
+        std::uint64_t fence; // original revision before reservation
         std::uint64_t operationId;
+        std::uint64_t settledRevision;
+        MutationOutcome outcome;
         bool exactDurableOutcome;
         bool ownerStateRecovered;
         bool durableSlotReleased;
+    };
+
+    struct SaveEvidence
+    {
+        SessionIdentity identity;
+        std::uint64_t fence;
+        std::uint64_t saveId;
+        std::uint64_t settledRevision;
+        MutationOutcome outcome;
+        bool exactDurableOutcome;
+        bool ownerStateRecovered;
+        bool currentDurableOwner;
     };
 
     struct CloseEvidence
@@ -82,7 +99,7 @@ namespace Acore::CharacterWriteOrdering
             if (!OnOwner() || _closed || !id.guid || !id.account || !id.epoch ||
                 _leases.size() >= _limit || _leases.count(id.guid))
                 return false;
-            return _leases.emplace(id.guid, Entry{id,0,0,0,LeaseState::Loading,false}).second;
+            return _leases.emplace(id.guid, Entry{id,0,0,0,LeaseState::Loading,false,0,false,false}).second;
         }
 
         // Before submitting a login query holder, the durable adapter must
@@ -140,7 +157,7 @@ namespace Acore::CharacterWriteOrdering
         {
             auto const* entry = Match(id);
             return entry && !_closed && entry->state == LeaseState::Active &&
-                fence && entry->fence == fence && !entry->operation;
+                fence && entry->fence == fence && !entry->operation && !entry->saveId;
         }
 
         // Before any live purchase-owned mutation or submission, prevent new
@@ -148,7 +165,8 @@ namespace Acore::CharacterWriteOrdering
         // and create the durable slot before attempting a purchase.
         bool HoldPurchase(SessionIdentity id, std::uint64_t fence, std::uint64_t operationId)
         {
-            if (!operationId || !MayAdmitOrdinaryWork(id,fence))
+            if (!operationId || fence > std::numeric_limits<std::uint64_t>::max()-4 ||
+                !MayAdmitOrdinaryWork(id,fence))
                 return false;
             Match(id)->operation = operationId;
             return true;
@@ -176,7 +194,55 @@ namespace Acore::CharacterWriteOrdering
                 !proof.exactDurableOutcome || !proof.ownerStateRecovered ||
                 !proof.durableSlotReleased)
                 return false;
+            // The matched purchase protocol reserves at +1, applies at
+            // +2 and resolves at +3, or resolves a reserved rejection at +2.
+            // A merely unsubmitted reservation needs separate positive
+            // cancellation evidence; never infer it from missing rows.
+            if (proof.outcome != MutationOutcome::VerifiedCommit &&
+                proof.outcome != MutationOutcome::VerifiedNoEffect)
+                return false;
+            auto const advance = proof.outcome == MutationOutcome::VerifiedCommit ? 3u : 2u;
+            if (proof.fence > std::numeric_limits<std::uint64_t>::max()-advance ||
+                proof.settledRevision != proof.fence+advance)
+                return false;
+            entry->fence = proof.settledRevision;
             entry->operation = 0;
+            return true;
+        }
+
+        // Hold ordinary/final save before preparing any owner state.
+        // Caller also needs the matching dispatcher permit and durable
+        // claim; this local hold alone cannot authorize a SQL writer.
+        bool HoldSave(SessionIdentity id, std::uint64_t fence, std::uint64_t saveId, bool finalSave)
+        {
+            if (!saveId || fence == std::numeric_limits<std::uint64_t>::max() ||
+                !(finalSave ? MayPrepareFinalSave(id,fence) : MayAdmitOrdinaryWork(id,fence)))
+                return false;
+            auto* entry = Match(id);
+            entry->saveId = saveId;
+            entry->finalSaveInFlight = finalSave;
+            return true;
+        }
+
+        // Retain the original revision until exact journal, new revision
+        // and owner-state recovery have ALL been verified. No ack alone,
+        // no replay, no arbitrary jump and no implicit save retry.
+        bool ResolveSave(SaveEvidence const& proof)
+        {
+            auto* entry = Match(proof.identity);
+            if (!entry || !proof.fence || entry->fence != proof.fence ||
+                !proof.saveId || entry->saveId != proof.saveId ||
+                proof.fence == std::numeric_limits<std::uint64_t>::max() ||
+                proof.settledRevision != proof.fence+1 ||
+                (proof.outcome != MutationOutcome::VerifiedCommit &&
+                    proof.outcome != MutationOutcome::VerifiedNoEffect) ||
+                !proof.exactDurableOutcome || !proof.ownerStateRecovered || !proof.currentDurableOwner)
+                return false;
+            entry->fence = proof.settledRevision;
+            if (entry->finalSaveInFlight && proof.outcome == MutationOutcome::VerifiedCommit)
+                entry->finalSaveCommitted = true;
+            entry->saveId = 0;
+            entry->finalSaveInFlight = false;
             return true;
         }
 
@@ -186,7 +252,8 @@ namespace Acore::CharacterWriteOrdering
         {
             auto const* entry = Match(id);
             return entry && entry->state == LeaseState::Closing && fence &&
-                entry->fence == fence && entry->playerAttached && !entry->operation && !entry->queryTicket;
+                entry->fence == fence && entry->playerAttached && !entry->operation && !entry->queryTicket &&
+                !entry->saveId && !entry->finalSaveCommitted;
         }
 
         // Even canceled loading must have authoritative release evidence.
@@ -197,7 +264,7 @@ namespace Acore::CharacterWriteOrdering
         {
             Entry* entry = Match(proof.identity);
             if (!entry || entry->state != LeaseState::Closing ||
-                entry->fence != proof.fence || entry->operation ||
+                entry->fence != proof.fence || entry->operation || entry->saveId ||
                 !proof.finalSaveSettled || !proof.noEarlierOrPendingWriters ||
                 !proof.durableAdmissionReleased || !proof.ownerDetached)
                 return false;
@@ -223,6 +290,9 @@ namespace Acore::CharacterWriteOrdering
             std::uint64_t queryTicket;
             LeaseState state;
             bool playerAttached;
+            std::uint64_t saveId;
+            bool finalSaveInFlight;
+            bool finalSaveCommitted;
         };
 
         bool OnOwner() const { return std::this_thread::get_id() == _owner; }
