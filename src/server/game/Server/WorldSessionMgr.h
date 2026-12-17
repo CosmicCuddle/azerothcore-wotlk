@@ -59,6 +59,8 @@ public:
     // No normal login/config path calls this yet; no implicit reset or takeover.
     bool InitializeManagedCharacterCoordinator(uint64 dispatcherEpoch,bool startupRecoveryVerified);
     [[nodiscard]] Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* GetManagedCharacterCoordinator();
+    // World-manager path only. No schema access or config-based bypass.
+    [[nodiscard]] bool BlocksLegacyCharacterAdmission(uint32 account,uint32 guid=0) const;
 
     bool KickSession(uint32 id);
     void KickAll();

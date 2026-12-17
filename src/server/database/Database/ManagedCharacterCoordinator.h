@@ -90,6 +90,19 @@ namespace Acore::CharacterWriteOrdering
             return e?std::optional<State>(e->state):std::nullopt;
         }
 
+        // The ordinary login/reconnect path must never replace an account
+        // or GUID retained by this coordinator, even after a config reload.
+        // Retired entries remain protected until explicit ForgetRetired.
+        // An off-owner or reentrant lookup is not proof of absence.
+        [[nodiscard]] bool BlocksLegacyAdmission(uint32 account,uint32 guid=0) const
+        {
+            if (!OnOwner() || _pumping || !account) return true;
+            for (auto const& [ownedGuid,e]:_entries)
+                if (e.key.account==account || (guid && ownedGuid==guid))
+                    return true;
+            return false;
+        }
+
         // Exact snapshot is single-use. The caller must independently
         // verify the session is still the requested owner before creating
         // a Player. No raw session is retained between world ticks.

@@ -701,6 +701,15 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
         return;
     }
 
+    // Independent of the experimental switch: an existing retained
+    // managed owner cannot be bypassed by legacy login or same-Player
+    // rebind. This also catches ownership changes across accounts.
+    if (sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),playerGuid.GetCounter()))
+    {
+        SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+        return;
+    }
+
     // pussywizard:
     if (WorldSession* sess = sWorldSessionMgr->FindOfflineSessionForCharacterGUID(playerGuid.GetCounter()))
     {

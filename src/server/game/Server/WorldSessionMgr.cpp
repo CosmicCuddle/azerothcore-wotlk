@@ -123,6 +123,15 @@ Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* WorldSessionMgr::Get
     return _managedCharacterCoordinator.get();
 }
 
+bool WorldSessionMgr::BlocksLegacyCharacterAdmission(uint32 account,uint32 guid) const
+{
+    if (!_managedCharacterCoordinator) return false;
+    // All actual entry points below are world-manager-owned. A wrong
+    // context must refuse rather than inspect mutable coordinator entries.
+    if (activeWorldSessionUpdate!=this) return true;
+    return _managedCharacterCoordinator->BlocksLegacyAdmission(account,guid);
+}
+
 void WorldSessionMgr::UpdateSessions(uint32 const diff)
 {
     WorldSessionUpdateScope managedScope(this);
@@ -370,6 +379,16 @@ int32 WorldSessionMgr::GetQueuePos(WorldSession* session)
 void WorldSessionMgr::AddSession_(WorldSession* session)
 {
     ASSERT(session);
+
+    // Do not destroy/replace a managed owner via the ordinary duplicate
+    // login path. This remains enforced with the feature switch off.
+    // No automatic takeover: retirement/recovery must release the entry.
+    if (BlocksLegacyCharacterAdmission(session->GetAccountId()))
+    {
+        session->KickPlayer("Managed character ownership retained; reconnect requires recovery");
+        delete session;
+        return;
+    }
 
     // kick existing session with same account (if any)
     // if character on old session is being loaded, then return
