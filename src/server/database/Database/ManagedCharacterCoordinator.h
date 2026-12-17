@@ -15,8 +15,20 @@ namespace Acore::CharacterWriteOrdering
     {
     public:
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
-            SavePreparing, Saving, SaveProof, SaveReady, Closing, Retiring, RetirementProof, Blocked, Retired };
+            SavePreparing, Saving, SaveProof, SaveReady, PurchasePreparing, PurchaseWaiting, PurchaseProof,
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
+        // Module-supplied immutable SQL plan. Builders are SQL-only, must
+        // capture values (never Player/session pointers), and must use the
+        // exact supplied fence, operation and reviewed proof predicates.
+        struct PurchaseSql
+        {
+            DurableCharacterFence fence;
+            uint64 operation;
+            std::function<CharacterDatabaseTransaction()> reserve,apply,reject;
+            std::function<CharacterDatabaseTransaction(MutationOutcome)> settle;
+            std::string reserved,committed,noEffectCandidate,rejected,settledCommit,settledNoEffect;
+        };
 
         explicit ManagedCharacterCoordinator(uint64 dispatcherEpoch,std::size_t limit=256)
             : _dispatcher(CharacterDatabase,dispatcherEpoch,limit), _leases(limit), _limit(limit),
@@ -119,6 +131,94 @@ namespace Acore::CharacterWriteOrdering
 
         SessionLeases const& Leases() const { return _leases; }
 
+        std::optional<DurableCharacterFence> BeginPurchase(DurableClaimKey const& key,uint64 operation)
+        {
+            auto* e=FindKey(key);
+            if (!e || e->state!=State::Attached || !e->fence || !operation) return std::nullopt;
+            auto id=Identity(*e->fence);
+            if (!_leases.MayAdmitOrdinaryWork(id,e->fence->revision)) return std::nullopt;
+            auto permit=_dispatcher.TryReservePurchasePreparation({key.guid},operation);
+            if (!permit) return std::nullopt;
+            e->ticket=permit->ticket;
+            e->purchasePermit=*permit;
+            if (!_leases.HoldPurchase(id,e->fence->revision,operation))
+            { _dispatcher.AbandonPreparation(*permit); e->state=State::Blocked; return std::nullopt; }
+            e->state=State::PurchasePreparing;
+            return e->fence;
+        }
+
+        bool SubmitPurchase(PurchaseSql sql)
+        {
+            auto* e=FindKey(sql.fence.key);
+            if (!e || e->state!=State::PurchasePreparing || !e->fence || !e->purchasePermit ||
+                !SameFence(*e->fence,sql.fence) || sql.operation!=e->purchasePermit->operationId ||
+                !sql.reserve || !sql.apply || !sql.reject || !sql.settle || sql.reserved.empty() ||
+                sql.committed.empty() || sql.noEffectCandidate.empty() || sql.rejected.empty() ||
+                sql.settledCommit.empty() || sql.settledNoEffect.empty()) return false;
+            e->purchase=std::move(sql);
+            return SubmitPurchasePhase(*e,e->purchase->reserve);
+        }
+
+        // Owner must revalidate eligibility, exact live preimage and writer
+        // coverage at this boundary. False deliberately abandons the effect
+        // permit; it still requires a durable no-effect rejection fence.
+        bool DecideReservedPurchase(DurableClaimKey const& key,uint64 operation,bool authorizeEffect)
+        {
+            auto* e=FindKey(key);
+            if (!e || e->state!=State::PurchaseReserved || !e->purchase || !e->purchasePermit ||
+                e->purchase->operation!=operation) return false;
+            if (authorizeEffect) return SubmitPurchasePhase(*e,e->purchase->apply);
+            auto permit=*e->purchasePermit;
+            e->purchasePermit.reset();
+            if (!_dispatcher.AbandonPreparation(permit)) { e->state=State::Blocked; return false; }
+            e->state=State::PurchaseWaiting;
+            return true;
+        }
+
+        std::optional<MutationOutcome> PurchaseReconciliationOutcome(DurableClaimKey const& key,uint64 operation)
+        {
+            auto* e=FindKey(key);
+            if (!e || e->state!=State::PurchaseReconcile || !e->purchase ||
+                e->purchase->operation!=operation) return std::nullopt;
+            return e->purchaseOutcome;
+        }
+
+        // Synchronous owner-context callback, never retained. IP's actual
+        // reconciliation must claim and complete the exact local lease
+        // itself. Returning true without that completion is insufficient.
+        bool ReconcilePurchase(DurableClaimKey const& key,uint64 operation,
+            std::function<bool(SessionLeases&,MutationOutcome)> reconcile)
+        {
+            auto* e=FindKey(key);
+            if (!e || e->state!=State::PurchaseReconcile || !e->purchase || !e->purchasePermit ||
+                !e->purchaseOutcome || !reconcile || e->purchase->operation!=operation) return false;
+            // Prevent reentrant coordinator operations during owner callback.
+            _pumping=true;
+            struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
+            auto const& p=*e->purchase;
+            try
+            {
+                if (!reconcile(_leases,*e->purchaseOutcome) ||
+                    !_leases.HasCompletedPurchaseReconciliation(Identity(p.fence),p.fence.revision,operation,*e->purchaseOutcome))
+                { e->state=State::Blocked; return false; }
+                return SubmitPurchasePhase(*e,[&]{return p.settle(*e->purchaseOutcome);});
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
+        // Report a result only after durable settlement and local revision
+        // advancement. Taking it once returns the coordinator to Attached.
+        std::optional<MutationOutcome> TakePurchaseResult(DurableClaimKey const& key,uint64 operation)
+        {
+            auto* e=FindKey(key);
+            if (!e || e->state!=State::PurchaseSettled || !e->purchase ||
+                e->purchase->operation!=operation || !e->purchaseOutcome) return std::nullopt;
+            auto outcome=e->purchaseOutcome;
+            e->purchase.reset(); e->purchaseOutcome.reset();
+            e->state=State::Attached;
+            return outcome;
+        }
+
         bool SubmitMoneySave(ManagedMoneySave save)
         {
             auto* e=FindKey(save.fence.key);
@@ -194,6 +294,11 @@ namespace Acore::CharacterWriteOrdering
             BoundLoginSnapshot binding;
             std::optional<SnapshotDelivery> snapshotDelivery;
             bool snapshotTaken=false;
+            std::optional<PreparationPermit> purchasePermit;
+            std::optional<PurchaseSql> purchase;
+            std::optional<MutationOutcome> purchaseOutcome;
+            PurchasePhaseProof purchaseProof=PurchasePhaseProof::ReservationVerified;
+            std::shared_ptr<std::optional<bool>> purchaseProofResult;
             std::optional<PreparationPermit> savePermit;
             std::optional<ManagedMoneySave> save;
             std::optional<Delivery> saveDelivery;
@@ -235,6 +340,99 @@ namespace Acore::CharacterWriteOrdering
             if (!e.proofResult || !e.proofResult->value_or(false))
             { e.state=State::Blocked; return false; }
             return true;
+        }
+
+        bool SubmitPurchasePhase(Entry& e,std::function<CharacterDatabaseTransaction()> const& build)
+        {
+            if (!e.purchasePermit || !build) return false;
+            auto permit=*e.purchasePermit;
+            try
+            {
+                auto tx=build();
+                e.purchasePermit.reset();
+                if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                { e.state=State::PurchaseWaiting; return true; }
+            }
+            catch (...) { _dispatcher.AbandonPreparation(permit); e.purchasePermit.reset(); }
+            e.state=State::Blocked;
+            return false;
+        }
+
+        bool StartPurchaseProof(Entry& e,RecoveryRequest const& request,PurchasePhaseProof kind,std::string predicate)
+        {
+            e.purchaseProof=kind;
+            e.purchaseProofResult=std::make_shared<std::optional<bool>>();
+            auto result=e.purchaseProofResult;
+            if (!_dispatcher.StartPurchaseReadback(request,kind,[predicate=std::move(predicate),result]
+            {
+                auto cb=std::make_shared<QueryCallback>(CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",predicate)));
+                cb->WithCallback([result](QueryResult row){*result=ManagedCharacterSaveSql::DecodeProof(std::move(row));});
+                return [cb,result]() -> std::optional<bool> { cb->InvokeIfReady(); return *result; };
+            })) { e.state=State::Blocked; return false; }
+            e.state=State::PurchaseProof;
+            return true;
+        }
+
+        void AdvancePurchase(Entry& e,RecoveryRequest const& req)
+        {
+            auto const& p=*e.purchase;
+            using K=PurchasePhaseProof;
+            using O=MutationOutcome;
+            if (e.state==State::PurchaseWaiting)
+            {
+                switch (req.purchasePhase)
+                {
+                    case PurchasePhase::Reservation: StartPurchaseProof(e,req,K::ReservationVerified,p.reserved); return;
+                    case PurchasePhase::Effect: StartPurchaseProof(e,req,K::EffectObservedCommit,p.committed); return;
+                    case PurchasePhase::RejectionFence: StartPurchaseProof(e,req,K::RejectionFenced,p.rejected); return;
+                    case PurchasePhase::Settlement:
+                        if (e.purchaseOutcome==O::VerifiedCommit) StartPurchaseProof(e,req,K::SettlementCommit,p.settledCommit);
+                        else if (e.purchaseOutcome==O::VerifiedNoEffect) StartPurchaseProof(e,req,K::SettlementNoEffect,p.settledNoEffect);
+                        else e.state=State::Blocked;
+                        return;
+                    default: e.state=State::Blocked; return;
+                }
+            }
+            auto kind=e.purchaseProof;
+            if (!_dispatcher.HasVerifiedPurchaseReadback(req,kind))
+            {
+                if (!e.purchaseProofResult || !e.purchaseProofResult->has_value()) return;
+                if (e.purchaseProofResult->value()) { e.state=State::Blocked; return; }
+                // Only a separate positive readback may establish a
+                // no-effect candidate or the winning committed effect.
+                if (kind==K::EffectObservedCommit)
+                { StartPurchaseProof(e,req,K::EffectNoEffectCandidate,p.noEffectCandidate); return; }
+                if (kind==K::RejectionFenced)
+                { StartPurchaseProof(e,req,K::EffectWonRejectionRace,p.committed); return; }
+                e.state=State::Blocked; return;
+            }
+            if (kind==K::SettlementCommit || kind==K::SettlementNoEffect)
+            {
+                auto outcome=kind==K::SettlementCommit?O::VerifiedCommit:O::VerifiedNoEffect;
+                auto verified=kind==K::SettlementCommit?ReconciledOutcome::VerifiedCommit:ReconciledOutcome::VerifiedNoEffect;
+                if (e.purchaseOutcome!=outcome || !_dispatcher.AcceptVerifiedOutcome(req,verified))
+                { e.state=State::Blocked; return; }
+                auto delivery=_dispatcher.TakeDelivery(req.ticket);
+                auto next=p.fence; next.revision+=outcome==O::VerifiedCommit?3:2;
+                if (!delivery || !_leases.ResolvePurchase({Identity(p.fence),p.fence.revision,p.operation,next.revision,
+                    outcome,true,true,true}) || !_dispatcher.CompleteDelivery(*delivery,true))
+                { e.state=State::Blocked; return; }
+                e.fence=std::move(next);
+                e.state=State::PurchaseSettled;
+                return;
+            }
+            e.purchasePermit=_dispatcher.AdvancePurchasePhase(req,kind);
+            if (!e.purchasePermit) { e.state=State::Blocked; return; }
+            switch (kind)
+            {
+                case K::ReservationVerified: e.state=State::PurchaseReserved; return;
+                case K::EffectNoEffectCandidate: SubmitPurchasePhase(e,p.reject); return;
+                case K::EffectObservedCommit:
+                case K::EffectWonRejectionRace: e.purchaseOutcome=O::VerifiedCommit; break;
+                case K::RejectionFenced: e.purchaseOutcome=O::VerifiedNoEffect; break;
+                default: e.state=State::Blocked; return;
+            }
+            e.state=State::PurchaseReconcile;
         }
 
         void Advance(Entry& e)
@@ -290,6 +488,10 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.snapshotDelivery=_dispatcher.TakeSnapshotDelivery(e.ticket);
                     e.state=e.snapshotDelivery?State::Ready:State::Blocked;
+                    return;
+                case State::PurchaseWaiting:
+                case State::PurchaseProof:
+                    if (request && e.purchase) AdvancePurchase(e,*request);
                     return;
                 case State::Saving:
                     if (!request) return;

@@ -211,6 +211,14 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        bool HasCompletedPurchaseReconciliation(SessionIdentity id,std::uint64_t fence,
+            std::uint64_t operationId,MutationOutcome outcome) const
+        {
+            auto const* entry=Match(id);
+            return entry && fence && entry->fence==fence && operationId && entry->operation==operationId &&
+                entry->playerAttached && entry->reconciliationStarted && entry->reconciliationCompleted==outcome;
+        }
+
         // On disconnect/close, retain the lease and outstanding operation.
         // No ordinary or new purchase work is admitted while closing.
         bool BeginClose(SessionIdentity id)

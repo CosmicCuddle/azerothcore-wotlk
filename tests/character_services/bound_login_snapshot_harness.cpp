@@ -1065,6 +1065,55 @@ static bool SharedManagedPurchase(bool commit)
     return true;
 }
 
+static bool CoordinatorPurchase(bool commit)
+{
+    namespace M=IndividualProgressionManagedPurchase;
+    using C=ManagedCharacterCoordinator;
+    using O=MutationOutcome;
+    uint32 guid=commit?1243:1244;
+    uint64 op=commit?91201:91202;
+    DurableClaimKey key{guid,1,commit?"C05C0000000000000000000000000121":"C05C0000000000000000000000000122"};
+    C c(op);
+    auto wait=[&](C::State target)
+    {
+        auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<end)
+        {
+            if (!c.Pump() || c.Status(guid)==C::State::Blocked) return false;
+            if (c.Status(guid)==target) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    if (!c.BeginAdmission(key,op+1000,Holder(guid),true) || !wait(C::State::Ready) ||
+        !c.TakeReadySnapshot(key) || !c.ConfirmAttachment(key,true,true)) return false;
+    auto f=c.BeginPurchase(key,op);
+    if (!f || c.BeginMoneySave(key,op+2000) || c.BeginRetirement(key,op+3000,true)) return false;
+    M::Plan p{*f,{op,guid,1,f->epoch,P::Service::Tbc,7,7,0,0,0,1,1,25000000},
+        {guid,1,40000000,127,0,0,true,"0 0 0 1 0 0 0 0 "},1800000000};
+    if (!c.SubmitPurchase(M::CoordinatorSql(p)) || !wait(C::State::PurchaseReserved) ||
+        c.DecideReservedPurchase(key,op+1,true) || c.TakePurchaseResult(key,op) ||
+        !c.DecideReservedPurchase(key,op,commit) || !wait(C::State::PurchaseReconcile)) return false;
+    auto expected=commit?O::VerifiedCommit:O::VerifiedNoEffect;
+    if (c.PurchaseReconciliationOutcome(key,op)!=expected || c.BeginMoneySave(key,op+2000) ||
+        c.TakePurchaseResult(key,op) || !c.ReconcilePurchase(key,op,[&](SessionLeases& l,O o)
+        {
+            SessionIdentity id{guid,1,f->epoch};
+            return o==expected && l.ClaimPurchaseReconciliation(id,f->revision,op) &&
+                l.CompletePurchaseReconciliation(id,f->revision,op,o);
+        }) || !wait(C::State::PurchaseSettled) || c.BeginMoneySave(key,op+2000) ||
+        c.TakePurchaseResult(key,op)!=expected || c.TakePurchaseResult(key,op)) return false;
+    auto next=c.BeginMoneySave(key,op+2000);
+    auto after=P::ExpectedAfter(p.quote,p.before,p.purchaseEpoch);
+    if (!next || !after || next->revision!=f->revision+(commit?3:2)) return false;
+    auto balance=commit?after->money:p.before.money;
+    if (!c.SubmitMoneySave({*next,op+2000,balance,balance+10000}) || !wait(C::State::SaveReady) ||
+        !c.ConfirmMoneySave(key,true) || !c.BeginRetirement(key,op+3000,true) ||
+        !wait(C::State::Retired) || !c.ForgetRetired(key) || !c.Drained()) return false;
+    auto result=commit?*after:p.before; result.money=balance+10000;
+    return Predicate(M::Detail::SnapshotPredicate(result));
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -1160,6 +1209,8 @@ int main(int argc,char** argv)
     Check(ManagedCoordinatorLifecycle(),"shared coordinator admission/save/retirement lifecycle");
     Check(SharedManagedPurchase(true),"shared Core ownership committed purchase");
     Check(SharedManagedPurchase(false),"shared Core ownership rejected purchase");
+    Check(CoordinatorPurchase(true),"one coordinator commits purchase and subsequent managed save");
+    Check(CoordinatorPurchase(false),"one coordinator rejects reserved purchase and subsequent managed save");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
