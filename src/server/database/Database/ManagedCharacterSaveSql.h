@@ -112,4 +112,72 @@ namespace Acore::CharacterWriteOrdering
             return row && row->GetRowCount()==1 && !row->Fetch()[0].IsNull() && row->Fetch()[0].Get<uint32>()==1;
         }
     };
+
+    // Distinct journal: evidence that the exact transaction containing the
+    // serializer payload committed, NOT proof of every individual row or
+    // independent writer. Never use this as final-save/retirement evidence.
+    struct ManagedFullSave
+    {
+        DurableCharacterFence fence;
+        uint64 saveId;
+        uint32 before;
+        uint32 requested;
+    };
+
+    class ManagedFullSaveSql
+    {
+    public:
+        static bool Valid(ManagedFullSave const& s)
+        {
+            return ManagedCharacterSaveSql::Valid({s.fence,s.saveId,s.before,s.requested});
+        }
+        static CharacterDatabaseTransaction Begin(ManagedFullSave const& s)
+        {
+            if (!Valid(s)) throw std::invalid_argument("invalid managed full save");
+            auto const& f=s.fence;
+            auto const& k=f.key;
+            ManagedMoneySave money{f,s.saveId,s.before,s.requested};
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append(StringFormat("UPDATE cosmic_character_owner_active SET revision=revision+1"
+                " WHERE guid={} AND account_id={} AND epoch={} AND revision={}"
+                " AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={} AND e.guid={}"
+                " AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {}",
+                k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,
+                ManagedCharacterSaveSql::ClearPurchase(money),ManagedCharacterSaveSql::ExactMoney(money,s.before)));
+            // Must immediately follow the CAS. Journal and payload are in
+            // one transaction; no success on zero affected ownership rows.
+            tx->Append(StringFormat("INSERT INTO cosmic_character_full_save(save_id,guid,account_id,epoch,"
+                "prior_revision,settled_revision,claim_token,before_money,requested_money,ok)"
+                " VALUES ({},{},{},{},{},{},UNHEX('{}'),{},{},IF(ROW_COUNT()=1,0,NULL))",
+                s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested));
+            return tx;
+        }
+        static void Finish(CharacterDatabaseTransaction const& tx,ManagedFullSave const& s)
+        {
+            if (!tx || !Valid(s)) throw std::invalid_argument("invalid full save completion");
+            ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
+            auto next=ManagedCharacterSaveSql::SettledFence(money);
+            // NULL forces rollback if owner, purchase slot or gold differs.
+            tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND ok=0",
+                ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearPurchase(money)+" AND "+
+                    ManagedCharacterSaveSql::ExactMoney(money,s.requested),s.saveId));
+        }
+        static std::string Proof(ManagedFullSave const& s)
+        {
+            if (!Valid(s)) throw std::invalid_argument("invalid full save proof");
+            auto const& f=s.fence;
+            auto const& k=f.key;
+            ManagedMoneySave money{f,s.saveId,s.before,s.requested};
+            return StringFormat("EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE save_id={} AND guid={} AND account_id={}"
+                " AND epoch={} AND prior_revision={} AND settled_revision={} AND claim_token=UNHEX('{}')"
+                " AND before_money={} AND requested_money={} AND ok=1)",
+                s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested)+
+                " AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
+                " AND "+ManagedCharacterSaveSql::ClearPurchase(money)+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested);
+        }
+        static QueryCallback ReadProof(ManagedFullSave const& s)
+        {
+            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s)));
+        }
+    };
 }

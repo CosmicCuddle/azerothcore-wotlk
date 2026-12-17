@@ -1258,6 +1258,13 @@ public:                                                 // opcodes handlers
     bool CompleteManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
         uint64 saveId,bool exclusiveWriterAndMoneyHoldVerified);
 
+    // Candidate ordinary full save; not called by autosave/logout until
+    // real writer exclusion, serializer recovery and hook coverage exist.
+    bool SubmitManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,uint32 expectedPersistedMoney,bool allWritersAndOwnerStateHeld);
+    bool CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered);
+
     void InitializeSession();
     void InitializeSessionCallback(CharacterDatabaseQueryHolder const& realmHolder, uint32 clientCacheVersion);
 

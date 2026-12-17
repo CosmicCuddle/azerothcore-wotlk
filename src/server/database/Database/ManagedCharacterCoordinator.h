@@ -16,7 +16,8 @@ namespace Acore::CharacterWriteOrdering
     {
     public:
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
-            SavePreparing, Saving, SaveProof, SaveReady, PurchasePreparing, PurchaseWaiting, PurchaseProof,
+            SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
+            PurchasePreparing, PurchaseWaiting, PurchaseProof,
             PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
@@ -286,6 +287,65 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Reserve the same ordered writer lane BEFORE invoking a serializer.
+        // Full-save and money-only state/receipts are deliberately distinct.
+        std::optional<DurableCharacterFence> BeginFullSave(DurableClaimKey const& key,uint64 saveId)
+        {
+            auto fence=BeginMoneySave(key,saveId);
+            if (fence) FindKey(key)->state=State::FullSavePreparing;
+            return fence;
+        }
+
+        bool SubmitFullSave(ManagedFullSave save,
+            std::function<bool(CharacterDatabaseTransaction const&)> append)
+        {
+            auto* e=FindKey(save.fence.key);
+            if (!e || e->state!=State::FullSavePreparing || !e->fence || !e->savePermit ||
+                save.saveId!=e->savePermit->operationId || !SameFence(*e->fence,save.fence) ||
+                !_leases.HasOrdinarySaveHold(Identity(save.fence),save.fence.revision,save.saveId) ||
+                !ManagedFullSaveSql::Valid(save) || !append) return false;
+            // Never retain a Player callback or permit reentrant work.
+            _pumping=true;
+            struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
+            try
+            {
+                auto tx=ManagedFullSaveSql::Begin(save);
+                auto initial=tx->GetSize();
+                if (!append(tx) || tx->GetSize()<=initial)
+                { e->state=State::Blocked; return false; }
+                ManagedFullSaveSql::Finish(tx,save);
+                e->fullSave=std::move(save);
+                auto permit=*e->savePermit;
+                e->savePermit.reset();
+                if (!_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                { e->state=State::Blocked; return false; }
+                e->state=State::FullSaving;
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
+        // Transaction commit alone cannot release dirty state or authorize
+        // retirement. Actual owner must establish full state recovery.
+        bool ConfirmFullSave(DurableCharacterFence const& fence,uint64 saveId,
+            uint32 currentMoney,bool allOwnerStateAndIndependentWritersRecovered)
+        {
+            auto* e=FindKey(fence.key);
+            if (!e || e->state!=State::FullSaveReady || !e->fullSave || !e->saveDelivery ||
+                !e->fence || !SameFence(*e->fence,fence) || !SameFence(e->fullSave->fence,fence) ||
+                e->fullSave->saveId!=saveId || e->fullSave->requested!=currentMoney ||
+                !allOwnerStateAndIndependentWritersRecovered) return false;
+            auto next=fence; ++next.revision;
+            if (!_leases.ResolveSave({Identity(fence),fence.revision,saveId,next.revision,
+                MutationOutcome::VerifiedCommit,true,true,true}) ||
+                !_dispatcher.CompleteDelivery(*e->saveDelivery,true))
+            { e->state=State::Blocked; return false; }
+            e->fence=std::move(next);
+            e->fullSave.reset(); e->saveDelivery.reset();
+            e->state=State::Attached;
+            return true;
+        }
+
         // Exact proven save delivery and current live balance, before release.
         bool MatchesMoneySaveDelivery(DurableCharacterFence const& fence,uint64 saveId,uint32 currentMoney)
         {
@@ -362,6 +422,7 @@ namespace Acore::CharacterWriteOrdering
             std::shared_ptr<std::optional<bool>> purchaseProofResult;
             std::optional<PreparationPermit> savePermit;
             std::optional<ManagedMoneySave> save;
+            std::optional<ManagedFullSave> fullSave;
             std::optional<Delivery> saveDelivery;
             std::optional<QueryCallback> proof;
             std::shared_ptr<std::optional<bool>> proofResult;
@@ -564,6 +625,17 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
                     e.state=e.saveDelivery?State::SaveReady:State::Blocked;
+                    return;
+                case State::FullSaving:
+                    if (!request || !e.fullSave) return;
+                    StartProof(e,ManagedFullSaveSql::ReadProof(*e.fullSave),State::FullSaveProof);
+                    return;
+                case State::FullSaveProof:
+                    if (!request || !PollProof(e)) return;
+                    if (!_dispatcher.AcceptVerifiedOutcome(*request,ReconciledOutcome::VerifiedCommit))
+                    { e.state=State::Blocked; return; }
+                    e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
+                    e.state=e.saveDelivery?State::FullSaveReady:State::Blocked;
                     return;
                 case State::Retiring:
                     if (!request) return;

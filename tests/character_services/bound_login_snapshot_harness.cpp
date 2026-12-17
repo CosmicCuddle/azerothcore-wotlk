@@ -938,7 +938,31 @@ static bool ManagedCoordinatorLifecycle()
     auto second=coordinator.BeginMoneySave(key,91074);
     if (!second || second->revision!=first->revision+1 ||
         !coordinator.SubmitMoneySave({*second,91074,760000,750000}) ||
-        !wait(C::State::SaveReady) || !coordinator.ConfirmMoneySave(key,true) ||
+        !wait(C::State::SaveReady) || !coordinator.ConfirmMoneySave(key,true)) return false;
+    auto full=coordinator.BeginFullSave(key,91076);
+    if (!full || full->revision!=second->revision+1 || coordinator.BeginPurchase(key,91077) ||
+        coordinator.MatchesMoneySavePreparation(*full,91076) ||
+        coordinator.SubmitMoneySave({*full,91076,750000,750000}) ||
+        !coordinator.SubmitFullSave({*full,91076,750000,750000},[](CharacterDatabaseTransaction const& tx)
+        {
+            tx->Append("UPDATE characters SET money=750000 WHERE guid=1220 AND account=1");
+            tx->Append("INSERT INTO character_queststatus_rewarded (guid,quest,active) VALUES (1220,999991,1)");
+            return true;
+        }) || !wait(C::State::FullSaveReady) ||
+        !Predicate(ManagedFullSaveSql::Proof({*full,91076,750000,750000})+
+            " AND EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1220 AND quest=999991 AND active=1)") ||
+        coordinator.ConfirmMoneySave(key,true) || coordinator.ConfirmFullSave(*full,91077,750000,true) ||
+        coordinator.ConfirmFullSave(*full,91076,750001,true) || coordinator.ConfirmFullSave(*full,91076,750000,false) ||
+        !coordinator.ConfirmFullSave(*full,91076,750000,true) || coordinator.ConfirmFullSave(*full,91076,750000,true)) return false;
+    auto cleanup=coordinator.BeginFullSave(key,91078);
+    if (!cleanup || cleanup->revision!=full->revision+1 ||
+        !coordinator.SubmitFullSave({*cleanup,91078,750000,750000},[](CharacterDatabaseTransaction const& tx)
+        {
+            tx->Append("DELETE FROM character_queststatus_rewarded WHERE guid=1220 AND quest=999991");
+            return true;
+        }) || !wait(C::State::FullSaveReady) ||
+        !coordinator.ConfirmFullSave(*cleanup,91078,750000,true) ||
+        !Predicate("NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1220 AND quest=999991)") ||
         coordinator.BeginRetirement(key,91075,false) ||
         !coordinator.BeginRetirement(key,91075,true) || !wait(C::State::Retired) ||
         !coordinator.ForgetRetired(key) || !coordinator.Drained()) return false;

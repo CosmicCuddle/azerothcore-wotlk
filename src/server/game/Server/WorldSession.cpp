@@ -1538,6 +1538,36 @@ bool WorldSession::CompleteManagedMoneySave(Acore::CharacterWriteOrdering::Durab
     return coordinator->ConfirmMoneySave(fence.key,true);
 }
 
+bool WorldSession::SubmitManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,uint32 expectedPersistedMoney,bool allWritersAndOwnerStateHeld)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    // Pet saves are independent transactions. This candidate does not claim
+    // their coverage, and must not be used as a general or final save yet.
+    if (!allWritersAndOwnerStateHeld || !coordinator || !saveId ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player) ||
+        !coordinator->MatchesAttachedFence(fence) || player->GetPet()) return false;
+    auto reserved=coordinator->BeginFullSave(fence.key,saveId);
+    if (!reserved) return false;
+    Acore::CharacterWriteOrdering::ManagedFullSave captured{*reserved,saveId,expectedPersistedMoney,player->GetMoney()};
+    return coordinator->SubmitFullSave(std::move(captured),[player](CharacterDatabaseTransaction const& tx)
+    {
+        return player->PrepareFullSaveTransaction(tx,false,false,Player::QuestSaveDirtyHandling::RetainPending)
+            ==Player::FullSavePreparation::CharacterTransactionPrepared;
+    });
+}
+
+bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!allOwnerStateAndIndependentWritersRecovered || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player)) return false;
+    return coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true);
+}
+
 void WorldSession::ProcessQueryCallbacks()
 {
     ProcessQueryCallbacksInternal(false);
