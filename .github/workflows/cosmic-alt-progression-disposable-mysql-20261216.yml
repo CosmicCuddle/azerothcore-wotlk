@@ -46,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C core rev-parse HEAD)" = 41438f7fdd1e82d65448ca2b57918ad1636553a4
-          test "$(git -C ip rev-parse HEAD)" = 30a5f3c68ee2d1e2be3b989f79bbdc69b7b1347d
+          test "$(git -C ip rev-parse HEAD)" = 84e5c54d360b3ddaeaf0dda842b023cfac4bffb5
           test "$(git -C cs rev-parse HEAD)" = 0526b98382357742a3f0737f724d0eddf50f1183
           test "$(git -C pb rev-parse HEAD)" = 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
