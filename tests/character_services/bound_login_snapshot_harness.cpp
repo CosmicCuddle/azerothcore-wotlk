@@ -262,6 +262,18 @@ static bool SavePurchaseRelog(bool commit)
     auto const epoch=Epoch(owner);
     SessionIdentity id{guid,1,epoch};
     SessionLeases local;
+    TransactionDispatcher<decltype(CharacterDatabase)> dispatcher(CharacterDatabase,epoch);
+    auto poll=[&](Ticket ticket)
+    {
+        auto const deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<deadline)
+        {
+            if (!dispatcher.Pump()) break;
+            if (auto proof=dispatcher.Recovery(ticket)) return proof;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::optional<RecoveryRequest>{};
+    };
     auto holder=Holder(guid);
     BoundLoginSnapshot binding;
     SnapshotIdentity snapshot{id,1,101};
@@ -284,9 +296,24 @@ static bool SavePurchaseRelog(bool commit)
     P::Quote q{op,guid,1,epoch,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
     P::Snapshot before{guid,1,39000000,127,0,0,true,"0 0 0 1 0 0 0 0 "};
     auto expected=P::ExpectedAfter(q,before,purchaseEpoch);
-    if (!expected || !Predicate(H::SnapshotPredicate(before)) ||
-        !local.HoldPurchase(id,2,op) || !Execute(Reserve(owner,2,q,before,purchaseEpoch)))
-        return false;
+    if (!expected || !Predicate(H::SnapshotPredicate(before))) return false;
+    // Hold the shared lane before reservation. All three SQL phases below
+    // belong to this purchase; reservation and resolution are exclusive
+    // synchronous fixture operations, not a production async adapter.
+    auto permit=dispatcher.TryReservePreparation({guid},op);
+    if (!permit || !local.HoldPurchase(id,2,op) ||
+        !Execute(Reserve(owner,2,q,before,purchaseEpoch))) return false;
+    unsigned lateReads=0;
+    auto lateHolder=Holder(guid);
+    auto late=dispatcher.AdmitSnapshot(guid,op+500,[&](Ticket)->std::future<void>
+    {
+        ++lateReads;
+        auto callback=CharacterDatabase.DelayQueryHolderSnapshotOnce(lateHolder);
+        return std::move(callback.m_future);
+    });
+    if (!lateHolder || !late || !dispatcher.Pump() || lateReads ||
+        dispatcher.TryReservePreparation({guid},op+501)) return false;
+    Check(true,"purchase owns dispatcher lane before durable reservation and blocks later reader");
     Save blocked{owner,epoch,3,op+200,before.money,40000000};
     Check(!local.HoldSave(id,2,blocked.id,false) &&
         !Execute(Settle(blocked,true)) &&
@@ -297,8 +324,11 @@ static bool SavePurchaseRelog(bool commit)
     // settlement. It must not restore gold or overwrite the new revision.
     Save stale{owner,epoch,2,op+300,before.money,40000000};
     auto staleTx=Settle(stale,true);
-    bool const ack=Execute(Apply(owner,3,q,before,purchaseEpoch,!commit));
-    Check(ack==commit,"TBC effect has expected transaction result");
+    if (!dispatcher.SubmitPrepared(*permit,Apply(owner,3,q,before,purchaseEpoch,!commit))) return false;
+    auto observed=poll(permit->ticket);
+    if (!observed || observed->observation!=(commit?Observation::Acknowledged:Observation::MissingAcknowledgement) ||
+        dispatcher.TakeDelivery(permit->ticket) || lateReads) return false;
+    Check(true,"TBC effect acknowledgement alone cannot release ordered lane");
     auto const result=commit?*expected:before;
     auto const settled=commit?5u:4u;
     auto const outcome=commit?P::Outcome::VerifiedCommit:P::Outcome::VerifiedNoEffect;
@@ -311,7 +341,12 @@ static bool SavePurchaseRelog(bool commit)
         StringFormat("EXISTS (SELECT 1 FROM ip_alt_resolution WHERE operation_id={} AND buyer_guid={}"
             " AND outcome={} AND write_fence={} AND write_sequence=4 AND write_token=UNHEX('{}'))",
             op,guid,commit?1:2,epoch,owner.token));
-    if (!exact) return false;
+    if (!exact || !dispatcher.AcceptVerifiedOutcome(*observed,
+        commit?ReconciledOutcome::VerifiedCommit:ReconciledOutcome::VerifiedNoEffect)) return false;
+    auto delivery=dispatcher.TakeDelivery(permit->ticket);
+    if (!delivery || !dispatcher.Pump() || lateReads ||
+        dispatcher.TryReservePreparation({guid},op+502)) return false;
+    Check(true,"verified durable settlement still holds ordered lane during owner reconciliation");
     Check(!local.ResolvePurchase({id,2,op,settled,
         commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact}),
         "durable outcome alone cannot release unclaimed local purchase");
@@ -325,6 +360,18 @@ static bool SavePurchaseRelog(bool commit)
         commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact})) return false;
     Check(!local.MayPrepareFinalSave(id,2) && local.MayPrepareFinalSave(id,settled),
         "purchase reconciliation advances exact local revision while closing");
+    if (!dispatcher.CompleteDelivery(*delivery,true)) return false;
+    auto lateRead=poll(*late);
+    if (!lateRead || lateRead->observation!=Observation::SnapshotFutureReady || lateReads!=1 ||
+        !lateHolder->HasCompletedReadOnlySnapshot()) return false;
+    auto lateRow=lateHolder->GetPreparedResult(0);
+    if (!lateRow || lateRow->GetRowCount()!=1 || lateRow->Fetch()[8].Get<uint32>()!=result.money ||
+        !Predicate(OwnedActive(owner,settled)+" AND "+H::SnapshotPredicate(result)) ||
+        !dispatcher.AcceptVerifiedSnapshot(*lateRead,SnapshotDisposition::Discarded,true,false)) return false;
+    auto discarded=dispatcher.TakeSnapshotDelivery(*late);
+    if (!discarded || !dispatcher.CompleteSnapshotDelivery(*discarded,true) ||
+        !dispatcher.CloseAdmission() || !dispatcher.Drained()) return false;
+    Check(true,"later ordered read sees exact settled gold only after local purchase completion");
     Check(!Execute(std::move(staleTx)) && Predicate(H::SnapshotPredicate(result)),
         "stale pre-purchase save cannot restore gold or change receipt");
     Check(!Execute(Apply(owner,3,q,before,purchaseEpoch)) &&
