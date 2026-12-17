@@ -25,7 +25,10 @@
 #include "ObjectGuid.h"
 #include <list>
 #include <map>
+#include <memory>
 #include <unordered_map>
+
+namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; }
 
 class Player;
 class WorldPacket;
@@ -50,6 +53,12 @@ public:
     WorldSession* FindOfflineSessionForCharacterGUID(ObjectGuid::LowType guidLow) const;
 
     void UpdateSessions(uint32 const diff);
+
+    // Explicit future commissioning, on the manager's world-update thread only.
+    // The caller must establish a non-reused epoch and durable startup recovery.
+    // No normal login/config path calls this yet; no implicit reset or takeover.
+    bool InitializeManagedCharacterCoordinator(uint64 dispatcherEpoch,bool startupRecoveryVerified);
+    [[nodiscard]] Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* GetManagedCharacterCoordinator();
 
     bool KickSession(uint32 id);
     void KickAll();
@@ -94,6 +103,7 @@ public:
     void DoForAllOnlinePlayers(std::function<void(Player*)> exec);
 
 private:
+    std::unique_ptr<Acore::CharacterWriteOrdering::ManagedCharacterCoordinator> _managedCharacterCoordinator;
     LockedQueue<WorldSession*> _addSessQueue;
     void AddSession_(WorldSession* session);
 

@@ -19,11 +19,29 @@
 #include "ChatPackets.h"
 #include "RBAC.h"
 #include "GameTime.h"
+#include "Log.h"
+#include "ManagedCharacterCoordinator.h"
 #include "Metric.h"
 #include "Player.h"
 #include "World.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
+
+namespace
+{
+    thread_local WorldSessionMgr* activeWorldSessionUpdate=nullptr;
+    class WorldSessionUpdateScope
+    {
+    public:
+        explicit WorldSessionUpdateScope(WorldSessionMgr* manager) : _previous(activeWorldSessionUpdate)
+        { activeWorldSessionUpdate=manager; }
+        ~WorldSessionUpdateScope() { activeWorldSessionUpdate=_previous; }
+        WorldSessionUpdateScope(WorldSessionUpdateScope const&)=delete;
+        WorldSessionUpdateScope& operator=(WorldSessionUpdateScope const&)=delete;
+    private:
+        WorldSessionMgr* _previous;
+    };
+}
 
 WorldSessionMgr* WorldSessionMgr::Instance()
 {
@@ -90,8 +108,29 @@ WorldSession* WorldSessionMgr::FindOfflineSessionForCharacterGUID(ObjectGuid::Lo
     return nullptr;
 }
 
+bool WorldSessionMgr::InitializeManagedCharacterCoordinator(uint64 dispatcherEpoch,bool startupRecoveryVerified)
+{
+    if (activeWorldSessionUpdate!=this || !dispatcherEpoch || !startupRecoveryVerified || _managedCharacterCoordinator)
+        return false;
+    _managedCharacterCoordinator=std::make_unique<Acore::CharacterWriteOrdering::ManagedCharacterCoordinator>(dispatcherEpoch);
+    return true;
+}
+
+Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* WorldSessionMgr::GetManagedCharacterCoordinator()
+{
+    if (activeWorldSessionUpdate!=this)
+        return nullptr;
+    return _managedCharacterCoordinator.get();
+}
+
 void WorldSessionMgr::UpdateSessions(uint32 const diff)
 {
+    WorldSessionUpdateScope managedScope(this);
+    // Once explicitly commissioned, progress outstanding operations even if
+    // configuration changes or no sockets remain. Never recreate on reload.
+    if (_managedCharacterCoordinator && !_managedCharacterCoordinator->Pump())
+        LOG_ERROR("server.worldserver","Managed character coordinator pump refused; ownership retained for recovery");
+
     _stalePruneTimer += diff;
     if (_stalePruneTimer >= 10 * MINUTE * IN_MILLISECONDS)
     {

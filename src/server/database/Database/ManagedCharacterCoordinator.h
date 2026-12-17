@@ -286,6 +286,15 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Exact proven save delivery and current live balance, before release.
+        bool MatchesMoneySaveDelivery(DurableCharacterFence const& fence,uint64 saveId,uint32 currentMoney)
+        {
+            auto* e=FindKey(fence.key);
+            return e && e->state==State::SaveReady && e->save && e->saveDelivery && e->fence &&
+                saveId && e->save->saveId==saveId && SameFence(*e->fence,fence) &&
+                SameFence(e->save->fence,fence) && e->save->requested==currentMoney;
+        }
+
         // Only after the owner proves dirty/live state still matches the
         // captured save. No-effect recovery or changed state remains held.
         bool ConfirmMoneySave(DurableClaimKey const& key,bool ownerStateRecovered)

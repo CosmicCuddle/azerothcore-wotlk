@@ -1251,6 +1251,12 @@ public:                                                 // opcodes handlers
         Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered);
     [[nodiscard]] bool MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,Player const* player) const;
+    // Money-only, not a general/transaction-composed or final save. Future
+    // runtime caller must establish writer exclusion and money quiescence.
+    bool SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,uint32 expectedPersistedMoney,bool exclusiveWriterAndMoneyHoldVerified);
+    bool CompleteManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,bool exclusiveWriterAndMoneyHoldVerified);
 
     void InitializeSession();
     void InitializeSessionCallback(CharacterDatabaseQueryHolder const& realmHolder, uint32 clientCacheVersion);

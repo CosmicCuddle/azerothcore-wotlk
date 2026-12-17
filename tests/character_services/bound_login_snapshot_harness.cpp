@@ -1122,7 +1122,12 @@ static bool CoordinatorPurchase(bool commit)
     auto balance=commit?after->money:p.before.money;
     if (!c.SubmitMoneySave({*next,op+2000,balance,balance+10000}) ||
         c.MatchesMoneySavePreparation(*next,op+2000) || !wait(C::State::SaveReady) ||
-        !c.ConfirmMoneySave(key,true) || !c.BeginRetirement(key,op+3000,true) ||
+        c.MatchesMoneySaveDelivery(*f,op+2000,balance+10000) ||
+        c.MatchesMoneySaveDelivery(*next,op+2001,balance+10000) ||
+        c.MatchesMoneySaveDelivery(*next,op+2000,balance) ||
+        !c.MatchesMoneySaveDelivery(*next,op+2000,balance+10000) ||
+        !c.ConfirmMoneySave(key,true) || c.MatchesMoneySaveDelivery(*next,op+2000,balance+10000) ||
+        !c.BeginRetirement(key,op+3000,true) ||
         !wait(C::State::Retired) || !c.ForgetRetired(key) || !c.Drained()) return false;
     auto result=commit?*after:p.before; result.money=balance+10000;
     return Predicate(M::Detail::SnapshotPredicate(result));

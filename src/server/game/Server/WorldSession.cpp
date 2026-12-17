@@ -21,6 +21,7 @@
 
 #include "TC9Sidecar.h"
 #include "WorldSession.h"
+#include "WorldSessionMgr.h"
 #include "CharacterOwnerCallbackContext.h"
 #include "ManagedCharacterCoordinator.h"
 #include "Config.h"
@@ -1458,7 +1459,8 @@ bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering:
     bool exclusiveDrainVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
-    if (!exclusiveDrainVerified || !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
+    if (sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
+        !exclusiveDrainVerified || !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
         !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
         GetPlayer() || PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
         !holder || key.account!=GetAccountId() || holder->GetAccountId()!=key.account ||
@@ -1479,7 +1481,8 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
     Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered)
 {
     namespace W=Acore::CharacterWriteOrdering;
-    if (!initializationWritersCovered || !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+    if (sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
+        !initializationWritersCovered || !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
         !_managedSessionToken || GetPlayer() || !PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
         key.account!=GetAccountId() || !_loginSubmissionOwner.HasPending())
         return false;
@@ -1498,8 +1501,41 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
 bool WorldSession::MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
     Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,Player const* player) const
 {
-    return _managedSessionToken && IsAltProgressionOwnerCallback(player) &&
+    return sWorldSessionMgr->GetManagedCharacterCoordinator()==&coordinator &&
+        _managedSessionToken && IsAltProgressionOwnerCallback(player) &&
         coordinator.MatchesSessionAttachment(fence,{_managedSessionToken,_altOwnerAttachmentGeneration});
+}
+
+bool WorldSession::SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,uint32 expectedPersistedMoney,bool exclusiveWriterAndMoneyHoldVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveWriterAndMoneyHoldVerified || !coordinator || !saveId ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player) ||
+        !coordinator->MatchesAttachedFence(fence)) return false;
+    auto reserved=coordinator->BeginMoneySave(fence.key,saveId);
+    if (!reserved) return false;
+    W::ManagedMoneySave captured{};
+    // After reservation, a failed capture/submission retains the lane.
+    // False is never permission to retry through the ordinary save path.
+    if (!player->CaptureManagedMoneySave(*coordinator,*reserved,saveId,expectedPersistedMoney,captured))
+        return false;
+    return coordinator->SubmitMoneySave(std::move(captured));
+}
+
+bool WorldSession::CompleteManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,bool exclusiveWriterAndMoneyHoldVerified)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveWriterAndMoneyHoldVerified || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player) ||
+        !coordinator->MatchesMoneySaveDelivery(fence,saveId,player->GetMoney())) return false;
+    // Only exact proven SQL commit and matching live balance permit release.
+    // No dirty flag is cleared, and changed money remains held for recovery.
+    return coordinator->ConfirmMoneySave(fence.key,true);
 }
 
 void WorldSession::ProcessQueryCallbacks()
