@@ -1270,7 +1270,9 @@ public:                                                 // opcodes handlers
     // Free reference preference only; the normal admission caller must
     // independently verify ongoing reference writer coverage. No inference
     // from a snapshot, config option or mere local coordinator identity.
-#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 3
+#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 4
+    // Separate free preference lane for experimental snapshot characters.
+    bool QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*));
     // Preview only: acquire a value plan asynchronously from the exact
     // current owner and preference. Does not reserve, submit or charge.
     bool QueueManagedReferencePreview(uint8 requestedMode);
@@ -1305,6 +1307,7 @@ private:
     void PollManagedReferenceChoice();
     std::atomic<bool> _managedReferenceWriterCoverage{false};
     bool _managedReferencePreviewPending=false;
+    bool _exclusiveReferenceChoicePending=false;
     bool _managedReferenceBlockedReported=false;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _submittedManagedReferenceChange;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _preparedManagedReferenceChange;
