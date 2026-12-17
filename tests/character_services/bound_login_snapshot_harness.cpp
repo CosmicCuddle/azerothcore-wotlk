@@ -1394,7 +1394,8 @@ bool ExclusiveVanillaPurchase()
         " VALUES (1253,1,'AltTest1253',1,1,0,60,50000000,'',0)");
     seed->Append("INSERT INTO character_settings(guid,source,data) VALUES (1253,'ip_paid_expansion','0 0 0 1 0 0 0 0 ')");
     seed->Append("INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision) VALUES (1253,1,1252,1)");
-    if (!Execute(seed)) return false;
+    if (!Execute(seed) || X::HasSettledPurchasedVanillaFinal(1253,1) ||
+        X::HasSettledPurchasedVanillaFinal(1251,1)) return false;
     P::Snapshot before{1253,1,50000000,0,0,0,true,"0 0 0 1 0 0 0 0 "};
     auto attempt=[](auto const& submit)
     {
@@ -1433,7 +1434,8 @@ bool ExclusiveVanillaPurchase()
         if (!Execute(clear) || !Predicate(X::Fresh(p))) return false;
         if (attempt([&]{return X::Submit(p);})!=X::Result::VerifiedCommit ||
             !Predicate(X::Effect(p)) || MayLoadWithoutPendingPurchase(1253,false) ||
-            X::ReadPendingCommittedTravel(1253,1) || X::ReadPendingCommittedExpansion(1253,1)) return false;
+            X::ReadPendingCommittedTravel(1253,1) || X::ReadPendingCommittedExpansion(1253,1) ||
+            X::HasSettledPurchasedVanillaFinal(1253,1)) return false;
         auto recovered=X::ReadPendingCommittedVanilla(1253,1);
         if (!recovered || !P::SameQuote(recovered->quote,q) ||
             !P::SameSnapshot(recovered->before,before) || !P::SameSnapshot(recovered->after,*after) ||
@@ -1441,9 +1443,12 @@ bool ExclusiveVanillaPurchase()
         if (attempt([&]{return X::FinishOfflineRecovery(*recovered,true);})!=X::Result::VerifiedCommit ||
             !Predicate(X::Settled(p)) || !MayLoadWithoutPendingPurchase(1253,false) ||
             attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected) return false;
+        if (X::HasSettledPurchasedVanillaFinal(1253,1)!=bundle ||
+            X::HasSettledPurchasedVanillaFinal(1253,2)) return false;
         before=*after;
     }
     // 150g then 3000g * 1.15 = 3450g; total 3600g. No stage 8.
+    if (!X::HasSettledPurchasedVanillaFinal(1253,1)) return false;
     return before.money==14000000 && before.rewardedMarkers==127 &&
         before.purchasedMarkers==127 &&
         Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1253 AND money=14000000)"
