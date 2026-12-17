@@ -131,6 +131,30 @@ namespace Acore::CharacterWriteOrdering
 
         SessionLeases const& Leases() const { return _leases; }
 
+        // Read-only identity check before a module prepares a value-only plan.
+        // This does not attest external writer drain or authorize mutation.
+        bool MatchesAttachedFence(DurableCharacterFence const& fence)
+        {
+            auto* e=FindKey(fence.key);
+            return e && e->state==State::Attached && e->fence && SameFence(*e->fence,fence) &&
+                _leases.MayAdmitOrdinaryWork(Identity(fence),fence.revision);
+        }
+
+        // Bind later owner decisions to the exact immutable SQL predicates
+        // retained at submission, not merely a matching operation number.
+        // Builders remain trusted module code; equality is not a general
+        // cryptographic attestation of arbitrary callbacks.
+        bool MatchesPurchasePlan(PurchaseSql const& candidate)
+        {
+            auto* e=FindKey(candidate.fence.key);
+            if (!e || !e->purchase) return false;
+            auto const& p=*e->purchase;
+            return SameFence(p.fence,candidate.fence) && p.operation==candidate.operation &&
+                p.reserved==candidate.reserved && p.committed==candidate.committed &&
+                p.noEffectCandidate==candidate.noEffectCandidate && p.rejected==candidate.rejected &&
+                p.settledCommit==candidate.settledCommit && p.settledNoEffect==candidate.settledNoEffect;
+        }
+
         std::optional<DurableCharacterFence> BeginPurchase(DurableClaimKey const& key,uint64 operation)
         {
             auto* e=FindKey(key);

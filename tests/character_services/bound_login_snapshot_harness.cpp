@@ -1092,8 +1092,12 @@ static bool CoordinatorPurchase(bool commit)
     M::Plan p{*f,{op,guid,1,f->epoch,P::Service::Tbc,7,7,0,0,0,1,1,25000000},
         {guid,1,40000000,127,0,0,true,"0 0 0 1 0 0 0 0 "},1800000000};
     if (!c.SubmitPurchase(M::CoordinatorSql(p)) || !wait(C::State::PurchaseReserved) ||
+        !c.MatchesPurchasePlan(M::CoordinatorSql(p)) ||
         c.DecideReservedPurchase(key,op+1,true) || c.TakePurchaseResult(key,op) ||
         !c.DecideReservedPurchase(key,op,commit) || !wait(C::State::PurchaseReconcile)) return false;
+    auto wrongPlan=M::CoordinatorSql(p);
+    wrongPlan.committed+=" AND 0";
+    if (c.MatchesPurchasePlan(wrongPlan) || !c.MatchesPurchasePlan(M::CoordinatorSql(p))) return false;
     auto expected=commit?O::VerifiedCommit:O::VerifiedNoEffect;
     if (c.PurchaseReconciliationOutcome(key,op)!=expected || c.BeginMoneySave(key,op+2000) ||
         c.TakePurchaseResult(key,op) || !c.ReconcilePurchase(key,op,[&](SessionLeases& l,O o)
