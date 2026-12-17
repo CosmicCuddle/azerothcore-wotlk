@@ -3,11 +3,44 @@
 #include "../../src/server/database/Database/CharacterLoginSubmission.h"
 #include "../../src/server/game/Server/CharacterOwnerCallbackContext.h"
 #include <cassert>
+#include "../../src/server/game/Entities/Player/PersonalXPAwardCap.h"
+#include <limits>
 #include <thread>
 using namespace Acore::CharacterWriteOrdering;
 
+// Exercise the exact helper called by Player::GiveXP on the reduced path.
+// Synthetic thresholds/level callbacks; not a live Player or quest test.
+static void CheckPersonalXPCap()
+{
+    using Acore::PersonalXPAwardCap::Apply;
+    std::uint32_t level=59, threshold=100, calls=0;
+    bool veto=false;
+    auto readLevel=[&]{return level;};
+    auto readThreshold=[&]{return threshold;};
+    auto grant=[&](std::uint32_t target){++calls; if (!veto) level=target;};
+    auto award=[&](std::uint32_t current,std::uint32_t xp,std::uint32_t bonus,std::uint32_t cap)
+    {return Apply(current,xp,bonus,cap,readLevel,readThreshold,grant);};
+    assert(award(20,30,10,60)==60 && level==59 && calls==0);
+    assert(award(90,10,0,60)==0 && level==60 && calls==1);
+    assert(award(0,900,900,60)==0 && level==60 && calls==1);
+    level=69; calls=0;
+    assert(award(99,std::numeric_limits<std::uint32_t>::max(),
+        std::numeric_limits<std::uint32_t>::max(),70)==0 && level==70 && calls==1);
+    level=57; calls=0;
+    assert(award(0,150,150,60)==0 && level==60 && calls==3);
+    level=57; calls=0;
+    assert(award(0,175,30,60)==5 && level==59 && calls==2);
+    level=59; calls=0; veto=true;
+    assert(award(80,1000,0,60)==99 && level==59 && calls==1);
+    veto=false; threshold=0; calls=0;
+    assert(award(0,1000,0,60)==0 && level==59 && calls==0);
+    level=19; threshold=100; calls=0;
+    assert(award(0,999,0,20)==0 && level==20 && calls==1);
+}
+
 int main()
 {
+    CheckPersonalXPCap();
     // Scope is thread-local, exact attachment and generation bound, and
     // nested direct/map dispatch masks rather than inherits authority.
     int session=0, player=0, other=0;

@@ -16,6 +16,7 @@
  */
 
 #include "Player.h"
+#include "PersonalXPAwardCap.h"
 #include "AccountMgr.h"
 #include "AchievementMgr.h"
 #include "AreaDefines.h"
@@ -2439,11 +2440,11 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
     uint32 const originalMaxLevel = maxLevel;
     maxLevel = sScriptMgr->GetPlayerXPAwardLevelCap(this, maxLevel);
     bool const personalCapApplied = maxLevel < originalMaxLevel;
-    if (level >= maxLevel || (personalCapApplied && GetLevel() >= maxLevel))
-        return;
-
     if (personalCapApplied)
         level = GetLevel();
+
+    if (level >= maxLevel)
+        return;
 
     if (HasPlayerFlag(PLAYER_FLAGS_PARTIAL_PLAY_TIME))
         xp = std::max(1u, xp / 2);
@@ -2465,38 +2466,32 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
     SendLogXPGain(xp, victim, bonus_xp, recruitAFriend, group_rate);
 
     uint32 curXP = GetUInt32Value(PLAYER_XP);
+    if (personalCapApplied)
+    {
+        auto remaining = Acore::PersonalXPAwardCap::Apply(curXP,xp,bonus_xp,maxLevel,
+            [this] { return GetLevel(); },
+            [this] { return GetUInt32Value(PLAYER_NEXT_LEVEL_XP); },
+            [this](uint32 target) { GiveLevel(static_cast<uint8>(target)); });
+        SetUInt32Value(PLAYER_XP, remaining);
+        return;
+    }
+
+    // Unreduced path retains the original legacy arithmetic and hooks.
     uint32 nextLvlXP = GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
-    uint64 newXP = personalCapApplied ? uint64(curXP) + xp + bonus_xp : uint64(curXP + xp + bonus_xp);
+    uint32 newXP = curXP + xp + bonus_xp;
 
     while (newXP >= nextLvlXP && level < maxLevel)
     {
-        if (personalCapApplied && !nextLvlXP)
-        {
-            newXP = 0;
-            break;
-        }
         newXP -= nextLvlXP;
 
-        uint8 const previousLevel = level;
         if (level < maxLevel)
             GiveLevel(level + 1);
-
-        // A vetoed level grant must not consume another level's XP or loop.
-        if (personalCapApplied && GetLevel() <= previousLevel)
-        {
-            newXP = std::min<uint64>(newXP + nextLvlXP, nextLvlXP - 1);
-            break;
-        }
 
         level = GetLevel();
         nextLvlXP = GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
     }
 
-    // Do not bank overflow into the next expansion after reaching a personal cap.
-    if (personalCapApplied && GetLevel() >= maxLevel)
-        newXP = 0;
-
-    SetUInt32Value(PLAYER_XP, static_cast<uint32>(newXP));
+    SetUInt32Value(PLAYER_XP, newXP);
 }
 
 // Update player to next level
