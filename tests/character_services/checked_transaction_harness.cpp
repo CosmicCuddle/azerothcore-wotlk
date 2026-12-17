@@ -311,6 +311,70 @@ static void CheckInterleavedSnapshot(std::string const& connection,bool interrup
         Check(State(1000000,10),"interrupted read leaves gold and marker unchanged");
 }
 
+// Real pool boundary regression on the existing disposable schema only.
+using IdleResult=decltype(CharacterDatabase)::ExclusiveIdleResult;
+
+static IdleResult IdleAttempt(std::string_view before,CharacterDatabaseTransaction const& tx,std::string_view after)
+{
+    auto const deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    do
+    {
+        auto const result=CharacterDatabase.TryExclusiveIdleTransactionOnce(before,tx,after);
+        if (result!=IdleResult::Busy) return result;
+        // Only Busy permits another attempt: no SQL has been submitted.
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now()<deadline);
+    return IdleResult::Busy;
+}
+
+static void CheckExclusiveIdleBoundary(std::string const& connection)
+{
+    auto const before="EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"
+        " AND EXISTS (SELECT 1 FROM harness_checked_transaction WHERE id=1 AND value=30)";
+    auto const after="EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=700000)"
+        " AND EXISTS (SELECT 1 FROM harness_checked_transaction WHERE id=1 AND value=31)";
+    auto tx=CharacterDatabase.BeginTransaction();
+    Gold(tx,700000);
+    tx->Append("UPDATE harness_checked_transaction SET value=31 WHERE id=1 AND value=30");
+
+    // A separate disposable connection holds a row lock, forcing the
+    // pool's worker to be executing even when the queue is empty.
+    MySQLConnectionInfo info(connection);
+    SnapshotProbeConnection blocker(info);
+    if (blocker.Open() || !blocker.Execute("START TRANSACTION") ||
+        !blocker.Execute("UPDATE characters SET money=money WHERE guid=1220"))
+    {
+        Check(false,"exclusive idle fixture holds character row lock");
+        return;
+    }
+    auto pending=CharacterDatabase.BeginTransaction();
+    pending->Append("UPDATE characters SET money=money WHERE guid=1220");
+    auto running=CharacterDatabase.AsyncCommitTransactionOnce(pending);
+    auto const deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while (CharacterDatabase.QueueSize()!=0 && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    bool const inFlight=CharacterDatabase.QueueSize()==0 &&
+        running.m_future.wait_for(std::chrono::seconds(0))!=std::future_status::ready;
+    Check(inFlight && CharacterDatabase.TryExclusiveIdleTransactionOnce(before,tx,after)==IdleResult::Busy,
+        "exclusive idle boundary refuses a popped but executing transaction");
+    Check(blocker.Execute("ROLLBACK"),"exclusive idle fixture releases row lock");
+    Check(running.m_future.get() && State(750000,30),"prior ordinary writer completes without loss");
+
+    Check(IdleAttempt(before,tx,after)==IdleResult::VerifiedCommit && State(700000,31),
+        "exclusive idle checks preimage, commits once and verifies both effects");
+    Check(IdleAttempt(before,tx,after)==IdleResult::PreconditionRejected && State(700000,31),
+        "stale preimage cannot resubmit an already committed purchase");
+    auto fail=CharacterDatabase.BeginTransaction();
+    Gold(fail,1);
+    fail->Append("INSERT INTO harness_checked_transaction(id,value) VALUES (1,999)");
+    Check(IdleAttempt(after,fail,"0")==IdleResult::Uncertain && State(700000,31),
+        "failed effect without positive proof is uncertain; no legacy retry");
+    auto restore=CharacterDatabase.BeginTransaction();
+    Gold(restore,750000);
+    restore->Append("UPDATE harness_checked_transaction SET value=30 WHERE id=1");
+    Check(Once(restore) && State(750000,30),"ordinary transactions still work after exclusive idle boundary");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -472,6 +536,7 @@ int main(int argc,char** argv)
     legacy->Append("UPDATE harness_checked_transaction SET value=30 WHERE id=1");
     Check(CharacterDatabase.AsyncCommitTransaction(std::move(legacy)).m_future.get() &&
         State(750000,30),"ordinary transaction still works on same connection");
+    CheckExclusiveIdleBoundary(argv[1]);
     CharacterDatabase.Close(); MySQL::Library_End();
     return failures?1:0;
 }

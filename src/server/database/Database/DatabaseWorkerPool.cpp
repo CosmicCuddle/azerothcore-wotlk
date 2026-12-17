@@ -402,12 +402,22 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryEx
         };
         // No gameplay callback, hook, or new pool submission under these
         // locks. The transaction itself must repeat its guarded preimage.
-        if (read(precondition)!=1)
-            return Result::PreconditionRejected;
+        try
+        {
+            // Caller must exclude any previously committed operation here,
+            // and include its exact durable identity in committedProof.
+            if (read(precondition)!=1)
+                return Result::PreconditionRejected;
+        }
+        catch (...) { return Result::PreconditionRejected; }
         // Even a false acknowledgement may hide a committed operation.
         // Never retry or infer rejection from missing acknowledgement.
-        (void)connection->ExecuteTransactionOnce(transaction);
-        return read(committedProof)==1 ? Result::VerifiedCommit : Result::Uncertain;
+        try
+        {
+            (void)connection->ExecuteTransactionOnce(transaction);
+            return read(committedProof)==1 ? Result::VerifiedCommit : Result::Uncertain;
+        }
+        catch (...) { return Result::Uncertain; }
     }
 }
 
