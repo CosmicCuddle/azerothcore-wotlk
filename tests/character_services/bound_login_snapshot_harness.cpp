@@ -939,6 +939,24 @@ static bool ManagedCoordinatorLifecycle()
     if (!second || second->revision!=first->revision+1 ||
         !coordinator.SubmitMoneySave({*second,91074,760000,750000}) ||
         !wait(C::State::SaveReady) || !coordinator.ConfirmMoneySave(key,true)) return false;
+    // Disposable fault injection: a failed preimage or final assertion
+    // rolls back BOTH the owner revision and the quest/gold payload.
+    auto current=*second; ++current.revision;
+    auto rejectedFullSave=[&](ManagedFullSave const& plan)
+    {
+        auto tx=ManagedFullSaveSql::Begin(plan);
+        tx->Append("UPDATE characters SET money=760000 WHERE guid=1220 AND account=1");
+        tx->Append("INSERT INTO character_queststatus_rewarded (guid,quest,active) VALUES (1220,999991,1)");
+        ManagedFullSaveSql::Finish(tx,plan);
+        return !Execute(std::move(tx)) && !Predicate(ManagedFullSaveSql::Proof(plan)) &&
+            Predicate(ManagedCharacterAdmissionSql::Current(current)+
+                " AND EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"
+                " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1220 AND quest=999991)"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE save_id="+std::to_string(plan.saveId)+")");
+    };
+    if (!rejectedFullSave({*second,91079,750000,760000}) ||
+        !rejectedFullSave({current,91080,750001,760000}) ||
+        !rejectedFullSave({current,91081,750000,760001})) return false;
     auto full=coordinator.BeginFullSave(key,91076);
     if (!full || full->revision!=second->revision+1 || coordinator.BeginPurchase(key,91077) ||
         coordinator.MatchesMoneySavePreparation(*full,91076) ||
