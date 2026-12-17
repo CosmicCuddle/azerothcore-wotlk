@@ -1594,7 +1594,7 @@ bool WorldSession::QueueManagedReferencePreview(uint8 requestedMode)
     auto op=W::ManagedReferenceChangeSql::ReferenceOperation(*fence);
     if (!op) return false;
     auto const generation=_altOwnerAttachmentGeneration;
-    auto query=CharacterDatabase.AsyncQuery(StringFormat(
+    auto query=CharacterDatabase.AsyncQuery(Acore::StringFormat(
         "SELECT r.mode,r.reference_guid,r.revision FROM characters c"
         " LEFT JOIN ip_alt_reference r ON r.buyer_guid=c.guid"
         " WHERE c.guid={} AND c.account={} AND c.deleteDate IS NULL AND {}"
