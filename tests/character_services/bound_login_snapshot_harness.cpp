@@ -1341,7 +1341,7 @@ bool ExclusiveTravelPurchase()
         } while (std::chrono::steady_clock::now()<until);
         return X::Result::Busy;
     };
-    if (!X::Valid(p) || !Predicate(X::Fresh(p))) return false;
+    if (!X::Valid(p) || !Predicate(X::Fresh(p)) || X::ReadSettledTravelOperation(1251,1)) return false;
     auto stale=p;
     --stale.quote.referenceVersion;
     if (attempt([&]{return X::Submit(stale);})!=X::Result::PreconditionRejected ||
@@ -1352,6 +1352,7 @@ bool ExclusiveTravelPurchase()
         !Predicate(X::Fresh(p))) return false;
     if (attempt([&]{return X::Submit(p);})!=X::Result::VerifiedCommit ||
         !Predicate(X::Effect(p)) || X::ReadPendingCommittedExpansion(1251,1) ||
+        X::ReadSettledTravelOperation(1251,1) ||
         MayLoadWithoutPendingPurchase(1251,false)) return false;
     auto recovered=X::ReadPendingCommittedTravel(1251,1);
     if (!recovered || !P::SameQuote(recovered->quote,q) ||
@@ -1360,6 +1361,7 @@ bool ExclusiveTravelPurchase()
         X::ReadPendingCommittedTravel(1251,2)) return false;
     if (attempt([&]{return X::Finish(*recovered,true);})!=X::Result::VerifiedCommit ||
         !Predicate(X::Settled(p)) || X::ReadPendingCommittedTravel(1251,1) ||
+        X::ReadSettledTravelOperation(1251,1)!=9253 || X::ReadSettledTravelOperation(1251,2) ||
         !MayLoadWithoutPendingPurchase(1251,false) ||
         attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected) return false;
     return Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1251 AND money=14500000)"
