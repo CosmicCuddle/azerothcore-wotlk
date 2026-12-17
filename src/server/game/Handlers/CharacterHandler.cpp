@@ -713,6 +713,17 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
     // pussywizard:
     if (WorldSession* sess = sWorldSessionMgr->FindOfflineSession(GetAccountId()))
     {
+        // Until a durable owner handoff and final-save drain exist, neither
+        // same-Player rebind nor a different character login may bypass the
+        // experimental admission path while this account has an offline owner.
+        // Keep the old session intact; its normal retirement is unchanged.
+        // The default-OFF option must not alter the established reconnect path.
+        if (sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false))
+        {
+            SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+            return;
+        }
+
         Player* p = sess->GetPlayer();
         if (!p || sess->IsKicked())
         {
