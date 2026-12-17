@@ -256,6 +256,24 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Separate from a reserved purchase: the exact original revision
+        // was fenced by an immutable cancellation record. No effects were
+        // reserved or applied. Adapter must verify unchanged owner state.
+        bool ResolveUnreservedCancellation(PurchaseEvidence const& proof)
+        {
+            auto* entry=Match(proof.identity);
+            if (!entry || !proof.fence || entry->fence!=proof.fence ||
+                !proof.operationId || entry->operation!=proof.operationId ||
+                proof.fence==std::numeric_limits<std::uint64_t>::max() ||
+                proof.settledRevision!=proof.fence+1 || proof.outcome!=MutationOutcome::VerifiedNoEffect ||
+                !proof.exactDurableOutcome || !proof.ownerStateRecovered || !proof.durableSlotReleased ||
+                !entry->playerAttached || entry->reconciliationStarted || entry->reconciliationCompleted)
+                return false;
+            entry->fence=proof.settledRevision;
+            entry->operation=0;
+            return true;
+        }
+
         // Hold ordinary/final save before preparing any owner state.
         // Caller also needs the matching dispatcher permit and durable
         // claim; this local hold alone cannot authorize a SQL writer.

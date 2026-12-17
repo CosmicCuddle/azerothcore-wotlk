@@ -473,6 +473,62 @@ static bool SavePurchaseRelog(bool commit)
         Released(successor,nextEpoch) && local.Retire({next,1,true,true,true,true}) && local.Drained();
 }
 
+static bool CancelUnreservedPurchase()
+{
+    constexpr uint32_t epoch=1800000000;
+    Owner owner{1232,1,"C05C0000000000000000000000000051"};
+    if (!Execute(Claim(owner))) return false;
+    auto lease=Epoch(owner);
+    if (!lease) return false;
+    P::Quote q{10551,1232,1,lease,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
+    P::Snapshot before{1232,1,39010000,127,0,0,true,"0 0 0 1 0 0 0 0 "};
+    if (!P::ExpectedAfter(q,before,epoch) || !Predicate(H::SnapshotPredicate(before))) return false;
+    SessionLeases local;
+    SessionIdentity id{1232,1,lease};
+    SnapshotIdentity snap{id,1,1};
+    if (!local.BeginLoad(id) || !local.AuthorizeSnapshot({snap,true,true,true}) ||
+        !local.Admit({snap,true,true}) || !local.ConfirmPlayerAttached(snap,true,true) ||
+        !local.HoldPurchase(id,1,q.operationId)) return false;
+    TransactionDispatcher<decltype(CharacterDatabase)> dispatcher(CharacterDatabase,lease);
+    auto permit=dispatcher.TryReservePurchasePreparation({1232},q.operationId);
+    if (!permit || !dispatcher.AbandonPreparation(*permit)) return false;
+    auto obs=dispatcher.Recovery(permit->ticket);
+    auto check=[&](RecoveryRequest const& req, PurchasePhaseProof kind, std::string predicate)
+    {
+        // Disposable synchronous proof acquisition only; dispatcher proof
+        // polling remains separate from any production adapter.
+        if (!dispatcher.StartPurchaseReadback(req,kind,[predicate=std::move(predicate)]
+            { bool ok=Predicate(predicate); return [ok]() -> std::optional<bool> { return ok; }; })) return false;
+        return dispatcher.Pump() && dispatcher.HasVerifiedPurchaseReadback(req,kind);
+    };
+    if (!obs || !check(*obs,PurchasePhaseProof::ReservationAbsentCandidate,
+        OwnedActive(owner,1)+" AND "+ClearOperation(owner)+" AND "+NoReservation(q)+" AND "+H::SnapshotPredicate(before)) ||
+        dispatcher.AcceptVerifiedOutcome(*obs,ReconciledOutcome::VerifiedNoEffect) ||
+        local.ResolveUnreservedCancellation({id,1,q.operationId,2,MutationOutcome::VerifiedNoEffect,false,true,true}))
+        return false;
+    auto cancel=dispatcher.AdvancePurchasePhase(*obs,PurchasePhaseProof::ReservationAbsentCandidate);
+    if (!cancel || !dispatcher.SubmitPrepared(*cancel,CancelUnreservedFixture(owner,1,q,before,epoch))) return false;
+    std::optional<RecoveryRequest> fenced;
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now()<deadline && !fenced)
+    {
+        dispatcher.Pump(); fenced=dispatcher.Recovery(cancel->ticket);
+        if (!fenced) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!fenced || !check(*fenced,PurchasePhaseProof::ReservationCancelled,ExactCancelledReservation(owner,1,q,before)) ||
+        Execute(Reserve(owner,1,q,before,epoch)) || Execute(Reserve(owner,2,q,before,epoch)) ||
+        !Predicate(ExactCancelledReservation(owner,1,q,before))) return false;
+    if (!dispatcher.AcceptVerifiedOutcome(*fenced,ReconciledOutcome::VerifiedNoEffect)) return false;
+    auto delivery=dispatcher.TakeDelivery(cancel->ticket);
+    if (!delivery || !local.ResolveUnreservedCancellation({id,1,q.operationId,2,MutationOutcome::VerifiedNoEffect,true,true,true}) ||
+        !dispatcher.CompleteDelivery(*delivery,true) || !dispatcher.CloseAdmission() || !dispatcher.Drained() ||
+        !local.MayAdmitOrdinaryWork(id,2)) return false;
+    Check(true,"positive unreserved cancellation rejects delayed reservation at old and new revision");
+    // Synthetic owner only; no actual Player or production final-save path.
+    return local.BeginClose(id) && Execute(Release(owner,2)) &&
+        local.Retire({id,2,true,true,true,true}) && local.Drained();
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -559,6 +615,7 @@ int main(int argc,char** argv)
     Check(FencedSaves(),"durable ordinary save fence fixture retires cleanly");
     Check(SavePurchaseRelog(true),"combined committed TBC purchase and save lifecycle");
     Check(SavePurchaseRelog(false),"combined rejected TBC purchase and save lifecycle");
+    Check(CancelUnreservedPurchase(),"cancel unreserved purchase with positive durable fence");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
