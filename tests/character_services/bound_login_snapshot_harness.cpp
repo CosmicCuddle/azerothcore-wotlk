@@ -370,11 +370,26 @@ static bool SavePurchaseRelog(bool commit)
         dispatcher.AcceptVerifiedOutcome(*observed,commit?ReconciledOutcome::VerifiedCommit:ReconciledOutcome::VerifiedNoEffect)) return false;
     auto settlePermit=dispatcher.AdvancePurchasePhase(*observed,commit?PurchasePhaseProof::EffectObservedCommit:
         PurchasePhaseProof::EffectNoEffectCandidate);
-    // Simulated owner reconciliation before durable slot release; actual
-    // Player memory mutation and derived writers are not exercised here.
+    if (!settlePermit) return false;
+    if (!commit)
+    {
+        if (!dispatcher.SubmitPrepared(*settlePermit,FenceRejectedFixture(owner,3,q,before,purchaseEpoch))) return false;
+        auto fenced=poll(permit->ticket);
+        if (!fenced || !verify(*fenced,PurchasePhaseProof::RejectionFenced,
+            ExactFencedRejection(owner,3,q,before)+" AND NOT ("+ClearOperation(owner)+")") ||
+            dispatcher.AcceptVerifiedOutcome(*fenced,ReconciledOutcome::VerifiedNoEffect) || lateReads) return false;
+        // Attempt a delayed original debit after positive rejection fencing.
+        if (Execute(Apply(owner,3,q,before,purchaseEpoch)) ||
+            !Predicate(ExactFencedRejection(owner,3,q,before))) return false;
+        Check(true,"durable rejection fences delayed debit before owner reconciliation, slot remains held");
+        settlePermit=dispatcher.AdvancePurchasePhase(*fenced,PurchasePhaseProof::RejectionFenced);
+    }
+    // Simulated owner reconciliation after exact effect or fenced rejection
+    // proof and before durable slot release. No live Player is exercised.
     if (!settlePermit || !local.ClaimPurchaseReconciliation(id,2,op) ||
         !local.CompletePurchaseReconciliation(id,2,op,commit?O::VerifiedCommit:O::VerifiedNoEffect) ||
-        !dispatcher.SubmitPrepared(*settlePermit,ResolveFixture(owner,3,q,before,purchaseEpoch,outcome,true))) return false;
+        !dispatcher.SubmitPrepared(*settlePermit,commit?ResolveFixture(owner,3,q,before,purchaseEpoch,outcome,true):
+            ReleaseRejectedFixture(owner,3,q,before,true))) return false;
     auto settledObservation=poll(permit->ticket);
     if (!settledObservation || lateReads || dispatcher.TakeDelivery(permit->ticket)) return false;
     auto const exact=verify(*settledObservation,commit?PurchasePhaseProof::SettlementCommit:PurchasePhaseProof::SettlementNoEffect,OwnedActive(owner,settled)+" AND "+ClearOperation(owner)+" AND "+

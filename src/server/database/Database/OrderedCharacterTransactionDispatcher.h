@@ -24,10 +24,10 @@ namespace Acore::CharacterWriteOrdering
         Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
-    enum class PurchasePhase : std::uint8_t { Single, Reservation, Effect, Settlement };
+    enum class PurchasePhase : std::uint8_t { Single, Reservation, Effect, RejectionFence, Settlement };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
-    enum class PurchasePhaseProof : std::uint8_t { ReservationVerified, EffectObservedCommit, EffectNoEffectCandidate, SettlementCommit, SettlementNoEffect };
+    enum class PurchasePhaseProof : std::uint8_t { ReservationVerified, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, SettlementCommit, SettlementNoEffect };
 
     struct RecoveryRequest
     {
@@ -215,10 +215,13 @@ namespace Acore::CharacterWriteOrdering
             bool const effect = entry.purchasePhase == PurchasePhase::Effect &&
                 ((proof == PurchasePhaseProof::EffectObservedCommit && entry.observation != Observation::NeverSubmitted) ||
                  proof == PurchasePhaseProof::EffectNoEffectCandidate);
-            if ((!reserved && !effect) || entry.readbackVerified!=proof ||
+            bool const rejected = entry.purchasePhase == PurchasePhase::RejectionFence &&
+                proof == PurchasePhaseProof::RejectionFenced && entry.observation != Observation::NeverSubmitted;
+            if ((!reserved && !effect && !rejected) || entry.readbackVerified!=proof ||
                 !_order.ContinueUncertain(request.ticket)) return std::nullopt;
             entry.readbackVerified.reset();
-            entry.purchasePhase = reserved ? PurchasePhase::Effect : PurchasePhase::Settlement;
+            entry.purchasePhase = reserved ? PurchasePhase::Effect :
+                (effect && proof==PurchasePhaseProof::EffectNoEffectCandidate ? PurchasePhase::RejectionFence : PurchasePhase::Settlement);
             if (effect)
                 entry.purchaseOutcome = proof == PurchasePhaseProof::EffectObservedCommit ?
                     ReconciledOutcome::VerifiedCommit : ReconciledOutcome::VerifiedNoEffect;
@@ -565,6 +568,7 @@ namespace Acore::CharacterWriteOrdering
             {
                 case PurchasePhase::Reservation: return kind==PurchasePhaseProof::ReservationVerified;
                 case PurchasePhase::Effect: return kind==PurchasePhaseProof::EffectObservedCommit || kind==PurchasePhaseProof::EffectNoEffectCandidate;
+                case PurchasePhase::RejectionFence: return kind==PurchasePhaseProof::RejectionFenced;
                 case PurchasePhase::Settlement: return entry.purchaseOutcome && kind==(*entry.purchaseOutcome==ReconciledOutcome::VerifiedCommit ?
                     PurchasePhaseProof::SettlementCommit : PurchasePhaseProof::SettlementNoEffect);
                 default: return false;
