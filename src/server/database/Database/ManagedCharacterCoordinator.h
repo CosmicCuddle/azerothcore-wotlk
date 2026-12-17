@@ -138,6 +138,16 @@ namespace Acore::CharacterWriteOrdering
             return e->fence;
         }
 
+        // Exact retained preparation, not a caller-provided lease object.
+        // Actual Player capture additionally verifies the WorldSession token.
+        bool MatchesMoneySavePreparation(DurableCharacterFence const& fence,uint64 saveId)
+        {
+            auto* e=FindKey(fence.key);
+            return e && e->state==State::SavePreparing && e->fence && e->savePermit &&
+                saveId && e->savePermit->operationId==saveId && SameFence(*e->fence,fence) &&
+                _leases.HasOrdinarySaveHold(Identity(fence),fence.revision,saveId);
+        }
+
         SessionLeases const& Leases() const { return _leases; }
 
         bool MatchesSessionAttachment(DurableCharacterFence const& fence,ManagedSessionAttachment const& session)

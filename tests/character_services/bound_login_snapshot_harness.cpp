@@ -1115,9 +1115,13 @@ static bool CoordinatorPurchase(bool commit)
         c.TakePurchaseResult(key,op)!=expected || c.TakePurchaseResult(key,op)) return false;
     auto next=c.BeginMoneySave(key,op+2000);
     auto after=P::ExpectedAfter(p.quote,p.before,p.purchaseEpoch);
-    if (!next || !after || next->revision!=f->revision+(commit?3:2)) return false;
+    if (!next || !after || next->revision!=f->revision+(commit?3:2) ||
+        !c.MatchesSessionAttachment(*next,attached) || c.MatchesSessionAttachment(*next,initial) ||
+        c.MatchesSessionAttachment(*next,wrongSession) || c.MatchesMoneySavePreparation(*f,op+2000) ||
+        c.MatchesMoneySavePreparation(*next,op+2001) || !c.MatchesMoneySavePreparation(*next,op+2000)) return false;
     auto balance=commit?after->money:p.before.money;
-    if (!c.SubmitMoneySave({*next,op+2000,balance,balance+10000}) || !wait(C::State::SaveReady) ||
+    if (!c.SubmitMoneySave({*next,op+2000,balance,balance+10000}) ||
+        c.MatchesMoneySavePreparation(*next,op+2000) || !wait(C::State::SaveReady) ||
         !c.ConfirmMoneySave(key,true) || !c.BeginRetirement(key,op+3000,true) ||
         !wait(C::State::Retired) || !c.ForgetRetired(key) || !c.Drained()) return false;
     auto result=commit?*after:p.before; result.money=balance+10000;

@@ -47,7 +47,7 @@
 
 namespace Acore::CharacterWriteOrdering
 {
-    class SessionLeases;
+    class ManagedCharacterCoordinator;
     struct DurableCharacterFence;
     struct ManagedMoneySave;
 }
@@ -1612,7 +1612,7 @@ public:
     void SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans);                    // fast save function for item/money cheating preventing
     void SaveGoldToDB(CharacterDatabaseTransaction trans);
     // Candidate money-only capture, not a replacement for existing save calls.
-    [[nodiscard]] bool CaptureManagedMoneySave(Acore::CharacterWriteOrdering::SessionLeases const& leases,
+    [[nodiscard]] bool CaptureManagedMoneySave(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableCharacterFence const& fence, uint64 saveId,
         uint32 expectedPersistedMoney,Acore::CharacterWriteOrdering::ManagedMoneySave& result) const;
     void _SaveSkills(CharacterDatabaseTransaction trans);
