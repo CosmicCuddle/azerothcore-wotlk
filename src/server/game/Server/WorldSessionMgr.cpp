@@ -21,6 +21,7 @@
 #include "GameTime.h"
 #include "Log.h"
 #include "ManagedCharacterCoordinator.h"
+#include "CharacterPurchaseAdmissionGuard.h"
 #include "Metric.h"
 #include "Player.h"
 #include "World.h"
@@ -386,6 +387,23 @@ void WorldSessionMgr::AddSession_(WorldSession* session)
     if (BlocksLegacyCharacterAdmission(session->GetAccountId()))
     {
         session->KickPlayer("Managed character ownership retained; reconnect requires recovery");
+        delete session;
+        return;
+    }
+
+    // The exclusive purchase lane is not a managed coordinator owner.
+    // Inspect existing attached buyers before duplicate login can kick or
+    // destroy them. An absent experimental schema remains legacy-safe.
+    auto retainedPurchase=[](WorldSession* existing)
+    {
+        auto* player=existing?existing->GetPlayer():nullptr;
+        return player && !Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(
+            player->GetGUID().GetCounter(),false);
+    };
+    if (retainedPurchase(FindSession(session->GetAccountId())) ||
+        retainedPurchase(FindOfflineSession(session->GetAccountId())))
+    {
+        session->KickPlayer("Character purchase recovery required before replacing session");
         delete session;
         return;
     }
