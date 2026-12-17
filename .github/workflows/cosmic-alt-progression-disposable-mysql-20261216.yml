@@ -17,7 +17,7 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: adf7ee881d338d5bc56ca643dcd0dc4859141834
+          ref: 082d8c5277b943049f92824d3de5578497645285
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = adf7ee881d338d5bc56ca643dcd0dc4859141834
+          test "$(git -C core rev-parse HEAD)" = 082d8c5277b943049f92824d3de5578497645285
           test "$(git -C ip rev-parse HEAD)" = ca7f4034d16703fb32b525f5a9c93061a70d3181
           test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -180,7 +180,7 @@ jobs:
           echo 'PASS alt_bound_login_snapshot_harness'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of six actual runtime translation units (no worldserver build)
+      - name: Isolated syntax checks of seven actual runtime translation units (no worldserver build)
         shell: bash
         run: |
           set -euo pipefail
@@ -203,6 +203,7 @@ jobs:
           build = pathlib.Path(os.environ["RUNNER_TEMP"],"alt-runtime-syntax").resolve()
           sources = [
               "src/server/game/Handlers/CharacterHandler.cpp",
+              "src/server/game/Server/WorldSession.cpp",
               "src/server/game/Entities/Player/PlayerSettings.cpp",
               "src/server/game/Entities/Player/PlayerStorage.cpp",
               "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
@@ -234,6 +235,6 @@ jobs:
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS six runtime syntax checks; no objects, links or server build",flush=True)
+          print("PASS seven runtime syntax checks; no objects, links or server build",flush=True)
           PY
 # Trigger approved isolated MySQL testing
