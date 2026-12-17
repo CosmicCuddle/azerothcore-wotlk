@@ -334,8 +334,12 @@ static void CheckExclusiveIdleBoundary(std::string const& connection)
     auto const after="EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=700000)"
         " AND EXISTS (SELECT 1 FROM harness_checked_transaction WHERE id=1 AND value=31)";
     auto tx=CharacterDatabase.BeginTransaction();
-    Gold(tx,700000);
+    tx->Append("UPDATE characters SET money=700000 WHERE guid=1220 AND account=1 AND money=750000");
     tx->Append("UPDATE harness_checked_transaction SET value=31 WHERE id=1 AND value=30");
+    auto asyncOnly=CharacterDatabase.BeginTransaction();
+    Gold(asyncOnly,1);
+    Check(CharacterDatabase.TryExclusiveIdleTransactionOnce(before,asyncOnly,after)==IdleResult::Unavailable,
+        "exclusive idle refuses prepared statements from asynchronous catalogue");
 
     // A separate disposable connection holds a row lock, forcing the
     // pool's worker to be executing even when the queue is empty.
@@ -365,7 +369,7 @@ static void CheckExclusiveIdleBoundary(std::string const& connection)
     Check(IdleAttempt(before,tx,after)==IdleResult::PreconditionRejected && State(700000,31),
         "stale preimage cannot resubmit an already committed purchase");
     auto fail=CharacterDatabase.BeginTransaction();
-    Gold(fail,1);
+    fail->Append("UPDATE characters SET money=1 WHERE guid=1220 AND account=1");
     fail->Append("INSERT INTO harness_checked_transaction(id,value) VALUES (1,999)");
     Check(IdleAttempt(after,fail,"0")==IdleResult::Uncertain && State(700000,31),
         "failed effect without positive proof is uncertain; no legacy retry");

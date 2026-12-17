@@ -197,7 +197,8 @@ public:
     // Purchase-scoped database boundary, not a replacement for ordinary
     // saves. Character pool only. Caller must also establish world-owner
     // quiescence, no external DB writers and a durable recovery plan.
-    // Predicates are trusted server-built, read-only scalar SQL expressions.
+    // Predicates are trusted server-built, read-only scalar SQL expressions;
+    // transaction must contain only reviewed server-built raw DML.
     // No waiting for queue drain, no legacy transaction retry.
     enum class ExclusiveIdleResult { Unavailable, Busy, PreconditionRejected, VerifiedCommit, Uncertain };
     [[nodiscard]] ExclusiveIdleResult TryExclusiveIdleTransactionOnce(

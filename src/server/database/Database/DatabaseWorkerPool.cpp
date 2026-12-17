@@ -365,6 +365,12 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryEx
     {
         if (precondition.empty() || committedProof.empty() || !transaction || !transaction->GetSize())
             return Result::Unavailable;
+        // Existing character prepared statements often exist only on
+        // asynchronous connections. Do not pass them to a sync connection.
+        // This narrow path accepts reviewed server-built raw DML only.
+        for (auto const& element:transaction->m_queries)
+            if (element.type!=SQL_ELEMENT_RAW)
+                return Result::Unavailable;
         // Pool lifecycle (open/close) is externally serialized, as for
         // all existing pool operations. Never hold a gate while waiting
         // for queued work or a synchronous connection to finish.
