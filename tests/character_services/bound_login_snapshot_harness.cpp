@@ -298,11 +298,11 @@ static bool SavePurchaseRelog(bool commit)
     auto expected=P::ExpectedAfter(q,before,purchaseEpoch);
     if (!expected || !Predicate(H::SnapshotPredicate(before))) return false;
     // Hold the shared lane before reservation. All three SQL phases below
-    // belong to this purchase; reservation and resolution are exclusive
-    // synchronous fixture operations, not a production async adapter.
-    auto permit=dispatcher.TryReservePreparation({guid},op);
+    // belong to this purchase, with one ticket across asynchronous SQL
+    // phases. Readback is synchronous in this disposable fixture only.
+    auto permit=dispatcher.TryReservePurchasePreparation({guid},op);
     if (!permit || !local.HoldPurchase(id,2,op) ||
-        !Execute(Reserve(owner,2,q,before,purchaseEpoch))) return false;
+        !dispatcher.SubmitPrepared(*permit,Reserve(owner,2,q,before,purchaseEpoch))) return false;
     unsigned lateReads=0;
     auto lateHolder=Holder(guid);
     auto late=dispatcher.AdmitSnapshot(guid,op+500,[&](Ticket)->std::future<void>
@@ -313,6 +313,12 @@ static bool SavePurchaseRelog(bool commit)
     });
     if (!lateHolder || !late || !dispatcher.Pump() || lateReads ||
         dispatcher.TryReservePreparation({guid},op+501)) return false;
+    auto reserved=poll(permit->ticket);
+    if (!reserved || !Predicate(OwnedActive(owner,3)+" AND "+ExactReservationFence(owner,3,q)+
+        " AND "+H::ReservationPredicate(q,before,purchaseEpoch)+" AND "+H::SnapshotPredicate(before)) ||
+        dispatcher.AcceptVerifiedOutcome(*reserved,ReconciledOutcome::VerifiedCommit) || lateReads) return false;
+    auto effectPermit=dispatcher.AdvancePurchasePhase(*reserved,PurchasePhaseProof::ReservationVerified);
+    if (!effectPermit || effectPermit->ticket!=permit->ticket) return false;
     Check(true,"purchase owns dispatcher lane before durable reservation and blocks later reader");
     Save blocked{owner,epoch,3,op+200,before.money,40000000};
     Check(!local.HoldSave(id,2,blocked.id,false) &&
@@ -324,7 +330,7 @@ static bool SavePurchaseRelog(bool commit)
     // settlement. It must not restore gold or overwrite the new revision.
     Save stale{owner,epoch,2,op+300,before.money,40000000};
     auto staleTx=Settle(stale,true);
-    if (!dispatcher.SubmitPrepared(*permit,Apply(owner,3,q,before,purchaseEpoch,!commit))) return false;
+    if (!dispatcher.SubmitPrepared(*effectPermit,Apply(owner,3,q,before,purchaseEpoch,!commit))) return false;
     auto observed=poll(permit->ticket);
     if (!observed || observed->observation!=(commit?Observation::Acknowledged:Observation::MissingAcknowledgement) ||
         dispatcher.TakeDelivery(permit->ticket) || lateReads) return false;
@@ -332,31 +338,33 @@ static bool SavePurchaseRelog(bool commit)
     auto const result=commit?*expected:before;
     auto const settled=commit?5u:4u;
     auto const outcome=commit?P::Outcome::VerifiedCommit:P::Outcome::VerifiedNoEffect;
-    if (!Predicate(OwnedActive(owner,commit?4:3)+" AND "+H::SnapshotPredicate(result)) ||
+    if (!Predicate(OwnedActive(owner,commit?4:3)+" AND "+H::SnapshotPredicate(result)+" AND "+
+        H::ReservationPredicate(q,before,purchaseEpoch)+" AND "+ExactReservationFence(owner,3,q)+" AND "+
+        (commit?ExactEffect(owner,q,3):"NOT ("+ExactEffect(owner,q,3)+")")) ||
         !local.BeginClose(id) || local.MayPrepareFinalSave(id,2) ||
-        !Execute(ResolveFixture(owner,3,q,before,purchaseEpoch,outcome,true))) return false;
+        dispatcher.AcceptVerifiedOutcome(*observed,commit?ReconciledOutcome::VerifiedCommit:ReconciledOutcome::VerifiedNoEffect)) return false;
+    auto settlePermit=dispatcher.AdvancePurchasePhase(*observed,commit?PurchasePhaseProof::EffectObservedCommit:
+        PurchasePhaseProof::EffectNoEffectCandidate);
+    // Simulated owner reconciliation before durable slot release; actual
+    // Player memory mutation and derived writers are not exercised here.
+    if (!settlePermit || !local.ClaimPurchaseReconciliation(id,2,op) ||
+        !local.CompletePurchaseReconciliation(id,2,op,commit?O::VerifiedCommit:O::VerifiedNoEffect) ||
+        !dispatcher.SubmitPrepared(*settlePermit,ResolveFixture(owner,3,q,before,purchaseEpoch,outcome,true))) return false;
+    auto settledObservation=poll(permit->ticket);
+    if (!settledObservation || lateReads || dispatcher.TakeDelivery(permit->ticket)) return false;
     auto const exact=Predicate(OwnedActive(owner,settled)+" AND "+ClearOperation(owner)+" AND "+
         H::SnapshotPredicate(result)+" AND "+
         (commit?ExactEffect(owner,q,3):"NOT ("+ExactEffect(owner,q,3)+")")+" AND "+
         StringFormat("EXISTS (SELECT 1 FROM ip_alt_resolution WHERE operation_id={} AND buyer_guid={}"
             " AND outcome={} AND write_fence={} AND write_sequence=4 AND write_token=UNHEX('{}'))",
             op,guid,commit?1:2,epoch,owner.token));
-    if (!exact || !dispatcher.AcceptVerifiedOutcome(*observed,
+    if (!exact || !dispatcher.AcceptVerifiedOutcome(*settledObservation,
         commit?ReconciledOutcome::VerifiedCommit:ReconciledOutcome::VerifiedNoEffect)) return false;
     auto delivery=dispatcher.TakeDelivery(permit->ticket);
     if (!delivery || !dispatcher.Pump() || lateReads ||
         dispatcher.TryReservePreparation({guid},op+502)) return false;
     Check(true,"verified durable settlement still holds ordered lane during owner reconciliation");
-    Check(!local.ResolvePurchase({id,2,op,settled,
-        commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact}),
-        "durable outcome alone cannot release unclaimed local purchase");
-    // Synthetic owner reconciliation, not actual Player mutation.
-    if (!local.ClaimPurchaseReconciliation(id,2,op)) return false;
-    Check(!local.ResolvePurchase({id,2,op,settled,
-        commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact}),
-        "started reconciliation alone cannot release local purchase");
-    if (!local.CompletePurchaseReconciliation(id,2,op,commit?O::VerifiedCommit:O::VerifiedNoEffect) ||
-        !local.ResolvePurchase({id,2,op,settled,
+    if (!local.ResolvePurchase({id,2,op,settled,
         commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact})) return false;
     Check(!local.MayPrepareFinalSave(id,2) && local.MayPrepareFinalSave(id,settled),
         "purchase reconciliation advances exact local revision while closing");

@@ -219,6 +219,45 @@ int main()
     assert(prep.CompleteSnapshotDelivery(*prep.TakeSnapshotDelivery(*blocked),true));
     assert(prep.CloseAdmission() && prep.Drained());
 
+    // Same ticket across reservation/effect/settlement. Old phase permits
+    // and observations cannot submit or release later phases.
+    FakePool purchasePool;
+    TransactionDispatcher<FakePool> purchases(purchasePool,9006);
+    auto reserve=purchases.TryReservePurchasePreparation({10},600);
+    auto laterPurchase=purchases.Admit({10},601,build);
+    auto phaseTx=[&] { auto tx=purchasePool.BeginTransaction(); tx->count=1; return tx; };
+    assert(reserve && laterPurchase && purchases.SubmitPrepared(*reserve,phaseTx()));
+    assert(purchases.Pump() && purchasePool.promises.size()==1);
+    purchasePool.promises[0].set_value(true);
+    assert(purchases.Pump());
+    auto reserved=purchases.Recovery(reserve->ticket);
+    assert(reserved && !purchases.AcceptVerifiedOutcome(*reserved,ReconciledOutcome::VerifiedCommit));
+    assert(!purchases.AdvancePurchasePhase(*reserved,PurchasePhaseProof::EffectObservedCommit));
+    auto effect=purchases.AdvancePurchasePhase(*reserved,PurchasePhaseProof::ReservationVerified);
+    assert(effect && effect->ticket==reserve->ticket && !purchases.SubmitPrepared(*reserve,phaseTx()));
+    assert(!purchases.AdvancePurchasePhase(*reserved,PurchasePhaseProof::ReservationVerified));
+    assert(purchases.SubmitPrepared(*effect,phaseTx()));
+    purchasePool.promises[1].set_value(false);
+    assert(purchases.Pump() && purchasePool.promises.size()==2);
+    auto observed=purchases.Recovery(effect->ticket);
+    assert(observed && !purchases.AcceptVerifiedOutcome(*observed,ReconciledOutcome::VerifiedNoEffect));
+    auto settle=purchases.AdvancePurchasePhase(*observed,PurchasePhaseProof::EffectNoEffectCandidate);
+    assert(settle && !purchases.SubmitPrepared(*effect,phaseTx()));
+    assert(purchases.SubmitPrepared(*settle,phaseTx()));
+    purchasePool.promises[2].set_value(true);
+    assert(purchases.Pump() && purchasePool.promises.size()==3);
+    auto settled=purchases.Recovery(settle->ticket);
+    assert(settled && !purchases.AcceptVerifiedOutcome(*settled,ReconciledOutcome::VerifiedCommit));
+    assert(!purchases.AcceptVerifiedOutcome(*observed,ReconciledOutcome::VerifiedNoEffect));
+    assert(purchases.AcceptVerifiedOutcome(*settled,ReconciledOutcome::VerifiedNoEffect));
+    assert(purchases.CompleteDelivery(*purchases.TakeDelivery(settle->ticket),true));
+    assert(purchases.Pump() && purchasePool.promises.size()==4);
+    purchasePool.promises[3].set_value(true);
+    assert(purchases.Pump());
+    assert(purchases.AcceptVerifiedOutcome(*purchases.Recovery(*laterPurchase),ReconciledOutcome::VerifiedCommit));
+    assert(purchases.CompleteDelivery(*purchases.TakeDelivery(*laterPurchase),true));
+    assert(purchases.CloseAdmission() && purchases.Drained());
+
     FakePool aliasPool;
     TransactionDispatcher<FakePool> aliases(aliasPool,9005);
     auto aliasPermit=aliases.TryReservePreparation({10},400);

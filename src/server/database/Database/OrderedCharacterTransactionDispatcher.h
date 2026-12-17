@@ -24,6 +24,11 @@ namespace Acore::CharacterWriteOrdering
         Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
+    enum class PurchasePhase : std::uint8_t { Single, Reservation, Effect, Settlement };
+    // No-effect candidate is NOT a terminal no-effect proof. Settlement
+    // must durably fence the original revision and prove exact preimage.
+    enum class PurchasePhaseProof : std::uint8_t { ReservationVerified, EffectObservedCommit, EffectNoEffectCandidate };
+
     struct RecoveryRequest
     {
         Ticket ticket;
@@ -32,6 +37,7 @@ namespace Acore::CharacterWriteOrdering
         std::uint64_t generation;
         Observation observation;
         bool snapshot;
+        PurchasePhase purchasePhase = PurchasePhase::Single;
     };
 
     // Non-reused process-local permit. This is NOT a durable lease,
@@ -41,6 +47,8 @@ namespace Acore::CharacterWriteOrdering
         Ticket ticket;
         std::uint64_t dispatcherEpoch;
         std::uint64_t operationId;
+        std::uint64_t generation = 1;
+        PurchasePhase purchasePhase = PurchasePhase::Single;
     };
 
     struct Delivery
@@ -139,6 +147,47 @@ namespace Acore::CharacterWriteOrdering
                 return std::nullopt;
             }
             return PreparationPermit{*ticket,_dispatcherEpoch,operationId};
+        }
+
+        // A compound purchase holds the same keys across all three SQL
+        // submissions. Never use the ordinary delivery API for an intermediate phase.
+        std::optional<PreparationPermit> TryReservePurchasePreparation(Keys keys, std::uint64_t operationId)
+        {
+            auto permit = TryReservePreparation(std::move(keys),operationId);
+            if (!permit) return std::nullopt;
+            _pending.at(permit->ticket).purchasePhase = PurchasePhase::Reservation;
+            permit->purchasePhase = PurchasePhase::Reservation;
+            return permit;
+        }
+
+        // Trusted adapter boundary. Each proof must be obtained from exact
+        // durable readback; acknowledgement alone is not proof. For a
+        // no-effect candidate, the next transaction MUST fence/resolve the
+        // original reservation before any final outcome can be accepted.
+        // No same-phase retry, no release, no implicit cancellation.
+        std::optional<PreparationPermit> AdvancePurchasePhase(RecoveryRequest const& request,
+            PurchasePhaseProof proof)
+        {
+            if (!OnOwner() || _pumping) return std::nullopt;
+            auto it = _pending.find(request.ticket);
+            if (it == _pending.end() || !Matches(request,it->second) || it->second.snapshot ||
+                !it->second.generation || it->second.generation == std::numeric_limits<std::uint64_t>::max())
+                return std::nullopt;
+            auto& entry = it->second;
+            bool const reserved = entry.purchasePhase == PurchasePhase::Reservation &&
+                proof == PurchasePhaseProof::ReservationVerified && entry.observation != Observation::NeverSubmitted;
+            bool const effect = entry.purchasePhase == PurchasePhase::Effect &&
+                ((proof == PurchasePhaseProof::EffectObservedCommit && entry.observation != Observation::NeverSubmitted) ||
+                 proof == PurchasePhaseProof::EffectNoEffectCandidate);
+            if ((!reserved && !effect) || !_order.ContinueUncertain(request.ticket)) return std::nullopt;
+            entry.purchasePhase = reserved ? PurchasePhase::Effect : PurchasePhase::Settlement;
+            if (effect)
+                entry.purchaseOutcome = proof == PurchasePhaseProof::EffectObservedCommit ?
+                    ReconciledOutcome::VerifiedCommit : ReconciledOutcome::VerifiedNoEffect;
+            ++entry.generation;
+            entry.observation = Observation::Waiting;
+            entry.preparing = true;
+            return PreparationPermit{request.ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.purchasePhase};
         }
 
         // Takes the prepared SQL exactly once. It must not be shared with
@@ -333,6 +382,9 @@ namespace Acore::CharacterWriteOrdering
             auto it = _pending.find(request.ticket);
             if (it == _pending.end() || !Matches(request,it->second) ||
                 it->second.generation == 0 || it->second.snapshot ||
+                (it->second.purchasePhase != PurchasePhase::Single &&
+                    (it->second.purchasePhase != PurchasePhase::Settlement ||
+                     it->second.purchaseOutcome != outcome || it->second.observation == Observation::NeverSubmitted)) ||
                 (outcome == ReconciledOutcome::VerifiedCommit &&
                     it->second.observation == Observation::NeverSubmitted))
                 return false;
@@ -439,6 +491,8 @@ namespace Acore::CharacterWriteOrdering
             Builder builder;
             std::future<bool> future;
             bool preparing = false;
+            PurchasePhase purchasePhase = PurchasePhase::Single;
+            std::optional<ReconciledOutcome> purchaseOutcome;
             bool snapshot = false;
             bool snapshotReadyTaken = false; // no second construction after failed delivery
             SnapshotSubmitter submitSnapshot;
@@ -458,21 +512,23 @@ namespace Acore::CharacterWriteOrdering
                 return nullptr;
             auto it = _pending.find(permit.ticket);
             if (it == _pending.end() || !it->second.preparing ||
-                it->second.snapshot || it->second.operationId != permit.operationId)
+                it->second.snapshot || it->second.operationId != permit.operationId ||
+                it->second.generation != permit.generation || it->second.purchasePhase != permit.purchasePhase)
                 return nullptr;
             return &it->second;
         }
 
         RecoveryRequest Request(Ticket ticket, Entry const& entry) const
         {
-            return {ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.observation,entry.snapshot};
+            return {ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.observation,entry.snapshot,entry.purchasePhase};
         }
 
         bool Matches(RecoveryRequest const& request, Entry const& entry) const
         {
             return request.dispatcherEpoch == _dispatcherEpoch && request.operationId == entry.operationId &&
                 request.generation == entry.generation &&
-                request.observation == entry.observation && request.snapshot == entry.snapshot;
+                request.observation == entry.observation && request.snapshot == entry.snapshot &&
+                request.purchasePhase == entry.purchasePhase;
         }
 
         bool FinishDelivery(Ticket ticket, Entry& entry, bool ownerStateReconciled)

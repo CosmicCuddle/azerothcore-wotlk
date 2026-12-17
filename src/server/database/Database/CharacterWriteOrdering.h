@@ -146,6 +146,19 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Continue a verified compound operation without releasing its
+        // earlier ticket. Caller verifies the phase-specific durable proof.
+        bool ContinueUncertain(Ticket ticket)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it = _entries.find(ticket);
+            if (it == _entries.end() || it->second.phase != Phase::Uncertain)
+                return false;
+            it->second.outcome.reset();
+            it->second.phase = Phase::Running;
+            return true;
+        }
+
         // Still hold all keys while the owner-thread callback reconciles
         // Player state. A callback failure holds them for explicit recovery.
         // The future integration must provide exactly-once callback ownership.
