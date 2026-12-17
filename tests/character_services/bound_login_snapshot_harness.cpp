@@ -6,6 +6,7 @@
 #include "BoundLoginSnapshot.h"
 #include "ManagedCharacterAdmissionSql.h"
 #include "ManagedCharacterSaveSql.h"
+#include "ManagedCharacterCoordinator.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 #include <chrono>
 #include <thread>
@@ -895,6 +896,55 @@ static bool ManagedMoneySaveLifecycle()
         Predicate(A::Retired(final)) && local.Retire({id,final.revision,true,true,true,true}) && local.Drained();
 }
 
+// Same coordinator instance drives admission, snapshot, money save and
+// retirement with no blocking wait inside coordinator. Synthetic Player.
+static bool ManagedCoordinatorLifecycle()
+{
+    using C=ManagedCharacterCoordinator;
+    DurableClaimKey key{1220,1,"C05C0000000000000000000000000107"};
+    DurableClaimKey wrong{1220,1,"C05C0000000000000000000000000108"};
+    C coordinator(9107);
+    auto holder=Holder(key.guid);
+    auto wait=[&](C::State target)
+    {
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<deadline)
+        {
+            if (!coordinator.Pump()) return false;
+            if (coordinator.Status(key.guid)==target) return true;
+            if (coordinator.Status(key.guid)==C::State::Blocked) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    if (!holder || coordinator.BeginAdmission(key,91071,holder,false) ||
+        !coordinator.BeginAdmission(key,91071,holder,true) ||
+        coordinator.BeginAdmission(wrong,91072,Holder(key.guid),true) ||
+        !wait(C::State::Ready) || coordinator.TakeReadySnapshot(wrong) ||
+        coordinator.ConfirmAttachment(key,true,true)) return false;
+    auto received=coordinator.TakeReadySnapshot(key);
+    if (received!=holder || coordinator.TakeReadySnapshot(key) ||
+        coordinator.ConfirmAttachment(key,true,false) ||
+        !coordinator.ConfirmAttachment(key,true,true)) return false;
+    auto first=coordinator.BeginMoneySave(key,91073);
+    if (!first || coordinator.BeginMoneySave(key,91074)) return false;
+    ManagedMoneySave save{*first,91073,750000,760000};
+    auto altered=save; altered.saveId++;
+    if (coordinator.SubmitMoneySave(altered) || !coordinator.SubmitMoneySave(save) ||
+        coordinator.SubmitMoneySave(save) || !wait(C::State::SaveReady) ||
+        coordinator.ConfirmMoneySave(key,false) || coordinator.BeginMoneySave(key,91074) ||
+        !coordinator.ConfirmMoneySave(key,true)) return false;
+    auto second=coordinator.BeginMoneySave(key,91074);
+    if (!second || second->revision!=first->revision+1 ||
+        !coordinator.SubmitMoneySave({*second,91074,760000,750000}) ||
+        !wait(C::State::SaveReady) || !coordinator.ConfirmMoneySave(key,true) ||
+        coordinator.BeginRetirement(key,91075,false) ||
+        !coordinator.BeginRetirement(key,91075,true) || !wait(C::State::Retired) ||
+        !coordinator.ForgetRetired(key) || !coordinator.Drained()) return false;
+    Check(true,"one managed coordinator drives exact login, money saves and retirement");
+    return true;
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -987,6 +1037,7 @@ int main(int argc,char** argv)
     Check(ManagedAdmission(),"candidate Core durable admission lifecycle");
     Check(ManagedOrderedLogin(),"durable claim and ordered login snapshot share exact ticket");
     Check(ManagedMoneySaveLifecycle(),"candidate Core managed money save lifecycle");
+    Check(ManagedCoordinatorLifecycle(),"shared coordinator admission/save/retirement lifecycle");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
