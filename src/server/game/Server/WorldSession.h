@@ -1307,7 +1307,17 @@ private:
     void PollManagedReferenceChoice();
     std::atomic<bool> _managedReferenceWriterCoverage{false};
     bool _managedReferencePreviewPending=false;
-    bool _exclusiveReferenceChoicePending=false;
+    // Value-only request consumed on the manager callback, not a map
+    // callback or an arbitrary async query delivery.
+    struct ExclusiveReferenceChoiceRequest
+    {
+        uint64 generation=0;
+        uint32 guid=0,account=0;
+        uint8 mode=0;
+        bool (*eligible)(Player*)=nullptr;
+    };
+    ExclusiveReferenceChoiceRequest _exclusiveReferenceChoice;
+    void PollExclusiveReferenceChoice();
     bool _managedReferenceBlockedReported=false;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _submittedManagedReferenceChange;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _preparedManagedReferenceChange;
