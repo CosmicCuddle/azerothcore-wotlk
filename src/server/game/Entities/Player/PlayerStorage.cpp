@@ -7255,7 +7255,8 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
     (void)PrepareFullSaveTransaction(trans, create, logout);
 }
 
-Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout)
+Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout,
+    QuestSaveDirtyHandling questDirtyHandling)
 {
     // delay auto save at any saves (manual, in code, or autosave)
     m_nextSave = sWorld->getIntConfig(CONFIG_INTERVAL_SAVE);
@@ -7287,11 +7288,14 @@ Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabase
 
     _SaveEntryPoint(trans);
     _SaveInventory(trans);
-    _SaveQuestStatus(trans);
-    _SaveDailyQuestStatus(trans);
-    _SaveWeeklyQuestStatus(trans);
-    _SaveSeasonalQuestStatus(trans);
-    _SaveMonthlyQuestStatus(trans);
+    if (questDirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        _SaveQuestStatus(trans);
+    else
+        AppendQuestStatus(trans, questDirtyHandling);
+    AppendDailyQuestStatus(trans, questDirtyHandling);
+    AppendWeeklyQuestStatus(trans, questDirtyHandling);
+    AppendSeasonalQuestStatus(trans, questDirtyHandling);
+    AppendMonthlyQuestStatus(trans, questDirtyHandling);
     _SaveTalents(trans);
     _SaveSpells(trans);
     _SaveSpellCooldowns(trans, logout);
@@ -7693,6 +7697,13 @@ void Player::_SaveQuestStatus(CharacterDatabaseTransaction trans)
     if (!isTransaction)
         trans = CharacterDatabase.BeginTransaction();
 
+    AppendQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+    if (!isTransaction)
+        CharacterDatabase.CommitTransaction(trans);
+}
+
+void Player::AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
+{
     QuestStatusSaveMap::iterator saveItr;
     QuestStatusMap::iterator statusItr;
     CharacterDatabasePreparedStatement* stmt = nullptr;
@@ -7734,7 +7745,8 @@ void Player::_SaveQuestStatus(CharacterDatabaseTransaction trans)
         }
     }
 
-    m_QuestStatusSave.clear();
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_QuestStatusSave.clear();
 
     for (saveItr = m_RewardedQuestsSave.begin(); saveItr != m_RewardedQuestsSave.end(); ++saveItr)
     {
@@ -7748,18 +7760,22 @@ void Player::_SaveQuestStatus(CharacterDatabaseTransaction trans)
         trans->Append(stmt);
     }
 
-    m_RewardedQuestsSave.clear();
-
-    if (!isTransaction)
-        CharacterDatabase.CommitTransaction(trans);
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_RewardedQuestsSave.clear();
 }
 
 void Player::_SaveDailyQuestStatus(CharacterDatabaseTransaction trans)
 {
+    AppendDailyQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+}
+
+void Player::AppendDailyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
+{
     if (!m_DailyQuestChanged)
         return;
 
-    m_DailyQuestChanged = false;
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_DailyQuestChanged = false;
 
     // save last daily quest time for all quests: we need only mostly reset time for reset check anyway
 
@@ -7794,6 +7810,11 @@ void Player::_SaveDailyQuestStatus(CharacterDatabaseTransaction trans)
 
 void Player::_SaveWeeklyQuestStatus(CharacterDatabaseTransaction trans)
 {
+    AppendWeeklyQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+}
+
+void Player::AppendWeeklyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
+{
     if (!m_WeeklyQuestChanged || m_weeklyquests.empty())
         return;
 
@@ -7812,10 +7833,16 @@ void Player::_SaveWeeklyQuestStatus(CharacterDatabaseTransaction trans)
         trans->Append(stmt);
     }
 
-    m_WeeklyQuestChanged = false;
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_WeeklyQuestChanged = false;
 }
 
 void Player::_SaveSeasonalQuestStatus(CharacterDatabaseTransaction trans)
+{
+    AppendSeasonalQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+}
+
+void Player::AppendSeasonalQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
 {
     if (!m_SeasonalQuestChanged)
     {
@@ -7827,7 +7854,8 @@ void Player::_SaveSeasonalQuestStatus(CharacterDatabaseTransaction trans)
     stmt->SetData(0, GetGUID().GetRawValue());
     trans->Append(stmt);
 
-    m_SeasonalQuestChanged = false;
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_SeasonalQuestChanged = false;
 
     if (m_seasonalquests.empty())
     {
@@ -7851,6 +7879,11 @@ void Player::_SaveSeasonalQuestStatus(CharacterDatabaseTransaction trans)
 
 void Player::_SaveMonthlyQuestStatus(CharacterDatabaseTransaction trans)
 {
+    AppendMonthlyQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+}
+
+void Player::AppendMonthlyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
+{
     if (!m_MonthlyQuestChanged || m_monthlyquests.empty())
         return;
 
@@ -7868,7 +7901,8 @@ void Player::_SaveMonthlyQuestStatus(CharacterDatabaseTransaction trans)
         trans->Append(stmt);
     }
 
-    m_MonthlyQuestChanged = false;
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_MonthlyQuestChanged = false;
 }
 
 void Player::_SaveSkills(CharacterDatabaseTransaction trans)

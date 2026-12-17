@@ -1612,7 +1612,11 @@ public:
     // Preparation only: consumes dirty state, calls existing save hooks and
     // may submit independent pet work. None of these outcomes proves a commit.
     enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave };
-    [[nodiscard]] FullSavePreparation PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout);
+    enum class QuestSaveDirtyHandling { LegacyConsume, RetainPending };
+    // RetainPending preserves quest dirty state only; other serializers and
+    // hooks still require recovery coverage before managed full-save use.
+    [[nodiscard]] FullSavePreparation PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout,
+        QuestSaveDirtyHandling questDirtyHandling = QuestSaveDirtyHandling::LegacyConsume);
     void SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans);                    // fast save function for item/money cheating preventing
     void SaveGoldToDB(CharacterDatabaseTransaction trans);
     // Candidate money-only capture, not a replacement for existing save calls.
@@ -2858,6 +2862,13 @@ protected:
     void _SaveWeeklyQuestStatus(CharacterDatabaseTransaction trans);
     void _SaveMonthlyQuestStatus(CharacterDatabaseTransaction trans);
     void _SaveSeasonalQuestStatus(CharacterDatabaseTransaction trans);
+    // Append only; never submit an independent transaction or clear pending
+    // quest state when RetainPending is requested.
+    void AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
+    void AppendDailyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
+    void AppendWeeklyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
+    void AppendSeasonalQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
+    void AppendMonthlyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
     void _SaveSpells(CharacterDatabaseTransaction trans);
     void _SaveEquipmentSets(CharacterDatabaseTransaction trans);
     void _SaveEntryPoint(CharacterDatabaseTransaction trans);
