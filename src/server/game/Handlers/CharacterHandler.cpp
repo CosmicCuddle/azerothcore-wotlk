@@ -750,6 +750,13 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
             return;
         }
 
+        if (p->GetGUID() != playerGuid && !Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(
+            p->GetGUID().GetCounter(),false))
+        {
+            SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+            return;
+        }
+
         if (p->GetGUID() != playerGuid)
             sess->KickPlayer("No return, go to normal loading"); // no return, go to normal loading
         else
