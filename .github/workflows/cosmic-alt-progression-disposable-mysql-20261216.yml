@@ -17,14 +17,14 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: 000335196b6a74d526eaa708d813e9a22f747011
+          ref: 3a8395dfac442c7621541a6b34d01ff2ee9c223c
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
-          ref: 27c640b519ff0c77092836fdead2c3a23bb0a3de
+          ref: 6cbc782d24a2a888333bc07cc4dec68e532535d3
           path: ip
           persist-credentials: false
       - name: Checkout pinned Character Services
@@ -45,8 +45,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = 000335196b6a74d526eaa708d813e9a22f747011
-          test "$(git -C ip rev-parse HEAD)" = 27c640b519ff0c77092836fdead2c3a23bb0a3de
+          test "$(git -C core rev-parse HEAD)" = 3a8395dfac442c7621541a6b34d01ff2ee9c223c
+          test "$(git -C ip rev-parse HEAD)" = 6cbc782d24a2a888333bc07cc4dec68e532535d3
           test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
           test "$(git -C pb rev-parse HEAD)" = 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -188,7 +188,7 @@ jobs:
           echo 'PASS alt_bound_login_snapshot_harness'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of eight actual runtime translation units (no worldserver build)
+      - name: Isolated syntax checks of nine actual runtime translation units (no worldserver build)
         shell: bash
         run: |
           set -euo pipefail
@@ -214,6 +214,7 @@ jobs:
           sources = [
               "src/server/game/Handlers/CharacterHandler.cpp",
               "src/server/game/Server/WorldSession.cpp",
+              "src/server/game/Server/WorldSessionMgr.cpp",
               "src/server/game/Entities/Player/PlayerSettings.cpp",
               "src/server/game/Entities/Player/PlayerStorage.cpp",
               "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
@@ -246,6 +247,6 @@ jobs:
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS eight runtime syntax checks; no objects, links or server build",flush=True)
+          print("PASS nine runtime syntax checks; no objects, links or server build",flush=True)
           PY
 # Trigger approved isolated MySQL testing
