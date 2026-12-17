@@ -27,7 +27,7 @@ namespace Acore::CharacterWriteOrdering
     enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
-    enum class PurchasePhaseProof : std::uint8_t { ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, SettlementCommit, SettlementNoEffect };
+    enum class PurchasePhaseProof : std::uint8_t { ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect };
 
     struct RecoveryRequest
     {
@@ -222,9 +222,15 @@ namespace Acore::CharacterWriteOrdering
             bool const effect = entry.purchasePhase == PurchasePhase::Effect &&
                 ((proof == PurchasePhaseProof::EffectObservedCommit && entry.observation != Observation::NeverSubmitted) ||
                  proof == PurchasePhaseProof::EffectNoEffectCandidate);
+            // A genuinely attempted effect may win the original-revision
+            // CAS before the rejection fence. Recover its exact committed
+            // postimage, never replay payment. A cancellation-only route
+            // must not authorize a payment that it never submitted.
+            bool const effectWon = entry.purchasePhase == PurchasePhase::RejectionFence &&
+                entry.effectAttempted && proof == PurchasePhaseProof::EffectWonRejectionRace;
             bool const rejected = entry.purchasePhase == PurchasePhase::RejectionFence &&
                 proof == PurchasePhaseProof::RejectionFenced && entry.observation != Observation::NeverSubmitted;
-            if ((!reserved && !cancel && !reservationWon && !effect && !rejected) || entry.readbackVerified!=proof ||
+            if ((!reserved && !cancel && !reservationWon && !effect && !rejected && !effectWon) || entry.readbackVerified!=proof ||
                 !_order.ContinueUncertain(request.ticket)) return std::nullopt;
             entry.readbackVerified.reset();
             entry.purchasePhase = reserved ? PurchasePhase::Effect : cancel ? PurchasePhase::ReservationCancellation :
@@ -232,8 +238,13 @@ namespace Acore::CharacterWriteOrdering
             if (reservationWon)
                 entry.purchaseOutcome = ReconciledOutcome::VerifiedNoEffect;
             if (effect)
+            {
+                entry.effectAttempted = entry.observation != Observation::NeverSubmitted;
                 entry.purchaseOutcome = proof == PurchasePhaseProof::EffectObservedCommit ?
                     ReconciledOutcome::VerifiedCommit : ReconciledOutcome::VerifiedNoEffect;
+            }
+            if (effectWon)
+                entry.purchaseOutcome = ReconciledOutcome::VerifiedCommit;
             ++entry.generation;
             entry.observation = Observation::Waiting;
             entry.preparing = true;
@@ -561,6 +572,7 @@ namespace Acore::CharacterWriteOrdering
             bool preparing = false;
             PurchasePhase purchasePhase = PurchasePhase::Single;
             std::optional<ReconciledOutcome> purchaseOutcome;
+            bool effectAttempted = false;
             ReadbackPoller readbackPoll;
             PurchasePhaseProof readbackKind = PurchasePhaseProof::ReservationVerified;
             std::optional<PurchasePhaseProof> readbackVerified;
@@ -582,7 +594,8 @@ namespace Acore::CharacterWriteOrdering
                 case PurchasePhase::ReservationCancellation: return kind==PurchasePhaseProof::ReservationCancelled ||
                     kind==PurchasePhaseProof::ReservationWonCancellationRace;
                 case PurchasePhase::Effect: return kind==PurchasePhaseProof::EffectObservedCommit || kind==PurchasePhaseProof::EffectNoEffectCandidate;
-                case PurchasePhase::RejectionFence: return kind==PurchasePhaseProof::RejectionFenced;
+                case PurchasePhase::RejectionFence: return kind==PurchasePhaseProof::RejectionFenced ||
+                    (entry.effectAttempted && kind==PurchasePhaseProof::EffectWonRejectionRace);
                 case PurchasePhase::Settlement: return entry.purchaseOutcome && kind==(*entry.purchaseOutcome==ReconciledOutcome::VerifiedCommit ?
                     PurchasePhaseProof::SettlementCommit : PurchasePhaseProof::SettlementNoEffect);
                 default: return false;

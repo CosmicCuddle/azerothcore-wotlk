@@ -593,6 +593,85 @@ static bool CancelUnreservedPurchase(bool reservationWins)
         local.Retire({id,2,true,true,true,true}) && local.Drained();
 }
 
+// Controlled late effect wins the CAS after an absent readback. The
+// original attempted transaction is deliberately rolled back first.
+// Synthetic owner, exclusive disposable database, no actual Player.
+static bool EffectWinsRejection()
+{
+    constexpr uint32_t purchaseEpoch=1800000000;
+    Owner owner{1232,1,"C05C0000000000000000000000000053"};
+    if (!Execute(Claim(owner))) return false;
+    auto lease=Epoch(owner);
+    if (!lease) return false;
+    P::Quote q{10553,1232,1,lease,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
+    P::Snapshot before{1232,1,39010000,127,0,0,true,"0 0 0 1 0 0 0 0 "};
+    auto after=P::ExpectedAfter(q,before,purchaseEpoch);
+    if (!after || !Predicate(H::SnapshotPredicate(before))) return false;
+    SessionLeases local;
+    SessionIdentity id{1232,1,lease};
+    SnapshotIdentity snap{id,1,1};
+    if (!local.BeginLoad(id) || !local.AuthorizeSnapshot({snap,true,true,true}) ||
+        !local.Admit({snap,true,true}) || !local.ConfirmPlayerAttached(snap,true,true) ||
+        !local.HoldPurchase(id,1,q.operationId)) return false;
+    TransactionDispatcher<decltype(CharacterDatabase)> dispatcher(CharacterDatabase,lease);
+    auto poll=[&](Ticket ticket)
+    {
+        auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<until)
+        {
+            if (!dispatcher.Pump()) break;
+            if (auto result=dispatcher.Recovery(ticket)) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::optional<RecoveryRequest>{};
+    };
+    auto verify=[&](RecoveryRequest const& req, PurchasePhaseProof kind, std::string predicate)
+    {
+        if (!dispatcher.StartPurchaseReadback(req,kind,[predicate=std::move(predicate)]
+            { bool ok=Predicate(predicate); return [ok]() -> std::optional<bool> { return ok; }; })) return false;
+        return dispatcher.Pump() && dispatcher.HasVerifiedPurchaseReadback(req,kind);
+    };
+    auto permit=dispatcher.TryReservePurchasePreparation({1232},q.operationId);
+    if (!permit || !dispatcher.SubmitPrepared(*permit,Reserve(owner,1,q,before,purchaseEpoch))) return false;
+    auto reserved=poll(permit->ticket);
+    auto reservation=H::ReservationPredicate(q,before,purchaseEpoch)+" AND "+ExactReservationFence(owner,2,q);
+    if (!reserved || !verify(*reserved,PurchasePhaseProof::ReservationVerified,
+        OwnedActive(owner,2)+" AND "+reservation+" AND "+H::SnapshotPredicate(before))) return false;
+    auto effect=dispatcher.AdvancePurchasePhase(*reserved,PurchasePhaseProof::ReservationVerified);
+    if (!effect || !dispatcher.SubmitPrepared(*effect,Apply(owner,2,q,before,purchaseEpoch,true))) return false;
+    auto observed=poll(effect->ticket);
+    if (!observed || observed->observation!=Observation::MissingAcknowledgement ||
+        !verify(*observed,PurchasePhaseProof::EffectNoEffectCandidate,OwnedActive(owner,2)+" AND "+reservation+
+            " AND "+H::SnapshotPredicate(before)+" AND NOT ("+ExactEffect(owner,q,2)+")")) return false;
+    auto reject=dispatcher.AdvancePurchasePhase(*observed,PurchasePhaseProof::EffectNoEffectCandidate);
+    // Controlled competing SQL, not a dispatcher retry. The original
+    // reservation remains valid until either effect or rejection wins CAS.
+    if (!reject || !Execute(Apply(owner,2,q,before,purchaseEpoch)) ||
+        !dispatcher.SubmitPrepared(*reject,FenceRejectedFixture(owner,2,q,before,purchaseEpoch))) return false;
+    auto lost=poll(reject->ticket);
+    if (!lost || lost->observation!=Observation::MissingAcknowledgement ||
+        dispatcher.AcceptVerifiedOutcome(*lost,ReconciledOutcome::VerifiedNoEffect) ||
+        !verify(*lost,PurchasePhaseProof::EffectWonRejectionRace,OwnedActive(owner,3)+" AND "+reservation+
+            " AND "+ExactEffect(owner,q,2)+" AND "+ExactNewProvenance(q)+" AND "+H::SnapshotPredicate(*after))) return false;
+    auto settle=dispatcher.AdvancePurchasePhase(*lost,PurchasePhaseProof::EffectWonRejectionRace);
+    if (!settle || settle->purchasePhase!=PurchasePhase::Settlement ||
+        !local.ClaimPurchaseReconciliation(id,1,q.operationId) ||
+        !local.CompletePurchaseReconciliation(id,1,q.operationId,MutationOutcome::VerifiedCommit) ||
+        !dispatcher.SubmitPrepared(*settle,ResolveFixture(owner,2,q,before,purchaseEpoch,P::Outcome::VerifiedCommit,true))) return false;
+    auto settled=poll(settle->ticket);
+    if (!settled || !verify(*settled,PurchasePhaseProof::SettlementCommit,
+        OwnedActive(owner,4)+" AND "+ClearOperation(owner)+" AND "+H::SnapshotPredicate(*after)+" AND "+ExactEffect(owner,q,2)+
+        StringFormat(" AND EXISTS (SELECT 1 FROM ip_alt_resolution WHERE operation_id={} AND buyer_guid={} AND outcome=1 AND write_sequence=3 AND write_fence={} AND write_token=UNHEX('{}'))",q.operationId,q.buyerGuid,lease,owner.token)) ||
+        dispatcher.AcceptVerifiedOutcome(*settled,ReconciledOutcome::VerifiedNoEffect) ||
+        !dispatcher.AcceptVerifiedOutcome(*settled,ReconciledOutcome::VerifiedCommit)) return false;
+    auto delivery=dispatcher.TakeDelivery(settle->ticket);
+    if (!delivery || !local.ResolvePurchase({id,1,q.operationId,4,MutationOutcome::VerifiedCommit,true,true,true}) ||
+        !dispatcher.CompleteDelivery(*delivery,true) || !dispatcher.CloseAdmission() || !dispatcher.Drained() ||
+        Execute(Apply(owner,2,q,before,purchaseEpoch)) || !Predicate(H::SnapshotPredicate(*after))) return false;
+    Check(true,"effect wins rejection race: committed receipt and single debit preserved");
+    return local.BeginClose(id) && Execute(Release(owner,4)) && local.Retire({id,4,true,true,true,true}) && local.Drained();
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -681,6 +760,7 @@ int main(int argc,char** argv)
     Check(SavePurchaseRelog(false),"combined rejected TBC purchase and save lifecycle");
     Check(CancelUnreservedPurchase(false),"cancel unreserved purchase with positive durable fence");
     Check(CancelUnreservedPurchase(true),"reservation wins competing cancellation then is fenced without payment");
+    Check(EffectWinsRejection(),"winning effect recovered as commit without second payment");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
