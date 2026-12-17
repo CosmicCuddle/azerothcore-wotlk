@@ -69,7 +69,7 @@ namespace Acore::CharacterWriteOrdering
         {
             if (!Valid(key)) throw std::invalid_argument("invalid durable claim readback");
             return CharacterDatabase.AsyncQuery(StringFormat(
-                "SELECT l.epoch,l.revision FROM cosmic_character_owner_active l"
+                "SELECT l.epoch,l.revision,l.guid,l.account_id,HEX(e.claim_token) FROM cosmic_character_owner_active l"
                 " JOIN cosmic_character_owner_epoch e ON e.guid=l.guid AND e.account_id=l.account_id AND e.epoch=l.epoch"
                 " JOIN characters c ON c.guid=l.guid AND c.account=l.account_id"
                 " WHERE l.guid={} AND l.account_id={} AND e.claim_token=UNHEX('{}') AND l.revision=1"
@@ -79,10 +79,12 @@ namespace Acore::CharacterWriteOrdering
 
         static std::optional<DurableCharacterFence> DecodeClaim(DurableClaimKey const& key,QueryResult row)
         {
-            if (!Valid(key) || !row || row->GetRowCount()!=1 || row->Fetch()[0].IsNull() ||
-                row->Fetch()[1].IsNull()) return std::nullopt;
-            auto epoch=row->Fetch()[0].Get<uint64>(), revision=row->Fetch()[1].Get<uint64>();
-            if (!epoch || revision!=1) return std::nullopt;
+            if (!Valid(key) || !row || row->GetRowCount()!=1) return std::nullopt;
+            auto* fields=row->Fetch();
+            for (unsigned i=0;i<5;++i) if (fields[i].IsNull()) return std::nullopt;
+            auto epoch=fields[0].Get<uint64>(), revision=fields[1].Get<uint64>();
+            if (!epoch || revision!=1 || fields[2].Get<uint32>()!=key.guid ||
+                fields[3].Get<uint32>()!=key.account || fields[4].Get<std::string>()!=key.token) return std::nullopt;
             return DurableCharacterFence{key,epoch,revision};
         }
 

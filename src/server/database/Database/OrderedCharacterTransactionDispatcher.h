@@ -24,10 +24,10 @@ namespace Acore::CharacterWriteOrdering
         Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
-    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement };
+    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
-    enum class PurchasePhaseProof : std::uint8_t { ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect };
+    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect };
 
     struct RecoveryRequest
     {
@@ -164,6 +164,18 @@ namespace Acore::CharacterWriteOrdering
             return permit;
         }
 
+        // Admission claims cannot use ordinary write delivery to release the
+        // lane. They must continue into the exact login snapshot (or a
+        // separately implemented durable cancellation/recovery path).
+        std::optional<PreparationPermit> TryReserveAdmissionPreparation(Key key,std::uint64_t operationId)
+        {
+            auto permit=TryReservePreparation({key},operationId);
+            if (!permit) return std::nullopt;
+            _pending.at(permit->ticket).purchasePhase=PurchasePhase::AdmissionClaim;
+            permit->purchasePhase=PurchasePhase::AdmissionClaim;
+            return permit;
+        }
+
         // Submit a fresh phase-bound proof read. Poller must be nonblocking,
         // own its result state, and capture no raw Player/session pointers.
         // SQL semantics remain the reviewed adapter's responsibility.
@@ -249,6 +261,38 @@ namespace Acore::CharacterWriteOrdering
             entry.observation = Observation::Waiting;
             entry.preparing = true;
             return PreparationPermit{request.ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.purchasePhase};
+        }
+
+        // Preserve the original key ticket between durable claim and
+        // snapshot submission. Caller must bind the exact holder and
+        // SessionLeases identity before invoking the submitter. No raw
+        // Player/session pointers or blocking waits inside it.
+        bool AdvanceAdmissionSnapshot(RecoveryRequest const& request,SnapshotSubmitter submitter)
+        {
+            if (!OnOwner() || _pumping || !submitter || _order.State(request.ticket)!=Phase::Uncertain)
+                return false;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second)) return false;
+            auto& entry=it->second;
+            if (entry.snapshot || entry.purchasePhase!=PurchasePhase::AdmissionClaim ||
+                entry.observation==Observation::NeverSubmitted ||
+                entry.readbackVerified!=PurchasePhaseProof::AdmissionClaimVerified ||
+                !entry.generation || entry.generation==std::numeric_limits<std::uint64_t>::max() ||
+                !_order.ContinueUncertain(request.ticket)) return false;
+            entry.readbackVerified.reset();
+            ++entry.generation;
+            entry.snapshot=true;
+            entry.observation=Observation::Waiting;
+            _pumping=true;
+            struct Reset { bool& flag; ~Reset() { flag=false; } } reset{_pumping};
+            try
+            {
+                entry.snapshotFuture=submitter(request.ticket);
+                if (entry.snapshotFuture.valid()) return true;
+            }
+            catch (...) { /* uncertain submission; retain lane */ }
+            HoldForRecovery(request.ticket,entry,Observation::MissingAcknowledgement);
+            return false;
         }
 
         // Takes the prepared SQL exactly once. It must not be shared with
@@ -590,6 +634,7 @@ namespace Acore::CharacterWriteOrdering
         {
             switch (entry.purchasePhase)
             {
+                case PurchasePhase::AdmissionClaim: return !entry.snapshot && kind==PurchasePhaseProof::AdmissionClaimVerified;
                 case PurchasePhase::Reservation: return kind==PurchasePhaseProof::ReservationVerified || kind==PurchasePhaseProof::ReservationAbsentCandidate;
                 case PurchasePhase::ReservationCancellation: return kind==PurchasePhaseProof::ReservationCancelled ||
                     kind==PurchasePhaseProof::ReservationWonCancellationRace;

@@ -716,6 +716,105 @@ static bool ManagedAdmission()
     return true;
 }
 
+// Candidate adapter + exact ordered login. The original admission ticket
+// owns the GUID throughout claim, snapshot and synthetic attachment.
+static bool ManagedOrderedLogin()
+{
+    using A=ManagedCharacterAdmissionSql;
+    DurableClaimKey key{1220,1,"C05C0000000000000000000000000104"};
+    DurableClaimKey wrong{1220,1,"C05C0000000000000000000000000105"};
+    TransactionDispatcher<decltype(CharacterDatabase)> dispatcher(CharacterDatabase,9104);
+    SessionLeases leases;
+    auto permit=dispatcher.TryReserveAdmissionPreparation(key.guid,91041);
+    if (!permit || !dispatcher.SubmitPrepared(*permit,A::BuildClaim(key))) return false;
+    unsigned lateBuilt=0;
+    auto late=dispatcher.Admit({key.guid},91042,[&](auto& tx)
+    {
+        ++lateBuilt;
+        tx->Append("UPDATE characters SET money=750000 WHERE guid=1220 AND account=1 AND money=750000");
+        return true;
+    });
+    auto poll=[&](Ticket ticket)
+    {
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<deadline)
+        {
+            if (!dispatcher.Pump()) break;
+            if (auto result=dispatcher.Recovery(ticket)) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::optional<RecoveryRequest>{};
+    };
+    auto claim=poll(permit->ticket);
+    if (!late || !claim || lateBuilt || dispatcher.AcceptVerifiedOutcome(*claim,ReconciledOutcome::VerifiedCommit) ||
+        dispatcher.AdvanceAdmissionSnapshot(*claim,[](Ticket){return std::future<void>{};})) return false;
+    auto fence=std::make_shared<std::optional<DurableCharacterFence>>();
+    if (!dispatcher.StartPurchaseReadback(*claim,PurchasePhaseProof::AdmissionClaimVerified,[key,wrong,fence]
+    {
+        auto done=std::make_shared<std::optional<bool>>();
+        auto cb=std::make_shared<QueryCallback>(A::ReadClaim(key));
+        cb->WithCallback([key,wrong,fence,done](QueryResult result)
+        {
+            // The row itself must identify the exact claim, not merely
+            // match an externally supplied GUID or current revision.
+            if (A::DecodeClaim(wrong,result)) { *done=false; return; }
+            *fence=A::DecodeClaim(key,std::move(result));
+            *done=bool(*fence);
+        });
+        return [cb,done]() -> std::optional<bool> { cb->InvokeIfReady(); return *done; };
+    })) return false;
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now()<deadline && !dispatcher.HasVerifiedPurchaseReadback(*claim,PurchasePhaseProof::AdmissionClaimVerified))
+    {
+        if (!dispatcher.Pump() || lateBuilt) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!*fence || !dispatcher.HasVerifiedPurchaseReadback(*claim,PurchasePhaseProof::AdmissionClaimVerified)) return false;
+    SessionIdentity id{key.guid,key.account,(*fence)->epoch};
+    SnapshotIdentity snapshot{id,(*fence)->revision,permit->ticket};
+    auto holder=Holder(key.guid);
+    BoundLoginSnapshot binding;
+    if (!holder || !leases.BeginLoad(id) ||
+        !dispatcher.AdvanceAdmissionSnapshot(*claim,[&](Ticket ticket)->std::future<void>
+        {
+            if (ticket!=snapshot.queryTicket || !binding.Authorize(leases,{snapshot,true,true,true},holder)) return {};
+            auto cb=CharacterDatabase.DelayQueryHolderSnapshotOnce(holder);
+            return std::move(cb.m_future);
+        })) return false;
+    if (dispatcher.AdvanceAdmissionSnapshot(*claim,[](Ticket){return std::future<void>{};}) ||
+        dispatcher.SubmitPrepared(*permit,A::BuildClaim(key))) return false;
+    auto loaded=poll(permit->ticket);
+    if (!loaded || lateBuilt || loaded->observation!=Observation::SnapshotFutureReady ||
+        !holder->HasCompletedReadOnlySnapshot()) return false;
+    // The post-snapshot owner check must be fresh. This fixture polls an
+    // asynchronous query; no actual Player construction is performed.
+    auto cb=A::ReadClaim(key);
+    std::optional<DurableCharacterFence> current;
+    cb.WithCallback([&](QueryResult result){current=A::DecodeClaim(key,std::move(result));});
+    deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now()<deadline)
+    {
+        if (!dispatcher.Pump() || lateBuilt) return false;
+        if (cb.InvokeIfReady()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!current || current->epoch!=id.epoch || current->revision!=snapshot.fence ||
+        !binding.Complete(leases,*holder,true) ||
+        !dispatcher.AcceptVerifiedSnapshot(*loaded,SnapshotDisposition::ReadyForOwner,true,true)) return false;
+    auto delivery=dispatcher.TakeSnapshotDelivery(permit->ticket);
+    if (!delivery || !dispatcher.Pump() || lateBuilt ||
+        !leases.ConfirmPlayerAttached(snapshot,true,true) ||
+        !dispatcher.CompleteSnapshotDelivery(*delivery,true)) return false;
+    auto lateResult=poll(*late);
+    if (!lateResult || lateBuilt!=1 || !dispatcher.AcceptVerifiedOutcome(*lateResult,ReconciledOutcome::VerifiedCommit)) return false;
+    auto lateDelivery=dispatcher.TakeDelivery(*late);
+    if (!lateDelivery || !dispatcher.CompleteDelivery(*lateDelivery,true) ||
+        !dispatcher.CloseAdmission() || !dispatcher.Drained()) return false;
+    Check(true,"durable claim and exact login snapshot retain one ordered ticket through attachment");
+    return leases.BeginClose(id) && Execute(A::BuildRetirement(*current,true)) &&
+        Predicate(A::Retired(*current)) && leases.Retire({id,1,true,true,true,true}) && leases.Drained();
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -806,6 +905,7 @@ int main(int argc,char** argv)
     Check(CancelUnreservedPurchase(true),"reservation wins competing cancellation then is fenced without payment");
     Check(EffectWinsRejection(),"winning effect recovered as commit without second payment");
     Check(ManagedAdmission(),"candidate Core durable admission lifecycle");
+    Check(ManagedOrderedLogin(),"durable claim and ordered login snapshot share exact ticket");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
