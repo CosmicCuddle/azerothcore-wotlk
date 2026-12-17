@@ -663,6 +663,15 @@ void WorldSession::HandleCharDeleteOpcode(WorldPacket& recvData)
         return;
     }
 
+    // A retained purchase must be reconciled before deleting its owner.
+    // Keep the original failed-delete hook and normal deletion semantics.
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid.GetCounter(),false))
+    {
+        sScriptMgr->OnPlayerFailedDelete(guid, initAccountId);
+        SendCharDelete(CHAR_DELETE_FAILED);
+        return;
+    }
+
     LOG_INFO("entities.player.character", "Account: {}, IP: {} deleted character: {}, {}, Level: {}", accountId, GetRemoteAddress(), name, guid.ToString(), level);
 
     // To prevent hook failure, place hook before removing reference from DB
@@ -1542,6 +1551,12 @@ void WorldSession::HandleCharRenameCallBack(std::shared_ptr<CharacterRenameInfo>
         return;
     }
 
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guidLow,false))
+    {
+        SendCharRename(CHAR_CREATE_ERROR, renameInfo.get());
+        return;
+    }
+
     // Update name and at_login flag in the db
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_NAME_AT_LOGIN);
     stmt->SetData(0, renameInfo->Name);
@@ -1799,6 +1814,13 @@ void WorldSession::HandleCharCustomize(WorldPacket& recvData)
 void WorldSession::HandleCharCustomizeCallback(std::shared_ptr<CharacterCustomizeInfo> customizeInfo, PreparedQueryResult result)
 {
     if (!result)
+    {
+        SendCharCustomize(CHAR_CREATE_ERROR, customizeInfo.get());
+        return;
+    }
+
+    // Recheck at delivery, not just when the asynchronous query was queued.
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(customizeInfo->Guid.GetCounter(),false))
     {
         SendCharCustomize(CHAR_CREATE_ERROR, customizeInfo.get());
         return;
@@ -2113,6 +2135,14 @@ void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<Charact
     }
 
     ObjectGuid::LowType lowGuid = factionChangeInfo->Guid.GetCounter();
+
+    // Race/faction conversion can rewrite money, quests and other purchase
+    // state. Do not let a retained operation cross this mutation boundary.
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(lowGuid,false))
+    {
+        SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
+        return;
+    }
 
     // get the players old (at this moment current) race
     CharacterCacheEntry const* playerData = sCharacterCache->GetCharacterCacheByGuid(factionChangeInfo->Guid);
