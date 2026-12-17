@@ -1,12 +1,32 @@
 // Isolated owner-thread policy tests; no runtime database adapter.
 #include "../../src/server/database/Database/CharacterSessionLeases.h"
 #include "../../src/server/database/Database/CharacterLoginSubmission.h"
+#include "../../src/server/game/Server/CharacterOwnerCallbackContext.h"
 #include <cassert>
 #include <thread>
 using namespace Acore::CharacterWriteOrdering;
 
 int main()
 {
+    // Scope is thread-local, exact attachment and generation bound, and
+    // nested direct/map dispatch masks rather than inherits authority.
+    int session=0, player=0, other=0;
+    assert(!OwnerCallbackContext::Matches(&session,&player,1));
+    {
+        OwnerCallbackContext::Scope world(&session,&player,1);
+        assert(OwnerCallbackContext::Matches(&session,&player,1));
+        assert(!OwnerCallbackContext::Matches(&other,&player,1));
+        assert(!OwnerCallbackContext::Matches(&session,&other,1));
+        assert(!OwnerCallbackContext::Matches(&session,&player,2));
+        std::thread wrong([&] { assert(!OwnerCallbackContext::Matches(&session,&player,1)); });
+        wrong.join();
+        {
+            OwnerCallbackContext::Scope direct(nullptr,nullptr,0);
+            assert(!OwnerCallbackContext::Matches(&session,&player,1));
+        }
+        assert(OwnerCallbackContext::Matches(&session,&player,1));
+    }
+    assert(!OwnerCallbackContext::Matches(&session,&player,1));
     SessionLeases leases(2);
     SessionIdentity a{10,42,100}, next{10,42,101}, b{20,42,102};
     SnapshotIdentity sa{a,1,800}, sb{b,2,801}, sn{next,3,802};

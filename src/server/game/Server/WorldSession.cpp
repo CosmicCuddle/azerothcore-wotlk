@@ -21,6 +21,8 @@
 
 #include "TC9Sidecar.h"
 #include "WorldSession.h"
+#include "CharacterOwnerCallbackContext.h"
+#include <limits>
 #include "AccountMgr.h"
 #include "BattlegroundMgr.h"
 #include "BanMgr.h"
@@ -385,6 +387,18 @@ void WorldSession::LogUnprocessedTail(WorldPacket* packet)
 /// Update the WorldSession (triggered by World update)
 bool WorldSession::Update(uint32 diff, PacketFilter& updater)
 {
+    return UpdateInternal(diff, updater, false);
+}
+
+bool WorldSession::UpdateFromWorldManager(uint32 diff, PacketFilter& updater)
+{
+    return UpdateInternal(diff, updater, true);
+}
+
+bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager)
+{
+    // Mask any enclosing callback context during nested session updates.
+    Acore::CharacterWriteOrdering::OwnerCallbackContext::Scope suppress(nullptr,nullptr,0);
     ///- Before we process anything:
     /// If necessary, kick the player because the client didn't send anything for too long
     /// (or they've been idling in character select)
@@ -590,7 +604,7 @@ bool WorldSession::Update(uint32 diff, PacketFilter& updater)
         }
     }
 
-    ProcessQueryCallbacks();
+    ProcessQueryCallbacksInternal(fromWorldManager && updater.ProcessUnsafe());
 
     //check if we are safe to proceed with logout
     //logout procedure should happen only in World::UpdateSessions() method!!!
@@ -1415,6 +1429,8 @@ void WorldSession::SendAddonsInfo()
 
 void WorldSession::SetPlayer(Player* player)
 {
+    if (_player != player && _altOwnerAttachmentGeneration != std::numeric_limits<uint64>::max())
+        ++_altOwnerAttachmentGeneration;
     _player = player;
 
     // set m_GUID that can be used while player loggined and later until m_playerRecentlyLogout not reset
@@ -1422,8 +1438,31 @@ void WorldSession::SetPlayer(Player* player)
         m_GUIDLow = _player->GetGUID().GetCounter();
 }
 
+bool WorldSession::IsAltProgressionOwnerCallback(Player const* player) const
+{
+    // Check exact current attachment, not merely a thread id or callback.
+    // Offline/headless, transfer, loading and closing states require their
+    // own explicit recovery path; never enable a purchase there.
+    return player && GetPlayer() == player &&
+        _altOwnerAttachmentGeneration != std::numeric_limits<uint64>::max() &&
+        Acore::CharacterWriteOrdering::OwnerCallbackContext::Matches(this, player, _altOwnerAttachmentGeneration) &&
+        player->GetSession() == this && !IsSocketClosed() && !IsHeadless() &&
+        !IsKicked() && !PlayerLoading() && !PlayerLogout() && player->IsInWorld() &&
+        !player->IsBeingTeleportedNear() && !player->IsBeingTeleportedFar();
+}
+
 void WorldSession::ProcessQueryCallbacks()
 {
+    ProcessQueryCallbacksInternal(false);
+}
+
+void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
+{
+    // Direct module and map callbacks retain their existing behavior but
+    // cannot inherit the world manager's context even if nested.
+    Acore::CharacterWriteOrdering::OwnerCallbackContext::Scope scope(
+        fromWorldManager ? this : nullptr, fromWorldManager ? GetPlayer() : nullptr,
+        fromWorldManager ? _altOwnerAttachmentGeneration : 0);
     _queryProcessor.ProcessReadyCallbacks();
     _transactionCallbacks.ProcessReadyCallbacks();
     _queryHolderProcessor.ProcessReadyCallbacks();

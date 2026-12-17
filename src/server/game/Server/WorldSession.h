@@ -293,6 +293,7 @@ enum CharterTypes
 
 // Shared login-query submission API for the matched Playerbots adapter.
 #define COSMIC_SHARED_CHARACTER_LOGIN_QUERY_API_VERSION 2
+#define COSMIC_ALT_PROGRESSION_WORLD_CALLBACK_API_VERSION 1
 
 class LoginQueryHolder : public CharacterDatabaseQueryHolder
 {
@@ -1235,6 +1236,9 @@ public:                                                 // opcodes handlers
     TransactionCallback& AddTransactionCallback(TransactionCallback&& callback);
     SQLQueryHolderCallback& AddQueryHolderCallback(SQLQueryHolderCallback&& callback);
     void ProcessQueryCallbacks();
+    // Only the normal world manager's current attached human callback
+    // dispatch can establish this local context. Not a durable writer fence.
+    [[nodiscard]] bool IsAltProgressionOwnerCallback(Player const* player) const;
 
     void InitializeSession();
     void InitializeSessionCallback(CharacterDatabaseQueryHolder const& realmHolder, uint32 clientCacheVersion);
@@ -1246,6 +1250,11 @@ public:                                                 // opcodes handlers
     [[nodiscard]] bool IsHeadless() const { return _headless; }
 
 private:
+    friend class WorldSessionMgr;
+    bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
+    bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
+    void ProcessQueryCallbacksInternal(bool fromWorldManager);
+    uint64 _altOwnerAttachmentGeneration = 1;
     QueryCallbackProcessor _queryProcessor;
     AsyncCallbackProcessor<TransactionCallback> _transactionCallbacks;
     AsyncCallbackProcessor<SQLQueryHolderCallback> _queryHolderProcessor;

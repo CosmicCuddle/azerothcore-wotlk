@@ -176,7 +176,7 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
         [[maybe_unused]] uint32 currentSessionId = itr->first;
         METRIC_DETAILED_TIMER("world_update_sessions_time", METRIC_TAG("account_id", std::to_string(currentSessionId)));
 
-        if (!pSession->Update(diff, updater))
+        if (!pSession->UpdateFromWorldManager(diff, updater))
         {
             Seconds const now = GameTime::GetGameTime();
 
