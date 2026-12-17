@@ -17,21 +17,21 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: a1cba23f78579bfc78cc5c1b39f2de749dca7449
+          ref: 41438f7fdd1e82d65448ca2b57918ad1636553a4
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
-          ref: 397185fca23904aecfb1ca8f6653a9920ecf1d60
+          ref: 30a5f3c68ee2d1e2be3b989f79bbdc69b7b1347d
           path: ip
           persist-credentials: false
       - name: Checkout pinned Character Services
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-character-services
-          ref: fef154e416934afdbd3082c2258e16a0b1e44f49
+          ref: 0526b98382357742a3f0737f724d0eddf50f1183
           path: cs
           persist-credentials: false
       - name: Checkout pinned Playerbots
@@ -45,9 +45,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = a1cba23f78579bfc78cc5c1b39f2de749dca7449
-          test "$(git -C ip rev-parse HEAD)" = 397185fca23904aecfb1ca8f6653a9920ecf1d60
-          test "$(git -C cs rev-parse HEAD)" = fef154e416934afdbd3082c2258e16a0b1e44f49
+          test "$(git -C core rev-parse HEAD)" = 41438f7fdd1e82d65448ca2b57918ad1636553a4
+          test "$(git -C ip rev-parse HEAD)" = 30a5f3c68ee2d1e2be3b989f79bbdc69b7b1347d
+          test "$(git -C cs rev-parse HEAD)" = 0526b98382357742a3f0737f724d0eddf50f1183
           test "$(git -C pb rev-parse HEAD)" = 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
@@ -130,7 +130,7 @@ jobs:
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
           mysql_root ip_paid_harness < "$H/alt_managed_purchase_schema_candidate.sql"
-          # The real pool prepares its entire 485-statement catalogue, not just
+          # The real pool prepares its entire 486-statement catalogue, not just
           # the statements used by these tests. Diagnose preparation without
           # executing any of those statements or weakening safety guards.
           export ALT_TEST_PORT="$port"
@@ -140,7 +140,7 @@ jobs:
           text = source.read_text()
           pattern = r'PrepareStatement\(\s*(\w+)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),\s*(CONNECTION_\w+)\s*\);'
           entries = re.findall(pattern, text)
-          assert len(entries) == text.count("PrepareStatement(") == 485, "unexpected statement catalogue"
+          assert len(entries) == text.count("PrepareStatement(") == 486, "unexpected statement catalogue"
           command = ["mysql", "--no-defaults", "--protocol=tcp", "-h127.0.0.1", "-P"+os.environ["ALT_TEST_PORT"], "-uharness", "ip_paid_harness"]
           env = dict(os.environ, MYSQL_PWD="harness")
           permitted = {"CHAR_DEL_GUILD_MEMBER_WITHDRAW": "guild_member_withdraw", "CHAR_DEL_ALL_GM_TICKETS": "gm_ticket"}
@@ -219,7 +219,7 @@ jobs:
               "src/server/game/Server/WorldSessionMgr.cpp",
               "src/server/game/Entities/Player/PlayerSettings.cpp",
               "src/server/game/Entities/Player/PlayerStorage.cpp",
-              "src/server/game/Entities/Player/Player.cpp",
+              "src/server/game/Entities/Player/Player.cpp","src/server/game/Reputation/ReputationMgr.cpp", "modules/mod-individual-progression/src/IndividualProgressionCapitalReputation.cpp",
               "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
               "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
               "modules/mod-individual-progression/src/IndividualProgression.cpp",
