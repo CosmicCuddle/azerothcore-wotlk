@@ -67,6 +67,8 @@ CREATE TABLE cosmic_character_full_save (
     claim_token BINARY(16) NOT NULL,
     before_money INT UNSIGNED NOT NULL,
     requested_money INT UNSIGNED NOT NULL,
+    boss_observation VARBINARY(220) NULL,
+    quest_observation VARBINARY(220) NULL,
     ok TINYINT UNSIGNED NOT NULL,
     UNIQUE KEY owner_full_save_revision (epoch,prior_revision),
     CONSTRAINT cosmic_full_save_identity FOREIGN KEY (guid,account_id,epoch)

@@ -2723,6 +2723,7 @@ public:
     // Pending event observations, not authoritative earned progression.
 #define COSMIC_ALT_OBSERVATION_SETTINGS_API_VERSION 1
     [[nodiscard]] bool RecordAltProgressionObservation(bool questEvent, uint8 stage, uint32 eventId);
+    [[nodiscard]] bool CaptureAltProgressionObservations(std::string& boss,std::string& quest) const;
     [[nodiscard]] PlayerSetting GetPlayerSetting(std::string const& source, uint32 index);
     void UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value);
     [[nodiscard]] bool HasPlrTrialDialogue(uint32 questId) const;

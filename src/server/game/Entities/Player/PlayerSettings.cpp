@@ -300,6 +300,25 @@ bool Player::RecordAltProgressionObservation(bool questEvent, uint8 stage, uint3
     return true;
 }
 
+bool Player::CaptureAltProgressionObservations(std::string& boss,std::string& quest) const
+{
+    boss.clear(); quest.clear();
+    if (!HasPaidExpansionSnapshotLoad() || m_preserveMalformedAltObservation ||
+        !sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED) || !GetSession()) return false;
+    auto read=[&](char const* source,std::string& bytes)
+    {
+        auto it=m_charSettingsMap.find(source);
+        if (it==m_charSettingsMap.end()) return true;
+        auto const& v=it->second;
+        if (v.size()!=20 || v[0].value!=1 || v[1].value!=GetSession()->GetAccountId()) return false;
+        bytes=PlayerSettingsStore::SerializeSettingsData(v);
+        return PlayerSettingsStore::IsCanonicalAltObservation(bytes);
+    };
+    if (!read("ip_alt_observed_boss",boss) || !read("ip_alt_observed_quest",quest))
+    { boss.clear(); quest.clear(); return false; }
+    return true;
+}
+
 PlayerSetting Player::GetPlayerSetting(std::string const& source, uint32 index)
 {
     if (PlayerSettingsStore::IsAltObservationSource(source))
@@ -335,8 +354,9 @@ void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans)
         if (source == "ip_paid_expansion" &&
             (m_preserveMalformedPaidSettingsRow || HasPaidExpansionSnapshotLoad()))
             continue;
-        if (PlayerSettingsStore::IsAltObservationSource(source) &&
-            (!HasPaidExpansionSnapshotLoad() || m_preserveMalformedAltObservation))
+        // Pending milestone evidence may only be written by the ordered
+        // full-save transaction with exact payload journal/readback.
+        if (PlayerSettingsStore::IsAltObservationSource(source))
             continue;
         if (settings.empty())
             continue;

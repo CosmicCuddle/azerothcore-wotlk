@@ -7,6 +7,8 @@
 #pragma once
 #include "ManagedCharacterAdmissionSql.h"
 #include "CharacterSessionLeases.h"
+#include <charconv>
+#include <string_view>
 
 namespace Acore::CharacterWriteOrdering
 {
@@ -122,14 +124,57 @@ namespace Acore::CharacterWriteOrdering
         uint64 saveId;
         uint32 before;
         uint32 requested;
+        // Exact captured canonical observation rows, empty = not supplied.
+        // Pending observations, NOT verified natural/legacy progression.
+        std::string bossObservation{};
+        std::string questObservation{};
     };
 
     class ManagedFullSaveSql
     {
     public:
+        static bool ValidObservation(std::string const& bytes,uint32 account)
+        {
+            if (bytes.empty()) return true;
+            if (bytes.size()>220 || !account) return false;
+            std::string_view rest=bytes;
+            for (unsigned i=0;i<20;++i)
+            {
+                auto end=rest.find(' ');
+                if (end==std::string_view::npos || !end) return false;
+                auto token=rest.substr(0,end);
+                uint32 value=0;
+                auto parsed=std::from_chars(token.data(),token.data()+token.size(),value);
+                if (parsed.ec!=std::errc{} || parsed.ptr!=token.data()+token.size() ||
+                    std::to_string(value)!=token ||
+                    (i==0 && value!=1) || (i==1 && value!=account)) return false;
+                rest.remove_prefix(end+1);
+            }
+            return rest.empty();
+        }
         static bool Valid(ManagedFullSave const& s)
         {
-            return ManagedCharacterSaveSql::Valid({s.fence,s.saveId,s.before,s.requested});
+            return ManagedCharacterSaveSql::Valid({s.fence,s.saveId,s.before,s.requested}) &&
+                ValidObservation(s.bossObservation,s.fence.key.account) &&
+                ValidObservation(s.questObservation,s.fence.key.account);
+        }
+        static std::string ObservationLiteral(std::string const& bytes)
+        {
+            // Only called after Valid(), which limits bytes to decimal and spaces.
+            return bytes.empty()?"NULL":StringFormat("'{}'",bytes);
+        }
+        static std::string ObservationRows(ManagedFullSave const& s)
+        {
+            std::string result="1=1";
+            auto append=[&](char const* source,std::string const& bytes)
+            {
+                if (!bytes.empty())
+                    result+=StringFormat(" AND EXISTS (SELECT 1 FROM character_settings WHERE guid={} AND source='{}' AND HEX(data)=HEX('{}'))",
+                        s.fence.key.guid,source,bytes);
+            };
+            append("ip_alt_observed_boss",s.bossObservation);
+            append("ip_alt_observed_quest",s.questObservation);
+            return result;
         }
         static CharacterDatabaseTransaction Begin(ManagedFullSave const& s)
         {
@@ -147,9 +192,10 @@ namespace Acore::CharacterWriteOrdering
             // Must immediately follow the CAS. Journal and payload are in
             // one transaction; no success on zero affected ownership rows.
             tx->Append(StringFormat("INSERT INTO cosmic_character_full_save(save_id,guid,account_id,epoch,"
-                "prior_revision,settled_revision,claim_token,before_money,requested_money,ok)"
-                " VALUES ({},{},{},{},{},{},UNHEX('{}'),{},{},IF(ROW_COUNT()=1,0,NULL))",
-                s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested));
+                "prior_revision,settled_revision,claim_token,before_money,requested_money,boss_observation,quest_observation,ok)"
+                " VALUES ({},{},{},{},{},{},UNHEX('{}'),{},{},{},{},IF(ROW_COUNT()=1,0,NULL))",
+                s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested,
+                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation)));
             return tx;
         }
         static void Finish(CharacterDatabaseTransaction const& tx,ManagedFullSave const& s)
@@ -157,10 +203,22 @@ namespace Acore::CharacterWriteOrdering
             if (!tx || !Valid(s)) throw std::invalid_argument("invalid full save completion");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             auto next=ManagedCharacterSaveSql::SettledFence(money);
-            // NULL forces rollback if owner, purchase slot or gold differs.
+            // Only the exact ordered transaction may persist these rows.
+            auto append=[&](char const* source,std::string const& bytes)
+            {
+                if (bytes.empty()) return;
+                auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_REP_CHAR_SETTINGS);
+                stmt->SetData(0,s.fence.key.guid);
+                stmt->SetData(1,std::string(source));
+                stmt->SetData(2,bytes);
+                tx->Append(stmt);
+            };
+            append("ip_alt_observed_boss",s.bossObservation);
+            append("ip_alt_observed_quest",s.questObservation);
+            // NULL forces rollback if owner, purchase slot, gold or supplied evidence differs.
             tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND ok=0",
                 ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearPurchase(money)+" AND "+
-                    ManagedCharacterSaveSql::ExactMoney(money,s.requested),s.saveId));
+                    ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s),s.saveId));
         }
         static std::string Proof(ManagedFullSave const& s)
         {
@@ -170,10 +228,12 @@ namespace Acore::CharacterWriteOrdering
             ManagedMoneySave money{f,s.saveId,s.before,s.requested};
             return StringFormat("EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE save_id={} AND guid={} AND account_id={}"
                 " AND epoch={} AND prior_revision={} AND settled_revision={} AND claim_token=UNHEX('{}')"
-                " AND before_money={} AND requested_money={} AND ok=1)",
-                s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested)+
+                " AND before_money={} AND requested_money={} AND boss_observation <=> {} AND quest_observation <=> {} AND ok=1)",
+                s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested,
+                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation))+
                 " AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
-                " AND "+ManagedCharacterSaveSql::ClearPurchase(money)+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested);
+                " AND "+ManagedCharacterSaveSql::ClearPurchase(money)+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
+                " AND "+ObservationRows(s);
         }
         static QueryCallback ReadProof(ManagedFullSave const& s)
         {

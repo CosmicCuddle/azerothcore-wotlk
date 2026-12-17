@@ -958,17 +958,23 @@ static bool ManagedCoordinatorLifecycle()
         !rejectedFullSave({current,91080,750001,760000}) ||
         !rejectedFullSave({current,91081,750000,760001})) return false;
     auto full=coordinator.BeginFullSave(key,91076);
-    if (!full || full->revision!=second->revision+1 || coordinator.BeginPurchase(key,91077) ||
+    if (!full) return false;
+    std::string observation="1 1 11502 ";
+    for (unsigned i=3;i<20;++i) observation+="0 ";
+    ManagedFullSave fullPlan{*full,91076,750000,750000,observation,{}};
+    auto malformed=fullPlan; malformed.bossObservation="1 2 "+observation;
+    if (ManagedFullSaveSql::Valid(malformed) || full->revision!=second->revision+1 || coordinator.BeginPurchase(key,91077) ||
         coordinator.MatchesMoneySavePreparation(*full,91076) ||
         coordinator.SubmitMoneySave({*full,91076,750000,750000}) ||
-        !coordinator.SubmitFullSave({*full,91076,750000,750000},[](CharacterDatabaseTransaction const& tx)
+        !coordinator.SubmitFullSave(fullPlan,[](CharacterDatabaseTransaction const& tx)
         {
             tx->Append("UPDATE characters SET money=750000 WHERE guid=1220 AND account=1");
             tx->Append("INSERT INTO character_queststatus_rewarded (guid,quest,active) VALUES (1220,999991,1)");
             return true;
         }) || !wait(C::State::FullSaveReady) ||
-        !Predicate(ManagedFullSaveSql::Proof({*full,91076,750000,750000})+
+        !Predicate(ManagedFullSaveSql::Proof(fullPlan)+
             " AND EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1220 AND quest=999991 AND active=1)") ||
+        Predicate(ManagedFullSaveSql::Proof({*full,91076,750000,750000})) ||
         coordinator.ConfirmMoneySave(key,true) || coordinator.ConfirmFullSave(*full,91077,750000,true) ||
         coordinator.ConfirmFullSave(*full,91076,750001,true) || coordinator.ConfirmFullSave(*full,91076,750000,false) ||
         !coordinator.ConfirmFullSave(*full,91076,750000,true) || coordinator.ConfirmFullSave(*full,91076,750000,true)) return false;

@@ -1556,6 +1556,9 @@ bool WorldSession::SubmitManagedFullSave(Acore::CharacterWriteOrdering::DurableC
     auto reserved=coordinator->BeginFullSave(fence.key,saveId);
     if (!reserved) return false;
     Acore::CharacterWriteOrdering::ManagedFullSave captured{*reserved,saveId,expectedPersistedMoney,player->GetMoney()};
+    // A malformed or foreign-account record stays untouched. No evidence
+    // is claimed for it; unrelated character state can still be saved.
+    (void)player->CaptureAltProgressionObservations(captured.bossObservation,captured.questObservation);
     return coordinator->SubmitFullSave(std::move(captured),[player](CharacterDatabaseTransaction const& tx)
     {
         return player->PrepareFullSaveTransaction(tx,false,false,Player::QuestSaveDirtyHandling::RetainPending)
