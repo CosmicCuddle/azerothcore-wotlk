@@ -34,6 +34,13 @@ jobs:
           ref: f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
           path: cs
           persist-credentials: false
+      - name: Checkout pinned Playerbots
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
+          path: pb
+          persist-credentials: false
       - name: Verify exact revisions and install isolated runner dependencies
         shell: bash
         run: |
@@ -41,6 +48,7 @@ jobs:
           test "$(git -C core rev-parse HEAD)" = 082d8c5277b943049f92824d3de5578497645285
           test "$(git -C ip rev-parse HEAD)" = ca7f4034d16703fb32b525f5a9c93061a70d3181
           test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
+          test "$(git -C pb rev-parse HEAD)" = 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
@@ -180,7 +188,7 @@ jobs:
           echo 'PASS alt_bound_login_snapshot_harness'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of seven actual runtime translation units (no worldserver build)
+      - name: Isolated syntax checks of eight actual runtime translation units (no worldserver build)
         shell: bash
         run: |
           set -euo pipefail
@@ -192,6 +200,8 @@ jobs:
           test ! -e "$GITHUB_WORKSPACE/core/modules/mod-character-services"
           cp -a "$GITHUB_WORKSPACE/ip" "$GITHUB_WORKSPACE/core/modules/mod-individual-progression"
           cp -a "$GITHUB_WORKSPACE/cs" "$GITHUB_WORKSPACE/core/modules/mod-character-services"
+          test ! -e "$GITHUB_WORKSPACE/core/modules/mod-playerbots"
+          cp -a "$GITHUB_WORKSPACE/pb" "$GITHUB_WORKSPACE/core/modules/mod-playerbots"
           export CC=clang-18 CXX=clang++-18
           cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-runtime-syntax" \
             -DAPPS_BUILD=world-only -DSCRIPTS=none -DMODULES=static -DTOOLS_BUILD=none \
@@ -209,6 +219,7 @@ jobs:
               "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
               "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
               "modules/mod-character-services/src/CharacterServices.cpp",
+              "modules/mod-playerbots/src/Bot/PlayerbotMgr.cpp",
           ]
           entries = json.loads((build/"compile_commands.json").read_text())
           def check(relative):
@@ -235,6 +246,6 @@ jobs:
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS seven runtime syntax checks; no objects, links or server build",flush=True)
+          print("PASS eight runtime syntax checks; no objects, links or server build",flush=True)
           PY
 # Trigger approved isolated MySQL testing
