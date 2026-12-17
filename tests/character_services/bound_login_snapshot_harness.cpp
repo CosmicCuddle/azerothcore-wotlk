@@ -311,7 +311,12 @@ static bool SavePurchaseRelog(bool commit)
         StringFormat("EXISTS (SELECT 1 FROM ip_alt_resolution WHERE operation_id={} AND buyer_guid={}"
             " AND outcome={} AND write_fence={} AND write_sequence=4 AND write_token=UNHEX('{}'))",
             op,guid,commit?1:2,epoch,owner.token));
-    if (!exact || !local.ResolvePurchase({id,2,op,settled,
+    if (!exact) return false;
+    Check(!local.ResolvePurchase({id,2,op,settled,
+        commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact}),
+        "durable outcome alone cannot release unclaimed local purchase");
+    // Synthetic owner reconciliation, not actual Player mutation.
+    if (!local.ClaimPurchaseReconciliation(id,2,op) || !local.ResolvePurchase({id,2,op,settled,
         commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact})) return false;
     Check(!local.MayPrepareFinalSave(id,2) && local.MayPrepareFinalSave(id,settled),
         "purchase reconciliation advances exact local revision while closing");

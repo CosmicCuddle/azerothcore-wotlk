@@ -211,8 +211,12 @@ namespace Acore::CharacterWriteOrdering
             if (!entry || !proof.fence || entry->fence != proof.fence ||
                 !proof.operationId || entry->operation != proof.operationId ||
                 !proof.exactDurableOutcome || !proof.ownerStateRecovered ||
-                !proof.durableSlotReleased)
+                !proof.durableSlotReleased || !entry->playerAttached || !entry->reconciliationStarted)
                 return false;
+            // The attached owner must have claimed its exact one-shot
+            // reconciliation first, even for a verified no-effect outcome.
+            // Detached recovery requires a separate authoritative path;
+            // a proof flag cannot substitute for local reconciliation.
             // The matched purchase protocol reserves at +1, applies at
             // +2 and resolves at +3, or resolves a reserved rejection at +2.
             // A merely unsubmitted reservation needs separate positive

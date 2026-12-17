@@ -63,6 +63,7 @@ int main()
     assert(!leases.ClaimPurchaseReconciliation(a,1,701));
     std::thread wrongReconcile([&] { assert(!leases.ClaimPurchaseReconciliation(a,1,700)); });
     wrongReconcile.join();
+    assert(!leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,true,true})); // no local claim
     assert(leases.ClaimPurchaseReconciliation(a,1,700));
     assert(!leases.ClaimPurchaseReconciliation(a,1,700));
     assert(!leases.MayPrepareFinalSave(a,1));
@@ -122,6 +123,8 @@ int main()
     assert(leases.HoldPurchase(b,3,801));
     assert(!leases.HoldSave(b,3,802,false));
     assert(!leases.ResolvePurchase({b,3,801,6,O::VerifiedNoEffect,true,true,true}));
+    assert(!leases.ResolvePurchase({b,3,801,5,O::VerifiedNoEffect,true,true,true}));
+    assert(leases.ClaimPurchaseReconciliation(b,3,801));
     assert(leases.ResolvePurchase({b,3,801,5,O::VerifiedNoEffect,true,true,true}));
     assert(leases.MayAdmitOrdinaryWork(b,5));
     assert(leases.HoldPurchase(b,5,803));
