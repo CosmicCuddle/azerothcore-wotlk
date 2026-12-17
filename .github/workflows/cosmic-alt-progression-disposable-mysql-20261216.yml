@@ -17,14 +17,14 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: 58ba21ec837d0750f4d30a54b4b4901ebd68a8bc
+          ref: b78b6e8e71992f7d7aa09ffbc65b3628d3b3fe14
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
-          ref: 5d700cf164153d17c4bb324338a0bfd7d590694a
+          ref: 2e50d5923bef64417a7e7124fa575044f5a0784a
           path: ip
           persist-credentials: false
       - name: Checkout pinned Character Services
@@ -45,8 +45,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = 58ba21ec837d0750f4d30a54b4b4901ebd68a8bc
-          test "$(git -C ip rev-parse HEAD)" = 5d700cf164153d17c4bb324338a0bfd7d590694a
+          test "$(git -C core rev-parse HEAD)" = b78b6e8e71992f7d7aa09ffbc65b3628d3b3fe14
+          test "$(git -C ip rev-parse HEAD)" = 2e50d5923bef64417a7e7124fa575044f5a0784a
           test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
           test "$(git -C pb rev-parse HEAD)" = 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
