@@ -27,7 +27,7 @@ namespace Acore::CharacterWriteOrdering
     enum class PurchasePhase : std::uint8_t { Single, Reservation, Effect, Settlement };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
-    enum class PurchasePhaseProof : std::uint8_t { ReservationVerified, EffectObservedCommit, EffectNoEffectCandidate };
+    enum class PurchasePhaseProof : std::uint8_t { ReservationVerified, EffectObservedCommit, EffectNoEffectCandidate, SettlementCommit, SettlementNoEffect };
 
     struct RecoveryRequest
     {
@@ -75,6 +75,10 @@ namespace Acore::CharacterWriteOrdering
         using Transaction = decltype(std::declval<Pool&>().BeginTransaction());
         using Builder = std::function<bool(Transaction&)>;
         using SnapshotSubmitter = std::function<std::future<void>(Ticket)>;
+        // Nullopt = pending; false = absent/invalid/failed proof. Submitter
+        // must start a fresh reviewed read-only query, after phase observation.
+        using ReadbackPoller = std::function<std::optional<bool>()>;
+        using ReadbackSubmitter = std::function<ReadbackPoller()>;
 
         explicit TransactionDispatcher(Pool& pool, std::uint64_t dispatcherEpoch,
             std::size_t limit = 256,
@@ -160,6 +164,38 @@ namespace Acore::CharacterWriteOrdering
             return permit;
         }
 
+        // Submit a fresh phase-bound proof read. Poller must be nonblocking,
+        // own its result state, and capture no raw Player/session pointers.
+        // SQL semantics remain the reviewed adapter's responsibility.
+        bool StartPurchaseReadback(RecoveryRequest const& request, PurchasePhaseProof kind,
+            ReadbackSubmitter submit)
+        {
+            if (!OnOwner() || _pumping || !submit || _order.State(request.ticket)!=Phase::Uncertain)
+                return false;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second) || !it->second.generation ||
+                it->second.readbackPoll || it->second.readbackVerified || !AllowsReadback(it->second,kind)) return false;
+            _pumping=true;
+            struct Reset { bool& flag; ~Reset() { flag=false; } } reset{_pumping};
+            try
+            {
+                auto poll=submit();
+                if (!poll) return false;
+                it->second.readbackKind=kind;
+                it->second.readbackPoll=std::move(poll);
+                return true;
+            }
+            catch (...) { return false; }
+        }
+
+        bool HasVerifiedPurchaseReadback(RecoveryRequest const& request, PurchasePhaseProof kind) const
+        {
+            if (!OnOwner() || _pumping || _order.State(request.ticket)!=Phase::Uncertain) return false;
+            auto it=_pending.find(request.ticket);
+            return it!=_pending.end() && Matches(request,it->second) &&
+                it->second.readbackVerified==kind;
+        }
+
         // Trusted adapter boundary. Each proof must be obtained from exact
         // durable readback; acknowledgement alone is not proof. For a
         // no-effect candidate, the next transaction MUST fence/resolve the
@@ -179,7 +215,9 @@ namespace Acore::CharacterWriteOrdering
             bool const effect = entry.purchasePhase == PurchasePhase::Effect &&
                 ((proof == PurchasePhaseProof::EffectObservedCommit && entry.observation != Observation::NeverSubmitted) ||
                  proof == PurchasePhaseProof::EffectNoEffectCandidate);
-            if ((!reserved && !effect) || !_order.ContinueUncertain(request.ticket)) return std::nullopt;
+            if ((!reserved && !effect) || entry.readbackVerified!=proof ||
+                !_order.ContinueUncertain(request.ticket)) return std::nullopt;
+            entry.readbackVerified.reset();
             entry.purchasePhase = reserved ? PurchasePhase::Effect : PurchasePhase::Settlement;
             if (effect)
                 entry.purchaseOutcome = proof == PurchasePhaseProof::EffectObservedCommit ?
@@ -276,6 +314,19 @@ namespace Acore::CharacterWriteOrdering
 
             for (auto& [ticket, entry] : _pending)
             {
+                if (entry.readbackPoll)
+                {
+                    try
+                    {
+                        auto result=entry.readbackPoll();
+                        if (result)
+                        {
+                            if (*result) entry.readbackVerified=entry.readbackKind;
+                            entry.readbackPoll={};
+                        }
+                    }
+                    catch (...) { entry.readbackPoll={}; }
+                }
                 if (entry.snapshot)
                 {
                     if (!entry.snapshotFuture.valid() ||
@@ -384,7 +435,9 @@ namespace Acore::CharacterWriteOrdering
                 it->second.generation == 0 || it->second.snapshot ||
                 (it->second.purchasePhase != PurchasePhase::Single &&
                     (it->second.purchasePhase != PurchasePhase::Settlement ||
-                     it->second.purchaseOutcome != outcome || it->second.observation == Observation::NeverSubmitted)) ||
+                     it->second.purchaseOutcome != outcome || it->second.observation == Observation::NeverSubmitted ||
+                     it->second.readbackVerified != (outcome==ReconciledOutcome::VerifiedCommit ?
+                         PurchasePhaseProof::SettlementCommit : PurchasePhaseProof::SettlementNoEffect))) ||
                 (outcome == ReconciledOutcome::VerifiedCommit &&
                     it->second.observation == Observation::NeverSubmitted))
                 return false;
@@ -493,6 +546,9 @@ namespace Acore::CharacterWriteOrdering
             bool preparing = false;
             PurchasePhase purchasePhase = PurchasePhase::Single;
             std::optional<ReconciledOutcome> purchaseOutcome;
+            ReadbackPoller readbackPoll;
+            PurchasePhaseProof readbackKind = PurchasePhaseProof::ReservationVerified;
+            std::optional<PurchasePhaseProof> readbackVerified;
             bool snapshot = false;
             bool snapshotReadyTaken = false; // no second construction after failed delivery
             SnapshotSubmitter submitSnapshot;
@@ -502,6 +558,18 @@ namespace Acore::CharacterWriteOrdering
             std::optional<ReconciledOutcome> verified;
             bool deliveryTaken = false;
         };
+
+        static bool AllowsReadback(Entry const& entry, PurchasePhaseProof kind)
+        {
+            switch (entry.purchasePhase)
+            {
+                case PurchasePhase::Reservation: return kind==PurchasePhaseProof::ReservationVerified;
+                case PurchasePhase::Effect: return kind==PurchasePhaseProof::EffectObservedCommit || kind==PurchasePhaseProof::EffectNoEffectCandidate;
+                case PurchasePhase::Settlement: return entry.purchaseOutcome && kind==(*entry.purchaseOutcome==ReconciledOutcome::VerifiedCommit ?
+                    PurchasePhaseProof::SettlementCommit : PurchasePhaseProof::SettlementNoEffect);
+                default: return false;
+            }
+        }
 
         bool OnOwner() const { return std::this_thread::get_id() == _owner; }
 
@@ -545,6 +613,7 @@ namespace Acore::CharacterWriteOrdering
                 else
                     ++entry.generation;
                 entry.verified.reset();
+                entry.readbackVerified.reset();
                 entry.snapshotDisposition.reset();
                 entry.deliveryTaken = false;
             }

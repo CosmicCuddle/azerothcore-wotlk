@@ -233,6 +233,17 @@ int main()
     auto reserved=purchases.Recovery(reserve->ticket);
     assert(reserved && !purchases.AcceptVerifiedOutcome(*reserved,ReconciledOutcome::VerifiedCommit));
     assert(!purchases.AdvancePurchasePhase(*reserved,PurchasePhaseProof::EffectObservedCommit));
+    auto readyProof=[] { return [] { return std::optional<bool>(true); }; };
+    assert(!purchases.AdvancePurchasePhase(*reserved,PurchasePhaseProof::ReservationVerified));
+    assert(!purchases.StartPurchaseReadback(*reserved,PurchasePhaseProof::SettlementCommit,readyProof));
+    assert(purchases.StartPurchaseReadback(*reserved,PurchasePhaseProof::ReservationVerified,[] { return [] { return std::optional<bool>(false); }; }));
+    assert(purchases.Pump() && !purchases.HasVerifiedPurchaseReadback(*reserved,PurchasePhaseProof::ReservationVerified));
+    std::optional<bool> delayedProof;
+    assert(purchases.StartPurchaseReadback(*reserved,PurchasePhaseProof::ReservationVerified,[&] { return [&] { return delayedProof; }; }));
+    assert(!purchases.StartPurchaseReadback(*reserved,PurchasePhaseProof::ReservationVerified,readyProof));
+    assert(purchases.Pump() && !purchases.AdvancePurchasePhase(*reserved,PurchasePhaseProof::ReservationVerified));
+    delayedProof=true;
+    assert(purchases.Pump() && purchases.HasVerifiedPurchaseReadback(*reserved,PurchasePhaseProof::ReservationVerified));
     auto effect=purchases.AdvancePurchasePhase(*reserved,PurchasePhaseProof::ReservationVerified);
     assert(effect && effect->ticket==reserve->ticket && !purchases.SubmitPrepared(*reserve,phaseTx()));
     assert(!purchases.AdvancePurchasePhase(*reserved,PurchasePhaseProof::ReservationVerified));
@@ -241,6 +252,8 @@ int main()
     assert(purchases.Pump() && purchasePool.promises.size()==2);
     auto observed=purchases.Recovery(effect->ticket);
     assert(observed && !purchases.AcceptVerifiedOutcome(*observed,ReconciledOutcome::VerifiedNoEffect));
+    assert(!purchases.StartPurchaseReadback(*reserved,PurchasePhaseProof::ReservationVerified,readyProof));
+    assert(purchases.StartPurchaseReadback(*observed,PurchasePhaseProof::EffectNoEffectCandidate,readyProof) && purchases.Pump());
     auto settle=purchases.AdvancePurchasePhase(*observed,PurchasePhaseProof::EffectNoEffectCandidate);
     assert(settle && !purchases.SubmitPrepared(*effect,phaseTx()));
     assert(purchases.SubmitPrepared(*settle,phaseTx()));
@@ -249,6 +262,9 @@ int main()
     auto settled=purchases.Recovery(settle->ticket);
     assert(settled && !purchases.AcceptVerifiedOutcome(*settled,ReconciledOutcome::VerifiedCommit));
     assert(!purchases.AcceptVerifiedOutcome(*observed,ReconciledOutcome::VerifiedNoEffect));
+    assert(!purchases.AcceptVerifiedOutcome(*settled,ReconciledOutcome::VerifiedNoEffect));
+    assert(!purchases.StartPurchaseReadback(*settled,PurchasePhaseProof::SettlementCommit,readyProof));
+    assert(purchases.StartPurchaseReadback(*settled,PurchasePhaseProof::SettlementNoEffect,readyProof) && purchases.Pump());
     assert(purchases.AcceptVerifiedOutcome(*settled,ReconciledOutcome::VerifiedNoEffect));
     assert(purchases.CompleteDelivery(*purchases.TakeDelivery(settle->ticket),true));
     assert(purchases.Pump() && purchasePool.promises.size()==4);

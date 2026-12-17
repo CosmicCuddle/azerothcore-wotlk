@@ -274,6 +274,31 @@ static bool SavePurchaseRelog(bool commit)
         }
         return std::optional<RecoveryRequest>{};
     };
+    auto verify=[&](RecoveryRequest const& request, PurchasePhaseProof kind, std::string predicate)
+    {
+        if (!dispatcher.StartPurchaseReadback(request,kind,[predicate=std::move(predicate)]
+        {
+            auto proof=std::make_shared<std::optional<bool>>();
+            auto query=std::make_shared<QueryCallback>(CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",predicate)));
+            query->WithCallback([proof](QueryResult row)
+            {
+                *proof=row && row->GetRowCount()==1 && row->Fetch()[0].Get<uint32>()==1;
+            });
+            return [query,proof]() -> std::optional<bool>
+            {
+                query->InvokeIfReady();
+                return *proof;
+            };
+        })) return false;
+        auto const deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<deadline)
+        {
+            if (!dispatcher.Pump()) return false;
+            if (dispatcher.HasVerifiedPurchaseReadback(request,kind)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
     auto holder=Holder(guid);
     BoundLoginSnapshot binding;
     SnapshotIdentity snapshot{id,1,101};
@@ -299,7 +324,7 @@ static bool SavePurchaseRelog(bool commit)
     if (!expected || !Predicate(H::SnapshotPredicate(before))) return false;
     // Hold the shared lane before reservation. All three SQL phases below
     // belong to this purchase, with one ticket across asynchronous SQL
-    // phases. Readback is synchronous in this disposable fixture only.
+    // phases. Phase proof reads are asynchronous and bound to the observation.
     auto permit=dispatcher.TryReservePurchasePreparation({guid},op);
     if (!permit || !local.HoldPurchase(id,2,op) ||
         !dispatcher.SubmitPrepared(*permit,Reserve(owner,2,q,before,purchaseEpoch))) return false;
@@ -314,7 +339,7 @@ static bool SavePurchaseRelog(bool commit)
     if (!lateHolder || !late || !dispatcher.Pump() || lateReads ||
         dispatcher.TryReservePreparation({guid},op+501)) return false;
     auto reserved=poll(permit->ticket);
-    if (!reserved || !Predicate(OwnedActive(owner,3)+" AND "+ExactReservationFence(owner,3,q)+
+    if (!reserved || !verify(*reserved,PurchasePhaseProof::ReservationVerified,OwnedActive(owner,3)+" AND "+ExactReservationFence(owner,3,q)+
         " AND "+H::ReservationPredicate(q,before,purchaseEpoch)+" AND "+H::SnapshotPredicate(before)) ||
         dispatcher.AcceptVerifiedOutcome(*reserved,ReconciledOutcome::VerifiedCommit) || lateReads) return false;
     auto effectPermit=dispatcher.AdvancePurchasePhase(*reserved,PurchasePhaseProof::ReservationVerified);
@@ -338,7 +363,7 @@ static bool SavePurchaseRelog(bool commit)
     auto const result=commit?*expected:before;
     auto const settled=commit?5u:4u;
     auto const outcome=commit?P::Outcome::VerifiedCommit:P::Outcome::VerifiedNoEffect;
-    if (!Predicate(OwnedActive(owner,commit?4:3)+" AND "+H::SnapshotPredicate(result)+" AND "+
+    if (!verify(*observed,commit?PurchasePhaseProof::EffectObservedCommit:PurchasePhaseProof::EffectNoEffectCandidate,OwnedActive(owner,commit?4:3)+" AND "+H::SnapshotPredicate(result)+" AND "+
         H::ReservationPredicate(q,before,purchaseEpoch)+" AND "+ExactReservationFence(owner,3,q)+" AND "+
         (commit?ExactEffect(owner,q,3):"NOT ("+ExactEffect(owner,q,3)+")")) ||
         !local.BeginClose(id) || local.MayPrepareFinalSave(id,2) ||
@@ -352,7 +377,7 @@ static bool SavePurchaseRelog(bool commit)
         !dispatcher.SubmitPrepared(*settlePermit,ResolveFixture(owner,3,q,before,purchaseEpoch,outcome,true))) return false;
     auto settledObservation=poll(permit->ticket);
     if (!settledObservation || lateReads || dispatcher.TakeDelivery(permit->ticket)) return false;
-    auto const exact=Predicate(OwnedActive(owner,settled)+" AND "+ClearOperation(owner)+" AND "+
+    auto const exact=verify(*settledObservation,commit?PurchasePhaseProof::SettlementCommit:PurchasePhaseProof::SettlementNoEffect,OwnedActive(owner,settled)+" AND "+ClearOperation(owner)+" AND "+
         H::SnapshotPredicate(result)+" AND "+
         (commit?ExactEffect(owner,q,3):"NOT ("+ExactEffect(owner,q,3)+")")+" AND "+
         StringFormat("EXISTS (SELECT 1 FROM ip_alt_resolution WHERE operation_id={} AND buyer_guid={}"
