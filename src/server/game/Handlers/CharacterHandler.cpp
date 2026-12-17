@@ -24,6 +24,7 @@
 #include "CalendarMgr.h"
 #include "CharacterCache.h"
 #include "CharacterPackets.h"
+#include "CharacterPurchaseAdmissionGuard.h"
 #include "Chat.h"
 #include "Common.h"
 #include "Config.h"
@@ -723,6 +724,14 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
     // pussywizard:
     if (WorldSession* sess = sWorldSessionMgr->FindOfflineSession(GetAccountId()))
     {
+        // The same Player may be rebound without constructing a new one.
+        // A retained durable purchase cannot be bypassed by that route.
+        if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(playerGuid.GetCounter(),
+            sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false)))
+        {
+            SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+            return;
+        }
         // Until a durable owner handoff and final-save drain exist, neither
         // same-Player rebind nor a different character login may bypass the
         // experimental admission path while this account has an offline owner.
@@ -855,6 +864,7 @@ SQLQueryHolderCallback& WorldSession::QueueCharacterLoginQuery(std::shared_ptr<L
 void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
 {
     using Mode = Acore::CharacterWriteOrdering::LoginReadMode;
+    bool purchaseSchemaRequired=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false);
     if (holder._submission.IsBound())
     {
         // Wrong/replayed/canceled delivery must not touch the current
@@ -864,6 +874,7 @@ void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
             return;
         if (GetPlayer())
             return;
+        purchaseSchemaRequired |= *mode == Mode::ExperimentalSnapshot;
         if (*mode == Mode::ExperimentalSnapshot &&
             (IsKicked() || !holder.HasCompletedReadOnlySnapshot() ||
                 holder.GetBufferStatus() != QueryHolderBufferStatus::Complete ||
@@ -889,6 +900,16 @@ void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
     }
     m_playerLoading = true; // Set here for direct callers.
     ObjectGuid playerGuid = holder.GetGuid();
+
+    // Before construction, login hooks, or any save can touch character
+    // state, refuse a retained operation even with the experimental switch
+    // off. This also covers direct holder callers that use this handler.
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(playerGuid.GetCounter(),purchaseSchemaRequired))
+    {
+        m_playerLoading = false;
+        KickPlayer("Character purchase recovery required before login");
+        return;
+    }
 
     Player* pCurrChar = new Player(this);
     // for send server info and strings (config)
