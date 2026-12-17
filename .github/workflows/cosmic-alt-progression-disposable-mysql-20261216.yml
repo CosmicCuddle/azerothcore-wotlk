@@ -24,7 +24,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
-          ref: 30a5f3c68ee2d1e2be3b989f79bbdc69b7b1347d
+          ref: 84e5c54d360b3ddaeaf0dda842b023cfac4bffb5
           path: ip
           persist-credentials: false
       - name: Checkout pinned Character Services
