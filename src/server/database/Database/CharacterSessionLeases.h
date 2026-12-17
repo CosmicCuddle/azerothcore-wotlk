@@ -288,6 +288,15 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // A money-only capture must not masquerade as a full final save.
+        bool HasOrdinarySaveHold(SessionIdentity id,std::uint64_t fence,std::uint64_t saveId) const
+        {
+            auto const* entry=Match(id);
+            return entry && entry->state==LeaseState::Active && entry->playerAttached &&
+                !entry->operation && fence && entry->fence==fence && saveId &&
+                entry->saveId==saveId && !entry->finalSaveInFlight;
+        }
+
         // Retain the original revision until exact journal, new revision
         // and owner-state recovery have ALL been verified. No ack alone,
         // no replay, no arbitrary jump and no implicit save retry.

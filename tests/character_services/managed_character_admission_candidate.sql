@@ -28,3 +28,28 @@ CREATE TABLE cosmic_character_owner_release (
         REFERENCES cosmic_character_owner_epoch(guid,account_id,epoch),
     CHECK (final_revision>0)
 ) ENGINE=InnoDB;
+
+-- Narrow money-only save journal; NOT a full character-save replacement.
+CREATE TABLE cosmic_character_money_save (
+    save_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    guid INT UNSIGNED NOT NULL,
+    account_id INT UNSIGNED NOT NULL,
+    epoch BIGINT UNSIGNED NOT NULL,
+    prior_revision BIGINT UNSIGNED NOT NULL,
+    settled_revision BIGINT UNSIGNED NOT NULL,
+    claim_token BINARY(16) NOT NULL,
+    outcome TINYINT UNSIGNED NOT NULL,
+    before_money INT UNSIGNED NOT NULL,
+    requested_money INT UNSIGNED NOT NULL,
+    UNIQUE KEY owner_save_revision (epoch,prior_revision),
+    CONSTRAINT cosmic_money_save_identity FOREIGN KEY (guid,account_id,epoch)
+        REFERENCES cosmic_character_owner_epoch(guid,account_id,epoch),
+    CHECK (save_id>0 AND prior_revision>0 AND settled_revision=prior_revision+1 AND outcome IN (1,2))
+) ENGINE=InnoDB;
+CREATE TABLE cosmic_character_money_save_check (
+    save_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    ok TINYINT UNSIGNED NOT NULL,
+    CONSTRAINT cosmic_money_save_check_identity FOREIGN KEY (save_id)
+        REFERENCES cosmic_character_money_save(save_id),
+    CHECK (ok=1)
+) ENGINE=InnoDB;

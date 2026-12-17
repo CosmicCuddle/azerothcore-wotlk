@@ -5,6 +5,7 @@
 #include "alt_leased_purchase_lifecycle.h"
 #include "BoundLoginSnapshot.h"
 #include "ManagedCharacterAdmissionSql.h"
+#include "ManagedCharacterSaveSql.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 #include <chrono>
 #include <thread>
@@ -815,6 +816,85 @@ static bool ManagedOrderedLogin()
         Predicate(A::Retired(*current)) && leases.Retire({id,1,true,true,true,true}) && leases.Drained();
 }
 
+static bool ManagedMoneySaveLifecycle()
+{
+    using A=ManagedCharacterAdmissionSql;
+    using S=ManagedCharacterSaveSql;
+    using O=MutationOutcome;
+    DurableClaimKey key{1220,1,"C05C0000000000000000000000000106"};
+    if (!Execute(A::BuildClaim(key))) return false;
+    auto cb=A::ReadClaim(key);
+    std::optional<DurableCharacterFence> fence;
+    cb.WithCallback([&](QueryResult result){fence=A::DecodeClaim(key,std::move(result));});
+    auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now()<until && !cb.InvokeIfReady())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!fence) return false;
+    SessionLeases local;
+    SessionIdentity id{key.guid,key.account,fence->epoch};
+    SnapshotIdentity snapshot{id,1,1};
+    if (!local.BeginLoad(id) || !local.AuthorizeSnapshot({snapshot,true,true,true}) ||
+        !local.Admit({snapshot,true,true}) || !local.ConfirmPlayerAttached(snapshot,true,true)) return false;
+    TransactionDispatcher<decltype(CharacterDatabase)> dispatcher(CharacterDatabase,9106);
+    auto settle=[&](ManagedMoneySave const& s,O outcome,bool inject)
+    {
+        auto permit=dispatcher.TryReservePreparation({key.guid},s.saveId);
+        if (!permit || !local.HoldSave(id,s.fence.revision,s.saveId,false) ||
+            !local.HasOrdinarySaveHold(id,s.fence.revision,s.saveId) ||
+            local.HasOrdinarySaveHold(id,s.fence.revision,s.saveId+1) ||
+            local.HoldPurchase(id,s.fence.revision,s.saveId+2)) return false;
+        auto tx=S::Build(s,outcome);
+        if (inject) tx->Append("INSERT INTO harness_fail(guid) VALUES (1220)");
+        if (!dispatcher.SubmitPrepared(*permit,std::move(tx))) return false;
+        std::optional<RecoveryRequest> request;
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<deadline && !request)
+        {
+            if (!dispatcher.Pump()) return false;
+            request=dispatcher.Recovery(permit->ticket);
+            if (!request) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!request) return false;
+        // The injected failure tests atomic rollback. This fixture then
+        // fences no effect through a separately reviewed transaction while
+        // the original dispatcher lane stays held. No live Player.
+        if (inject)
+        {
+            if (request->observation!=Observation::MissingAcknowledgement ||
+                Predicate(S::Proof(s,O::VerifiedCommit)) || !Predicate(A::Current(s.fence)+" AND "+S::ExactMoney(s,s.before)) ||
+                !Execute(S::Build(s,O::VerifiedNoEffect))) return false;
+            outcome=O::VerifiedNoEffect;
+        }
+        std::optional<bool> proof;
+        auto read=S::ReadProof(s,outcome);
+        read.WithCallback([&](QueryResult row){proof=S::DecodeProof(std::move(row));});
+        deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<deadline && !read.InvokeIfReady())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        auto verified=outcome==O::VerifiedCommit?ReconciledOutcome::VerifiedCommit:ReconciledOutcome::VerifiedNoEffect;
+        auto next=S::SettledFence(s);
+        if (!proof.value_or(false) || !dispatcher.AcceptVerifiedOutcome(*request,verified)) return false;
+        auto delivery=dispatcher.TakeDelivery(permit->ticket);
+        if (!delivery || local.MayAdmitOrdinaryWork(id,next.revision) ||
+            !local.ResolveSave({id,s.fence.revision,s.saveId,next.revision,outcome,true,true,true}) ||
+            !dispatcher.CompleteDelivery(*delivery,true)) return false;
+        return local.MayAdmitOrdinaryWork(id,next.revision) &&
+            !Execute(S::Build(s,O::VerifiedCommit));
+    };
+    ManagedMoneySave first{*fence,91061,750000,760000};
+    if (!settle(first,O::VerifiedCommit,false)) return false;
+    ManagedMoneySave rejected{S::SettledFence(first),91062,760000,770000};
+    if (!settle(rejected,O::VerifiedCommit,true)) return false;
+    ManagedMoneySave restore{S::SettledFence(rejected),91063,760000,750000};
+    if (!settle(restore,O::VerifiedCommit,false) ||
+        !dispatcher.CloseAdmission() || !dispatcher.Drained()) return false;
+    auto final=S::SettledFence(restore);
+    Check(true,"managed money adapter commits exact save, fences failed save and rejects replay");
+    // Fixture-only external detached/final-save proof; no full save tested.
+    return local.BeginClose(id) && Execute(A::BuildRetirement(final,true)) &&
+        Predicate(A::Retired(final)) && local.Retire({id,final.revision,true,true,true,true}) && local.Drained();
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -906,6 +986,7 @@ int main(int argc,char** argv)
     Check(EffectWinsRejection(),"winning effect recovered as commit without second payment");
     Check(ManagedAdmission(),"candidate Core durable admission lifecycle");
     Check(ManagedOrderedLogin(),"durable claim and ordered login snapshot share exact ticket");
+    Check(ManagedMoneySaveLifecycle(),"candidate Core managed money save lifecycle");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();

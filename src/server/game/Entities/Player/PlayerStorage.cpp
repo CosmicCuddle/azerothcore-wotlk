@@ -41,6 +41,7 @@
 #include "Log.h"
 #include "LootItemStorage.h"
 #include "MailMgr.h"
+#include "ManagedCharacterSaveSql.h"
 #include "MapMgr.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -7325,6 +7326,26 @@ void Player::SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans)
 {
     _SaveInventory(trans);
     SaveGoldToDB(trans);
+}
+
+bool Player::CaptureManagedMoneySave(Acore::CharacterWriteOrdering::SessionLeases const& leases,
+    Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,uint64 saveId,
+    uint32 expectedPersistedMoney,Acore::CharacterWriteOrdering::ManagedMoneySave& result) const
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    // Caller first reserves the ordered writer lane and exact local hold,
+    // and proves the durable preimage and complete earlier-writer drain.
+    // No dirty flags consumed, no money mutation, no SQL submission.
+    if (!HasPaidExpansionSnapshotLoad() || !GetSession() ||
+        !GetSession()->IsAltProgressionOwnerCallback(this) ||
+        !W::ManagedCharacterAdmissionSql::Valid(fence) ||
+        fence.key.guid!=GetGUID().GetCounter() || fence.key.account!=GetSession()->GetAccountId() ||
+        !leases.HasOrdinarySaveHold({fence.key.guid,fence.key.account,fence.epoch},fence.revision,saveId))
+        return false;
+    W::ManagedMoneySave captured{fence,saveId,expectedPersistedMoney,GetMoney()};
+    if (!W::ManagedCharacterSaveSql::Valid(captured)) return false;
+    result=std::move(captured);
+    return true;
 }
 
 void Player::SaveGoldToDB(CharacterDatabaseTransaction trans)
