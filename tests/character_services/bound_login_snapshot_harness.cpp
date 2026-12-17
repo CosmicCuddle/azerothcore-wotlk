@@ -1371,6 +1371,77 @@ bool ExclusiveTravelPurchase()
         " AND EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid=1251 AND revision=3 AND mode=0)");
 }
 
+// Synthetic exclusively owned test buyer. Reference eligibility and
+// actual player/quest recovery are NOT asserted by this database fixture.
+bool ExclusiveVanillaPurchase()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId)"
+        " VALUES (1253,1,'AltTest1253',1,1,0,60,50000000,'',0)");
+    seed->Append("INSERT INTO character_settings(guid,source,data) VALUES (1253,'ip_paid_expansion','0 0 0 1 0 0 0 0 ')");
+    seed->Append("INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision) VALUES (1253,1,1252,1)");
+    if (!Execute(seed)) return false;
+    P::Snapshot before{1253,1,50000000,0,0,0,true,"0 0 0 1 0 0 0 0 "};
+    auto attempt=[](auto const& submit)
+    {
+        auto const until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=submit();
+            if (result!=X::Result::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return X::Result::Busy;
+    };
+    for (bool bundle : {false,true})
+    {
+        auto tariff=IndividualProgressionAltTariff::MakeQuote(bundle?1:0,7,
+            bundle?IndividualProgressionAltTariff::Kind::Complete:IndividualProgressionAltTariff::Kind::Next);
+        if (!tariff) return false;
+        P::Quote q{bundle?9255u:9254u,1253,1,9999,bundle?P::Service::Complete:P::Service::NextTier,
+            tariff->start,tariff->target,7,1252,1,bundle?2u:1u,1,tariff->total};
+        auto after=P::ExpectedAfter(q,before,1800000002);
+        if (!after) return false;
+        X::Plan p{q,before,*after,1800000002};
+        if (!X::Valid(p) || !Predicate(X::Fresh(p))) return false;
+        auto stale=p;
+        ++stale.quote.referenceVersion;
+        if (attempt([&]{return X::Submit(stale);})!=X::Result::PreconditionRejected ||
+            !Predicate(X::Fresh(p))) return false;
+        // An unfinished hidden marker must not be silently converted.
+        auto active=CharacterDatabase.BeginTransaction();
+        active->Append(Acore::StringFormat("INSERT INTO character_queststatus(guid,quest,status,explored,timer)"
+            " VALUES (1253,{},3,0,0)",66001u+q.start));
+        if (!Execute(active) ||
+            attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected) return false;
+        auto clear=CharacterDatabase.BeginTransaction();
+        clear->Append(Acore::StringFormat("DELETE FROM character_queststatus WHERE guid=1253 AND quest={}",66001u+q.start));
+        if (!Execute(clear) || !Predicate(X::Fresh(p))) return false;
+        if (attempt([&]{return X::Submit(p);})!=X::Result::VerifiedCommit ||
+            !Predicate(X::Effect(p)) || MayLoadWithoutPendingPurchase(1253,false) ||
+            X::ReadPendingCommittedTravel(1253,1) || X::ReadPendingCommittedExpansion(1253,1)) return false;
+        auto recovered=X::ReadPendingCommittedVanilla(1253,1);
+        if (!recovered || !P::SameQuote(recovered->quote,q) ||
+            !P::SameSnapshot(recovered->before,before) || !P::SameSnapshot(recovered->after,*after) ||
+            X::ReadPendingCommittedVanilla(1253,2)) return false;
+        if (attempt([&]{return X::Finish(*recovered,true);})!=X::Result::VerifiedCommit ||
+            !Predicate(X::Settled(p)) || !MayLoadWithoutPendingPurchase(1253,false) ||
+            attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected) return false;
+        before=*after;
+    }
+    // 150g then 3000g * 1.15 = 3450g; total 3600g. No stage 8.
+    return before.money==14000000 && before.rewardedMarkers==127 &&
+        before.purchasedMarkers==127 &&
+        Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1253 AND money=14000000)"
+            " AND (SELECT COUNT(*) FROM ip_alt_purchased_milestone WHERE buyer_guid=1253 AND operation_id=9254)=1"
+            " AND (SELECT COUNT(*) FROM ip_alt_purchased_milestone WHERE buyer_guid=1253 AND operation_id=9255)=6"
+            " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1253 AND quest=66008)"
+            " AND EXISTS (SELECT 1 FROM character_settings WHERE guid=1253 AND source='ip_paid_expansion'"
+            " AND data='0 0 0 1 0 0 0 0 ')");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -1472,6 +1543,7 @@ int main(int argc,char** argv)
     Check(ExclusiveExpansionPurchase(true),"exclusive Wrath atomic debit, receipt, replay refusal and settlement");
     Check(ExclusiveFreeReference(),"free reference automatic, unlink, relink and stale replay rejection");
     Check(ExclusiveTravelPurchase(),"exclusive travel debit, reference revision fence, recovery and settlement");
+    Check(ExclusiveVanillaPurchase(),"exclusive Vanilla single tier and bundle, exact price and provenance");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
