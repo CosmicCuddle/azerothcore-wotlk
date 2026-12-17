@@ -17,7 +17,7 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: b78b6e8e71992f7d7aa09ffbc65b3628d3b3fe14
+          ref: e279f675825bd9362362fd7882c68a5b0bd4d26b
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
@@ -45,7 +45,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = b78b6e8e71992f7d7aa09ffbc65b3628d3b3fe14
+          test "$(git -C core rev-parse HEAD)" = e279f675825bd9362362fd7882c68a5b0bd4d26b
           test "$(git -C ip rev-parse HEAD)" = 2e50d5923bef64417a7e7124fa575044f5a0784a
           test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
           test "$(git -C pb rev-parse HEAD)" = 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
@@ -128,6 +128,7 @@ jobs:
             mysql_root ip_paid_harness < "$H/$f"
           done
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
           # The real pool prepares its entire 485-statement catalogue, not just
           # the statements used by these tests. Diagnose preparation without
           # executing any of those statements or weakening safety guards.
