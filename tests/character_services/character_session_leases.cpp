@@ -67,6 +67,15 @@ int main()
     assert(leases.ClaimPurchaseReconciliation(a,1,700));
     assert(!leases.ClaimPurchaseReconciliation(a,1,700));
     assert(!leases.MayPrepareFinalSave(a,1));
+    assert(!leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,true,true})); // started is not completed
+    assert(!leases.CompletePurchaseReconciliation(next,1,700,O::VerifiedCommit));
+    assert(!leases.CompletePurchaseReconciliation(a,2,700,O::VerifiedCommit));
+    assert(!leases.CompletePurchaseReconciliation(a,1,701,O::VerifiedCommit));
+    std::thread wrongComplete([&] { assert(!leases.CompletePurchaseReconciliation(a,1,700,O::VerifiedCommit)); });
+    wrongComplete.join();
+    assert(leases.CompletePurchaseReconciliation(a,1,700,O::VerifiedCommit));
+    assert(!leases.CompletePurchaseReconciliation(a,1,700,O::VerifiedNoEffect));
+    assert(!leases.ResolvePurchase({a,1,700,3,O::VerifiedNoEffect,true,true,true}));
     assert(leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,true,true}));
     assert(!leases.ResolvePurchase({a,1,700,4,O::VerifiedCommit,true,true,true}));
     assert(!leases.MayAdmitOrdinaryWork(a,4));
@@ -125,11 +134,15 @@ int main()
     assert(!leases.ResolvePurchase({b,3,801,6,O::VerifiedNoEffect,true,true,true}));
     assert(!leases.ResolvePurchase({b,3,801,5,O::VerifiedNoEffect,true,true,true}));
     assert(leases.ClaimPurchaseReconciliation(b,3,801));
+    assert(!leases.ResolvePurchase({b,3,801,5,O::VerifiedNoEffect,true,true,true}));
+    assert(leases.CompletePurchaseReconciliation(b,3,801,O::VerifiedNoEffect));
     assert(leases.ResolvePurchase({b,3,801,5,O::VerifiedNoEffect,true,true,true}));
     assert(leases.MayAdmitOrdinaryWork(b,5));
     assert(leases.HoldPurchase(b,5,803));
     assert(leases.ClaimPurchaseReconciliation(b,5,803));
     assert(!leases.ClaimPurchaseReconciliation(b,5,803));
+    assert(!leases.ResolvePurchase({b,5,803,7,O::VerifiedNoEffect,true,true,true}));
+    assert(leases.CompletePurchaseReconciliation(b,5,803,O::VerifiedNoEffect));
     assert(leases.ResolvePurchase({b,5,803,7,O::VerifiedNoEffect,true,true,true}));
     SessionIdentity shutdown{10,42,104};
     SnapshotIdentity ss{shutdown,5,804};

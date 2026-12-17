@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
+
+#define COSMIC_PURCHASE_RECONCILIATION_COMPLETION_API_VERSION 1
 #include <thread>
 
 namespace Acore::CharacterWriteOrdering
@@ -191,6 +194,23 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Record the verified result of the one-shot owner application.
+        // A started but failed/partial application must NOT reach this call.
+        // The adapter still owns the actual Player postimage and writer proof.
+        bool CompletePurchaseReconciliation(SessionIdentity id, std::uint64_t fence,
+            std::uint64_t operationId, MutationOutcome outcome)
+        {
+            auto* entry = Match(id);
+            if (!entry || !fence || entry->fence != fence || !operationId ||
+                entry->operation != operationId || !entry->playerAttached ||
+                !entry->reconciliationStarted || entry->reconciliationCompleted ||
+                (entry->state != LeaseState::Active && entry->state != LeaseState::Closing) ||
+                (outcome != MutationOutcome::VerifiedCommit && outcome != MutationOutcome::VerifiedNoEffect))
+                return false;
+            entry->reconciliationCompleted = outcome;
+            return true;
+        }
+
         // On disconnect/close, retain the lease and outstanding operation.
         // No ordinary or new purchase work is admitted while closing.
         bool BeginClose(SessionIdentity id)
@@ -211,7 +231,8 @@ namespace Acore::CharacterWriteOrdering
             if (!entry || !proof.fence || entry->fence != proof.fence ||
                 !proof.operationId || entry->operation != proof.operationId ||
                 !proof.exactDurableOutcome || !proof.ownerStateRecovered ||
-                !proof.durableSlotReleased || !entry->playerAttached || !entry->reconciliationStarted)
+                !proof.durableSlotReleased || !entry->playerAttached || !entry->reconciliationStarted ||
+                entry->reconciliationCompleted != proof.outcome)
                 return false;
             // The attached owner must have claimed its exact one-shot
             // reconciliation first, even for a verified no-effect outcome.
@@ -231,6 +252,7 @@ namespace Acore::CharacterWriteOrdering
             entry->fence = proof.settledRevision;
             entry->operation = 0;
             entry->reconciliationStarted = false;
+            entry->reconciliationCompleted.reset();
             return true;
         }
 
@@ -318,6 +340,7 @@ namespace Acore::CharacterWriteOrdering
             bool finalSaveInFlight;
             bool finalSaveCommitted;
             bool reconciliationStarted;
+            std::optional<MutationOutcome> reconciliationCompleted = std::nullopt;
         };
 
         bool OnOwner() const { return std::this_thread::get_id() == _owner; }

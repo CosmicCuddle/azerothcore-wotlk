@@ -316,7 +316,12 @@ static bool SavePurchaseRelog(bool commit)
         commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact}),
         "durable outcome alone cannot release unclaimed local purchase");
     // Synthetic owner reconciliation, not actual Player mutation.
-    if (!local.ClaimPurchaseReconciliation(id,2,op) || !local.ResolvePurchase({id,2,op,settled,
+    if (!local.ClaimPurchaseReconciliation(id,2,op)) return false;
+    Check(!local.ResolvePurchase({id,2,op,settled,
+        commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact}),
+        "started reconciliation alone cannot release local purchase");
+    if (!local.CompletePurchaseReconciliation(id,2,op,commit?O::VerifiedCommit:O::VerifiedNoEffect) ||
+        !local.ResolvePurchase({id,2,op,settled,
         commit?O::VerifiedCommit:O::VerifiedNoEffect,exact,true,exact})) return false;
     Check(!local.MayPrepareFinalSave(id,2) && local.MayPrepareFinalSave(id,settled),
         "purchase reconciliation advances exact local revision while closing");
