@@ -34,6 +34,7 @@
 #include <limits>
 #include <mysqld_error.h>
 #include <sstream>
+#include <type_traits>
 #include <vector>
 
 #ifdef ACORE_DEBUG
@@ -354,6 +355,63 @@ void DatabaseWorkerPool<T>::DirectCommitTransaction(SQLTransaction<T>& transacti
 }
 
 template <class T>
+typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryExclusiveIdleTransactionOnce(
+    std::string_view precondition,SQLTransaction<T> const& transaction,std::string_view committedProof)
+{
+    using Result=ExclusiveIdleResult;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+        return Result::Unavailable;
+    else
+    {
+        if (precondition.empty() || committedProof.empty() || !transaction || !transaction->GetSize())
+            return Result::Unavailable;
+        // Pool lifecycle (open/close) is externally serialized, as for
+        // all existing pool operations. Never hold a gate while waiting
+        // for queued work or a synchronous connection to finish.
+        std::unique_lock<std::mutex> gate(_characterSubmissionGate,std::try_to_lock);
+        if (!gate.owns_lock() || _characterOutstanding->load()!=0 || !_queue->Empty())
+            return Result::Busy;
+        auto const& sync=_connections[IDX_SYNCH];
+        if (sync.empty() || _connections[IDX_ASYNC].empty())
+            return Result::Unavailable;
+        // Claim ALL synchronous connections without waiting. Ordinary
+        // direct writers cannot race the exact predicate/effect/readback.
+        struct Locks
+        {
+            std::vector<T*> connections;
+            ~Locks() { for (auto* connection:connections) connection->Unlock(); }
+        } locks;
+        locks.connections.reserve(sync.size());
+        for (auto const& connection:sync)
+        {
+            if (!connection->LockIfReady())
+                return Result::Busy;
+            locks.connections.push_back(connection.get());
+        }
+        auto* connection=locks.connections.front();
+        auto read=[connection](std::string_view predicate)->int
+        {
+            std::unique_ptr<ResultSet> row(connection->Query(
+                Acore::StringFormat("SELECT IF(({}),1,0)",predicate)));
+            if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=1 || !row->NextRow())
+                return -1;
+            auto* f=row->Fetch();
+            if (!f || f[0].IsNull()) return -1;
+            auto const value=f[0].template Get<uint32>();
+            return value<=1?static_cast<int>(value):-1;
+        };
+        // No gameplay callback, hook, or new pool submission under these
+        // locks. The transaction itself must repeat its guarded preimage.
+        if (read(precondition)!=1)
+            return Result::PreconditionRejected;
+        // Even a false acknowledgement may hide a committed operation.
+        // Never retry or infer rejection from missing acknowledgement.
+        (void)connection->ExecuteTransactionOnce(transaction);
+        return read(committedProof)==1 ? Result::VerifiedCommit : Result::Uncertain;
+    }
+}
+
+template <class T>
 PreparedStatement<T>* DatabaseWorkerPool<T>::GetPreparedStatement(PreparedStatementIndex index)
 {
     return new PreparedStatement<T>(index, _preparedStatementSize[index]);
@@ -491,7 +549,14 @@ unsigned long DatabaseWorkerPool<T>::EscapeString(char* to, char const* from, un
 template <class T>
 void DatabaseWorkerPool<T>::Enqueue(SQLOperation* op)
 {
-    _queue->Push(op);
+    if constexpr (std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        std::lock_guard<std::mutex> gate(_characterSubmissionGate);
+        op->TrackOutstanding(_characterOutstanding);
+        _queue->Push(op);
+    }
+    else
+        _queue->Push(op);
 }
 
 template <class T>

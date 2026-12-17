@@ -22,6 +22,9 @@
 #include "Define.h"
 #include "StringFormat.h"
 #include <array>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 /** @file DatabaseWorkerPool.h */
@@ -191,6 +194,16 @@ public:
     //! were appended to the transaction will be respected during execution.
     void DirectCommitTransaction(SQLTransaction<T>& transaction);
 
+    // Purchase-scoped database boundary, not a replacement for ordinary
+    // saves. Character pool only. Caller must also establish world-owner
+    // quiescence, no external DB writers and a durable recovery plan.
+    // Predicates are trusted server-built, read-only scalar SQL expressions.
+    // No waiting for queue drain, no legacy transaction retry.
+    enum class ExclusiveIdleResult { Unavailable, Busy, PreconditionRejected, VerifiedCommit, Uncertain };
+    [[nodiscard]] ExclusiveIdleResult TryExclusiveIdleTransactionOnce(
+        std::string_view precondition,SQLTransaction<T> const& transaction,
+        std::string_view committedProof);
+
     //! Method used to execute ad-hoc statements in a diverse context.
     //! Will be wrapped in a transaction if valid object is present, otherwise executed standalone.
     void ExecuteOrAppend(SQLTransaction<T>& trans, std::string_view sql);
@@ -237,6 +250,12 @@ private:
     T* GetFreeConnection();
 
     [[nodiscard]] std::string_view GetDatabaseName() const;
+
+    // Serialize only CharacterDatabase task publication versus a short
+    // exclusive idle attempt. The shared counter outlives canceled tasks.
+    std::mutex _characterSubmissionGate;
+    std::shared_ptr<std::atomic<std::size_t>> _characterOutstanding =
+        std::make_shared<std::atomic<std::size_t>>(0);
 
     //! Queue shared by async worker threads.
     std::unique_ptr<ProducerConsumerQueue<SQLOperation*>> _queue;

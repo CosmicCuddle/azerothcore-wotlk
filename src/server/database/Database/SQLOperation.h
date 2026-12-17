@@ -20,6 +20,8 @@
 
 #include "DatabaseEnvFwd.h"
 #include "Define.h"
+#include <atomic>
+#include <memory>
 #include <variant>
 
 //- Type specifier of our element data
@@ -42,7 +44,23 @@ class AC_DATABASE_API SQLOperation
 {
 public:
     SQLOperation() = default;
-    virtual ~SQLOperation() = default;
+    virtual ~SQLOperation()
+    {
+        // Runs after the derived task is destroyed, including queue
+        // cancellation. Counts queued AND executing operations.
+        if (_outstanding)
+            _outstanding->fetch_sub(1);
+    }
+
+    // Set exactly once, before publication to the character worker queue.
+    // Other pools leave it empty; no change to their scheduling.
+    void TrackOutstanding(std::shared_ptr<std::atomic<std::size_t>> const& counter)
+    {
+        if (_outstanding || !counter)
+            return;
+        _outstanding=counter;
+        _outstanding->fetch_add(1);
+    }
 
     virtual int call()
     {
@@ -56,6 +74,7 @@ public:
     MySQLConnection* m_conn{nullptr};
 
 private:
+    std::shared_ptr<std::atomic<std::size_t>> _outstanding;
     SQLOperation(SQLOperation const& right) = delete;
     SQLOperation& operator=(SQLOperation const& right) = delete;
 };
