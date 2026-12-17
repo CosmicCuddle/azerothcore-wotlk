@@ -1439,7 +1439,7 @@ void WorldSession::SetPlayer(Player* player)
         if (_altOwnerAttachmentGeneration != std::numeric_limits<uint64>::max())
             ++_altOwnerAttachmentGeneration;
         _managedReferencePreviewPending=false;
-        _exclusiveReferenceChoicePending=false;
+        _exclusiveReferenceChoice={};
         _managedReferenceWriterCoverage.store(false);
         _managedReferenceBlockedReported=false;
         // The coordinator retains the durable operation for recovery.
@@ -1614,14 +1614,12 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
 
 bool WorldSession::QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*))
 {
-    namespace W=Acore::CharacterWriteOrdering;
-    namespace R=W::ExclusiveReferencePreference;
     auto* player=GetPlayer();
-    // Called by the thread-unsafe gossip select handler, not inplace hello.
-    // Only the actual manager-owned callback may write.
+    // Only the thread-unsafe gossip select path queues a value request.
+    // No database mutation or Player pointer is retained here.
     if (!eligible || !player || !eligible(player) ||
         (requestedMode!=0 && requestedMode!=2) ||
-        _exclusiveReferenceChoicePending || _managedReferencePreviewPending ||
+        _exclusiveReferenceChoice.eligible || _managedReferencePreviewPending ||
         _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
         CanRequestManagedReferenceChoice() ||
         !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
@@ -1629,47 +1627,46 @@ bool WorldSession::QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*elig
         IsSocketClosed() || PlayerLoading() || PlayerLogout() ||
         GetSecurity()!=SEC_PLAYER || player->IsGameMaster())
         return false;
-    auto guid=player->GetGUID().GetCounter();
-    auto account=GetAccountId();
-    if (sWorldSessionMgr->BlocksLegacyCharacterAdmission(account,guid) ||
-        !W::MayLoadWithoutPendingPurchase(guid,true)) return false;
+    _exclusiveReferenceChoice={_altOwnerAttachmentGeneration,player->GetGUID().GetCounter(),
+        GetAccountId(),requestedMode,eligible};
+    return true;
+}
+
+void WorldSession::PollExclusiveReferenceChoice()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    namespace R=W::ExclusiveReferencePreference;
+    auto const request=_exclusiveReferenceChoice;
+    _exclusiveReferenceChoice={};
+    auto* current=GetPlayer();
+    if (!request.eligible || request.generation!=_altOwnerAttachmentGeneration ||
+        !IsAltProgressionOwnerCallback(current) ||
+        current->GetGUID().GetCounter()!=request.guid || GetAccountId()!=request.account ||
+        !request.eligible(current) || CanRequestManagedReferenceChoice() ||
+        _managedReferencePreviewPending || _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
+        !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
+        sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid))
+        return;
+    auto unavailable=[current] {current->SendSystemMessage("Reference change unavailable or stale. No gold was charged.");};
+    if (!W::MayLoadWithoutPendingPurchase(request.guid,true)) { unavailable(); return; }
     auto schema=CharacterDatabase.Query(
         "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
         " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB'"
         " AND BINARY TABLE_NAME IN ('ip_alt_reference','ip_alt_active_operation','cosmic_character_owner_active')");
     if (!schema || schema->GetRowCount()!=1 || schema->Fetch()[0].IsNull() ||
-        schema->Fetch()[0].Get<uint64>()!=3) return false;
-    auto const generation=_altOwnerAttachmentGeneration;
-    auto query=CharacterDatabase.AsyncQuery(R::ReadSql(guid,account));
-    _exclusiveReferenceChoicePending=true;
-    _queryProcessor.AddCallback(query.WithCallback([this,generation,guid,account,requestedMode,eligible](QueryResult row)
-    {
-        if (generation!=_altOwnerAttachmentGeneration) return;
-        _exclusiveReferenceChoicePending=false;
-        auto* current=GetPlayer();
-        if (!IsAltProgressionOwnerCallback(current) ||
-            current->GetGUID().GetCounter()!=guid || GetAccountId()!=account ||
-            !eligible(current) || CanRequestManagedReferenceChoice() ||
-            !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
-            sWorldSessionMgr->BlocksLegacyCharacterAdmission(account,guid))
-            return;
-        auto plan=R::Decode(guid,account,requestedMode,row);
-        if (!plan)
-        {
-            current->SendSystemMessage("Reference preference unavailable or invalid. No gold was charged.");
-            return;
-        }
-        auto result=R::Submit(*plan);
-        if (result==R::Result::VerifiedCommit)
-            current->SendSystemMessage(requestedMode==0
-                ? "Automatic reference preference saved. Eligible characters must still be verified."
-                : "Reference unlinked. Your progression has not changed.");
-        else if (result==R::Result::Uncertain)
-            current->SendSystemMessage("Reference change could not be confirmed. Review your saved preference before making another choice. No gold was charged.");
-        else
-            current->SendSystemMessage("Reference change unavailable or stale. No gold was charged.");
-    }));
-    return true;
+        schema->Fetch()[0].Get<uint64>()!=3) { unavailable(); return; }
+    auto plan=R::Decode(request.guid,request.account,request.mode,
+        CharacterDatabase.Query(R::ReadSql(request.guid,request.account)));
+    if (!plan) { unavailable(); return; }
+    auto result=R::Submit(*plan);
+    if (result==R::Result::VerifiedCommit)
+        current->SendSystemMessage(request.mode==0
+            ? "Automatic reference preference saved. Eligible characters must still be verified."
+            : "Reference unlinked. Your progression has not changed.");
+    else if (result==R::Result::Uncertain)
+        current->SendSystemMessage("Reference change could not be confirmed. Review your saved preference before making another choice. No gold was charged.");
+    else
+        unavailable();
 }
 
 bool WorldSession::QueueManagedReferencePreview(uint8 requestedMode)
@@ -1863,7 +1860,10 @@ void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
     _transactionCallbacks.ProcessReadyCallbacks();
     _queryHolderProcessor.ProcessReadyCallbacks();
     if (fromWorldManager)
+    {
         PollManagedReferenceChoice();
+        PollExclusiveReferenceChoice();
+    }
 }
 
 TransactionCallback& WorldSession::AddTransactionCallback(TransactionCallback&& callback)
