@@ -42,9 +42,14 @@ foreach(name alt_purchase_contract alt_purchase_readback alt_tariff_policy alt_t
 endforeach()
 alt_progression_test(alt_reference_policy
   "${ALT_PROGRESSION_CS_SOURCE}/tests/character_services_alt_reference_policy.cpp" FALSE)
+foreach(name test_rep_capital_classic_grey test_rep_capital_grey_exceptions test_rep_capital_only)
+  alt_progression_test(${name} "${ALT_PROGRESSION_IP_SOURCE}/tests/${name}.cpp" FALSE)
+  target_include_directories(${name} PRIVATE "${ALT_PROGRESSION_IP_SOURCE}/src")
+endforeach()
 add_custom_target(alt_progression_policy_build DEPENDS
   alt_character_write_ordering alt_ordered_character_transaction_dispatcher alt_character_session_leases
-  alt_purchase_contract alt_purchase_readback alt_tariff_policy alt_travel_policy alt_reference_policy)
+  alt_purchase_contract alt_purchase_readback alt_tariff_policy alt_travel_policy alt_reference_policy
+  test_rep_capital_classic_grey test_rep_capital_grey_exceptions test_rep_capital_only)
 
 alt_progression_test(alt_checked_transaction
   "${CMAKE_CURRENT_LIST_DIR}/checked_transaction_harness.cpp" TRUE)
