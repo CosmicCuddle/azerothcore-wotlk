@@ -18,6 +18,9 @@
 #ifndef SC_SCRIPTMGR_H
 #define SC_SCRIPTMGR_H
 
+// Optional module API: an XP award cap may only reduce the existing maximum.
+#define COSMIC_PLAYER_XP_AWARD_CAP_API_VERSION 1
+
 #include "AchievementMgr.h"
 #include "ArenaTeam.h"
 #include "AuctionHouseMgr.h"
@@ -497,6 +500,7 @@ public: /* PlayerScript */
     void OnPlayerGetReputationPriceDiscount(Player const* player, FactionTemplateEntry const* factionTemplate, float& discount);
     void OnPlayerLearnTaxiNode(Player const* player, uint32 nodeId);
     void OnPlayerBeforeGetLevelForXPGain(Player const* player, uint8& level);
+    uint32 GetPlayerXPAwardLevelCap(Player* player, uint32 maxLevel);
     void OnPlayerAfterTakeItemFromMail(Player* player, Item* item, uint32 count);
     bool OnPlayerCanLearnSpell(Player* player, uint32 spellId);
     bool OnPlayerCanResetLearnedSpell(Player const* player, uint32 spellId);

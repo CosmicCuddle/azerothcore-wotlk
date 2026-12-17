@@ -246,6 +246,7 @@ enum PlayerHook
     PLAYERHOOK_ON_MODIFY_TRAINER_OFFER,
     PLAYERHOOK_CAN_RESET_LEARNED_SPELL,
     PLAYERHOOK_ON_CALCULATE_ADDITIONAL_FERAL_WEAPON_AP,
+    PLAYERHOOK_ON_GET_XP_AWARD_LEVEL_CAP,
     PLAYERHOOK_END
 };
 
@@ -1006,6 +1007,9 @@ public:
      * @param spellId The id of the trainer spell that was bought
      */
     virtual void OnPlayerAfterTrainSpell(Player* /*player*/, Creature* /*trainer*/, uint32 /*spellId*/) {}
+
+    // Narrow XP-award ceiling only. Return the input to preserve ordinary behavior.
+    virtual uint32 GetPlayerXPAwardLevelCap(Player* /*player*/, uint32 maxLevel) { return maxLevel; }
 };
 
 #endif

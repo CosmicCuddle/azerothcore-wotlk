@@ -2436,8 +2436,14 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
         if (GetSession()->IsTrialAccount())
             maxLevel = std::min(maxLevel, trialLevelCap);
 
-    if (level >= maxLevel)
+    uint32 const originalMaxLevel = maxLevel;
+    maxLevel = sScriptMgr->GetPlayerXPAwardLevelCap(this, maxLevel);
+    bool const personalCapApplied = maxLevel < originalMaxLevel;
+    if (level >= maxLevel || (personalCapApplied && GetLevel() >= maxLevel))
         return;
+
+    if (personalCapApplied)
+        level = GetLevel();
 
     if (HasPlayerFlag(PLAYER_FLAGS_PARTIAL_PLAY_TIME))
         xp = std::max(1u, xp / 2);
@@ -2460,20 +2466,37 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
 
     uint32 curXP = GetUInt32Value(PLAYER_XP);
     uint32 nextLvlXP = GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
-    uint32 newXP = curXP + xp + bonus_xp;
+    uint64 newXP = personalCapApplied ? uint64(curXP) + xp + bonus_xp : uint64(curXP + xp + bonus_xp);
 
     while (newXP >= nextLvlXP && level < maxLevel)
     {
+        if (personalCapApplied && !nextLvlXP)
+        {
+            newXP = 0;
+            break;
+        }
         newXP -= nextLvlXP;
 
+        uint8 const previousLevel = level;
         if (level < maxLevel)
             GiveLevel(level + 1);
+
+        // A vetoed level grant must not consume another level's XP or loop.
+        if (personalCapApplied && GetLevel() <= previousLevel)
+        {
+            newXP = std::min<uint64>(newXP + nextLvlXP, nextLvlXP - 1);
+            break;
+        }
 
         level = GetLevel();
         nextLvlXP = GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
     }
 
-    SetUInt32Value(PLAYER_XP, newXP);
+    // Do not bank overflow into the next expansion after reaching a personal cap.
+    if (personalCapApplied && GetLevel() >= maxLevel)
+        newXP = 0;
+
+    SetUInt32Value(PLAYER_XP, static_cast<uint32>(newXP));
 }
 
 // Update player to next level
