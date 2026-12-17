@@ -17,14 +17,14 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: 00ff880111a69c3944a33185d272f7abc8197fcd
+          ref: 4d6a909820787d28ea75c429945c764b2aa6e412
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
-          ref: 2e50d5923bef64417a7e7124fa575044f5a0784a
+          ref: aa1dc854ef1a2b8faca1c43aec497d724dc92594
           path: ip
           persist-credentials: false
       - name: Checkout pinned Character Services
@@ -45,8 +45,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = 00ff880111a69c3944a33185d272f7abc8197fcd
-          test "$(git -C ip rev-parse HEAD)" = 2e50d5923bef64417a7e7124fa575044f5a0784a
+          test "$(git -C core rev-parse HEAD)" = 4d6a909820787d28ea75c429945c764b2aa6e412
+          test "$(git -C ip rev-parse HEAD)" = aa1dc854ef1a2b8faca1c43aec497d724dc92594
           test "$(git -C cs rev-parse HEAD)" = f12aa8d8cc402f4e53a1e073d7044b33b8d5e098
           test "$(git -C pb rev-parse HEAD)" = 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -129,6 +129,7 @@ jobs:
           done
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
+          mysql_root ip_paid_harness < "$H/alt_managed_purchase_schema_candidate.sql"
           # The real pool prepares its entire 485-statement catalogue, not just
           # the statements used by these tests. Diagnose preparation without
           # executing any of those statements or weakening safety guards.
