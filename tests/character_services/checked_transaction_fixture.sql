@@ -68,3 +68,13 @@ INSERT INTO character_settings(guid,source,data) VALUES
 INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES
 (1243,66001,1),(1243,66002,1),(1243,66003,1),(1243,66004,1),(1243,66005,1),(1243,66006,1),(1243,66007,1),
 (1244,66001,1),(1244,66002,1),(1244,66003,1),(1244,66004,1),(1244,66005,1),(1244,66006,1),(1244,66007,1);
+
+-- Purchase-scoped expansion fixtures, only in the disposable schema.
+INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId) VALUES
+(1251,1,'AltTest1251',1,1,0,60,40000000,'',0),
+(1252,1,'AltTest1252',1,1,0,70,100000000,'',0);
+INSERT INTO character_settings(guid,source,data) VALUES
+(1251,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),
+(1252,'ip_paid_expansion','1 0 0 1 25000000 1799999999 0 0 ');
+INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES
+(1251,66007,1),(1252,66013,1);

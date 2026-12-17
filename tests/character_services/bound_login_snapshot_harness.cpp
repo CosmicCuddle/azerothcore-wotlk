@@ -8,6 +8,7 @@
 #include "ManagedCharacterSaveSql.h"
 #include "ManagedCharacterCoordinator.h"
 #include "IndividualProgressionManagedPurchaseSql.h"
+#include "IndividualProgressionExclusiveExpansionSql.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 #include <chrono>
 #include <thread>
@@ -1209,6 +1210,54 @@ static bool CoordinatorPurchase(bool commit)
     return Predicate(M::Detail::SnapshotPredicate(result));
 }
 
+static bool ExclusiveExpansionPurchase(bool wrath)
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    auto const guid=wrath?1252u:1251u;
+    auto const stage=uint8_t(wrath?13:7);
+    P::Quote quote{wrath?9252u:9251u,guid,1,9999,wrath?P::Service::Wrath:P::Service::Tbc,
+        stage,stage,0,0,0,1,1,wrath?75000000u:25000000u};
+    P::Snapshot before{guid,1,wrath?100000000u:40000000u,P::StageBit(stage),0,0,true,
+        wrath?"1 0 0 1 25000000 1799999999 0 0 ":"0 0 0 1 0 0 0 0 "};
+    auto after=P::ExpectedAfter(quote,before,1800000000);
+    if (!after) return false;
+    X::Plan plan{quote,before,*after,1800000000};
+    if (!X::Valid(plan) || !Predicate(X::Fresh(plan))) return false;
+    // Only Busy may be repeated: no SQL was attempted. No replay on
+    // missing acknowledgement. All owner state here is synthetic fixture.
+    auto attempt=[](auto const& submit)
+    {
+        auto const until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=submit();
+            if (result!=X::Result::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return X::Result::Busy;
+    };
+    // Wrong preimage is rejected without touching gold or receipt.
+    auto stale=plan;
+    ++stale.before.money;
+    ++stale.after.money;
+    if (attempt([&]{return X::Submit(stale);})!=X::Result::PreconditionRejected ||
+        !Predicate(X::Fresh(plan))) return false;
+    if (attempt([&]{return X::Submit(plan);})!=X::Result::VerifiedCommit ||
+        !Predicate(X::Effect(plan)) || Predicate(X::Settled(plan))) return false;
+    if (attempt([&]{return X::Submit(plan);})!=X::Result::PreconditionRejected ||
+        !Predicate(X::Effect(plan))) return false;
+    bool refused=false;
+    try { (void)X::Settlement(plan,false); }
+    catch (std::invalid_argument const&) { refused=true; }
+    if (!refused || !Predicate(X::Effect(plan))) return false;
+    if (attempt([&]{return X::Finish(plan,true);})!=X::Result::VerifiedCommit ||
+        !Predicate(X::Settled(plan)) || Predicate(X::Effect(plan))) return false;
+    return attempt([&]{return X::Submit(plan);})==X::Result::PreconditionRejected &&
+        attempt([&]{return X::Finish(plan,true);})==X::Result::PreconditionRejected &&
+        Predicate(X::Settled(plan));
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -1306,6 +1355,8 @@ int main(int argc,char** argv)
     Check(SharedManagedPurchase(false),"shared Core ownership rejected purchase");
     Check(CoordinatorPurchase(true),"one coordinator commits purchase and subsequent managed save");
     Check(CoordinatorPurchase(false),"one coordinator rejects reserved purchase and subsequent managed save");
+    Check(ExclusiveExpansionPurchase(false),"exclusive TBC atomic debit, receipt, replay refusal and settlement");
+    Check(ExclusiveExpansionPurchase(true),"exclusive Wrath atomic debit, receipt, replay refusal and settlement");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
