@@ -7,6 +7,7 @@
 #include "ManagedCharacterAdmissionSql.h"
 #include "ManagedCharacterSaveSql.h"
 #include "ManagedCharacterCoordinator.h"
+#include "IndividualProgressionManagedPurchaseSql.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 #include <chrono>
 #include <thread>
@@ -945,6 +946,125 @@ static bool ManagedCoordinatorLifecycle()
     return true;
 }
 
+// Both real candidate adapters use the same durable ownership row.
+// The session is synthetic; do not interpret this as live Player coverage.
+static bool SharedManagedPurchase(bool commit)
+{
+    namespace M=IndividualProgressionManagedPurchase;
+    using A=ManagedCharacterAdmissionSql;
+    using S=ManagedCharacterSaveSql;
+    using O=MutationOutcome;
+    uint32 guid=commit?1241:1242;
+    uint64 op=commit?91101:91102;
+    DurableClaimKey key{guid,1,commit?"C05C0000000000000000000000000111":"C05C0000000000000000000000000112"};
+    if (!Execute(A::BuildClaim(key))) return false;
+    auto cb=A::ReadClaim(key);
+    std::optional<DurableCharacterFence> fence;
+    cb.WithCallback([&](QueryResult row){fence=A::DecodeClaim(key,std::move(row));});
+    auto until=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now()<until && !cb.InvokeIfReady())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!fence) return false;
+    ManagedMoneySave prior{*fence,op+1000,40000000,39000000};
+    if (!Execute(S::Build(prior,O::VerifiedCommit)) || !Predicate(S::Proof(prior,O::VerifiedCommit))) return false;
+    auto original=S::SettledFence(prior);
+    M::Plan p{original,{op,guid,1,original.epoch,P::Service::Tbc,7,7,0,0,0,1,1,25000000},
+        {guid,1,39000000,127,0,0,true,"0 0 0 1 0 0 0 0 "},1800000000};
+    auto expected=P::ExpectedAfter(p.quote,p.before,p.purchaseEpoch);
+    if (!expected || !M::Valid(p)) return false;
+    auto wrong=p; ++wrong.fence.epoch;
+    if (M::Valid(wrong)) return false;
+    TransactionDispatcher<decltype(CharacterDatabase)> dispatcher(CharacterDatabase,op);
+    SessionLeases local;
+    SessionIdentity id{guid,1,original.epoch};
+    SnapshotIdentity snap{id,original.revision,1};
+    if (!local.BeginLoad(id) || !local.AuthorizeSnapshot({snap,true,true,true}) ||
+        !local.Admit({snap,true,true}) || !local.ConfirmPlayerAttached(snap,true,true)) return false;
+    auto permit=dispatcher.TryReservePurchasePreparation({guid},op);
+    if (!permit || !local.HoldPurchase(id,original.revision,op) ||
+        !dispatcher.SubmitPrepared(*permit,M::Reserve(p))) return false;
+    auto poll=[&](Ticket ticket)
+    {
+        auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<end)
+        {
+            if (!dispatcher.Pump()) break;
+            if (auto proof=dispatcher.Recovery(ticket)) return proof;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::optional<RecoveryRequest>{};
+    };
+    auto verify=[&](RecoveryRequest const& req,PurchasePhaseProof kind,std::string predicate)
+    {
+        if (!dispatcher.StartPurchaseReadback(req,kind,[predicate=std::move(predicate)]
+        {
+            auto proof=std::make_shared<std::optional<bool>>();
+            auto query=std::make_shared<QueryCallback>(CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",predicate)));
+            query->WithCallback([proof](QueryResult row){*proof=S::DecodeProof(std::move(row));});
+            return [query,proof]() -> std::optional<bool> { query->InvokeIfReady(); return *proof; };
+        })) return false;
+        auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<end)
+        {
+            if (!dispatcher.Pump()) return false;
+            if (dispatcher.HasVerifiedPurchaseReadback(req,kind)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    auto req=poll(permit->ticket);
+    if (!req || !verify(*req,PurchasePhaseProof::ReservationVerified,M::Reserved(p))) return false;
+    auto reservedFence=original; ++reservedFence.revision;
+    ManagedMoneySave blocked{reservedFence,op+2000,p.before.money,40000000};
+    if (local.HoldSave(id,original.revision,blocked.saveId,false) || Execute(S::Build(blocked,O::VerifiedCommit)) ||
+        !Predicate(M::Reserved(p))) return false;
+    auto effect=dispatcher.AdvancePurchasePhase(*req,PurchasePhaseProof::ReservationVerified);
+    if (!effect) return false;
+    auto tx=M::Apply(p);
+    if (!commit) tx->Append(StringFormat("INSERT INTO harness_fail(guid) VALUES ({})",guid));
+    if (!dispatcher.SubmitPrepared(*effect,std::move(tx))) return false;
+    req=poll(permit->ticket);
+    auto outcome=commit?P::Outcome::VerifiedCommit:P::Outcome::VerifiedNoEffect;
+    auto observed=commit?PurchasePhaseProof::EffectObservedCommit:PurchasePhaseProof::EffectNoEffectCandidate;
+    if (!req || !verify(*req,observed,commit?M::Committed(p):M::Reserved(p)+" AND NOT ("+M::Committed(p)+")")) return false;
+    auto settle=dispatcher.AdvancePurchasePhase(*req,observed);
+    if (!settle) return false;
+    if (!commit)
+    {
+        if (!dispatcher.SubmitPrepared(*settle,M::FenceRejected(p))) return false;
+        req=poll(permit->ticket);
+        if (!req || !verify(*req,PurchasePhaseProof::RejectionFenced,M::Rejected(p)) ||
+            Execute(M::Apply(p))) return false;
+        settle=dispatcher.AdvancePurchasePhase(*req,PurchasePhaseProof::RejectionFenced);
+    }
+    auto ownerOutcome=commit?O::VerifiedCommit:O::VerifiedNoEffect;
+    if (!settle || !local.ClaimPurchaseReconciliation(id,original.revision,op) ||
+        !local.CompletePurchaseReconciliation(id,original.revision,op,ownerOutcome) ||
+        !dispatcher.SubmitPrepared(*settle,M::Settle(p,outcome,true))) return false;
+    req=poll(permit->ticket);
+    if (!req || !verify(*req,commit?PurchasePhaseProof::SettlementCommit:PurchasePhaseProof::SettlementNoEffect,M::Settled(p,outcome)) ||
+        !dispatcher.AcceptVerifiedOutcome(*req,commit?ReconciledOutcome::VerifiedCommit:ReconciledOutcome::VerifiedNoEffect)) return false;
+    auto delivery=dispatcher.TakeDelivery(permit->ticket);
+    auto settled=original; settled.revision+=commit?3:2;
+    if (!delivery || !local.ResolvePurchase({id,original.revision,op,settled.revision,ownerOutcome,true,true,true}) ||
+        !dispatcher.CompleteDelivery(*delivery,true) || !dispatcher.CloseAdmission() || !dispatcher.Drained()) return false;
+    ManagedMoneySave stale{original,op+3000,p.before.money,40000000};
+    if (Execute(S::Build(stale,O::VerifiedCommit)) || Execute(M::Apply(p)) ||
+        !Predicate(M::Settled(p,outcome))) return false;
+    auto result=commit?*expected:p.before;
+    ManagedMoneySave later{settled,op+4000,result.money,result.money+10000};
+    if (!local.HoldSave(id,settled.revision,later.saveId,false) || !Execute(S::Build(later,O::VerifiedCommit)) ||
+        !Predicate(S::Proof(later,O::VerifiedCommit))) return false;
+    auto final=S::SettledFence(later);
+    result.money=later.requested;
+    if (!Predicate(M::Detail::SnapshotPredicate(result)) ||
+        !local.ResolveSave({id,settled.revision,later.saveId,final.revision,O::VerifiedCommit,true,true,true}) ||
+        !local.BeginClose(id) || !Execute(A::BuildRetirement(final,true)) ||
+        !Predicate(A::Retired(final)) || !local.Retire({id,final.revision,true,true,true,true}) || !local.Drained()) return false;
+    Check(true,commit?"shared Core fence: TBC payment and later money save":"shared Core fence: rejected payment and later money save");
+    return true;
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -1038,6 +1158,8 @@ int main(int argc,char** argv)
     Check(ManagedOrderedLogin(),"durable claim and ordered login snapshot share exact ticket");
     Check(ManagedMoneySaveLifecycle(),"candidate Core managed money save lifecycle");
     Check(ManagedCoordinatorLifecycle(),"shared coordinator admission/save/retirement lifecycle");
+    Check(SharedManagedPurchase(true),"shared Core ownership committed purchase");
+    Check(SharedManagedPurchase(false),"shared Core ownership rejected purchase");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();

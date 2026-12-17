@@ -46,3 +46,14 @@ INSERT INTO character_settings(guid,source,data) VALUES
 INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES
 (1231,66001,1),(1231,66002,1),(1231,66003,1),(1231,66004,1),(1231,66005,1),(1231,66006,1),(1231,66007,1),
 (1232,66001,1),(1232,66002,1),(1232,66003,1),(1232,66004,1),(1232,66005,1),(1232,66006,1),(1232,66007,1);
+
+-- Separate shared Core ownership purchase test characters.
+INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId) VALUES
+(1241,1,'AltTest1241',1,1,0,60,40000000,'',0),
+(1242,1,'AltTest1242',1,1,0,60,40000000,'',0);
+INSERT INTO character_settings(guid,source,data) VALUES
+(1241,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),
+(1242,'ip_paid_expansion','0 0 0 1 0 0 0 0 ');
+INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES
+(1241,66001,1),(1241,66002,1),(1241,66003,1),(1241,66004,1),(1241,66005,1),(1241,66006,1),(1241,66007,1),
+(1242,66001,1),(1242,66002,1),(1242,66003,1),(1242,66004,1),(1242,66005,1),(1242,66006,1),(1242,66007,1);
