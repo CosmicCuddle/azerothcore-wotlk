@@ -1449,14 +1449,23 @@ bool ExclusiveVanillaPurchase()
     }
     // 150g then 3000g * 1.15 = 3450g; total 3600g. No stage 8.
     if (!X::HasSettledPurchasedVanillaFinal(1253,1)) return false;
-    return before.money==14000000 && before.rewardedMarkers==127 &&
+    if (!(before.money==14000000 && before.rewardedMarkers==127 &&
         before.purchasedMarkers==127 &&
         Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1253 AND money=14000000)"
             " AND (SELECT COUNT(*) FROM ip_alt_purchased_milestone WHERE buyer_guid=1253 AND operation_id=9254)=1"
             " AND (SELECT COUNT(*) FROM ip_alt_purchased_milestone WHERE buyer_guid=1253 AND operation_id=9255)=6"
             " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1253 AND quest=66008)"
             " AND EXISTS (SELECT 1 FROM character_settings WHERE guid=1253 AND source='ip_paid_expansion'"
-            " AND data='0 0 0 1 0 0 0 0 ')");
+            " AND data='0 0 0 1 0 0 0 0 ')"))) return false;
+    // Legitimate later spending/unlinking must not invalidate historical E1.
+    auto later=CharacterDatabase.BeginTransaction();
+    later->Append("UPDATE characters SET money=13900000 WHERE guid=1253");
+    later->Append("UPDATE ip_alt_reference SET mode=2,reference_guid=NULL,revision=2 WHERE buyer_guid=1253");
+    if (!Execute(later) || !X::HasSettledPurchasedVanillaFinal(1253,1)) return false;
+    // Synthetic contradictory current marker: history alone cannot sell TBC.
+    auto contradiction=CharacterDatabase.BeginTransaction();
+    contradiction->Append("DELETE FROM character_queststatus_rewarded WHERE guid=1253 AND quest=66007");
+    return Execute(contradiction) && !X::HasSettledPurchasedVanillaFinal(1253,1);
 }
 
 int main(int argc,char** argv)
