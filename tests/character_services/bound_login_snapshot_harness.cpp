@@ -1223,7 +1223,8 @@ static bool ExclusiveExpansionPurchase(bool wrath)
     auto after=P::ExpectedAfter(quote,before,1800000000);
     if (!after) return false;
     X::Plan plan{quote,before,*after,1800000000};
-    if (!X::Valid(plan) || !Predicate(X::Fresh(plan))) return false;
+    if (!X::Valid(plan) || !Predicate(X::Fresh(plan)) ||
+        X::ReadPendingCommittedExpansion(guid,1)) return false;
     // Only Busy may be repeated: no SQL was attempted. No replay on
     // missing acknowledgement. All owner state here is synthetic fixture.
     auto attempt=[](auto const& submit)
@@ -1247,12 +1248,21 @@ static bool ExclusiveExpansionPurchase(bool wrath)
         !Predicate(X::Effect(plan)) || Predicate(X::Settled(plan))) return false;
     if (attempt([&]{return X::Submit(plan);})!=X::Result::PreconditionRejected ||
         !Predicate(X::Effect(plan))) return false;
+    // Recover from the durable journal without supplying the original plan.
+    // Synthetic test owns the fixture; no real session admission is implied.
+    auto recovered=X::ReadPendingCommittedExpansion(guid,1);
+    if (!recovered || !P::SameQuote(recovered->quote,plan.quote) ||
+        !P::SameSnapshot(recovered->before,plan.before) ||
+        !P::SameSnapshot(recovered->after,plan.after) ||
+        recovered->purchaseEpoch!=plan.purchaseEpoch ||
+        X::ReadPendingCommittedExpansion(guid,2)) return false;
     bool refused=false;
-    try { (void)X::Settlement(plan,false); }
+    try { (void)X::Settlement(*recovered,false); }
     catch (std::invalid_argument const&) { refused=true; }
     if (!refused || !Predicate(X::Effect(plan))) return false;
-    if (attempt([&]{return X::Finish(plan,true);})!=X::Result::VerifiedCommit ||
-        !Predicate(X::Settled(plan)) || Predicate(X::Effect(plan))) return false;
+    if (attempt([&]{return X::Finish(*recovered,true);})!=X::Result::VerifiedCommit ||
+        !Predicate(X::Settled(plan)) || Predicate(X::Effect(plan)) ||
+        X::ReadPendingCommittedExpansion(guid,1)) return false;
     return attempt([&]{return X::Submit(plan);})==X::Result::PreconditionRejected &&
         attempt([&]{return X::Finish(plan,true);})==X::Result::PreconditionRejected &&
         Predicate(X::Settled(plan));
