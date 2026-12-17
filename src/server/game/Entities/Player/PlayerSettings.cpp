@@ -57,6 +57,20 @@ namespace PlayerSettingsStore
         return data.str();
     }
 
+    static bool IsAltObservationSource(std::string const& source)
+    {
+        return source == "ip_alt_observed_boss" || source == "ip_alt_observed_quest";
+    }
+
+    // Fixed width and canonical original bytes. An invalid observation
+    // remains untouched in SQL; it must never be re-created by a read.
+    static bool IsCanonicalAltObservation(std::string const& data)
+    {
+        auto const parsed=ParseSettingsData(data);
+        return parsed.size()==20 && parsed[0].value==1 && parsed[1].value!=0 &&
+            SerializeSettingsData(parsed)==data;
+    }
+
     // Avoid Core parser dropping malformed values and shifting slots into
     // apparently valid paid entitlements after the next normal character save.
     // Every unrelated settings source keeps the old permissive behaviour.
@@ -103,7 +117,7 @@ namespace PlayerSettingsStore
 
     void UpdateSetting(ObjectGuid::LowType playerLowGuid, std::string const& source, uint32 index, uint32 value)
     {
-        if (!sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED))
+        if (!sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED) || IsAltObservationSource(source))
             return;
 
         // Experimental managed receipt is not an ordinary offline setting.
@@ -142,6 +156,7 @@ void Player::_LoadCharacterSettings(PreparedQueryResult result)
 {
     m_charSettingsMap.clear();
     m_preserveMalformedPaidSettingsRow = false;
+    m_preserveMalformedAltObservation = false;
     m_loginPaidExpansionReceiptCaptured = false;
     m_loginPaidExpansionReceipt.clear();
     bool sawPaidExpansionReceipt = false;
@@ -174,6 +189,13 @@ void Player::_LoadCharacterSettings(PreparedQueryResult result)
                 m_loginPaidExpansionReceiptCaptured = false;
             }
             sawPaidExpansionReceipt = true;
+        }
+
+        if (PlayerSettingsStore::IsAltObservationSource(source) &&
+            (fields[1].IsNull() || data.size()>220 || !PlayerSettingsStore::IsCanonicalAltObservation(data)))
+        {
+            m_preserveMalformedAltObservation = true;
+            continue;
         }
 
         if (!PlayerSettingsStore::IsCanonicalPaidReceiptRow(source, data))
@@ -248,8 +270,40 @@ bool Player::ReplaceCachedPaidExpansionReceipt(std::string const& expected,
     return true;
 }
 
+bool Player::RecordAltProgressionObservation(bool questEvent, uint8 stage, uint32 eventId)
+{
+    if (!HasPaidExpansionSnapshotLoad() || m_preserveMalformedAltObservation ||
+        !sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable", false) ||
+        !GetSession() || GetSession()->GetSecurity()!=SEC_PLAYER || IsGameMaster() ||
+        !stage || stage>18 || !eventId || !GetQuestRewardStatus(66000u+stage))
+        return false;
+    uint32 const account=GetSession()->GetAccountId();
+    if (!account) return false;
+    std::string const source=questEvent ? "ip_alt_observed_quest" : "ip_alt_observed_boss";
+    auto it=m_charSettingsMap.find(source);
+    if (it==m_charSettingsMap.end())
+    {
+        PlayerSettingVector settings(20);
+        settings[0].value=1;
+        settings[1].value=account;
+        settings[1u+stage].value=eventId;
+        m_charSettingsMap.emplace(source,std::move(settings));
+        return true;
+    }
+    auto& settings=it->second;
+    if (settings.size()!=20 || settings[0].value!=1 || settings[1].value!=account)
+        return false;
+    auto& stored=settings[1u+stage].value;
+    if (stored) return stored==eventId;
+    stored=eventId;
+    return true;
+}
+
 PlayerSetting Player::GetPlayerSetting(std::string const& source, uint32 index)
 {
+    if (PlayerSettingsStore::IsAltObservationSource(source))
+        return PlayerSetting(0); // Reserved, never implicitly create or expand.
     // Normally this read auto-creates a missing source via UpdatePlayerSetting.
     // Do not replace an intentionally skipped malformed paid DB row.
     if (m_preserveMalformedPaidSettingsRow && source == "ip_paid_expansion")
@@ -281,6 +335,9 @@ void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans)
         if (source == "ip_paid_expansion" &&
             (m_preserveMalformedPaidSettingsRow || HasPaidExpansionSnapshotLoad()))
             continue;
+        if (PlayerSettingsStore::IsAltObservationSource(source) &&
+            (!HasPaidExpansionSnapshotLoad() || m_preserveMalformedAltObservation))
+            continue;
         if (settings.empty())
             continue;
 
@@ -291,6 +348,7 @@ void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans)
 
 void Player::UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value)
 {
+    if (PlayerSettingsStore::IsAltObservationSource(source)) return;
     if (source == "ip_paid_expansion" &&
         (m_preserveMalformedPaidSettingsRow || HasPaidExpansionSnapshotLoad()))
         return; // Managed receipt changes only through exact reconciliation.

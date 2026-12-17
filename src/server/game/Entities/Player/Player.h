@@ -2720,6 +2720,9 @@ public:
     // No database write, row creation or change to login evidence.
     [[nodiscard]] bool ReplaceCachedPaidExpansionReceipt(std::string const& expected,
         std::string const& replacement);
+    // Pending event observations, not authoritative earned progression.
+#define COSMIC_ALT_OBSERVATION_SETTINGS_API_VERSION 1
+    [[nodiscard]] bool RecordAltProgressionObservation(bool questEvent, uint8 stage, uint32 eventId);
     [[nodiscard]] PlayerSetting GetPlayerSetting(std::string const& source, uint32 index);
     void UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value);
     [[nodiscard]] bool HasPlrTrialDialogue(uint32 questId) const;
@@ -3142,6 +3145,7 @@ private:
     // A paid-expansion RAW settings row was malformed at login. Block even
     // implicit GetPlayerSetting zero-initialisation until a reviewed repair.
     bool m_preserveMalformedPaidSettingsRow = false;
+    bool m_preserveMalformedAltObservation = false;
     bool m_loginPaidExpansionReceiptCaptured = false;
     bool m_paidExpansionSnapshotLoad = false;
     bool m_paidExpansionSnapshotReceiptTaken = false;
