@@ -1432,8 +1432,13 @@ void WorldSession::SendAddonsInfo()
 
 void WorldSession::SetPlayer(Player* player)
 {
-    if (_player != player && _altOwnerAttachmentGeneration != std::numeric_limits<uint64>::max())
-        ++_altOwnerAttachmentGeneration;
+    if (_player != player)
+    {
+        if (_altOwnerAttachmentGeneration != std::numeric_limits<uint64>::max())
+            ++_altOwnerAttachmentGeneration;
+        _managedReferencePreviewPending=false;
+        _preparedManagedReferenceChange.reset();
+    }
     _player = player;
 
     // set m_GUID that can be used while player loggined and later until m_playerRecentlyLogout not reset
@@ -1568,6 +1573,77 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
     return coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true);
 }
 
+bool WorldSession::QueueManagedReferencePreview(uint8 requestedMode)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!coordinator || !player || !_managedSessionToken || _managedReferencePreviewPending ||
+        (requestedMode!=0 && requestedMode!=2) || !player->IsInWorld() ||
+        !player->HasPaidExpansionSnapshotLoad() || GetSecurity()!=SEC_PLAYER || player->IsGameMaster() ||
+        IsHeadless() || IsKicked() || IsSocketClosed() || PlayerLoading() || PlayerLogout() ||
+        player->IsBeingTeleportedNear() || player->IsBeingTeleportedFar() ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false)) return false;
+    auto fence=coordinator->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),
+        {_managedSessionToken,_altOwnerAttachmentGeneration});
+    if (!fence) return false;
+    auto op=W::ManagedReferenceChangeSql::ReferenceOperation(*fence);
+    if (!op) return false;
+    auto const generation=_altOwnerAttachmentGeneration;
+    auto query=CharacterDatabase.AsyncQuery(StringFormat(
+        "SELECT r.mode,r.reference_guid,r.revision FROM characters c"
+        " LEFT JOIN ip_alt_reference r ON r.buyer_guid=c.guid"
+        " WHERE c.guid={} AND c.account={} AND c.deleteDate IS NULL AND {}"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=c.guid)",
+        fence->key.guid,fence->key.account,W::ManagedCharacterAdmissionSql::Current(*fence)));
+    _preparedManagedReferenceChange.reset();
+    _managedReferencePreviewPending=true;
+    _queryProcessor.AddCallback(query.WithCallback([this,generation,fence=*fence,operation=*op,requestedMode](QueryResult row)
+    {
+        if (generation!=_altOwnerAttachmentGeneration) return;
+        _managedReferencePreviewPending=false;
+        auto* current=GetPlayer();
+        auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+        if (!owner || !MatchesManagedCharacterAttachment(*owner,fence,current) ||
+            !owner->MatchesAttachedFence(fence) ||
+            !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+            !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false)) return;
+        if (!row || row->GetRowCount()!=1)
+        {
+            current->SendSystemMessage("Reference preference is unavailable. No change was saved.");
+            return;
+        }
+        auto* f=row->Fetch();
+        bool absent=f[0].IsNull() && f[1].IsNull() && f[2].IsNull();
+        if (!absent && (f[0].IsNull() || f[2].IsNull() ||
+            (f[0].Get<uint8>()==1 ? f[1].IsNull() : !f[1].IsNull())))
+        {
+            current->SendSystemMessage("Reference preference is invalid. No change was saved.");
+            return;
+        }
+        W::ManagedReferenceChange plan{fence,operation,absent?0:f[2].Get<uint64>(),
+            absent?uint8(0):f[0].Get<uint8>(),f[1].IsNull()?0:f[1].Get<uint32>(),requestedMode};
+        if (!W::ManagedReferenceChangeSql::Valid(plan) || (!absent && !plan.priorPreferenceRevision))
+        {
+            current->SendSystemMessage("Reference preference is invalid. No change was saved.");
+            return;
+        }
+        _preparedManagedReferenceChange=std::make_shared<W::ManagedReferenceChange const>(std::move(plan));
+        current->SendSystemMessage("Reference preference checked. Changes are not enabled yet; no gold was charged and no change was saved.");
+    }));
+    return true;
+}
+
+std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> WorldSession::ReadPreparedManagedReferenceChange()
+{
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!owner || !_preparedManagedReferenceChange ||
+        !MatchesManagedCharacterAttachment(*owner,_preparedManagedReferenceChange->fence,GetPlayer()) ||
+        !owner->MatchesAttachedFence(_preparedManagedReferenceChange->fence)) return {};
+    return _preparedManagedReferenceChange;
+}
+
 bool WorldSession::SubmitManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
     bool exclusiveReferenceWritersVerified)
 {
@@ -1582,6 +1658,10 @@ bool WorldSession::SubmitManagedReferenceChange(Acore::CharacterWriteOrdering::M
         plan.fence.key.guid!=player->GetGUID().GetCounter() ||
         plan.fence.key.account!=GetAccountId() ||
         !coordinator->MatchesAttachedFence(plan.fence)) return false;
+    auto prepared=ReadPreparedManagedReferenceChange();
+    if (!prepared || !Acore::CharacterWriteOrdering::ManagedReferenceChangeSql::Same(*prepared,plan)) return false;
+    // Consume the exact preview once. No fallback or retry on failure.
+    _preparedManagedReferenceChange.reset();
     // No money or live progression changes. No success message on submission.
     return coordinator->SubmitReferenceChange(plan);
 }

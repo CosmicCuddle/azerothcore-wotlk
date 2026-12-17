@@ -207,6 +207,25 @@ namespace Acore::CharacterWriteOrdering
                   ((p.priorMode==1 && p.priorReference && p.priorReference!=p.fence.key.guid) ||
                    (p.priorMode!=1 && !p.priorReference))));
         }
+        static bool Same(ManagedReferenceChange const& a,ManagedReferenceChange const& b)
+        {
+            return a.fence.key.guid==b.fence.key.guid && a.fence.key.account==b.fence.key.account &&
+                a.fence.key.token==b.fence.key.token && a.fence.epoch==b.fence.epoch &&
+                a.fence.revision==b.fence.revision && a.operation==b.operation &&
+                a.priorPreferenceRevision==b.priorPreferenceRevision && a.priorMode==b.priorMode &&
+                a.priorReference==b.priorReference && a.requestedMode==b.requestedMode;
+        }
+
+        // Bounded candidate reference-journal identity derived from the
+        // non-reused durable owner epoch and original revision. Refuse
+        // overflow rather than truncate; not a general purchase allocator.
+        static std::optional<uint64> ReferenceOperation(DurableCharacterFence const& f)
+        {
+            if (!ManagedCharacterAdmissionSql::Valid(f) || f.epoch>std::numeric_limits<uint32>::max() ||
+                f.revision>std::numeric_limits<uint32>::max()) return std::nullopt;
+            return (f.epoch<<32)|f.revision;
+        }
+
         static std::string ExactPreference(ManagedReferenceChange const& p,bool after)
         {
             auto guid=p.fence.key.guid;

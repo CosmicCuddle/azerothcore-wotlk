@@ -1267,7 +1267,12 @@ public:                                                 // opcodes handlers
 
     // Free reference preference only. Caller must hold the real writer
     // boundary and invalidate any retained quote state; no gossip caller yet.
-#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 1
+#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 2
+    // Preview only: acquire a value plan asynchronously from the exact
+    // current owner and preference. Does not reserve, submit or charge.
+    bool QueueManagedReferencePreview(uint8 requestedMode);
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> ReadPreparedManagedReferenceChange();
+
     bool SubmitManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
         bool exclusiveReferenceWritersVerified);
     bool CompleteManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
@@ -1289,6 +1294,8 @@ private:
     void ProcessQueryCallbacksInternal(bool fromWorldManager);
     uint64 _altOwnerAttachmentGeneration = 1;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedSessionToken const> _managedSessionToken;
+    bool _managedReferencePreviewPending=false;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _preparedManagedReferenceChange;
     QueryCallbackProcessor _queryProcessor;
     AsyncCallbackProcessor<TransactionCallback> _transactionCallbacks;
     AsyncCallbackProcessor<SQLQueryHolderCallback> _queryHolderProcessor;

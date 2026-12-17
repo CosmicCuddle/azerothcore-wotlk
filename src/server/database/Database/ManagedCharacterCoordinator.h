@@ -159,6 +159,18 @@ namespace Acore::CharacterWriteOrdering
                 e->state!=State::Snapshot && e->state!=State::SnapshotProof && e->state!=State::Claim && e->state!=State::ClaimProof;
         }
 
+        // Read current fence only for the exact attached session. Not
+        // authorization for a write or proof of external writer coverage.
+        std::optional<DurableCharacterFence> ReadAttachedFence(uint32 guid,uint32 account,
+            ManagedSessionAttachment const& session)
+        {
+            auto const* e=Find(guid);
+            if (!e || e->key.account!=account || !e->session || !e->session->Same(session) ||
+                !e->fence || e->state!=State::Attached || !MatchesAttachedFence(*e->fence))
+                return std::nullopt;
+            return e->fence;
+        }
+
         // Read-only identity check before a module prepares a value-only plan.
         // This does not attest external writer drain or authorize mutation.
         bool MatchesAttachedFence(DurableCharacterFence const& fence)
