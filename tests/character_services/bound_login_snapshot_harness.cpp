@@ -981,7 +981,26 @@ static bool ManagedCoordinatorLifecycle()
         }) || !wait(C::State::FullSaveReady) ||
         !coordinator.ConfirmFullSave(*cleanup,91078,750000,true) ||
         !Predicate("NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1220 AND quest=999991)") ||
-        coordinator.BeginRetirement(key,91075,false) ||
+        coordinator.BeginRetirement(key,91075,false)) return false;
+    // Free unlink / return to automatic. No mutation of gold or markers.
+    auto preferenceFence=*cleanup; ++preferenceFence.revision;
+    ManagedReferenceChange unlink{preferenceFence,91082,0,0,0,2};
+    auto manual=unlink; manual.requestedMode=1;
+    if (coordinator.SubmitReferenceChange(manual) || !coordinator.SubmitReferenceChange(unlink) ||
+        coordinator.SubmitReferenceChange(unlink) || coordinator.BeginPurchase(key,91083) ||
+        !wait(C::State::ReferenceReady) || !Predicate(ManagedReferenceChangeSql::Proof(unlink)) ||
+        coordinator.ConfirmReferenceChange(preferenceFence,91083,true) ||
+        coordinator.ConfirmReferenceChange(preferenceFence,91082,false) ||
+        !coordinator.ConfirmReferenceChange(preferenceFence,91082,true)) return false;
+    auto automaticFence=preferenceFence; ++automaticFence.revision;
+    ManagedReferenceChange stale{automaticFence,91084,0,0,0,0};
+    if (Execute(ManagedReferenceChangeSql::Build(stale)) || Predicate(ManagedReferenceChangeSql::Proof(stale))) return false;
+    ManagedReferenceChange automatic{automaticFence,91085,1,2,0,0};
+    if (!coordinator.SubmitReferenceChange(automatic) || !wait(C::State::ReferenceReady) ||
+        !coordinator.ConfirmReferenceChange(automaticFence,91085,true) ||
+        !Predicate(ManagedReferenceChangeSql::Proof(automatic)+
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"
+            " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1220 AND quest=999991)") ||
         !coordinator.BeginRetirement(key,91075,true) || !wait(C::State::Retired) ||
         !coordinator.ForgetRetired(key) || !coordinator.Drained()) return false;
     Check(true,"one managed coordinator drives exact login, money saves and retirement");

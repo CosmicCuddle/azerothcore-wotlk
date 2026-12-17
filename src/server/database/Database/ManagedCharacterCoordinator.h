@@ -17,7 +17,7 @@ namespace Acore::CharacterWriteOrdering
     public:
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
-            PurchasePreparing, PurchaseWaiting, PurchaseProof,
+            ReferenceSaving, ReferenceProof, ReferenceReady, PurchasePreparing, PurchaseWaiting, PurchaseProof,
             PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
@@ -346,6 +346,43 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Free reference-only operation shares the ordered character lane.
+        // It cannot be submitted during a purchase or save, or masquerade
+        // as a full/final character save. No Player pointer is retained.
+        bool SubmitReferenceChange(ManagedReferenceChange plan)
+        {
+            if (!ManagedReferenceChangeSql::Valid(plan) || !MatchesAttachedFence(plan.fence)) return false;
+            auto tx=ManagedReferenceChangeSql::Build(plan);
+            auto fence=BeginMoneySave(plan.fence.key,plan.operation);
+            if (!fence) return false;
+            auto* e=FindKey(plan.fence.key);
+            auto permit=*e->savePermit;
+            e->savePermit.reset();
+            e->reference=std::move(plan);
+            if (!_dispatcher.SubmitPrepared(permit,std::move(tx)))
+            { e->state=State::Blocked; return false; }
+            e->state=State::ReferenceSaving;
+            return true;
+        }
+
+        bool ConfirmReferenceChange(DurableCharacterFence const& fence,uint64 operation,
+            bool ownerAndQuoteStateRecovered)
+        {
+            auto* e=FindKey(fence.key);
+            if (!e || e->state!=State::ReferenceReady || !e->reference || !e->saveDelivery ||
+                !e->fence || !SameFence(*e->fence,fence) || !SameFence(e->reference->fence,fence) ||
+                e->reference->operation!=operation || !ownerAndQuoteStateRecovered) return false;
+            auto next=fence; ++next.revision;
+            if (!_leases.ResolveSave({Identity(fence),fence.revision,operation,next.revision,
+                MutationOutcome::VerifiedCommit,true,true,true}) ||
+                !_dispatcher.CompleteDelivery(*e->saveDelivery,true))
+            { e->state=State::Blocked; return false; }
+            e->fence=std::move(next);
+            e->reference.reset(); e->saveDelivery.reset();
+            e->state=State::Attached;
+            return true;
+        }
+
         // Exact proven save delivery and current live balance, before release.
         bool MatchesMoneySaveDelivery(DurableCharacterFence const& fence,uint64 saveId,uint32 currentMoney)
         {
@@ -423,6 +460,7 @@ namespace Acore::CharacterWriteOrdering
             std::optional<PreparationPermit> savePermit;
             std::optional<ManagedMoneySave> save;
             std::optional<ManagedFullSave> fullSave;
+            std::optional<ManagedReferenceChange> reference;
             std::optional<Delivery> saveDelivery;
             std::optional<QueryCallback> proof;
             std::shared_ptr<std::optional<bool>> proofResult;
@@ -636,6 +674,17 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
                     e.state=e.saveDelivery?State::FullSaveReady:State::Blocked;
+                    return;
+                case State::ReferenceSaving:
+                    if (!request || !e.reference) return;
+                    StartProof(e,ManagedReferenceChangeSql::ReadProof(*e.reference),State::ReferenceProof);
+                    return;
+                case State::ReferenceProof:
+                    if (!request || !PollProof(e)) return;
+                    if (!_dispatcher.AcceptVerifiedOutcome(*request,ReconciledOutcome::VerifiedCommit))
+                    { e.state=State::Blocked; return; }
+                    e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
+                    e.state=e.saveDelivery?State::ReferenceReady:State::Blocked;
                     return;
                 case State::Retiring:
                     if (!request) return;

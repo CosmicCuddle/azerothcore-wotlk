@@ -73,3 +73,24 @@ CREATE TABLE cosmic_character_full_save (
         REFERENCES cosmic_character_owner_epoch(guid,account_id,epoch),
     CHECK (save_id>0 AND prior_revision>0 AND settled_revision=prior_revision+1 AND ok IN (0,1))
 ) ENGINE=InnoDB;
+
+-- Disposable-only journal for free automatic/unlink changes. No gold,
+-- progression, travel or entitlement writes are part of this operation.
+CREATE TABLE cosmic_character_reference_change (
+    operation_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    guid INT UNSIGNED NOT NULL,
+    account_id INT UNSIGNED NOT NULL,
+    epoch BIGINT UNSIGNED NOT NULL,
+    prior_revision BIGINT UNSIGNED NOT NULL,
+    settled_revision BIGINT UNSIGNED NOT NULL,
+    claim_token BINARY(16) NOT NULL,
+    prior_preference_revision BIGINT UNSIGNED NOT NULL,
+    prior_mode TINYINT UNSIGNED NOT NULL,
+    prior_reference INT UNSIGNED NOT NULL,
+    requested_mode TINYINT UNSIGNED NOT NULL,
+    ok TINYINT UNSIGNED NOT NULL,
+    UNIQUE KEY owner_reference_revision (epoch,prior_revision),
+    CONSTRAINT cosmic_reference_change_identity FOREIGN KEY (guid,account_id,epoch)
+        REFERENCES cosmic_character_owner_epoch(guid,account_id,epoch),
+    CHECK (operation_id>0 AND prior_revision>0 AND settled_revision=prior_revision+1 AND requested_mode IN (0,2) AND ok IN (0,1))
+) ENGINE=InnoDB;

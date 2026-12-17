@@ -180,4 +180,93 @@ namespace Acore::CharacterWriteOrdering
             return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s)));
         }
     };
+
+    // Free preference-only change. Manual selection remains unavailable
+    // until an authoritative reference eligibility reader exists.
+    struct ManagedReferenceChange
+    {
+        DurableCharacterFence fence;
+        uint64 operation;
+        uint64 priorPreferenceRevision; // zero = successfully verified absent row
+        uint8 priorMode;
+        uint32 priorReference;
+        uint8 requestedMode; // 0 automatic / 2 unlinked
+    };
+
+    class ManagedReferenceChangeSql
+    {
+    public:
+        static bool Valid(ManagedReferenceChange const& p)
+        {
+            return ManagedCharacterAdmissionSql::Valid(p.fence) && p.operation &&
+                p.fence.revision<std::numeric_limits<uint64>::max() &&
+                p.priorPreferenceRevision<std::numeric_limits<uint64>::max() &&
+                (p.requestedMode==0 || p.requestedMode==2) &&
+                ((!p.priorPreferenceRevision && !p.priorMode && !p.priorReference) ||
+                 (p.priorPreferenceRevision && p.priorMode<=2 &&
+                  ((p.priorMode==1 && p.priorReference && p.priorReference!=p.fence.key.guid) ||
+                   (p.priorMode!=1 && !p.priorReference))));
+        }
+        static std::string ExactPreference(ManagedReferenceChange const& p,bool after)
+        {
+            auto guid=p.fence.key.guid;
+            if (!after && !p.priorPreferenceRevision)
+                return StringFormat("NOT EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid={})",guid);
+            auto mode=after?p.requestedMode:p.priorMode;
+            auto revision=p.priorPreferenceRevision+(after?1:0);
+            auto reference=!after && p.priorMode==1
+                ? StringFormat("reference_guid={}",p.priorReference):"reference_guid IS NULL";
+            return StringFormat("EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid={} AND mode={} AND revision={} AND {})",
+                guid,static_cast<unsigned>(mode),revision,reference);
+        }
+        static std::string ActiveBuyer(ManagedReferenceChange const& p)
+        {
+            return StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={})",
+                p.fence.key.guid,p.fence.key.account,p.fence.key.guid);
+        }
+        static CharacterDatabaseTransaction Build(ManagedReferenceChange const& p)
+        {
+            if (!Valid(p)) throw std::invalid_argument("invalid free reference change");
+            auto const& f=p.fence;
+            auto const& k=f.key;
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append(StringFormat("UPDATE cosmic_character_owner_active SET revision=revision+1"
+                " WHERE guid={} AND account_id={} AND epoch={} AND revision={}"
+                " AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={} AND e.guid={}"
+                " AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {}",
+                k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,ActiveBuyer(p),ExactPreference(p,false)));
+            tx->Append(StringFormat("INSERT INTO cosmic_character_reference_change(operation_id,guid,account_id,epoch,"
+                "prior_revision,settled_revision,claim_token,prior_preference_revision,prior_mode,prior_reference,requested_mode,ok)"
+                " VALUES ({},{},{},{},{},{},UNHEX('{}'),{},{},{},{},IF(ROW_COUNT()=1,0,NULL))",
+                p.operation,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,p.priorPreferenceRevision,
+                static_cast<unsigned>(p.priorMode),p.priorReference,static_cast<unsigned>(p.requestedMode)));
+            if (!p.priorPreferenceRevision)
+                tx->Append(StringFormat("INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision)"
+                    " VALUES ({},{},NULL,1)",k.guid,static_cast<unsigned>(p.requestedMode)));
+            else
+                tx->Append(StringFormat("UPDATE ip_alt_reference SET mode={},reference_guid=NULL,revision=revision+1"
+                    " WHERE buyer_guid={} AND revision={}",static_cast<unsigned>(p.requestedMode),k.guid,p.priorPreferenceRevision));
+            auto next=f; ++next.revision;
+            tx->Append(StringFormat("UPDATE cosmic_character_reference_change SET ok=IF(({}),1,NULL) WHERE operation_id={} AND ok=0",
+                ManagedCharacterAdmissionSql::Current(next)+" AND "+ActiveBuyer(p)+" AND "+ExactPreference(p,true),p.operation));
+            return tx;
+        }
+        static std::string Proof(ManagedReferenceChange const& p)
+        {
+            if (!Valid(p)) throw std::invalid_argument("invalid reference proof");
+            auto const& f=p.fence; auto const& k=f.key;
+            auto next=f; ++next.revision;
+            return StringFormat("EXISTS (SELECT 1 FROM cosmic_character_reference_change WHERE operation_id={} AND guid={} AND account_id={}"
+                " AND epoch={} AND prior_revision={} AND settled_revision={} AND claim_token=UNHEX('{}')"
+                " AND prior_preference_revision={} AND prior_mode={} AND prior_reference={} AND requested_mode={} AND ok=1)",
+                p.operation,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,p.priorPreferenceRevision,
+                static_cast<unsigned>(p.priorMode),p.priorReference,static_cast<unsigned>(p.requestedMode))+
+                " AND "+ManagedCharacterAdmissionSql::Current(next)+" AND "+ActiveBuyer(p)+" AND "+ExactPreference(p,true);
+        }
+        static QueryCallback ReadProof(ManagedReferenceChange const& p)
+        {
+            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(p)));
+        }
+    };
 }
