@@ -4,6 +4,7 @@
 #include "fenced_character_save_fixture.h"
 #include "alt_leased_purchase_lifecycle.h"
 #include "BoundLoginSnapshot.h"
+#include "CharacterPurchaseAdmissionGuard.h"
 #include "ManagedCharacterAdmissionSql.h"
 #include "ManagedCharacterSaveSql.h"
 #include "ManagedCharacterCoordinator.h"
@@ -1224,7 +1225,10 @@ static bool ExclusiveExpansionPurchase(bool wrath)
     if (!after) return false;
     X::Plan plan{quote,before,*after,1800000000};
     if (!X::Valid(plan) || !Predicate(X::Fresh(plan)) ||
-        X::ReadPendingCommittedExpansion(guid,1)) return false;
+        X::ReadPendingCommittedExpansion(guid,1) ||
+        !MayLoadWithoutPendingPurchase(guid,true) ||
+        !MayLoadWithoutPendingPurchase(guid,false) ||
+        MayLoadWithoutPendingPurchase(0,false)) return false;
     // Only Busy may be repeated: no SQL was attempted. No replay on
     // missing acknowledgement. All owner state here is synthetic fixture.
     auto attempt=[](auto const& submit)
@@ -1245,7 +1249,10 @@ static bool ExclusiveExpansionPurchase(bool wrath)
     if (attempt([&]{return X::Submit(stale);})!=X::Result::PreconditionRejected ||
         !Predicate(X::Fresh(plan))) return false;
     if (attempt([&]{return X::Submit(plan);})!=X::Result::VerifiedCommit ||
-        !Predicate(X::Effect(plan)) || Predicate(X::Settled(plan))) return false;
+        !Predicate(X::Effect(plan)) || Predicate(X::Settled(plan)) ||
+        MayLoadWithoutPendingPurchase(guid,true) ||
+        MayLoadWithoutPendingPurchase(guid,false) ||
+        !MayLoadWithoutPendingPurchase(1220,true)) return false;
     if (attempt([&]{return X::Submit(plan);})!=X::Result::PreconditionRejected ||
         !Predicate(X::Effect(plan))) return false;
     // Recover from the durable journal without supplying the original plan.
@@ -1262,7 +1269,9 @@ static bool ExclusiveExpansionPurchase(bool wrath)
     if (!refused || !Predicate(X::Effect(plan))) return false;
     if (attempt([&]{return X::Finish(*recovered,true);})!=X::Result::VerifiedCommit ||
         !Predicate(X::Settled(plan)) || Predicate(X::Effect(plan)) ||
-        X::ReadPendingCommittedExpansion(guid,1)) return false;
+        X::ReadPendingCommittedExpansion(guid,1) ||
+        !MayLoadWithoutPendingPurchase(guid,true) ||
+        !MayLoadWithoutPendingPurchase(guid,false)) return false;
     return attempt([&]{return X::Submit(plan);})==X::Result::PreconditionRejected &&
         attempt([&]{return X::Finish(plan,true);})==X::Result::PreconditionRejected &&
         Predicate(X::Settled(plan));
