@@ -94,7 +94,7 @@ namespace Acore::CharacterWriteOrdering::ExclusiveReferencePreference
             tx->Append(Acore::StringFormat(
                 "INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision)"
                 " SELECT {},{},NULL,1 FROM DUAL WHERE {}",
-                p.guid,p.requestedMode,Fresh(p)));
+                p.guid,p.requestedMode,Owner(p)));
         return CharacterDatabase.TryExclusiveIdleTransactionOnce(Fresh(p),tx,Saved(p));
     }
 }
