@@ -691,6 +691,9 @@ void WorldSession::SendPlayTimeWarning(PlayTimeFlag flag, int32 playTimeRemainin
 /// %Log the player out
 void WorldSession::LogoutPlayer(bool save, bool redirecting)
 {
+    if (_loginSubmissionOwner.Cancel())
+        m_playerLoading = false;
+    // Cancellation invalidates delivery, not the SQL worker task.
     // finish pending transfers before starting the logout
     while (_player && _player->IsBeingTeleportedFar())
         HandleMoveWorldportAck();

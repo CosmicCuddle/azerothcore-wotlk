@@ -1,5 +1,6 @@
 // Isolated owner-thread policy tests; no runtime database adapter.
 #include "../../src/server/database/Database/CharacterSessionLeases.h"
+#include "../../src/server/database/Database/CharacterLoginSubmission.h"
 #include <cassert>
 #include <thread>
 using namespace Acore::CharacterWriteOrdering;
@@ -140,4 +141,22 @@ int main()
     assert(leases.Retire({shutdown,5,true,true,true,true}));
     assert(leases.BeginClose(b));
     assert(leases.Retire({b,7,true,true,true,true}) && leases.Drained());
+
+    // One-shot runtime submission identity, including account-shared
+    // sessions, reloaded mode, canceled holder and successor.
+    LoginSubmissionOwner human, bot;
+    LoginSubmission old, nextHolder, legacy;
+    assert(human.Begin(old,LoginReadMode::ExperimentalSnapshot));
+    assert(!human.Begin(nextHolder,LoginReadMode::Legacy));
+    assert(!bot.Begin(old,LoginReadMode::Legacy));
+    assert(!bot.Consume(old) && human.HasPending());
+    assert(human.Consume(old)==LoginReadMode::ExperimentalSnapshot);
+    assert(!human.Consume(old) && !human.Begin(old,LoginReadMode::Legacy));
+    assert(human.Begin(nextHolder,LoginReadMode::ExperimentalSnapshot));
+    assert(human.Cancel() && !human.Cancel());
+    assert(human.Begin(legacy,LoginReadMode::Legacy));
+    assert(!human.Consume(nextHolder) && human.HasPending());
+    assert(!bot.Begin(nextHolder,LoginReadMode::ExperimentalSnapshot));
+    assert(human.Consume(legacy)==LoginReadMode::Legacy);
+    assert(!human.HasPending() && !human.Consume(legacy));
 }

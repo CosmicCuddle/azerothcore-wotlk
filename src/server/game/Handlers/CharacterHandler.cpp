@@ -794,41 +794,75 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
         return;
 
     m_playerLoading = true;
-    QueueCharacterLoginQuery(holder).AfterComplete([this](SQLQueryHolderBase const& holder)
+    auto* callback = TryQueueCharacterLoginQuery(holder);
+    if (!callback)
+    {
+        m_playerLoading = false;
+        SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+        return;
+    }
+    callback->AfterComplete([this](SQLQueryHolderBase const& holder)
     {
         HandlePlayerLoginFromDB(static_cast<LoginQueryHolder const&>(holder));
     });
 }
 
+SQLQueryHolderCallback* WorldSession::TryQueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder)
+{
+    using Mode = Acore::CharacterWriteOrdering::LoginReadMode;
+    if (!holder || holder->GetAccountId() != GetAccountId() ||
+        !holder->GetGuid().IsPlayer() || GetPlayer() || IsKicked())
+        return nullptr;
+    auto const mode = sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false)
+        ? Mode::ExperimentalSnapshot : Mode::Legacy;
+    if (!_loginSubmissionOwner.Begin(holder->_submission,mode))
+        return nullptr;
+    // This is still NOT durable admission. No managed purchases.
+    if (mode == Mode::ExperimentalSnapshot)
+        return &AddQueryHolderCallback(CharacterDatabase.DelayQueryHolderSnapshotOnce(std::move(holder)));
+    return &AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(std::move(holder)));
+}
+
 SQLQueryHolderCallback& WorldSession::QueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder)
 {
-    // Development-only experiment. This is NOT durable admission and
-    // must not enable purchases or bypass the future writer/lease fence.
-    // Fresh one-shot login holders only; legacy mode remains default.
-    holder->_requireExperimentalSnapshot =
-        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false);
-    if (holder->_requireExperimentalSnapshot)
-        return AddQueryHolderCallback(CharacterDatabase.DelayQueryHolderSnapshotOnce(std::move(holder)));
+    // v1 compatibility route. An unbound result cannot construct a
+    // Player while the experimental option is enabled. Updated callers
+    // must use v2; never submit an already bound holder via v1.
     return AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(std::move(holder)));
 }
 
 void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
 {
-    // A failed or repeated experimental holder never constructs a Player
-    // or runs login script effects. The bot callback already defers cleanup
-    // if no Player is loaded. No retry through the legacy path.
-    if (holder._requireExperimentalSnapshot)
+    using Mode = Acore::CharacterWriteOrdering::LoginReadMode;
+    if (holder._submission.IsBound())
     {
-        if (holder._experimentalSnapshotConsumed)
+        // Wrong/replayed/canceled delivery must not touch the current
+        // session's loading state, or kick a different healthy session.
+        auto const mode = _loginSubmissionOwner.Consume(holder._submission);
+        if (!mode)
             return;
-        holder._experimentalSnapshotConsumed = true;
-        if (!holder.HasCompletedReadOnlySnapshot() ||
-            holder.GetBufferStatus() != QueryHolderBufferStatus::Complete ||
-            holder.GetAccountId() != GetAccountId() ||
-            !holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_FROM))
+        if (GetPlayer())
+            return;
+        if (*mode == Mode::ExperimentalSnapshot &&
+            (IsKicked() || !holder.HasCompletedReadOnlySnapshot() ||
+                holder.GetBufferStatus() != QueryHolderBufferStatus::Complete ||
+                holder.GetAccountId() != GetAccountId() ||
+                !holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_FROM)))
         {
             m_playerLoading = false;
             KickPlayer("Experimental character login snapshot rejected");
+            return;
+        }
+    }
+    else
+    {
+        if (_loginSubmissionOwner.HasPending() || GetPlayer())
+            return;
+        // Legacy direct callers remain supported only outside experiment.
+        if (sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false))
+        {
+            m_playerLoading = false;
+            KickPlayer("Experimental character login requires bound submission");
             return;
         }
     }

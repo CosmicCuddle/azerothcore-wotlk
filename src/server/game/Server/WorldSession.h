@@ -31,6 +31,7 @@
 #include "Duration.h"
 #include "GossipDef.h"
 #include "QueryHolder.h"
+#include "CharacterLoginSubmission.h"
 #include "Packet.h"
 #include "SharedDefines.h"
 #include "World.h"
@@ -291,7 +292,7 @@ enum CharterTypes
 };
 
 // Shared login-query submission API for the matched Playerbots adapter.
-#define COSMIC_SHARED_CHARACTER_LOGIN_QUERY_API_VERSION 1
+#define COSMIC_SHARED_CHARACTER_LOGIN_QUERY_API_VERSION 2
 
 class LoginQueryHolder : public CharacterDatabaseQueryHolder
 {
@@ -304,10 +305,7 @@ public:
 
 private:
     friend class WorldSession;
-    // Bound at shared submission; never consult a reloaded option at
-    // completion. Only the session callback may consume this result.
-    bool _requireExperimentalSnapshot = false;
-    mutable bool _experimentalSnapshotConsumed = false;
+    Acore::CharacterWriteOrdering::LoginSubmission _submission;
     uint32 _accountId;
     ObjectGuid _guid;
 };
@@ -707,7 +705,9 @@ public:                                                 // opcodes handlers
     void HandlePlayerLoginOpcode(WorldPacket& recvPacket);
     void HandleCharEnum(PreparedQueryResult result);
     // Common submission boundary for normal and bot character loads.
-    // Version 1 deliberately retains legacy ordering and callback ownership.
+    // v2 returns null on refused submission. v1 is retained for older
+    // modules but cannot authorize experimental snapshot delivery.
+    SQLQueryHolderCallback* TryQueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder);
     SQLQueryHolderCallback& QueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder);
     void HandlePlayerLoginFromDB(LoginQueryHolder const& holder);
     void HandlePlayerLoginToCharInWorld(Player* pCurrChar);
@@ -1324,6 +1324,7 @@ private:
     time_t _logoutTime;
     bool m_inQueue;                                     // session wait in auth.queue
     bool m_playerLoading;                               // code processed in LoginPlayer
+    Acore::CharacterWriteOrdering::LoginSubmissionOwner _loginSubmissionOwner;
     bool m_playerLogout;                                // code processed in LogoutPlayer
     bool m_playerRecentlyLogout;
     bool m_playerSave;
