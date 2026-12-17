@@ -1585,7 +1585,28 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
     auto* player=GetPlayer();
     if (!allOwnerStateAndIndependentWritersRecovered || !coordinator ||
         !MatchesManagedCharacterAttachment(*coordinator,fence,player)) return false;
-    return coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true);
+    // The real external hold must cover ALL live-state changes from
+    // preparation through this acknowledgement. The coordinator checks
+    // the exact save identity, attached fence, durable proof and balance.
+    // A failed or uncertain save never consumes the retained quest state.
+    if (!coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true))
+        return false;
+
+    // Match the legacy serializer's consumption rules. Weekly/monthly
+    // serializers skip an empty set, so do not clear their pending flag
+    // in that case. Other full-save serializers still need separate
+    // recovery coverage; this is not a general rollback mechanism.
+    player->m_QuestStatusSave.clear();
+    player->m_RewardedQuestsSave.clear();
+    player->m_DailyQuestChanged = false;
+    player->m_SeasonalQuestChanged = false;
+    if (!player->m_weeklyquests.empty())
+        player->m_WeeklyQuestChanged = false;
+    if (!player->m_monthlyquests.empty())
+        player->m_MonthlyQuestChanged = false;
+    player->m_additionalSaveTimer = 0;
+    player->m_additionalSaveMask = 0;
+    return true;
 }
 
 bool WorldSession::QueueManagedReferencePreview(uint8 requestedMode)

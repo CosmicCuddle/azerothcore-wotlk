@@ -7268,9 +7268,14 @@ Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabase
         return FullSavePreparation::DeferredTeleport;
     }
 
-    // pussywizard: full save now, so clear partial additional saves
-    m_additionalSaveTimer = 0;
-    m_additionalSaveMask = 0;
+    // A legacy full save retains its established behavior. Managed
+    // preparation must not consume pending additional-save intent before
+    // the exact transaction has been verified and the owner reconciled.
+    if (questDirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+    {
+        m_additionalSaveTimer = 0;
+        m_additionalSaveMask = 0;
+    }
 
     // first save/honor gain after midnight will also update the player's honor fields
     UpdateHonorFields();
