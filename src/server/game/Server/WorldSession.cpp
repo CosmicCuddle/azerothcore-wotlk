@@ -22,6 +22,8 @@
 #include "TC9Sidecar.h"
 #include "WorldSession.h"
 #include "CharacterOwnerCallbackContext.h"
+#include "ManagedCharacterCoordinator.h"
+#include "Config.h"
 #include <limits>
 #include "AccountMgr.h"
 #include "BattlegroundMgr.h"
@@ -1449,6 +1451,55 @@ bool WorldSession::IsAltProgressionOwnerCallback(Player const* player) const
         player->GetSession() == this && !IsSocketClosed() && !IsHeadless() &&
         !IsKicked() && !PlayerLoading() && !PlayerLogout() && player->IsInWorld() &&
         !player->IsBeingTeleportedNear() && !player->IsBeingTeleportedFar();
+}
+
+bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+    Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
+    bool exclusiveDrainVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    if (!exclusiveDrainVerified || !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
+        !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+        GetPlayer() || PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
+        !holder || key.account!=GetAccountId() || holder->GetAccountId()!=key.account ||
+        !holder->GetGuid().IsPlayer() || holder->GetGuid().GetCounter()!=key.guid)
+        return false;
+    if (!_managedSessionToken) _managedSessionToken=std::make_shared<W::ManagedSessionToken const>();
+    if (!_loginSubmissionOwner.Begin(holder->_submission,W::LoginReadMode::ExperimentalSnapshot)) return false;
+    if (!coordinator.BeginAdmission(key,operation,holder,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
+    {
+        _loginSubmissionOwner.Cancel();
+        return false;
+    }
+    m_playerLoading=true;
+    return true;
+}
+
+bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+    Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    if (!initializationWritersCovered || !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+        !_managedSessionToken || GetPlayer() || !PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
+        key.account!=GetAccountId() || !_loginSubmissionOwner.HasPending())
+        return false;
+    auto holder=std::dynamic_pointer_cast<LoginQueryHolder>(coordinator.TakeReadySnapshot(key,
+        W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}));
+    if (!holder || holder->GetAccountId()!=key.account || holder->GetGuid().GetCounter()!=key.guid) return false;
+    // The normal handler consumes the exact previously bound holder. Its
+    // initialization side effects MUST be covered before calling this.
+    HandlePlayerLoginFromDB(*holder);
+    auto* player=GetPlayer();
+    if (!player || player->GetSession()!=this || player->GetGUID().GetCounter()!=key.guid ||
+        PlayerLoading() || IsKicked() || IsSocketClosed() || !player->HasPaidExpansionSnapshotLoad()) return false;
+    return coordinator.ConfirmAttachment(key,true,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration});
+}
+
+bool WorldSession::MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+    Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,Player const* player) const
+{
+    return _managedSessionToken && IsAltProgressionOwnerCallback(player) &&
+        coordinator.MatchesSessionAttachment(fence,{_managedSessionToken,_altOwnerAttachmentGeneration});
 }
 
 void WorldSession::ProcessQueryCallbacks()

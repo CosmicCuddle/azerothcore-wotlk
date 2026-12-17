@@ -1085,10 +1085,16 @@ static bool CoordinatorPurchase(bool commit)
         }
         return false;
     };
-    if (!c.BeginAdmission(key,op+1000,Holder(guid),true) || !wait(C::State::Ready) ||
-        !c.TakeReadySnapshot(key) || !c.ConfirmAttachment(key,true,true)) return false;
+    ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
+    ManagedSessionAttachment wrongSession{std::make_shared<ManagedSessionToken const>(),1};
+    auto attached=initial; ++attached.generation;
+    if (!c.BeginAdmission(key,op+1000,Holder(guid),true,initial) || !wait(C::State::Ready) ||
+        c.TakeReadySnapshot(key) || c.TakeReadySnapshot(key,wrongSession) || !c.TakeReadySnapshot(key,initial) ||
+        c.ConfirmAttachment(key,true,true,initial) || c.ConfirmAttachment(key,true,true) ||
+        !c.ConfirmAttachment(key,true,true,attached)) return false;
     auto f=c.BeginPurchase(key,op);
-    if (!f || c.BeginMoneySave(key,op+2000) || c.BeginRetirement(key,op+3000,true)) return false;
+    if (!f || !c.MatchesSessionAttachment(*f,attached) || c.MatchesSessionAttachment(*f,initial) ||
+        c.MatchesSessionAttachment(*f,wrongSession) || c.BeginMoneySave(key,op+2000) || c.BeginRetirement(key,op+3000,true)) return false;
     M::Plan p{*f,{op,guid,1,f->epoch,P::Service::Tbc,7,7,0,0,0,1,1,25000000},
         {guid,1,40000000,127,0,0,true,"0 0 0 1 0 0 0 0 "},1800000000};
     if (!c.SubmitPurchase(M::CoordinatorSql(p)) || !wait(C::State::PurchaseReserved) ||

@@ -32,12 +32,15 @@
 #include "GossipDef.h"
 #include "QueryHolder.h"
 #include "CharacterLoginSubmission.h"
+#include "ManagedSessionAttachment.h"
 #include "Packet.h"
 #include "SharedDefines.h"
 #include "World.h"
 #include <map>
 #include <memory>
 #include <utility>
+
+namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; }
 
 class Creature;
 class GameObject;
@@ -294,6 +297,7 @@ enum CharterTypes
 // Shared login-query submission API for the matched Playerbots adapter.
 #define COSMIC_SHARED_CHARACTER_LOGIN_QUERY_API_VERSION 2
 #define COSMIC_ALT_PROGRESSION_WORLD_CALLBACK_API_VERSION 1
+#define COSMIC_MANAGED_SESSION_ATTACHMENT_API_VERSION 1
 
 class LoginQueryHolder : public CharacterDatabaseQueryHolder
 {
@@ -1239,6 +1243,14 @@ public:                                                 // opcodes handlers
     // Only the normal world manager's current attached human callback
     // dispatch can establish this local context. Not a durable writer fence.
     [[nodiscard]] bool IsAltProgressionOwnerCallback(Player const* player) const;
+    // Experimental managed admission, not called by normal login yet.
+    bool BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+        Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
+        bool exclusiveDrainVerified);
+    bool CompleteManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+        Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered);
+    [[nodiscard]] bool MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+        Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,Player const* player) const;
 
     void InitializeSession();
     void InitializeSessionCallback(CharacterDatabaseQueryHolder const& realmHolder, uint32 clientCacheVersion);
@@ -1255,6 +1267,7 @@ private:
     bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
     void ProcessQueryCallbacksInternal(bool fromWorldManager);
     uint64 _altOwnerAttachmentGeneration = 1;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedSessionToken const> _managedSessionToken;
     QueryCallbackProcessor _queryProcessor;
     AsyncCallbackProcessor<TransactionCallback> _transactionCallbacks;
     AsyncCallbackProcessor<SQLQueryHolderCallback> _queryHolderProcessor;

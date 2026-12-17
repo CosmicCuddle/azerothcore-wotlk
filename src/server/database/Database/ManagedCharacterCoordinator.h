@@ -7,6 +7,7 @@
 #pragma once
 #include "ManagedCharacterSaveSql.h"
 #include "BoundLoginSnapshot.h"
+#include "ManagedSessionAttachment.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 
 namespace Acore::CharacterWriteOrdering
@@ -40,12 +41,14 @@ namespace Acore::CharacterWriteOrdering
         // Supplied holder must already contain the exact complete login
         // catalogue for this key. Caller owns that validation and prior
         // writer drain. No session/Player pointer is retained.
-        bool BeginAdmission(DurableClaimKey key,uint64 operation,Holder holder,bool exclusiveDrainVerified)
+        bool BeginAdmission(DurableClaimKey key,uint64 operation,Holder holder,bool exclusiveDrainVerified,
+            std::optional<ManagedSessionAttachment> session=std::nullopt)
         {
             if (!OnOwner() || _pumping || !exclusiveDrainVerified || !holder ||
                 !ManagedCharacterAdmissionSql::Valid(key) || !operation ||
                 _entries.size()>=_limit || _entries.count(key.guid) ||
-                holder->GetBufferStatus()!=QueryHolderBufferStatus::NotChecked) return false;
+                holder->GetBufferStatus()!=QueryHolderBufferStatus::NotChecked ||
+                (session && (!session->Valid() || session->generation>=std::numeric_limits<uint64>::max()-1))) return false;
             auto tx=ManagedCharacterAdmissionSql::BuildClaim(key);
             auto guid=key.guid;
             auto [it,inserted]=_entries.try_emplace(guid);
@@ -53,6 +56,7 @@ namespace Acore::CharacterWriteOrdering
             auto& e=it->second;
             e.key=std::move(key);
             e.holder=std::move(holder);
+            e.session=std::move(session);
             auto permit=_dispatcher.TryReserveAdmissionPreparation(guid,operation);
             if (!permit) { _entries.erase(it); return false; }
             e.ticket=permit->ticket;
@@ -88,22 +92,27 @@ namespace Acore::CharacterWriteOrdering
         // Exact snapshot is single-use. The caller must independently
         // verify the session is still the requested owner before creating
         // a Player. No raw session is retained between world ticks.
-        Holder TakeReadySnapshot(DurableClaimKey const& key)
+        Holder TakeReadySnapshot(DurableClaimKey const& key,
+            std::optional<ManagedSessionAttachment> session=std::nullopt)
         {
             auto* e=FindKey(key);
-            if (!e || e->state!=State::Ready || e->snapshotTaken) return {};
+            if (!e || e->state!=State::Ready || e->snapshotTaken || bool(e->session)!=bool(session) ||
+                (session && !e->session->Same(*session))) return {};
             e->snapshotTaken=true;
             return e->holder;
         }
 
-        bool ConfirmAttachment(DurableClaimKey const& key,bool exactPlayerAttached,bool initializationWritersCovered)
+        bool ConfirmAttachment(DurableClaimKey const& key,bool exactPlayerAttached,bool initializationWritersCovered,
+            std::optional<ManagedSessionAttachment> session=std::nullopt)
         {
             auto* e=FindKey(key);
             if (!e || e->state!=State::Ready || !e->snapshotTaken || !e->snapshotDelivery ||
-                !exactPlayerAttached || !initializationWritersCovered) return false;
+                !exactPlayerAttached || !initializationWritersCovered || bool(e->session)!=bool(session) ||
+                (session && !e->session->IsNext(*session))) return false;
             if (!_leases.ConfirmPlayerAttached(e->snapshot,true,true) ||
                 !_dispatcher.CompleteSnapshotDelivery(*e->snapshotDelivery,true))
             { e->state=State::Blocked; return false; }
+            e->session=std::move(session);
             e->snapshotDelivery.reset();
             e->holder.reset();
             e->state=State::Attached;
@@ -130,6 +139,14 @@ namespace Acore::CharacterWriteOrdering
         }
 
         SessionLeases const& Leases() const { return _leases; }
+
+        bool MatchesSessionAttachment(DurableCharacterFence const& fence,ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(fence.key);
+            return e && e->session && e->session->Same(session) && e->fence && SameFence(*e->fence,fence) &&
+                e->state!=State::Blocked && e->state!=State::Retired && e->state!=State::Ready &&
+                e->state!=State::Snapshot && e->state!=State::SnapshotProof && e->state!=State::Claim && e->state!=State::ClaimProof;
+        }
 
         // Read-only identity check before a module prepares a value-only plan.
         // This does not attest external writer drain or authorize mutation.
@@ -313,6 +330,7 @@ namespace Acore::CharacterWriteOrdering
             State state=State::Blocked;
             Ticket ticket=0;
             Holder holder;
+            std::optional<ManagedSessionAttachment> session;
             std::optional<DurableCharacterFence> fence;
             SnapshotIdentity snapshot{};
             BoundLoginSnapshot binding;

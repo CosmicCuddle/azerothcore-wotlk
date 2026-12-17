@@ -31,6 +31,11 @@ namespace Acore::CharacterWriteOrdering
             Stamp _previous;
         };
 
+        static bool MatchesEmptySession(void const* session,std::uint64_t generation)
+        {
+            return session && generation && _current.session==session && !_current.player && _current.generation==generation;
+        }
+
         static bool Matches(void const* session, void const* player, std::uint64_t generation)
         {
             return session && player && generation && _current.session == session &&
