@@ -1318,6 +1318,57 @@ bool ExclusiveFreeReference()
             " AND data='1 0 0 1 25000000 1800000000 0 0 ')");
 }
 
+// Same-account reference provenance and useful NPC checks are synthetic
+// fixture assumptions, not runtime eligibility certification.
+bool ExclusiveTravelPurchase()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    P::Quote q{9253,1251,1,9999,P::Service::Travel,7,7,13,1252,3,2,1,500000};
+    P::Snapshot before{1251,1,15000000,P::StageBit(7),0,0,true,
+        "1 0 0 1 25000000 1800000000 0 0 "};
+    auto after=P::ExpectedAfter(q,before,1800000001);
+    if (!after) return false;
+    X::Plan p{q,before,*after,1800000001};
+    auto attempt=[](auto const& submit)
+    {
+        auto const until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=submit();
+            if (result!=X::Result::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return X::Result::Busy;
+    };
+    if (!X::Valid(p) || !Predicate(X::Fresh(p))) return false;
+    auto stale=p;
+    --stale.quote.referenceVersion;
+    if (attempt([&]{return X::Submit(stale);})!=X::Result::PreconditionRejected ||
+        !Predicate(X::Fresh(p))) return false;
+    auto wrong=p;
+    wrong.quote.referenceGuid=4294967294u;
+    if (attempt([&]{return X::Submit(wrong);})!=X::Result::PreconditionRejected ||
+        !Predicate(X::Fresh(p))) return false;
+    if (attempt([&]{return X::Submit(p);})!=X::Result::VerifiedCommit ||
+        !Predicate(X::Effect(p)) || X::ReadPendingCommittedExpansion(1251,1) ||
+        MayLoadWithoutPendingPurchase(1251,false)) return false;
+    auto recovered=X::ReadPendingCommittedTravel(1251,1);
+    if (!recovered || !P::SameQuote(recovered->quote,q) ||
+        !P::SameSnapshot(recovered->before,before) ||
+        !P::SameSnapshot(recovered->after,*after) ||
+        X::ReadPendingCommittedTravel(1251,2)) return false;
+    if (attempt([&]{return X::Finish(*recovered,true);})!=X::Result::VerifiedCommit ||
+        !Predicate(X::Settled(p)) || X::ReadPendingCommittedTravel(1251,1) ||
+        !MayLoadWithoutPendingPurchase(1251,false) ||
+        attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected) return false;
+    return Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1251 AND money=14500000)"
+        " AND EXISTS (SELECT 1 FROM character_settings WHERE guid=1251 AND source='ip_paid_expansion'"
+        " AND data='1 0 0 1 25000000 1800000000 0 0 ')"
+        " AND EXISTS (SELECT 1 FROM ip_alt_travel WHERE buyer_guid=1251 AND operation_id=9253 AND version=1)"
+        " AND EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid=1251 AND revision=3 AND mode=0)");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -1418,6 +1469,7 @@ int main(int argc,char** argv)
     Check(ExclusiveExpansionPurchase(false),"exclusive TBC atomic debit, receipt, replay refusal and settlement");
     Check(ExclusiveExpansionPurchase(true),"exclusive Wrath atomic debit, receipt, replay refusal and settlement");
     Check(ExclusiveFreeReference(),"free reference automatic, unlink, relink and stale replay rejection");
+    Check(ExclusiveTravelPurchase(),"exclusive travel debit, reference revision fence, recovery and settlement");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
