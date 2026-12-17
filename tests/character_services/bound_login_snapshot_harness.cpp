@@ -1359,7 +1359,19 @@ bool ExclusiveTravelPurchase()
         !P::SameSnapshot(recovered->before,before) ||
         !P::SameSnapshot(recovered->after,*after) ||
         X::ReadPendingCommittedTravel(1251,2)) return false;
-    if (attempt([&]{return X::Finish(*recovered,true);})!=X::Result::VerifiedCommit ||
+    // Test the exact startup-only SQL fence: neither a live-owner refusal
+    // nor a persisted online flag may release the retained operation.
+    if (X::FinishOfflineRecovery(*recovered,false)!=X::Result::PreconditionRejected ||
+        !Predicate(X::Effect(p))) return false;
+    auto online=CharacterDatabase.BeginTransaction();
+    online->Append("UPDATE characters SET online=1 WHERE guid=1251");
+    if (!Execute(online) ||
+        attempt([&]{return X::FinishOfflineRecovery(*recovered,true);})!=X::Result::PreconditionRejected ||
+        !Predicate(X::Effect(p))) return false;
+    auto offline=CharacterDatabase.BeginTransaction();
+    offline->Append("UPDATE characters SET online=0 WHERE guid=1251");
+    if (!Execute(offline)) return false;
+    if (attempt([&]{return X::FinishOfflineRecovery(*recovered,true);})!=X::Result::VerifiedCommit ||
         !Predicate(X::Settled(p)) || X::ReadPendingCommittedTravel(1251,1) ||
         X::ReadSettledTravelOperation(1251,1)!=9253 || X::ReadSettledTravelOperation(1251,2) ||
         !MayLoadWithoutPendingPurchase(1251,false) ||
@@ -1426,7 +1438,7 @@ bool ExclusiveVanillaPurchase()
         if (!recovered || !P::SameQuote(recovered->quote,q) ||
             !P::SameSnapshot(recovered->before,before) || !P::SameSnapshot(recovered->after,*after) ||
             X::ReadPendingCommittedVanilla(1253,2)) return false;
-        if (attempt([&]{return X::Finish(*recovered,true);})!=X::Result::VerifiedCommit ||
+        if (attempt([&]{return X::FinishOfflineRecovery(*recovered,true);})!=X::Result::VerifiedCommit ||
             !Predicate(X::Settled(p)) || !MayLoadWithoutPendingPurchase(1253,false) ||
             attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected) return false;
         before=*after;
