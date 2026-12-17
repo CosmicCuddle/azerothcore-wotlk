@@ -5,6 +5,7 @@
 #include "alt_leased_purchase_lifecycle.h"
 #include "BoundLoginSnapshot.h"
 #include "CharacterPurchaseAdmissionGuard.h"
+#include "ExclusiveReferencePreference.h"
 #include "ManagedCharacterAdmissionSql.h"
 #include "ManagedCharacterSaveSql.h"
 #include "ManagedCharacterCoordinator.h"
@@ -1277,6 +1278,46 @@ static bool ExclusiveExpansionPurchase(bool wrath)
         Predicate(X::Settled(plan));
 }
 
+// Exercise the exact free reference CAS used by the runtime callback.
+bool ExclusiveFreeReference()
+{
+    namespace R=Acore::CharacterWriteOrdering::ExclusiveReferencePreference;
+    auto const guid=1251u,account=1u;
+    auto read=[&](uint8 mode){return R::Decode(guid,account,mode,CharacterDatabase.Query(R::ReadSql(guid,account)));};
+    auto attempt=[](R::Plan const& p)
+    {
+        auto const until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=R::Submit(p);
+            if (result!=R::Result::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return R::Result::Busy;
+    };
+    auto first=read(0);
+    if (!first || first->priorRevision!=0 ||
+        attempt(*first)!=R::Result::VerifiedCommit ||
+        !Predicate(R::Saved(*first))) return false;
+    auto second=read(2);
+    if (!second || second->priorRevision!=1 || second->priorMode!=0 ||
+        attempt(*second)!=R::Result::VerifiedCommit ||
+        !Predicate(R::Saved(*second)) ||
+        attempt(*first)!=R::Result::PreconditionRejected ||
+        attempt(*second)!=R::Result::PreconditionRejected) return false;
+    auto third=read(0);
+    if (!third || third->priorMode!=2 || third->priorRevision!=2 ||
+        attempt(*third)!=R::Result::VerifiedCommit ||
+        !Predicate(R::Saved(*third))) return false;
+    auto bad=*third;
+    bad.requestedMode=1;
+    if (attempt(bad)!=R::Result::PreconditionRejected) return false;
+    return !R::Decode(guid,2,0,CharacterDatabase.Query(R::ReadSql(guid,2))) &&
+        Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1251 AND account=1 AND money=15000000)"
+            " AND EXISTS (SELECT 1 FROM character_settings WHERE guid=1251 AND source='ip_paid_expansion'"
+            " AND data='1 0 0 1 25000000 1800000000 0 0 ')");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -1376,6 +1417,7 @@ int main(int argc,char** argv)
     Check(CoordinatorPurchase(false),"one coordinator rejects reserved purchase and subsequent managed save");
     Check(ExclusiveExpansionPurchase(false),"exclusive TBC atomic debit, receipt, replay refusal and settlement");
     Check(ExclusiveExpansionPurchase(true),"exclusive Wrath atomic debit, receipt, replay refusal and settlement");
+    Check(ExclusiveFreeReference(),"free reference automatic, unlink, relink and stale replay rejection");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
