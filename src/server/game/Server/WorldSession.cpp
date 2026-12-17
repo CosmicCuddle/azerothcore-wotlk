@@ -1437,6 +1437,11 @@ void WorldSession::SetPlayer(Player* player)
         if (_altOwnerAttachmentGeneration != std::numeric_limits<uint64>::max())
             ++_altOwnerAttachmentGeneration;
         _managedReferencePreviewPending=false;
+        _managedReferenceWriterCoverage.store(false);
+        _managedReferenceBlockedReported=false;
+        // The coordinator retains the durable operation for recovery.
+        // Never treat a detached session as successful delivery.
+        _submittedManagedReferenceChange.reset();
         _preparedManagedReferenceChange.reset();
     }
     _player = player;
@@ -1483,7 +1488,8 @@ bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering:
 }
 
 bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
-    Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered)
+    Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered,
+    bool exclusiveReferenceWritersVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
     if (sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
@@ -1500,7 +1506,13 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
     auto* player=GetPlayer();
     if (!player || player->GetSession()!=this || player->GetGUID().GetCounter()!=key.guid ||
         PlayerLoading() || IsKicked() || IsSocketClosed() || !player->HasPaidExpansionSnapshotLoad()) return false;
-    return coordinator.ConfirmAttachment(key,true,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration});
+    if (!coordinator.ConfirmAttachment(key,true,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
+        return false;
+    // This is a separate ongoing writer-coverage attestation from the
+    // genuine admission authority. Its default is false; neither startup
+    // snapshot success nor ordinary login proves it.
+    _managedReferenceWriterCoverage.store(exclusiveReferenceWritersVerified);
+    return true;
 }
 
 bool WorldSession::MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
@@ -1578,10 +1590,23 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
 
 bool WorldSession::QueueManagedReferencePreview(uint8 requestedMode)
 {
+    return QueueManagedReferenceRequest(requestedMode,nullptr);
+}
+
+bool WorldSession::QueueManagedReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*))
+{
+    if (!eligible || !CanRequestManagedReferenceChoice() || !GetPlayer() || !eligible(GetPlayer()))
+        return false;
+    return QueueManagedReferenceRequest(requestedMode,eligible);
+}
+
+bool WorldSession::QueueManagedReferenceRequest(uint8 requestedMode,bool (*eligible)(Player*))
+{
     namespace W=Acore::CharacterWriteOrdering;
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!coordinator || !player || !_managedSessionToken || _managedReferencePreviewPending ||
+        _submittedManagedReferenceChange ||
         (requestedMode!=0 && requestedMode!=2) || !player->IsInWorld() ||
         !player->HasPaidExpansionSnapshotLoad() || GetSecurity()!=SEC_PLAYER || player->IsGameMaster() ||
         IsHeadless() || IsKicked() || IsSocketClosed() || PlayerLoading() || PlayerLogout() ||
@@ -1602,7 +1627,7 @@ bool WorldSession::QueueManagedReferencePreview(uint8 requestedMode)
         fence->key.guid,fence->key.account,W::ManagedCharacterAdmissionSql::Current(*fence)));
     _preparedManagedReferenceChange.reset();
     _managedReferencePreviewPending=true;
-    _queryProcessor.AddCallback(query.WithCallback([this,generation,fence=*fence,operation=*op,requestedMode](QueryResult row)
+    _queryProcessor.AddCallback(query.WithCallback([this,generation,fence=*fence,operation=*op,requestedMode,eligible](QueryResult row)
     {
         if (generation!=_altOwnerAttachmentGeneration) return;
         _managedReferencePreviewPending=false;
@@ -1633,7 +1658,29 @@ bool WorldSession::QueueManagedReferencePreview(uint8 requestedMode)
             return;
         }
         _preparedManagedReferenceChange=std::make_shared<W::ManagedReferenceChange const>(std::move(plan));
-        current->SendSystemMessage("Reference preference checked. Changes are not enabled yet; no gold was charged and no change was saved.");
+        if (!eligible)
+        {
+            current->SendSystemMessage("Reference preference checked. No gold was charged and no change was saved.");
+            return;
+        }
+        // A real confirmed NPC choice is distinct from a read-only preview.
+        // Keep the explicit writer boundary: no synthesized proof flag.
+        if (!CanRequestManagedReferenceChoice() || !eligible(current))
+        {
+            _preparedManagedReferenceChange.reset();
+            current->SendSystemMessage("Reference change is unavailable. No gold was charged.");
+            return;
+        }
+        auto submitted=_preparedManagedReferenceChange;
+        if (!SubmitManagedReferenceChange(*submitted,CanRequestManagedReferenceChoice()))
+        {
+            _preparedManagedReferenceChange.reset();
+            current->SendSystemMessage("Reference change could not be submitted or verified. No gold was charged.");
+            return;
+        }
+        _submittedManagedReferenceChange=std::move(submitted);
+        _managedReferenceBlockedReported=false;
+        current->SendSystemMessage("Reference change submitted; confirming the saved preference. No gold was charged.");
     }));
     return true;
 }
@@ -1684,6 +1731,38 @@ bool WorldSession::CompleteManagedReferenceChange(Acore::CharacterWriteOrdering:
     return coordinator->ConfirmReferenceChange(plan.fence,plan.operation,true);
 }
 
+void WorldSession::PollManagedReferenceChoice()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto const plan=_submittedManagedReferenceChange;
+    auto* player=GetPlayer();
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!plan || !owner || !player || !IsAltProgressionOwnerCallback(player))
+        return;
+    if (owner->Status(plan->fence.key.guid)==W::ManagedCharacterCoordinator::State::Blocked)
+    {
+        if (!_managedReferenceBlockedReported)
+        {
+            _managedReferenceBlockedReported=true;
+            player->SendSystemMessage("Reference change needs recovery. No gold was charged; do not repeat the request.");
+        }
+        return;
+    }
+    if (!owner->MatchesReferenceChangeDelivery(*plan)) return;
+    // The coordinator's positive readback includes exact committed
+    // preference and next fence. No live money/quest effect to apply.
+    // This route has consumed its only retained preview, and all future
+    // quotes must revalidate the owner and preference revision.
+    if (!CanRequestManagedReferenceChoice() || _preparedManagedReferenceChange ||
+        _managedReferencePreviewPending ||
+        !CompleteManagedReferenceChange(*plan,CanRequestManagedReferenceChoice()))
+        return;
+    _submittedManagedReferenceChange.reset();
+    player->SendSystemMessage(plan->requestedMode==0
+        ? "Automatic reference preference saved. Eligibility must still be verified before any catch-up purchase."
+        : "Reference unlinked. Your progression has not changed.");
+}
+
 void WorldSession::ProcessQueryCallbacks()
 {
     ProcessQueryCallbacksInternal(false);
@@ -1699,6 +1778,8 @@ void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
     _queryProcessor.ProcessReadyCallbacks();
     _transactionCallbacks.ProcessReadyCallbacks();
     _queryHolderProcessor.ProcessReadyCallbacks();
+    if (fromWorldManager)
+        PollManagedReferenceChoice();
 }
 
 TransactionCallback& WorldSession::AddTransactionCallback(TransactionCallback&& callback)

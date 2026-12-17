@@ -36,6 +36,7 @@
 #include "Packet.h"
 #include "SharedDefines.h"
 #include "World.h"
+#include <atomic>
 #include <map>
 #include <memory>
 #include <utility>
@@ -1248,7 +1249,8 @@ public:                                                 // opcodes handlers
         Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
         bool exclusiveDrainVerified);
     bool CompleteManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
-        Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered);
+        Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered,
+        bool exclusiveReferenceWritersVerified=false);
     [[nodiscard]] bool MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,Player const* player) const;
     // Money-only, not a general/transaction-composed or final save. Future
@@ -1265,12 +1267,17 @@ public:                                                 // opcodes handlers
     bool CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
         uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered);
 
-    // Free reference preference only. Caller must hold the real writer
-    // boundary and invalidate any retained quote state; no gossip caller yet.
-#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 2
+    // Free reference preference only; the normal admission caller must
+    // independently verify ongoing reference writer coverage. No inference
+    // from a snapshot, config option or mere local coordinator identity.
+#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 3
     // Preview only: acquire a value plan asynchronously from the exact
     // current owner and preference. Does not reserve, submit or charge.
     bool QueueManagedReferencePreview(uint8 requestedMode);
+    [[nodiscard]] bool CanRequestManagedReferenceChoice() const { return _managedReferenceWriterCoverage.load(); }
+    // The module supplies a stable, noncapturing policy callback, rechecked
+    // on the exact world-owner callback before submitting the choice.
+    bool QueueManagedReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*));
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> ReadPreparedManagedReferenceChange();
 
     bool SubmitManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
@@ -1294,7 +1301,12 @@ private:
     void ProcessQueryCallbacksInternal(bool fromWorldManager);
     uint64 _altOwnerAttachmentGeneration = 1;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedSessionToken const> _managedSessionToken;
+    bool QueueManagedReferenceRequest(uint8 requestedMode,bool (*eligible)(Player*));
+    void PollManagedReferenceChoice();
+    std::atomic<bool> _managedReferenceWriterCoverage{false};
     bool _managedReferencePreviewPending=false;
+    bool _managedReferenceBlockedReported=false;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _submittedManagedReferenceChange;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _preparedManagedReferenceChange;
     QueryCallbackProcessor _queryProcessor;
     AsyncCallbackProcessor<TransactionCallback> _transactionCallbacks;
