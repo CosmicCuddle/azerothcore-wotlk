@@ -7251,6 +7251,12 @@ void Player::SaveToDB(bool create, bool logout)
 
 void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logout)
 {
+    // Preserve the legacy API and transaction ownership exactly.
+    (void)PrepareFullSaveTransaction(trans, create, logout);
+}
+
+Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout)
+{
     // delay auto save at any saves (manual, in code, or autosave)
     m_nextSave = sWorld->getIntConfig(CONFIG_INTERVAL_SAVE);
 
@@ -7258,7 +7264,7 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
     if (IsBeingTeleportedFar())
     {
         ScheduleDelayedOperation(DELAYED_SAVE_PLAYER);
-        return;
+        return FullSavePreparation::DeferredTeleport;
     }
 
     // pussywizard: full save now, so clear partial additional saves
@@ -7306,8 +7312,13 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
         _SaveStats(trans);
 
     // save pet (hunter pet level and experience and all type pets health/mana).
+    // This existing path may enqueue separate transactions, not covered by trans.
     if (Pet* pet = GetPet())
+    {
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);
+        return FullSavePreparation::CharacterTransactionPreparedWithIndependentPetSave;
+    }
+    return FullSavePreparation::CharacterTransactionPrepared;
 }
 
 // flag data to be saved by UpdateAdditionalSaves a moment after an important change,

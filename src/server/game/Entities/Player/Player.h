@@ -1609,6 +1609,10 @@ public:
 
     void SaveToDB(bool create, bool logout);
     void SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logout);
+    // Preparation only: consumes dirty state, calls existing save hooks and
+    // may submit independent pet work. None of these outcomes proves a commit.
+    enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave };
+    [[nodiscard]] FullSavePreparation PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout);
     void SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans);                    // fast save function for item/money cheating preventing
     void SaveGoldToDB(CharacterDatabaseTransaction trans);
     // Candidate money-only capture, not a replacement for existing save calls.
