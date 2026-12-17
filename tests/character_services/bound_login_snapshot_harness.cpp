@@ -4,6 +4,7 @@
 #include "fenced_character_save_fixture.h"
 #include "alt_leased_purchase_lifecycle.h"
 #include "BoundLoginSnapshot.h"
+#include "ManagedCharacterAdmissionSql.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 #include <chrono>
 #include <thread>
@@ -672,6 +673,49 @@ static bool EffectWinsRejection()
     return local.BeginClose(id) && Execute(Release(owner,4)) && local.Retire({id,4,true,true,true,true}) && local.Drained();
 }
 
+// Real Core SQL adapter, with separately named candidate schema. No live
+// login or other writer is present. Exercise async readback and exact owner
+// retirement independently of the historic fixture lease tables.
+static bool ManagedAdmission()
+{
+    using A=ManagedCharacterAdmissionSql;
+    DurableClaimKey key{1220,1,"C05C0000000000000000000000000101"};
+    DurableClaimKey other{1220,1,"C05C0000000000000000000000000102"};
+    DurableClaimKey wrong{1220,2,"C05C0000000000000000000000000103"};
+    auto read=[](DurableClaimKey const& k)
+    {
+        std::optional<DurableCharacterFence> fence;
+        auto cb=A::ReadClaim(k);
+        cb.WithCallback([&](QueryResult result) { fence=A::DecodeClaim(k,std::move(result)); });
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now()<deadline)
+        {
+            if (cb.InvokeIfReady()) return fence;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::optional<DurableCharacterFence>{};
+    };
+    if (Execute(A::BuildClaim(wrong)) || read(wrong) || !Execute(A::BuildClaim(key))) return false;
+    auto first=read(key);
+    if (!first || !Predicate(A::Current(*first)) || Execute(A::BuildClaim(other)) || read(other) ||
+        !Predicate(A::Current(*first))) return false;
+    // Unique owner prevents concurrent claim; failed claim must roll back
+    // the provisional epoch row as well, allowing a later fresh claim.
+    if (!Predicate("NOT EXISTS (SELECT 1 FROM cosmic_character_owner_epoch WHERE claim_token=UNHEX('C05C0000000000000000000000000102'))")) return false;
+    auto stale=*first; ++stale.revision;
+    bool refused=false;
+    try { (void)A::BuildRetirement(*first,false); } catch (std::invalid_argument const&) { refused=true; }
+    if (!refused || Execute(A::BuildRetirement(stale,true)) || !Predicate(A::Current(*first)) ||
+        !Execute(A::BuildRetirement(*first,true)) || !Predicate(A::Retired(*first)) || read(key)) return false;
+    if (!Execute(A::BuildClaim(other))) return false;
+    auto next=read(other);
+    if (!next || next->epoch<=first->epoch || Predicate(A::Retired(*first)) ||
+        Execute(A::BuildRetirement(*first,true)) || !Predicate(A::Current(*next))) return false;
+    if (!Execute(A::BuildRetirement(*next,true)) || !Predicate(A::Retired(*next))) return false;
+    Check(true,"Core durable admission adapter verifies exclusive exact claim and stale retirement refusal");
+    return true;
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -761,6 +805,7 @@ int main(int argc,char** argv)
     Check(CancelUnreservedPurchase(false),"cancel unreserved purchase with positive durable fence");
     Check(CancelUnreservedPurchase(true),"reservation wins competing cancellation then is fenced without payment");
     Check(EffectWinsRejection(),"winning effect recovered as commit without second payment");
+    Check(ManagedAdmission(),"candidate Core durable admission lifecycle");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
