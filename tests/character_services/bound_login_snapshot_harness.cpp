@@ -491,8 +491,26 @@ static bool CancelUnreservedPurchase(bool reservationWins)
         !local.HoldPurchase(id,1,q.operationId)) return false;
     TransactionDispatcher<decltype(CharacterDatabase)> dispatcher(CharacterDatabase,lease);
     auto permit=dispatcher.TryReservePurchasePreparation({1232},q.operationId);
-    if (!permit || !dispatcher.AbandonPreparation(*permit)) return false;
-    auto obs=dispatcher.Recovery(permit->ticket);
+    if (!permit) return false;
+    if (reservationWins)
+    {
+        // An attempted reservation with an ambiguous result. The injected
+        // failure rolls it back; a later controlled competing reservation
+        // models the race after the absent snapshot.
+        auto attempted=Reserve(owner,1,q,before,epoch);
+        attempted->Append(StringFormat("INSERT INTO harness_fail(guid) VALUES ({})",q.buyerGuid));
+        if (!dispatcher.SubmitPrepared(*permit,std::move(attempted))) return false;
+    }
+    else if (!dispatcher.AbandonPreparation(*permit)) return false;
+    std::optional<RecoveryRequest> obs;
+    auto originalDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now()<originalDeadline && !obs)
+    {
+        dispatcher.Pump(); obs=dispatcher.Recovery(permit->ticket);
+        if (!obs) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!obs || obs->observation!=(reservationWins?Observation::MissingAcknowledgement:Observation::NeverSubmitted))
+        return false;
     auto check=[&](RecoveryRequest const& req, PurchasePhaseProof kind, std::string predicate)
     {
         // Disposable synchronous proof acquisition only; dispatcher proof
