@@ -986,12 +986,21 @@ static bool ManagedCoordinatorLifecycle()
     auto preferenceFence=*cleanup; ++preferenceFence.revision;
     ManagedReferenceChange unlink{preferenceFence,91082,0,0,0,2};
     auto manual=unlink; manual.requestedMode=1;
+    auto wrongPreference=unlink; wrongPreference.requestedMode=0;
+    auto wrongOperation=unlink; ++wrongOperation.operation;
+    auto wrongFence=unlink; ++wrongFence.fence.revision;
     if (coordinator.SubmitReferenceChange(manual) || !coordinator.SubmitReferenceChange(unlink) ||
         coordinator.SubmitReferenceChange(unlink) || coordinator.BeginPurchase(key,91083) ||
+        coordinator.MatchesReferenceChangeDelivery(unlink) ||
         !wait(C::State::ReferenceReady) || !Predicate(ManagedReferenceChangeSql::Proof(unlink)) ||
+        !coordinator.MatchesReferenceChangeDelivery(unlink) ||
+        coordinator.MatchesReferenceChangeDelivery(wrongPreference) ||
+        coordinator.MatchesReferenceChangeDelivery(wrongOperation) ||
+        coordinator.MatchesReferenceChangeDelivery(wrongFence) ||
         coordinator.ConfirmReferenceChange(preferenceFence,91083,true) ||
         coordinator.ConfirmReferenceChange(preferenceFence,91082,false) ||
-        !coordinator.ConfirmReferenceChange(preferenceFence,91082,true)) return false;
+        !coordinator.ConfirmReferenceChange(preferenceFence,91082,true) ||
+        coordinator.MatchesReferenceChangeDelivery(unlink)) return false;
     auto automaticFence=preferenceFence; ++automaticFence.revision;
     ManagedReferenceChange stale{automaticFence,91084,0,0,0,0};
     if (Execute(ManagedReferenceChangeSql::Build(stale)) || Predicate(ManagedReferenceChangeSql::Proof(stale))) return false;

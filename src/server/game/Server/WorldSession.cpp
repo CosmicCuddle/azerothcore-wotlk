@@ -1568,6 +1568,39 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
     return coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true);
 }
 
+bool WorldSession::SubmitManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
+    bool exclusiveReferenceWritersVerified)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveReferenceWritersVerified || !coordinator ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) ||
+        !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        !player->HasPaidExpansionSnapshotLoad() ||
+        GetSecurity()!=SEC_PLAYER || player->IsGameMaster() ||
+        plan.fence.key.guid!=player->GetGUID().GetCounter() ||
+        plan.fence.key.account!=GetAccountId() ||
+        !coordinator->MatchesAttachedFence(plan.fence)) return false;
+    // No money or live progression changes. No success message on submission.
+    return coordinator->SubmitReferenceChange(plan);
+}
+
+bool WorldSession::CompleteManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
+    bool ownerAndQuoteStateRecovered)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    // Settlement must remain possible if the feature is disabled after
+    // submission. Owner/quote recovery is still an external obligation.
+    if (!ownerAndQuoteStateRecovered || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        plan.fence.key.guid!=player->GetGUID().GetCounter() ||
+        plan.fence.key.account!=GetAccountId() ||
+        !coordinator->MatchesReferenceChangeDelivery(plan)) return false;
+    return coordinator->ConfirmReferenceChange(plan.fence,plan.operation,true);
+}
+
 void WorldSession::ProcessQueryCallbacks()
 {
     ProcessQueryCallbacksInternal(false);

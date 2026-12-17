@@ -40,7 +40,7 @@
 #include <memory>
 #include <utility>
 
-namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; }
+namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; }
 
 class Creature;
 class GameObject;
@@ -1264,6 +1264,14 @@ public:                                                 // opcodes handlers
         uint64 saveId,uint32 expectedPersistedMoney,bool allWritersAndOwnerStateHeld);
     bool CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
         uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered);
+
+    // Free reference preference only. Caller must hold the real writer
+    // boundary and invalidate any retained quote state; no gossip caller yet.
+#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 1
+    bool SubmitManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
+        bool exclusiveReferenceWritersVerified);
+    bool CompleteManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
+        bool ownerAndQuoteStateRecovered);
 
     void InitializeSession();
     void InitializeSessionCallback(CharacterDatabaseQueryHolder const& realmHolder, uint32 clientCacheVersion);

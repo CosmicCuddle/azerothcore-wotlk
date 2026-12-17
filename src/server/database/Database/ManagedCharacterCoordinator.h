@@ -365,6 +365,21 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // A caller must recover the exact submitted preference, not merely
+        // a successful operation number or a guessed new preference.
+        bool MatchesReferenceChangeDelivery(ManagedReferenceChange const& plan)
+        {
+            auto* e=FindKey(plan.fence.key);
+            if (!e || e->state!=State::ReferenceReady || !e->reference || !e->saveDelivery ||
+                !e->fence || !SameFence(*e->fence,plan.fence)) return false;
+            auto const& retained=*e->reference;
+            return SameFence(retained.fence,plan.fence) &&
+                retained.operation==plan.operation &&
+                retained.priorPreferenceRevision==plan.priorPreferenceRevision &&
+                retained.priorMode==plan.priorMode && retained.priorReference==plan.priorReference &&
+                retained.requestedMode==plan.requestedMode;
+        }
+
         bool ConfirmReferenceChange(DurableCharacterFence const& fence,uint64 operation,
             bool ownerAndQuoteStateRecovered)
         {
