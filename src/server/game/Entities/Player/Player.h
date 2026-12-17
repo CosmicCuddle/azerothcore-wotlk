@@ -2689,7 +2689,7 @@ public:
 
     // Development seam: read only the existing paid receipt cache. Never
     // create missing rows, repair malformed data or change login evidence.
-#define COSMIC_CACHED_PAID_EXPANSION_RECEIPT_API_VERSION 3
+#define COSMIC_CACHED_PAID_EXPANSION_RECEIPT_API_VERSION 4
     [[nodiscard]] bool TryGetCachedPaidExpansionReceipt(std::string& raw) const;
     // Experimental snapshot provenance only, NOT durable admission.
     // The initial receipt is consumable once; rebind/worldport must not

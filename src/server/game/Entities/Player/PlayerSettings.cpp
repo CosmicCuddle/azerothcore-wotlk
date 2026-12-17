@@ -20,6 +20,7 @@
 #include "StringConvert.h"
 #include "Tokenize.h"
 #include "CharacterDatabase.h"
+#include "Config.h"
 
 /*********************************************************/
 /***              PLAYER SETTINGS SYSTEM               ***/
@@ -103,6 +104,13 @@ namespace PlayerSettingsStore
     void UpdateSetting(ObjectGuid::LowType playerLowGuid, std::string const& source, uint32 index, uint32 value)
     {
         if (!sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED))
+            return;
+
+        // Experimental managed receipt is not an ordinary offline setting.
+        // Until a durable writer adapter is installed, refuse this legacy
+        // path when the experimental snapshot mode is configured.
+        if (source == "ip_paid_expansion" &&
+            sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false))
             return;
 
         bool unsafePaidRow = false;
@@ -227,7 +235,7 @@ bool Player::ReplaceCachedPaidExpansionReceipt(std::string const& expected,
     std::string const& replacement)
 {
     std::string current;
-    if (!TryGetCachedPaidExpansionReceipt(current) || current != expected ||
+    if (!HasPaidExpansionSnapshotLoad() || !TryGetCachedPaidExpansionReceipt(current) || current != expected ||
         replacement.size() > 88 || replacement == expected)
         return false;
     auto next = PlayerSettingsStore::ParseSettingsData(replacement);
@@ -249,6 +257,9 @@ PlayerSetting Player::GetPlayerSetting(std::string const& source, uint32 index)
     auto it = m_charSettingsMap.find(source);
     if (it == m_charSettingsMap.end() || static_cast<size_t>(index) >= it->second.size())
     {
+        // Managed receipts are never implicitly commissioned or expanded.
+        if (source == "ip_paid_expansion" && HasPaidExpansionSnapshotLoad())
+            return PlayerSetting(0);
         UpdatePlayerSetting(source, index, 0);
         return m_charSettingsMap[source][index];
     }
@@ -263,7 +274,12 @@ void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans)
 
     for (auto const& [source, settings] : m_charSettingsMap)
     {
-        if (m_preserveMalformedPaidSettingsRow && source == "ip_paid_expansion")
+        // The experimental snapshot's paid receipt is database-owned.
+        // A normal full save must never REPLACE it from cached bytes.
+        // All other sources, including Naxxramas custom settings, retain
+        // their exact previous save behavior. Gold/quest fencing is separate.
+        if (source == "ip_paid_expansion" &&
+            (m_preserveMalformedPaidSettingsRow || HasPaidExpansionSnapshotLoad()))
             continue;
         if (settings.empty())
             continue;
@@ -275,8 +291,9 @@ void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans)
 
 void Player::UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value)
 {
-    if (m_preserveMalformedPaidSettingsRow && source == "ip_paid_expansion")
-        return; // Never replace the damaged raw source, even on direct writes.
+    if (source == "ip_paid_expansion" &&
+        (m_preserveMalformedPaidSettingsRow || HasPaidExpansionSnapshotLoad()))
+        return; // Managed receipt changes only through exact reconciliation.
     auto it = m_charSettingsMap.find(source);
     size_t const requiredSize = static_cast<size_t>(index) + 1;
 
