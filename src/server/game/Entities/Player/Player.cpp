@@ -757,6 +757,9 @@ bool Player::Create(ObjectGuid::LowType guidlow, CharacterCreateInfo* createInfo
 
     CheckAllAchievementCriteria();
 
+    // CosmicCuddle: persist the racial capital baseline before the initial character save.
+    m_reputationMgr->InitializeForNewCharacter();
+
     return true;
 }
 
@@ -6193,7 +6196,11 @@ void Player::RewardReputation(Unit* victim)
         FactionEntry const* factionEntry1 = sFactionStore.LookupEntry(ChampioningFaction ? ChampioningFaction : Rep->RepFaction1);
         if (factionEntry1)
         {
-            GetReputationMgr().ModifyReputation(factionEntry1, donerep1, false, static_cast<ReputationRank>(Rep->ReputationMaxCap1));
+            ReputationRewardContext context;
+            context.Kind = ReputationRewardKind::Creature;
+            context.SourceId = victim->ToCreature()->GetCreatureTemplate()->Entry;
+            context.OriginalFaction = factionEntry1->ID;
+            GetReputationMgr().ModifyReputationWithContext(factionEntry1, donerep1, context, false, static_cast<ReputationRank>(Rep->ReputationMaxCap1));
         }
     }
 
@@ -6205,7 +6212,11 @@ void Player::RewardReputation(Unit* victim)
         FactionEntry const* factionEntry2 = sFactionStore.LookupEntry(ChampioningFaction ? ChampioningFaction : Rep->RepFaction2);
         if (factionEntry2)
         {
-            GetReputationMgr().ModifyReputation(factionEntry2, donerep2, false, static_cast<ReputationRank>(Rep->ReputationMaxCap2));
+            ReputationRewardContext context;
+            context.Kind = ReputationRewardKind::Creature;
+            context.SourceId = victim->ToCreature()->GetCreatureTemplate()->Entry;
+            context.OriginalFaction = factionEntry2->ID;
+            GetReputationMgr().ModifyReputationWithContext(factionEntry2, donerep2, context, false, static_cast<ReputationRank>(Rep->ReputationMaxCap2));
         }
     }
 }
@@ -6293,7 +6304,12 @@ void Player::RewardReputation(Quest const* quest)
             }
         }
 
-        GetReputationMgr().ModifyReputation(factionEntry, rep, quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_NO_REP_SPILLOVER));
+        ReputationRewardContext context;
+        context.Kind = ReputationRewardKind::Quest;
+        context.SourceId = quest->GetQuestId();
+        context.OriginalFaction = factionEntry->ID;
+        context.GreyQuest = GetQuestLevel(quest) <= Acore::XP::GetGrayLevel(GetLevel());
+        GetReputationMgr().ModifyReputationWithContext(factionEntry, rep, context, quest->HasSpecialFlag(QUEST_SPECIAL_FLAGS_NO_REP_SPILLOVER));
     }
 }
 
