@@ -275,7 +275,7 @@ bool Player::RecordAltProgressionObservation(bool questEvent, uint8 stage, uint3
     if (!HasPaidExpansionSnapshotLoad() || m_preserveMalformedAltObservation ||
         !sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED) ||
         !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable", false) ||
-        !GetSession() || GetSession()->GetSecurity()!=SEC_PLAYER || IsGameMaster() ||
+        !GetSession() || GetSession()->IsHeadless() || GetSession()->GetSecurity()!=SEC_PLAYER || IsGameMaster() ||
         !stage || stage>18 || !eventId || !GetQuestRewardStatus(66000u+stage))
         return false;
     uint32 const account=GetSession()->GetAccountId();
