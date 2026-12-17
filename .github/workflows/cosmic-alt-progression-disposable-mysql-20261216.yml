@@ -17,21 +17,21 @@ jobs:
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: d3a6b8e56aa0dc261f653ca0eaa4c06c1f9f3d1e
+          ref: a1cba23f78579bfc78cc5c1b39f2de749dca7449
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
-          ref: adaedb53f288e356ec9287338ef59afb7469d9f3
+          ref: 397185fca23904aecfb1ca8f6653a9920ecf1d60
           path: ip
           persist-credentials: false
       - name: Checkout pinned Character Services
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-character-services
-          ref: 357ddf22b1c9c47781c7cb06f001d2b1cd070aee
+          ref: fef154e416934afdbd3082c2258e16a0b1e44f49
           path: cs
           persist-credentials: false
       - name: Checkout pinned Playerbots
@@ -45,9 +45,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = d3a6b8e56aa0dc261f653ca0eaa4c06c1f9f3d1e
-          test "$(git -C ip rev-parse HEAD)" = adaedb53f288e356ec9287338ef59afb7469d9f3
-          test "$(git -C cs rev-parse HEAD)" = 357ddf22b1c9c47781c7cb06f001d2b1cd070aee
+          test "$(git -C core rev-parse HEAD)" = a1cba23f78579bfc78cc5c1b39f2de749dca7449
+          test "$(git -C ip rev-parse HEAD)" = 397185fca23904aecfb1ca8f6653a9920ecf1d60
+          test "$(git -C cs rev-parse HEAD)" = fef154e416934afdbd3082c2258e16a0b1e44f49
           test "$(git -C pb rev-parse HEAD)" = 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
@@ -219,10 +219,12 @@ jobs:
               "src/server/game/Server/WorldSessionMgr.cpp",
               "src/server/game/Entities/Player/PlayerSettings.cpp",
               "src/server/game/Entities/Player/PlayerStorage.cpp",
+              "src/server/game/Entities/Player/Player.cpp",
               "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
               "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
               "modules/mod-individual-progression/src/IndividualProgression.cpp",
               "modules/mod-individual-progression/src/IndividualProgressionPlayer.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionAwareness.cpp",
               "modules/mod-character-services/src/CharacterServices.cpp",
               "modules/mod-playerbots/src/Bot/PlayerbotMgr.cpp",
           ]
