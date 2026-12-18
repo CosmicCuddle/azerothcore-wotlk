@@ -181,6 +181,9 @@ public:
     //! were appended to the transaction will be respected during execution.
     void DirectCommitTransaction(SQLTransaction<T>& transaction);
 
+    // Rare synchronous operation requiring a commit receipt. False may be ambiguous after lost COMMIT.
+    [[nodiscard]] bool DirectCommitTransactionWithResult(SQLTransaction<T>& transaction);
+
     //! Method used to execute ad-hoc statements in a diverse context.
     //! Will be wrapped in a transaction if valid object is present, otherwise executed standalone.
     void ExecuteOrAppend(SQLTransaction<T>& trans, std::string_view sql);
