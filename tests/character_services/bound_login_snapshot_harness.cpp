@@ -1653,6 +1653,60 @@ bool NewCharacterReceipt()
         " AND NOT EXISTS (SELECT 1 FROM character_settings WHERE guid=1255)");
 }
 
+bool AtomicOfflinePassage()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1256,1,'AltTest1256',1,1,0,60,40000000,'',0,0)");
+    seed->Append("INSERT INTO character_settings(guid,source,data) VALUES (1256,'ip_paid_expansion','0 0 0 1 0 0 0 0 ')");
+    seed->Append("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (1256,66007,1)");
+    seed->Append("INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+        " VALUES (1256,1,7,1,'SYNTHETIC-OFFLINE-FIXTURE',1,1800000000)");
+    if (!Execute(seed)) return false;
+    P::Quote q{9257,1256,1,9999,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
+    P::Snapshot before{1256,1,40000000,P::StageBit(7),0,0,true,"0 0 0 1 0 0 0 0 "};
+    auto after=P::ExpectedAfter(q,before,1800000004);
+    if (!after) return false;
+    X::Plan p{q,before,*after,1800000004};
+    auto attempt=[](auto const& submit)
+    {
+        auto const until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=submit();
+            if (result!=X::Result::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return X::Result::Busy;
+    };
+    if (X::SubmitAndSettleOffline(p,false)!=X::Result::PreconditionRejected ||
+        !Predicate(X::Fresh(p))) return false;
+    auto online=CharacterDatabase.BeginTransaction();
+    online->Append("UPDATE characters SET online=1 WHERE guid=1256");
+    if (!Execute(online) ||
+        attempt([&]{return X::SubmitAndSettleOffline(p,true);})!=X::Result::PreconditionRejected ||
+        !Predicate(X::Fresh(p))) return false;
+    auto offline=CharacterDatabase.BeginTransaction();
+    offline->Append("UPDATE characters SET online=0 WHERE guid=1256");
+    if (!Execute(offline)) return false;
+    // Test late assertion failure: a deliberately conflicting resolution
+    // must roll back the preceding debit, receipt and active slot.
+    auto fail=X::Build(p,true);
+    X::AppendSettlement(fail,p,true,true);
+    X::AppendSettlement(fail,p,true,true);
+    if (Execute(fail) || !Predicate(X::Fresh(p))) return false;
+    // Positive atomic path: no intermediate retained purchase is visible.
+    if (attempt([&]{return X::SubmitAndSettleOffline(p,true);})!=X::Result::VerifiedCommit ||
+        !Predicate(X::Settled(p)) || Predicate(X::Effect(p)) ||
+        X::ReadPendingCommittedExpansion(1256,1) ||
+        !MayLoadWithoutPendingPurchase(1256,true)) return false;
+    return attempt([&]{return X::SubmitAndSettleOffline(p,true);})==X::Result::PreconditionRejected &&
+        Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1256 AND money=15000000 AND online=0)"
+            " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1256 AND quest IN (66008,10259))");
+}
+
 bool FreshEventSave()
 {
     namespace O=Acore::AltProgressionObservation;
@@ -1787,6 +1841,7 @@ int main(int argc,char** argv)
     Check(ExclusiveE1Passage(),"settled purchased stage7 authorizes actual TBC debit without granting stage8");
     Check(FreshEventSave(),"fresh event normal-save append, ownership, marker, duplicate and rollback checks");
     Check(NewCharacterReceipt(),"new character unpaid receipt, duplicate refusal and creation rollback");
+    Check(AtomicOfflinePassage(),"atomic offline passage debit and settlement, online refusal, rollback and replay");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
