@@ -1468,6 +1468,31 @@ bool ExclusiveVanillaPurchase()
     return Execute(contradiction) && !X::HasSettledPurchasedVanillaFinal(1253,1);
 }
 
+bool AuditedLegacyEligibility()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    // Existing raw stage7 fixture is not automatically authorized.
+    if (X::ReadLegacyAuthorization(1251,1) ||
+        X::HasAuthorizedLegacyFinal(1251,1,false)) return false;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO ip_alt_legacy_authorization"
+        "(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+        " VALUES (1251,1,7,0,'SYNTHETIC-FIXTURE-ONLY',1,1800000000)");
+    if (!Execute(seed)) return false;
+    auto proof=X::ReadLegacyAuthorization(1251,1);
+    if (!proof || proof->ceiling!=7 || proof->earnedFinalMask ||
+        X::HasAuthorizedLegacyFinal(1251,1,false) ||
+        X::ReadLegacyAuthorization(1251,2)) return false;
+    auto approve=CharacterDatabase.BeginTransaction();
+    approve->Append("UPDATE ip_alt_legacy_authorization SET earned_final_mask=1,revision=2 WHERE character_guid=1251");
+    if (!Execute(approve) || !X::HasAuthorizedLegacyFinal(1251,1,false) ||
+        X::HasAuthorizedLegacyFinal(1251,1,true)) return false;
+    auto revoke=CharacterDatabase.BeginTransaction();
+    revoke->Append("UPDATE ip_alt_legacy_authorization SET revoked=1,revision=3 WHERE character_guid=1251");
+    return Execute(revoke) && !X::ReadLegacyAuthorization(1251,1) &&
+        !X::HasAuthorizedLegacyFinal(1251,1,false);
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -1570,6 +1595,7 @@ int main(int argc,char** argv)
     Check(ExclusiveFreeReference(),"free reference automatic, unlink, relink and stale replay rejection");
     Check(ExclusiveTravelPurchase(),"exclusive travel debit, reference revision fence, recovery and settlement");
     Check(ExclusiveVanillaPurchase(),"exclusive Vanilla single tier and bundle, exact price and provenance");
+    Check(AuditedLegacyEligibility(),"audited legacy reference proof is distinct from earned final milestone; revoke and wrong account refused");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
