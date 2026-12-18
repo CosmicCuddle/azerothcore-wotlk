@@ -231,7 +231,7 @@ jobs:
           echo 'PASS alt_bound_login_snapshot_harness'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of fifteen actual runtime translation units (no worldserver build)
+      - name: Isolated syntax checks of sixteen actual runtime translation units (no worldserver build)
         shell: bash
         run: |
           set -euo pipefail
@@ -260,6 +260,7 @@ jobs:
               "src/server/game/Server/WorldSessionMgr.cpp",
               "src/server/game/Entities/Player/PlayerSettings.cpp",
               "src/server/game/Entities/Player/PlayerStorage.cpp",
+              "src/server/game/Entities/Player/PlayerQuest.cpp",
               "src/server/game/Entities/Player/Player.cpp","src/server/game/Reputation/ReputationMgr.cpp", "modules/mod-individual-progression/src/IndividualProgressionCapitalReputation.cpp",
               "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
               "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
@@ -294,6 +295,6 @@ jobs:
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS fifteen runtime syntax checks; no objects, links or server build",flush=True)
+          print("PASS sixteen runtime syntax checks; no objects, links or server build",flush=True)
           PY
 # Trigger approved isolated MySQL testing
