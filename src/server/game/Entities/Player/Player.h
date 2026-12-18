@@ -2685,6 +2685,20 @@ public:
 
     // Settings
     [[nodiscard]] PlayerSetting GetPlayerSetting(std::string const& source, uint32 index);
+
+    // Read without creating a source, extending its slots or scheduling a write.
+    [[nodiscard]] PlayerSetting PeekPlayerSetting(std::string const& source, uint32 index) const
+    {
+        if (m_preserveMalformedPaidSettingsRow && source == "ip_paid_expansion")
+            return PlayerSetting(0);
+
+        auto const it = m_charSettingsMap.find(source);
+        if (it == m_charSettingsMap.end() || static_cast<std::size_t>(index) >= it->second.size())
+            return PlayerSetting(0);
+
+        return it->second[index];
+    }
+
     void UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value);
     [[nodiscard]] bool HasPlrTrialDialogue(uint32 questId) const;
     [[nodiscard]] bool RecordPlrTrialDialogue(uint32 questId);
