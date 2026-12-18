@@ -1588,6 +1588,9 @@ public:
     /*********************************************************/
 
     bool LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& holder);
+    // A script may reject an unsafe load during OnPlayerLoadFromDB, before inventory.
+    void RejectLoadFromDB() { m_rejectLoadFromDB = true; }
+
     [[nodiscard]] bool isBeingLoaded() const override;
 
     void Initialize(ObjectGuid::LowType guid);
@@ -3113,6 +3116,7 @@ private:
     // A paid-expansion RAW settings row was malformed at login. Block even
     // implicit GetPlayerSetting zero-initialisation until a reviewed repair.
     bool m_preserveMalformedPaidSettingsRow = false;
+    bool m_rejectLoadFromDB = false;
 
     Seconds m_creationTime;
 
