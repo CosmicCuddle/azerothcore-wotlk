@@ -6,6 +6,7 @@
 #include "BoundLoginSnapshot.h"
 #include "CharacterPurchaseAdmissionGuard.h"
 #include "AltProgressionObservationSql.h"
+#include "PaidExpansionNewCharacterSql.h"
 #include "ExclusiveReferencePreference.h"
 #include "ManagedCharacterAdmissionSql.h"
 #include "ManagedCharacterSaveSql.h"
@@ -1625,6 +1626,33 @@ bool ExclusiveE1Passage()
             " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1253 AND quest IN (66008,10259))");
 }
 
+bool NewCharacterReceipt()
+{
+    namespace N=Acore::PaidExpansionNewCharacter;
+    namespace R=IndividualProgressionReceiptPolicy;
+    auto tx=CharacterDatabase.BeginTransaction();
+    tx->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId)"
+        " VALUES (1254,1,'AltTest1254',1,1,0,1,0,'',0)");
+    if (!N::Append(tx,1254) || !Execute(tx)) return false;
+    auto row=CharacterDatabase.Query("SELECT data FROM character_settings WHERE guid=1254 AND BINARY source=BINARY 'ip_paid_expansion'");
+    if (!row || row->GetRowCount()!=1 || row->Fetch()[0].IsNull()) return false;
+    auto receipt=R::DecodeRaw(row->Fetch()[0].Get<std::string>(),true);
+    if (!receipt || receipt.ledger.fields[R::TbcFlag] || receipt.ledger.fields[R::WrathFlag] ||
+        receipt.ledger.fields[R::GrandfatherEvaluated]) return false;
+    auto paid=CharacterDatabase.BeginTransaction();
+    paid->Append("UPDATE character_settings SET data='1 0 0 1 25000000 1800000000 0 0 ' WHERE guid=1254 AND source='ip_paid_expansion'");
+    if (!Execute(paid)) return false;
+    auto duplicate=CharacterDatabase.BeginTransaction();
+    if (!N::Append(duplicate,1254) || Execute(duplicate) ||
+        !Predicate("EXISTS (SELECT 1 FROM character_settings WHERE guid=1254 AND source='ip_paid_expansion' AND BINARY data=BINARY '1 0 0 1 25000000 1800000000 0 0 ')")) return false;
+    auto rollback=CharacterDatabase.BeginTransaction();
+    rollback->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId)"
+        " VALUES (1255,1,'AltTest1255',1,1,0,1,0,'',0)");
+    if (!N::Append(rollback,1255) || !N::Append(rollback,1255) || Execute(rollback)) return false;
+    return Predicate("NOT EXISTS (SELECT 1 FROM characters WHERE guid=1255)"
+        " AND NOT EXISTS (SELECT 1 FROM character_settings WHERE guid=1255)");
+}
+
 bool FreshEventSave()
 {
     namespace O=Acore::AltProgressionObservation;
@@ -1758,6 +1786,7 @@ int main(int argc,char** argv)
     Check(AuditedLegacyEligibility(),"audited legacy reference proof is distinct from earned final milestone; revoke and wrong account refused");
     Check(ExclusiveE1Passage(),"settled purchased stage7 authorizes actual TBC debit without granting stage8");
     Check(FreshEventSave(),"fresh event normal-save append, ownership, marker, duplicate and rollback checks");
+    Check(NewCharacterReceipt(),"new character unpaid receipt, duplicate refusal and creation rollback");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();

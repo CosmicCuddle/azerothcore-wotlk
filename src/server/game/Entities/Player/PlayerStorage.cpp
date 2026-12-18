@@ -7313,7 +7313,7 @@ Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabase
     GetSession()->SaveTutorialsData(trans);                 // changed only while character in game
     _SaveGlyphs(trans);
     _SaveInstanceTimeRestrictions(trans);
-    _SavePlayerSettings(trans);
+    _SavePlayerSettings(trans,create);
 
     // check if stats should only be saved on logout
     // save stats can be out of transaction

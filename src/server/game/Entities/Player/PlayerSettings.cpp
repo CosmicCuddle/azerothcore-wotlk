@@ -22,6 +22,7 @@
 #include "CharacterDatabase.h"
 #include "Config.h"
 #include "AltProgressionObservationSql.h"
+#include "PaidExpansionNewCharacterSql.h"
 #include <ctime>
 
 /*********************************************************/
@@ -359,10 +360,22 @@ PlayerSetting Player::GetPlayerSetting(std::string const& source, uint32 index)
     return it->second[index];
 }
 
-void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans)
+void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans,bool create)
 {
     if (!sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED))
         return;
+
+    // Creation only: same transaction as the new character. Never
+    // initialize missing/malformed historical rows on ordinary saves.
+    bool const seedUnpaidReceipt=create && GetSession() &&
+        !GetSession()->IsHeadless() && GetSession()->GetSecurity()==SEC_PLAYER &&
+        !m_preserveMalformedPaidSettingsRow &&
+        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) &&
+        sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) &&
+        sConfigMgr->GetOption<bool>("IndividualProgression.Enable",true) &&
+        sConfigMgr->GetOption<bool>("IndividualProgression.PaidExpansion.Enable",false);
+    if (seedUnpaidReceipt && m_charSettingsMap.find("ip_paid_expansion")==m_charSettingsMap.end())
+        (void)Acore::PaidExpansionNewCharacter::Append(trans,GetGUID().GetCounter());
 
     if (!m_freshAltObservations.empty() && HasPaidExpansionSnapshotLoad() &&
         !m_preserveMalformedAltObservation && GetSession() &&
