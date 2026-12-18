@@ -3304,11 +3304,21 @@ SpellCastResult WorldObject::CastSpell(CastSpellTargetArg const& targets, SpellI
     if (!originalCaster && args.TriggeringAura)
         originalCaster = args.TriggeringAura->GetCasterGUID();
 
+    // Claim the optional receipt exactly once before dispatching a spell.
+    if (args.RetirementReceipt && !args.RetirementReceipt->TryClaim())
+        return SPELL_FAILED_UNKNOWN;
+
     Spell* spell = new Spell(this, info, args.TriggerFlags, originalCaster);
+    spell->_retirementReceipt = args.RetirementReceipt;
     for (auto const& kv : args.SpellValueOverrides)
         spell->SetSpellValue(kv.first, kv.second);
     spell->m_CastItem = args.CastItem;
-    return spell->prepare(&*targets.Targets, args.TriggeringAura);
+    SpellCastResult const result = spell->prepare(&*targets.Targets, args.TriggeringAura);
+    // A rejected prepare cannot apply a later effect. Do not dereference the
+    // spell after prepare; only touch the caller-owned value receipt.
+    if (args.RetirementReceipt && result != SPELL_CAST_OK)
+        args.RetirementReceipt->MarkRejected();
+    return result;
 }
 
 Unit* WorldObject::GetOwnerUnit() const

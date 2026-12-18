@@ -20,6 +20,7 @@
 
 #include "Define.h"
 #include "ObjectGuid.h"
+#include "SpellCastRetirementReceipt.h"
 #include <memory>
 #include <vector>
 
@@ -236,6 +237,8 @@ struct AC_GAME_API CastSpellExtraArgs
     AuraEffect const* TriggeringAura = nullptr;
     ObjectGuid        OriginalCaster = ObjectGuid::Empty;
     CustomSpellValues SpellValueOverrides;
+    // Optional; null for all existing callers.
+    std::shared_ptr<SpellCastRetirementReceipt> RetirementReceipt;
 };
 
 #endif // SPELLDEFINES_H
