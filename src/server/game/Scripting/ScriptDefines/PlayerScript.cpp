@@ -550,6 +550,11 @@ bool ScriptMgr::OnPlayerBeforeQuestComplete(Player* player, uint32 quest_id)
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_BEFORE_QUEST_COMPLETE, !script->OnPlayerBeforeQuestComplete(player, quest_id));
 }
 
+bool ScriptMgr::OnPlayerCanRewardQuest(Player* player, Quest const* quest, bool notify)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_CAN_REWARD_QUEST, !script->OnPlayerCanRewardQuest(player, quest, notify));
+}
+
 void ScriptMgr::OnPlayerQuestComputeXP(Player* player, Quest const* quest, uint32& xpValue)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_QUEST_COMPUTE_EXP, script->OnPlayerQuestComputeXP(player, quest, xpValue));

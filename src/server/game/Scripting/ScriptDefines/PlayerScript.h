@@ -39,6 +39,8 @@ namespace WorldPackets::NPC
 
 struct ReputationRewardContext;
 
+#define COSMIC_PLAYER_PRE_QUEST_REWARD_API_VERSION 1
+
 enum PlayerHook
 {
     PLAYERHOOK_ON_PLAYER_JUST_DIED,
@@ -250,6 +252,7 @@ enum PlayerHook
     PLAYERHOOK_ON_CALCULATE_ADDITIONAL_FERAL_WEAPON_AP,
     PLAYERHOOK_ON_GET_XP_AWARD_LEVEL_CAP,
     PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD,
+    PLAYERHOOK_ON_CAN_REWARD_QUEST,
     PLAYERHOOK_END
 };
 
@@ -514,6 +517,9 @@ public:
 
     // After completed a quest
     [[nodiscard]] virtual bool OnPlayerBeforeQuestComplete(Player* /*player*/, uint32 /*quest_id*/) { return true; }
+
+    // Pure preflight: may run twice (eligibility and actual reward). No state changes.
+    [[nodiscard]] virtual bool OnPlayerCanRewardQuest(Player* /*player*/, Quest const* /*quest*/, bool /*notify*/) { return true; }
 
     // Called after computing the XP reward value for a quest
     virtual void OnPlayerQuestComputeXP(Player* /*player*/, Quest const* /*quest*/, uint32& /*xpValue*/) { }

@@ -474,6 +474,9 @@ bool Player::CanRewardQuest(Quest const* quest, uint32 reward, bool msg)
     if (!CanRewardQuest(quest, msg))
         return false;
 
+    if (!sScriptMgr->OnPlayerCanRewardQuest(this, quest, msg))
+        return false;
+
     // gate the actual turn-in here rather than in the overload above, which LFG also uses
     // as a "already did today's random" probe
     if (HasPlayerFlag(PLAYER_FLAGS_NO_PLAY_TIME))
@@ -674,6 +677,11 @@ void Player::IncompleteQuest(uint32 quest_id)
 
 void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, bool announce, bool isLFGReward)
 {
+    // Direct server-side reward callers may skip CanRewardQuest entirely.
+    // Veto before any quest, inventory, money or teleport state changes.
+    if (!sScriptMgr->OnPlayerCanRewardQuest(this, quest, announce))
+        return;
+
     //this THING should be here to protect code from quest, which cast on player far teleport as a reward
     //should work fine, cause far teleport will be executed in Player::Update()
     SetMustDelayTeleport(true);
