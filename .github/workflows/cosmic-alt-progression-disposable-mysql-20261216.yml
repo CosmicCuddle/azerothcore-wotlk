@@ -1,3 +1,4 @@
+# PROPOSAL ONLY. Not an active GitHub workflow. Requires CosmicCuddle's explicit review and installation.
 name: Cosmic Alt Progression - isolated MySQL tests only
 on:
   push:
@@ -5,50 +6,90 @@ on:
       - test/alt-progression-disposable-mysql-20261216
     paths:
       - .github/workflows/cosmic-alt-progression-disposable-mysql-20261216.yml
+      - docs/alt-progression-ci-pins.json
 
 permissions:
   contents: read
 jobs:
   disposable-mysql:
-    if: github.repository == 'CosmicCuddle/azerothcore-wotlk'
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      - name: Checkout immutable revision manifest
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          sparse-checkout: docs/alt-progression-ci-pins.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Validate exact revision manifest
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          def unique_pairs(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("Duplicate revision key")
+                  result[key] = value
+              return result
+          path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
+          pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
+          assert isinstance(pins, dict) and set(pins) == {"core", "ip", "cs", "pb"}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key in ("core", "ip", "cs", "pb"):
+                  sha = pins[key]
+                  assert isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha), key
+                  print(f"{key}={sha}", file=out)
+                  print(f"Validated {key}: {sha}")
+          PY
       - name: Checkout pinned Core
         uses: actions/checkout@v4
         with:
-          ref: 0e0551d2fd702d08dd294396e0efd50ce6af2512
+          ref: ${{ steps.pins.outputs.core }}
           path: core
           persist-credentials: false
       - name: Checkout pinned Individual Progression
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
-          ref: 3f5ff6bc59c329a1bfa1133403e05e5216b702c9
+          ref: ${{ steps.pins.outputs.ip }}
           path: ip
           persist-credentials: false
       - name: Checkout pinned Character Services
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-character-services
-          ref: 47a6925fe32bd61068e99c40ad40b7c9af7cf624
+          ref: ${{ steps.pins.outputs.cs }}
           path: cs
           persist-credentials: false
       - name: Checkout pinned Playerbots
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-playerbots
-          ref: 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
+          ref: ${{ steps.pins.outputs.pb }}
           path: pb
           persist-credentials: false
       - name: Verify exact revisions and install isolated runner dependencies
+        env:
+          PIN_CORE: ${{ steps.pins.outputs.core }}
+          PIN_IP: ${{ steps.pins.outputs.ip }}
+          PIN_CS: ${{ steps.pins.outputs.cs }}
+          PIN_PB: ${{ steps.pins.outputs.pb }}
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C core rev-parse HEAD)" = 0e0551d2fd702d08dd294396e0efd50ce6af2512
-          test "$(git -C ip rev-parse HEAD)" = 3f5ff6bc59c329a1bfa1133403e05e5216b702c9
-          test "$(git -C cs rev-parse HEAD)" = 47a6925fe32bd61068e99c40ad40b7c9af7cf624
-          test "$(git -C pb rev-parse HEAD)" = 7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe
+          test "$(git -C core rev-parse HEAD)" = "$PIN_CORE"
+          test "$(git -C ip rev-parse HEAD)" = "$PIN_IP"
+          test "$(git -C cs rev-parse HEAD)" = "$PIN_CS"
+          test "$(git -C pb rev-parse HEAD)" = "$PIN_PB"
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
@@ -65,7 +106,7 @@ jobs:
             -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs"
           cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_policy_build -j8
           cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_db_build -j8
-      - name: Execute the eight standalone tests
+      - name: Execute the eleven standalone tests
         shell: bash
         run: |
           set -euo pipefail
@@ -190,7 +231,7 @@ jobs:
           echo 'PASS alt_bound_login_snapshot_harness'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of nine actual runtime translation units (no worldserver build)
+      - name: Isolated syntax checks of sixteen actual runtime translation units (no worldserver build)
         shell: bash
         run: |
           set -euo pipefail
@@ -219,6 +260,7 @@ jobs:
               "src/server/game/Server/WorldSessionMgr.cpp",
               "src/server/game/Entities/Player/PlayerSettings.cpp",
               "src/server/game/Entities/Player/PlayerStorage.cpp",
+              "src/server/game/Entities/Player/PlayerQuest.cpp",
               "src/server/game/Entities/Player/Player.cpp","src/server/game/Reputation/ReputationMgr.cpp", "modules/mod-individual-progression/src/IndividualProgressionCapitalReputation.cpp",
               "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
               "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
@@ -253,6 +295,6 @@ jobs:
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS nine runtime syntax checks; no objects, links or server build",flush=True)
+          print("PASS sixteen runtime syntax checks; no objects, links or server build",flush=True)
           PY
 # Trigger approved isolated MySQL testing
