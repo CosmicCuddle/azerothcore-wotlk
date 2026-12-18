@@ -1487,10 +1487,38 @@ bool AuditedLegacyEligibility()
     approve->Append("UPDATE ip_alt_legacy_authorization SET earned_final_mask=1,revision=2 WHERE character_guid=1251");
     if (!Execute(approve) || !X::HasAuthorizedLegacyFinal(1251,1,false) ||
         X::HasAuthorizedLegacyFinal(1251,1,true)) return false;
+    namespace R=Acore::CharacterWriteOrdering::ExclusiveReferencePreference;
+    auto choice=R::Decode(1253,1,1,CharacterDatabase.Query(R::ReadSql(1253,1)),1251,2);
+    if (!choice || !R::Valid(*choice)) return false;
+    auto attempt=[](R::Plan const& p)
+    {
+        auto const until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=R::Submit(p);
+            if (result!=R::Result::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return R::Result::Busy;
+    };
+    auto stale=*choice;
+    stale.authorizationRevision=1;
+    if (attempt(stale)!=R::Result::PreconditionRejected ||
+        !Predicate(R::Fresh(*choice))) return false;
+    auto self=*choice;
+    self.requestedReference=1253;
+    if (attempt(self)!=R::Result::PreconditionRejected ||
+        attempt(*choice)!=R::Result::VerifiedCommit ||
+        !Predicate(R::Saved(*choice)) ||
+        attempt(*choice)!=R::Result::PreconditionRejected) return false;
     auto revoke=CharacterDatabase.BeginTransaction();
     revoke->Append("UPDATE ip_alt_legacy_authorization SET revoked=1,revision=3 WHERE character_guid=1251");
-    return Execute(revoke) && !X::ReadLegacyAuthorization(1251,1) &&
-        !X::HasAuthorizedLegacyFinal(1251,1,false);
+    if (!Execute(revoke) || X::ReadLegacyAuthorization(1251,1) ||
+        X::HasAuthorizedLegacyFinal(1251,1,false)) return false;
+    auto fresh=R::Decode(1253,1,1,CharacterDatabase.Query(R::ReadSql(1253,1)),1251,3);
+    return fresh && attempt(*fresh)==R::Result::PreconditionRejected &&
+        Predicate("EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid=1253 AND mode=1 AND reference_guid=1251)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1253 AND money=13900000)");
 }
 
 int main(int argc,char** argv)
