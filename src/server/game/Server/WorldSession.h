@@ -1340,6 +1340,7 @@ private:
         bool (*revalidate)(Player*,uint64)=nullptr;
         bool removedFromMap=false;
         std::optional<TransactionFuture> finalSave;
+        std::optional<TransactionFuture> offlineSave;
         std::chrono::steady_clock::time_point readyUntil;
     };
     ControlledRelogSaveRequest _controlledRelogSave;

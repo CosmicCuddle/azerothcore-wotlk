@@ -860,8 +860,9 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
                 auto tx=CharacterDatabase.BeginTransaction();
                 auto prepared=_player->PrepareFullSaveTransaction(tx,false,true);
                 auto ack=CharacterDatabase.AsyncCommitTransaction(tx);
-                if (prepared!=Player::FullSavePreparation::DeferredTeleport)
-                    _controlledRelogSave.finalSave.emplace(std::move(ack.m_future));
+                _controlledRelogSave.finalSave.emplace(std::move(ack.m_future));
+                if (prepared==Player::FullSavePreparation::DeferredTeleport)
+                    _controlledRelogSave.revalidate=nullptr;
             }
             else
                 _player->SaveToDB(false, true);
@@ -927,7 +928,19 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
         {
             CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_ACCOUNT_ONLINE);
             stmt->SetData(0, GetAccountId());
-            CharacterDatabase.Execute(stmt);
+            if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching &&
+                _controlledRelogSave.guid==playerGuid.GetCounter() &&
+                _controlledRelogSave.account==GetAccountId())
+            {
+                // This is the existing post-cleanup offline write, not a
+                // substitute for the preceding full character save.
+                auto tx=CharacterDatabase.BeginTransaction();
+                tx->Append(stmt);
+                auto ack=CharacterDatabase.AsyncCommitTransaction(tx);
+                _controlledRelogSave.offlineSave.emplace(std::move(ack.m_future));
+            }
+            else
+                CharacterDatabase.Execute(stmt);
         }
     }
 
@@ -937,12 +950,15 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
     SetLogoutStartTime(0);
     if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching)
     {
-        if (save && !redirecting && !GetPlayer() && _controlledRelogSave.removedFromMap &&
-            _controlledRelogSave.finalSave && _controlledRelogSave.finalSave->valid() &&
-            _altOwnerAttachmentGeneration==_controlledRelogSave.generation+1)
-            _controlledRelogSave.phase=ControlledRelogPhase::WaitingSave;
-        else
-            CancelControlledRelogSave();
+        // Even a structurally invalid handoff must retain submitted
+        // futures until terminal. Missing/vetoed offline marking cannot
+        // authorize payment, but must not discard the earlier save.
+        if (!save || redirecting || GetPlayer() || !_controlledRelogSave.removedFromMap ||
+            !_controlledRelogSave.finalSave || !_controlledRelogSave.finalSave->valid() ||
+            !_controlledRelogSave.offlineSave || !_controlledRelogSave.offlineSave->valid() ||
+            _altOwnerAttachmentGeneration!=_controlledRelogSave.generation+1)
+            _controlledRelogSave.revalidate=nullptr;
+        _controlledRelogSave.phase=ControlledRelogPhase::WaitingSave;
     }
 }
 
@@ -1662,6 +1678,14 @@ bool WorldSession::HasControlledRelogSavePending() const
 
 void WorldSession::CancelControlledRelogSave()
 {
+    // Cancellation is not cancellation of already submitted DB work.
+    if (_controlledRelogSave.phase==ControlledRelogPhase::WaitingSave &&
+        ((_controlledRelogSave.finalSave && _controlledRelogSave.finalSave->valid()) ||
+         (_controlledRelogSave.offlineSave && _controlledRelogSave.offlineSave->valid())))
+    {
+        _controlledRelogSave.revalidate=nullptr;
+        return;
+    }
     _controlledRelogSave={};
 }
 
@@ -1739,13 +1763,24 @@ void WorldSession::PollControlledRelogSave()
     }
     if (request.phase==ControlledRelogPhase::WaitingSave)
     {
-        if (!request.finalSave || !request.finalSave->valid()) { refuse(); return; }
-        if (request.finalSave->wait_for(std::chrono::seconds(0))!=std::future_status::ready)
+        auto pending=[](std::optional<TransactionFuture> const& future)
+        {
+            return future && future->valid() &&
+                future->wait_for(std::chrono::seconds(0))!=std::future_status::ready;
+        };
+        if (pending(request.finalSave) || pending(request.offlineSave))
             return;
-        bool saved=false;
-        try { saved=request.finalSave->get(); } catch (...) { saved=false; }
-        request.finalSave.reset();
-        if (!saved || !request.revalidate || GetPlayer() || PlayerLoading() || PlayerLogout() ||
+        auto consume=[](std::optional<TransactionFuture>& future)
+        {
+            bool success=false;
+            if (future && future->valid())
+                try { success=future->get(); } catch (...) { success=false; }
+            future.reset();
+            return success;
+        };
+        bool saved=consume(request.finalSave);
+        bool markedOffline=consume(request.offlineSave);
+        if (!saved || !markedOffline || !request.revalidate || GetPlayer() || PlayerLoading() || PlayerLogout() ||
             request.generation+1!=_altOwnerAttachmentGeneration ||
             !request.removedFromMap || GetAccountId()!=request.account ||
             !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
@@ -1754,6 +1789,16 @@ void WorldSession::PollControlledRelogSave()
             sWorldSessionMgr->FindOfflineSessionForCharacterGUID(request.guid) ||
             ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(request.guid)) ||
             sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid))
+        {
+            refuse(); return;
+        }
+        // A positive UPDATE acknowledgement alone can match zero rows.
+        // Require the exact nondeleted owner and persisted offline flag.
+        auto offline=CharacterDatabase.Query(
+            "SELECT COUNT(*) FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL AND online=0",
+            request.guid,request.account);
+        if (!offline || offline->GetRowCount()!=1 || offline->Fetch()[0].IsNull() ||
+            offline->Fetch()[0].Get<uint64>()!=1)
         {
             refuse(); return;
         }
