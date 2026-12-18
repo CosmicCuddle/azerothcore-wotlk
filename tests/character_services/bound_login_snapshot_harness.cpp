@@ -1226,7 +1226,7 @@ static bool ExclusiveExpansionPurchase(bool wrath)
     auto after=P::ExpectedAfter(quote,before,1800000000);
     if (!after) return false;
     X::Plan plan{quote,before,*after,1800000000};
-    if (!X::Valid(plan) || !Predicate(X::Fresh(plan)) ||
+    if (!X::Valid(plan) || Predicate(X::Fresh(plan)) ||
         X::ReadPendingCommittedExpansion(guid,1) ||
         !MayLoadWithoutPendingPurchase(guid,true) ||
         !MayLoadWithoutPendingPurchase(guid,false) ||
@@ -1244,6 +1244,44 @@ static bool ExclusiveExpansionPurchase(bool wrath)
         } while (std::chrono::steady_clock::now()<until);
         return X::Result::Busy;
     };
+    // Raw marker alone is insufficient. Separate synthetic audit proof
+    // from ordinary reference authorization.
+    if (attempt([&]{return X::Submit(plan);})!=X::Result::PreconditionRejected) return false;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append(Acore::StringFormat(
+        "INSERT INTO ip_alt_legacy_authorization"
+        "(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+        " VALUES ({},1,{},0,'SYNTHETIC-EXPANSION-FIXTURE',1,1800000000)",guid,static_cast<unsigned>(stage)));
+    if (!Execute(seed) || attempt([&]{return X::Submit(plan);})!=X::Result::PreconditionRejected) return false;
+    auto approve=CharacterDatabase.BeginTransaction();
+    approve->Append(Acore::StringFormat(
+        "UPDATE ip_alt_legacy_authorization SET earned_final_mask={},revision=2 WHERE character_guid={}",
+        wrath?2:1,guid));
+    if (!Execute(approve) || !Predicate(X::Fresh(plan))) return false;
+    auto revoke=CharacterDatabase.BeginTransaction();
+    revoke->Append(Acore::StringFormat("UPDATE ip_alt_legacy_authorization SET revoked=1,revision=3 WHERE character_guid={}",guid));
+    if (!Execute(revoke) || attempt([&]{return X::Submit(plan);})!=X::Result::PreconditionRejected) return false;
+    auto restore=CharacterDatabase.BeginTransaction();
+    restore->Append(Acore::StringFormat("UPDATE ip_alt_legacy_authorization SET revoked=0,revision=4 WHERE character_guid={}",guid));
+    if (!Execute(restore) || !Predicate(X::Fresh(plan))) return false;
+    if (!wrath)
+    {
+        auto rewarded=CharacterDatabase.BeginTransaction();
+        rewarded->Append(Acore::StringFormat("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES ({},10259,1)",guid));
+        if (!Execute(rewarded) || attempt([&]{return X::Submit(plan);})!=X::Result::PreconditionRejected) return false;
+        auto remove=CharacterDatabase.BeginTransaction();
+        remove->Append(Acore::StringFormat("DELETE FROM character_queststatus_rewarded WHERE guid={} AND quest=10259",guid));
+        if (!Execute(remove) || !Predicate(X::Fresh(plan))) return false;
+    }
+    else
+    {
+        auto unpaid=plan;
+        unpaid.before.expansionRaw="0 0 0 1 0 0 0 0 ";
+        auto invalidAfter=P::ExpectedAfter(unpaid.quote,unpaid.before,unpaid.purchaseEpoch);
+        if (!invalidAfter) return false;
+        unpaid.after=*invalidAfter;
+        if (X::Valid(unpaid)) return false;
+    }
     // Wrong preimage is rejected without touching gold or receipt.
     auto stale=plan;
     ++stale.before.money;
@@ -1274,9 +1312,14 @@ static bool ExclusiveExpansionPurchase(bool wrath)
         X::ReadPendingCommittedExpansion(guid,1) ||
         !MayLoadWithoutPendingPurchase(guid,true) ||
         !MayLoadWithoutPendingPurchase(guid,false)) return false;
-    return attempt([&]{return X::Submit(plan);})==X::Result::PreconditionRejected &&
-        attempt([&]{return X::Finish(plan,true);})==X::Result::PreconditionRejected &&
-        Predicate(X::Settled(plan));
+    if (attempt([&]{return X::Submit(plan);})!=X::Result::PreconditionRejected ||
+        attempt([&]{return X::Finish(plan,true);})!=X::Result::PreconditionRejected ||
+        !Predicate(X::Settled(plan))) return false;
+    // Remove only this synthetic authorization for later independent
+    // reference tests. A completed expansion receipt remains valid.
+    auto clearAudit=CharacterDatabase.BeginTransaction();
+    clearAudit->Append(Acore::StringFormat("DELETE FROM ip_alt_legacy_authorization WHERE character_guid={}",guid));
+    return Execute(clearAudit) && Predicate(X::Settled(plan));
 }
 
 // Exercise the exact free reference CAS used by the runtime callback.
@@ -1545,6 +1588,43 @@ bool AuditedLegacyEligibility()
             " AND EXISTS (SELECT 1 FROM characters WHERE guid=1253 AND money=13900000)");
 }
 
+bool ExclusiveE1Passage()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    // Earlier test intentionally removed the stage7 marker to prove that
+    // historical payment alone cannot qualify. Restore it in this fixture.
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (1253,66007,1)");
+    seed->Append("UPDATE characters SET money=40000000 WHERE guid=1253");
+    if (!Execute(seed) || !X::HasSettledPurchasedVanillaFinal(1253,1) ||
+        X::ReadLegacyAuthorization(1253,1)) return false;
+    P::Quote quote{9256,1253,1,9999,P::Service::Tbc,7,7,0,0,0,3,1,25000000};
+    P::Snapshot before{1253,1,40000000,127,127,0,true,"0 0 0 1 0 0 0 0 "};
+    auto after=P::ExpectedAfter(quote,before,1800000003);
+    if (!after) return false;
+    X::Plan p{quote,before,*after,1800000003};
+    auto attempt=[](auto const& submit)
+    {
+        auto const until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=submit();
+            if (result!=X::Result::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return X::Result::Busy;
+    };
+    if (!X::Valid(p) || !Predicate(X::Fresh(p)) ||
+        attempt([&]{return X::Submit(p);})!=X::Result::VerifiedCommit ||
+        !Predicate(X::Effect(p))) return false;
+    auto recovered=X::ReadPendingCommittedExpansion(1253,1);
+    return recovered && attempt([&]{return X::FinishOfflineRecovery(*recovered,true);})==X::Result::VerifiedCommit &&
+        Predicate(X::Settled(p)) &&
+        Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1253 AND money=15000000)"
+            " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1253 AND quest IN (66008,10259))");
+}
+
 bool FreshEventSave()
 {
     namespace O=Acore::AltProgressionObservation;
@@ -1676,6 +1756,7 @@ int main(int argc,char** argv)
     Check(ExclusiveTravelPurchase(),"exclusive travel debit, reference revision fence, recovery and settlement");
     Check(ExclusiveVanillaPurchase(),"exclusive Vanilla single tier and bundle, exact price and provenance");
     Check(AuditedLegacyEligibility(),"audited legacy reference proof is distinct from earned final milestone; revoke and wrong account refused");
+    Check(ExclusiveE1Passage(),"settled purchased stage7 authorizes actual TBC debit without granting stage8");
     Check(FreshEventSave(),"fresh event normal-save append, ownership, marker, duplicate and rollback checks");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
