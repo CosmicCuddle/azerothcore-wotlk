@@ -5,6 +5,7 @@
 #include "alt_leased_purchase_lifecycle.h"
 #include "BoundLoginSnapshot.h"
 #include "CharacterPurchaseAdmissionGuard.h"
+#include "AltProgressionObservationSql.h"
 #include "ExclusiveReferencePreference.h"
 #include "ManagedCharacterAdmissionSql.h"
 #include "ManagedCharacterSaveSql.h"
@@ -1544,6 +1545,34 @@ bool AuditedLegacyEligibility()
             " AND EXISTS (SELECT 1 FROM characters WHERE guid=1253 AND money=13900000)");
 }
 
+bool FreshEventSave()
+{
+    namespace O=Acore::AltProgressionObservation;
+    if (!O::SchemaPresent()) return false;
+    O::Event boss{1251,1,7,0,351019,1800000000};
+    auto tx=CharacterDatabase.BeginTransaction();
+    if (!O::Append(tx,boss) || !Execute(tx) ||
+        !Predicate("EXISTS (SELECT 1 FROM ip_alt_event_observation WHERE character_guid=1251 AND account_id=1 AND stage=7 AND event_kind=0 AND event_id=351019 AND observed_at=1800000000)"))
+        return false;
+    auto repeat=CharacterDatabase.BeginTransaction();
+    boss.observedAt++;
+    if (!O::Append(repeat,boss) || !O::Append(repeat,{1251,2,7,0,351019,1800000000}) ||
+        !O::Append(repeat,{1251,1,6,0,15727,1800000000}) ||
+        !O::Append(repeat,{1251,1,7,1,10259,1800000000}) || !Execute(repeat) ||
+        !Predicate("(SELECT COUNT(*) FROM ip_alt_event_observation WHERE character_guid=1251)=1"
+          " AND EXISTS (SELECT 1 FROM ip_alt_event_observation WHERE character_guid=1251 AND observed_at=1800000000)"))
+        return false;
+    // Record and marker are in the same transaction; force a constraint
+    // failure after append to ensure neither can be partially committed.
+    auto fail=CharacterDatabase.BeginTransaction();
+    fail->Append("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (1252,66014,1)");
+    if (!O::Append(fail,{1252,1,14,0,15990,1800000000})) return false;
+    fail->Append("INSERT INTO ip_alt_event_observation VALUES (1252,1,19,0,1,1800000000)");
+    return !Execute(fail) &&
+        Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_event_observation WHERE character_guid=1252)"
+            " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1252 AND quest=66014)");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -1647,6 +1676,7 @@ int main(int argc,char** argv)
     Check(ExclusiveTravelPurchase(),"exclusive travel debit, reference revision fence, recovery and settlement");
     Check(ExclusiveVanillaPurchase(),"exclusive Vanilla single tier and bundle, exact price and provenance");
     Check(AuditedLegacyEligibility(),"audited legacy reference proof is distinct from earned final milestone; revoke and wrong account refused");
+    Check(FreshEventSave(),"fresh event normal-save append, ownership, marker, duplicate and rollback checks");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();

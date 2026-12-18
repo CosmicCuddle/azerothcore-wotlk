@@ -3147,6 +3147,17 @@ private:
     // implicit GetPlayerSetting zero-initialisation until a reviewed repair.
     bool m_preserveMalformedPaidSettingsRow = false;
     bool m_preserveMalformedAltObservation = false;
+    // Fresh callbacks only; never populated from loaded observation rows.
+    struct FreshAltObservation
+    {
+        uint32 account;
+        uint8 stage,kind;
+        uint32 id;
+        uint64 observedAt;
+    };
+    std::vector<FreshAltObservation> m_freshAltObservations;
+    bool m_altObservationSchemaChecked=false;
+    bool m_altObservationSchemaPresent=false;
     bool m_loginPaidExpansionReceiptCaptured = false;
     bool m_paidExpansionSnapshotLoad = false;
     bool m_paidExpansionSnapshotReceiptTaken = false;

@@ -21,6 +21,8 @@
 #include "Tokenize.h"
 #include "CharacterDatabase.h"
 #include "Config.h"
+#include "AltProgressionObservationSql.h"
+#include <ctime>
 
 /*********************************************************/
 /***              PLAYER SETTINGS SYSTEM               ***/
@@ -157,6 +159,9 @@ void Player::_LoadCharacterSettings(PreparedQueryResult result)
     m_charSettingsMap.clear();
     m_preserveMalformedPaidSettingsRow = false;
     m_preserveMalformedAltObservation = false;
+    m_freshAltObservations.clear();
+    m_altObservationSchemaChecked=false;
+    m_altObservationSchemaPresent=false;
     m_loginPaidExpansionReceiptCaptured = false;
     m_loginPaidExpansionReceipt.clear();
     bool sawPaidExpansionReceipt = false;
@@ -280,6 +285,18 @@ bool Player::RecordAltProgressionObservation(bool questEvent, uint8 stage, uint3
         return false;
     uint32 const account=GetSession()->GetAccountId();
     if (!account) return false;
+    // Keep this actual callback separately from loaded v1 settings. A
+    // successful ordinary full save can then record evidence atomically
+    // with the progression marker. This is still diagnostic, not authority.
+    auto remember=[&]()
+    {
+        uint8 const kind=questEvent?1:0;
+        for (auto const& event:m_freshAltObservations)
+            if (event.stage==stage && event.kind==kind) return;
+        auto const now=std::time(nullptr);
+        if (now>0 && m_freshAltObservations.size()<36)
+            m_freshAltObservations.push_back({account,stage,kind,eventId,static_cast<uint64>(now)});
+    };
     std::string const source=questEvent ? "ip_alt_observed_quest" : "ip_alt_observed_boss";
     auto it=m_charSettingsMap.find(source);
     if (it==m_charSettingsMap.end())
@@ -289,14 +306,16 @@ bool Player::RecordAltProgressionObservation(bool questEvent, uint8 stage, uint3
         settings[1].value=account;
         settings[1u+stage].value=eventId;
         m_charSettingsMap.emplace(source,std::move(settings));
+        remember();
         return true;
     }
     auto& settings=it->second;
     if (settings.size()!=20 || settings[0].value!=1 || settings[1].value!=account)
         return false;
     auto& stored=settings[1u+stage].value;
-    if (stored) return stored==eventId;
+    if (stored && stored!=eventId) return false;
     stored=eventId;
+    remember();
     return true;
 }
 
@@ -344,6 +363,30 @@ void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans)
 {
     if (!sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED))
         return;
+
+    if (!m_freshAltObservations.empty() && HasPaidExpansionSnapshotLoad() &&
+        !m_preserveMalformedAltObservation && GetSession() &&
+        !GetSession()->IsHeadless() && GetSession()->GetSecurity()==SEC_PLAYER &&
+        !IsGameMaster() &&
+        sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false))
+    {
+        namespace O=Acore::AltProgressionObservation;
+        // Only once per loaded Player with a fresh observation. If the
+        // candidate schema is missing, preserve ordinary save behavior.
+        if (!m_altObservationSchemaChecked)
+        {
+            m_altObservationSchemaPresent=O::SchemaPresent();
+            m_altObservationSchemaChecked=true;
+            if (!m_altObservationSchemaPresent)
+                LOG_WARN("entities.player","Alt progression observation schema unavailable; evidence not recorded for character {}",GetGUID().GetCounter());
+        }
+        if (m_altObservationSchemaPresent)
+            for (auto const& e:m_freshAltObservations)
+                if (e.account==GetSession()->GetAccountId())
+                    (void)O::Append(trans,{GetGUID().GetCounter(),e.account,e.stage,e.kind,e.id,e.observedAt});
+        // Retain the bounded list: legacy SaveToDB has no exact commit
+        // acknowledgement. Reappending is idempotent, not proof of success.
+    }
 
     for (auto const& [source, settings] : m_charSettingsMap)
     {
