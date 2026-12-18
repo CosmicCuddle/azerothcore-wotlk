@@ -1341,7 +1341,23 @@ bool ExclusiveTravelPurchase()
         } while (std::chrono::steady_clock::now()<until);
         return X::Result::Busy;
     };
-    if (!X::Valid(p) || !Predicate(X::Fresh(p)) || X::ReadSettledTravelOperation(1251,1)) return false;
+    // Raw stage 13 alone cannot authorize the reference, even with the
+    // correct saved preference. Only synthetic audit data in this fixture.
+    if (!X::Valid(p) || Predicate(X::Fresh(p)) ||
+        attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected ||
+        X::ReadSettledTravelOperation(1251,1)) return false;
+    auto audit=CharacterDatabase.BeginTransaction();
+    audit->Append("INSERT INTO ip_alt_legacy_authorization"
+        "(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+        " VALUES (1252,1,13,2,'SYNTHETIC-REFERENCE-FIXTURE',1,1800000000)");
+    if (!Execute(audit) || !Predicate(X::Fresh(p))) return false;
+    auto revoke=CharacterDatabase.BeginTransaction();
+    revoke->Append("UPDATE ip_alt_legacy_authorization SET revoked=1,revision=2 WHERE character_guid=1252");
+    if (!Execute(revoke) || attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected)
+        return false;
+    auto restore=CharacterDatabase.BeginTransaction();
+    restore->Append("UPDATE ip_alt_legacy_authorization SET revoked=0,revision=3 WHERE character_guid=1252");
+    if (!Execute(restore) || !Predicate(X::Fresh(p))) return false;
     auto stale=p;
     --stale.quote.referenceVersion;
     if (attempt([&]{return X::Submit(stale);})!=X::Result::PreconditionRejected ||
@@ -1419,6 +1435,13 @@ bool ExclusiveVanillaPurchase()
         if (!after) return false;
         X::Plan p{q,before,*after,1800000002};
         if (!X::Valid(p) || !Predicate(X::Fresh(p))) return false;
+        // Audit ceiling below the quoted target must never be sufficient.
+        auto lower=CharacterDatabase.BeginTransaction();
+        lower->Append("UPDATE ip_alt_legacy_authorization SET ceiling=6,earned_final_mask=0,revision=revision+1 WHERE character_guid=1252");
+        if (!Execute(lower) || attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected) return false;
+        auto restore=CharacterDatabase.BeginTransaction();
+        restore->Append("UPDATE ip_alt_legacy_authorization SET ceiling=13,earned_final_mask=2,revision=revision+1 WHERE character_guid=1252");
+        if (!Execute(restore) || !Predicate(X::Fresh(p))) return false;
         auto stale=p;
         ++stale.quote.referenceVersion;
         if (attempt([&]{return X::Submit(stale);})!=X::Result::PreconditionRejected ||
