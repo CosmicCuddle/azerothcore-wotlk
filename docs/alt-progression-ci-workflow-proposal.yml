@@ -1,0 +1,299 @@
+# PROPOSAL ONLY. Not an active GitHub workflow. Requires CosmicCuddle's explicit review and installation.
+name: Cosmic Alt Progression - isolated MySQL tests only
+on:
+  push:
+    branches:
+      - test/alt-progression-disposable-mysql-20261216
+    paths:
+      - .github/workflows/cosmic-alt-progression-disposable-mysql-20261216.yml
+      - docs/alt-progression-ci-pins.json
+
+permissions:
+  contents: read
+jobs:
+  disposable-mysql:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout immutable revision manifest
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          sparse-checkout: docs/alt-progression-ci-pins.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Validate exact revision manifest
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          def unique_pairs(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("Duplicate revision key")
+                  result[key] = value
+              return result
+          path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
+          pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
+          assert isinstance(pins, dict) and set(pins) == {"core", "ip", "cs", "pb"}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key in ("core", "ip", "cs", "pb"):
+                  sha = pins[key]
+                  assert isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha), key
+                  print(f"{key}={sha}", file=out)
+                  print(f"Validated {key}: {sha}")
+          PY
+      - name: Checkout pinned Core
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pins.outputs.core }}
+          path: core
+          persist-credentials: false
+      - name: Checkout pinned Individual Progression
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: ${{ steps.pins.outputs.ip }}
+          path: ip
+          persist-credentials: false
+      - name: Checkout pinned Character Services
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: ${{ steps.pins.outputs.cs }}
+          path: cs
+          persist-credentials: false
+      - name: Checkout pinned Playerbots
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: ${{ steps.pins.outputs.pb }}
+          path: pb
+          persist-credentials: false
+      - name: Verify exact revisions and install isolated runner dependencies
+        env:
+          PIN_CORE: ${{ steps.pins.outputs.core }}
+          PIN_IP: ${{ steps.pins.outputs.ip }}
+          PIN_CS: ${{ steps.pins.outputs.cs }}
+          PIN_PB: ${{ steps.pins.outputs.pb }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C core rev-parse HEAD)" = "$PIN_CORE"
+          test "$(git -C ip rev-parse HEAD)" = "$PIN_IP"
+          test "$(git -C cs rev-parse HEAD)" = "$PIN_CS"
+          test "$(git -C pb rev-parse HEAD)" = "$PIN_PB"
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+      - name: Configure and compile only the approved test targets (-j8)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-build" \
+            -DAPPS_BUILD=auth-only -DSCRIPTS=none -DMODULES=none -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
+            -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
+            -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs"
+          cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_policy_build -j8
+          cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_db_build -j8
+      - name: Execute the eleven standalone tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/alt-build/alt-progression-tests"
+          for test in alt_character_write_ordering alt_ordered_character_transaction_dispatcher alt_character_session_leases alt_purchase_contract alt_purchase_readback alt_tariff_policy alt_travel_policy alt_reference_policy test_rep_capital_classic_grey test_rep_capital_grey_exceptions test_rep_capital_only; do
+            echo "RUN $test"
+            timeout 60 "$BIN/$test"
+            echo "PASS $test"
+          done
+      - name: Create fresh disposable MySQL and run real database tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          # Ubuntu-hosted runner is disposable; never connect to an external DB.
+          # Use its packaged MySQL, avoiding Docker Hub authentication entirely.
+          sudo systemctl start mysql
+          ROOT=(sudo mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          if ! "${ROOT[@]}" -N -e 'SELECT 1' >/dev/null 2>&1; then
+            # Standard GitHub Ubuntu runner's synthetic local root password.
+            ROOT=(env MYSQL_PWD=root mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          fi
+          mysql_root() { "${ROOT[@]}" "$@"; }
+          mysql_root -e 'SELECT VERSION(), @@sql_mode, @@port, @@bind_address'
+          test "$(mysql_root -N -e 'SELECT VERSION()' | cut -d. -f1-2)" = 8.0
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          port="$(mysql_root -N -e 'SELECT @@port')"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='ip_paid_harness'")" = 0
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM mysql.user WHERE User='harness'")" = 0
+          mysql_root <<'SQL'
+          CREATE DATABASE ip_paid_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER 'harness'@'127.0.0.1' IDENTIFIED BY 'harness';
+          CREATE USER 'harness'@'localhost' IDENTIFIED BY 'harness';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'127.0.0.1';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'localhost';
+          SQL
+          # The base schema may contain DROP TABLE; require empty new schema.
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ip_paid_harness'")" = 0
+          MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -e 'SELECT CURRENT_USER(), DATABASE(), VERSION()'
+          for f in "$GITHUB_WORKSPACE"/core/data/sql/base/db_characters/*.sql; do
+            mysql_root ip_paid_harness < "$f"
+          done
+          # Base updates.sql records 2026_06_01_00 as its final applied update.
+          # Apply the seven subsequent pinned Core character migrations in
+          # release order, BEFORE adding any synthetic characters/fixtures.
+          # This is a fresh runner-only schema, not the server updater.
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT MAX(name) FROM updates')" = 2026_06_01_00.sql
+          for migration in 2026_06_24_00.sql 2026_07_18_00.sql 2026_07_21_00.sql 2026_07_22_00.sql 2026_08_15_00.sql 2026_10_31_00.sql 2026_11_03_00.sql; do
+            f="$GITHUB_WORKSPACE/core/data/sql/updates/db_characters/$migration"
+            test -f "$f"
+            echo "APPLY pinned character migration $migration"
+            mysql_root ip_paid_harness < "$f"
+          done
+          test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='recovery_item' AND column_name IN ('ItemGuid','Source','Money','RandomPropertyId','Enchantments','CreatorGuid','Bound')")" = 7
+          test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='recovery_item_loot' AND engine='InnoDB'")" = 1
+          H="$GITHUB_WORKSPACE/ip/tests/db_harness"
+          for f in harness_setup.sql alt_purchase_schema_candidate.sql alt_purchase_assertions.sql alt_purchase_fixtures.sql alt_session_lease_schema.sql alt_session_lease_fixtures.sql alt_leased_effect_schema.sql alt_leased_purchase_fixtures.sql alt_leased_restart_fixtures.sql; do
+            echo "LOAD $f"
+            mysql_root ip_paid_harness < "$H/$f"
+          done
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
+          mysql_root ip_paid_harness < "$H/alt_managed_purchase_schema_candidate.sql"
+          # The real pool prepares its entire 486-statement catalogue, not just
+          # the statements used by these tests. Diagnose preparation without
+          # executing any of those statements or weakening safety guards.
+          export ALT_TEST_PORT="$port"
+          python3 - <<'PY'
+          import ast, os, pathlib, re, subprocess, sys
+          source = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "core/src/server/database/Database/Implementation/CharacterDatabase.cpp"
+          text = source.read_text()
+          pattern = r'PrepareStatement\(\s*(\w+)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),\s*(CONNECTION_\w+)\s*\);'
+          entries = re.findall(pattern, text)
+          assert len(entries) == text.count("PrepareStatement(") == 486, "unexpected statement catalogue"
+          command = ["mysql", "--no-defaults", "--protocol=tcp", "-h127.0.0.1", "-P"+os.environ["ALT_TEST_PORT"], "-uharness", "ip_paid_harness"]
+          env = dict(os.environ, MYSQL_PWD="harness")
+          permitted = {"CHAR_DEL_GUILD_MEMBER_WITHDRAW": "guild_member_withdraw", "CHAR_DEL_ALL_GM_TICKETS": "gm_ticket"}
+          missing = []
+          failures = []
+          for name, literal, flags in entries:
+              sql = "".join(ast.literal_eval(x) for x in re.findall(r'"(?:[^"\\]|\\.)*"', literal))
+              probe = "SET @probe=CONVERT(0x"+sql.encode().hex()+" USING utf8mb4); PREPARE probe FROM @probe; DEALLOCATE PREPARE probe;"
+              result = subprocess.run(command, input=probe, text=True, capture_output=True, env=env, timeout=10)
+              if result.returncode:
+                  print(f"PREPARE FAILED {name}: {result.stderr.strip()}", flush=True)
+                  if name in permitted and re.search(r"ERROR 1142 .*DROP command denied", result.stderr, re.I):
+                      missing.append(permitted[name])
+                  else:
+                      failures.append(name)
+          if failures:
+              print("Unresolved prepare failures:", failures, flush=True)
+              sys.exit(1)
+          pathlib.Path(os.environ["RUNNER_TEMP"], "alt_prepare_missing_drop").write_text("\n".join(missing)+"\n" if missing else "")
+          print(f"Prepared {len(entries)-len(missing)}/{len(entries)} statements; {len(missing)} expected table-specific permission omissions.", flush=True)
+          PY
+          # TRUNCATE requires DROP on its specific table. Only add the two
+          # known missing grants if the real PREPARE probe proves this error.
+          # Never grant schema-wide DROP, CREATE, ALTER or administrative rights.
+          while IFS= read -r table; do
+            case "$table" in guild_member_withdraw|gm_ticket) ;; *) exit 2;; esac
+            mysql_root -e "GRANT DROP ON ip_paid_harness.$table TO 'harness'@'127.0.0.1', 'harness'@'localhost'"
+            MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -e "PREPARE probe FROM 'TRUNCATE TABLE $table'; DEALLOCATE PREPARE probe;"
+            echo "PASS prepare-only permission correction: $table"
+          done < "$RUNNER_TEMP/alt_prepare_missing_drop"
+          # Confirm the exact first harness preimage before using the real pool.
+          test "$(MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -N -e "SELECT IF(BINARY DATABASE()=BINARY 'ip_paid_harness' AND EXISTS(SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=1000000) AND EXISTS(SELECT 1 FROM harness_checked_transaction WHERE id=1 AND value=10),1,0)")" = 1
+          CONN="127.0.0.1;$port;harness;harness;ip_paid_harness"
+          BIN="$RUNNER_TEMP/alt-build/alt-progression-tests"
+          for test in alt_checked_transaction alt_session_lease_harness alt_leased_purchase_lifecycle_harness; do
+            echo "RUN $test"
+            timeout 180 "$BIN/$test" "$CONN"
+            echo "PASS $test"
+          done
+          for phase in seed resolve-only retire-only resume; do
+            echo "RUN alt_leased_restart_harness $phase"
+            timeout 180 "$BIN/alt_leased_restart_harness" "$CONN" "$phase"
+            echo "PASS restart $phase"
+          done
+          echo 'RUN alt_bound_login_snapshot_harness'
+          timeout 180 "$BIN/alt_bound_login_snapshot_harness" "$CONN"
+          echo 'PASS alt_bound_login_snapshot_harness'
+          echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
+          # Fresh hosted runner is discarded after the job; no live DB cleanup.
+      - name: Isolated syntax checks of fifteen actual runtime translation units (no worldserver build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          # Configuration only: obtain real game/module include flags.
+          # Never build game, modules or worldserver targets, link, install,
+          # launch a server or access owner data in this step.
+          test ! -e "$GITHUB_WORKSPACE/core/modules/mod-individual-progression"
+          test ! -e "$GITHUB_WORKSPACE/core/modules/mod-character-services"
+          cp -a "$GITHUB_WORKSPACE/ip" "$GITHUB_WORKSPACE/core/modules/mod-individual-progression"
+          cp -a "$GITHUB_WORKSPACE/cs" "$GITHUB_WORKSPACE/core/modules/mod-character-services"
+          test ! -e "$GITHUB_WORKSPACE/core/modules/mod-playerbots"
+          cp -a "$GITHUB_WORKSPACE/pb" "$GITHUB_WORKSPACE/core/modules/mod-playerbots"
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-runtime-syntax" \
+            -DAPPS_BUILD=world-only -DSCRIPTS=none -DMODULES=static -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          python3 - <<'PY'
+          import concurrent.futures, json, os, pathlib, shlex, subprocess
+          root = pathlib.Path(os.environ["GITHUB_WORKSPACE"],"core").resolve()
+          build = pathlib.Path(os.environ["RUNNER_TEMP"],"alt-runtime-syntax").resolve()
+          sources = [
+              "src/server/game/Handlers/CharacterHandler.cpp",
+              "src/server/game/Server/WorldSession.cpp",
+              "src/server/game/Server/WorldSessionMgr.cpp",
+              "src/server/game/Entities/Player/PlayerSettings.cpp",
+              "src/server/game/Entities/Player/PlayerStorage.cpp",
+              "src/server/game/Entities/Player/Player.cpp","src/server/game/Reputation/ReputationMgr.cpp", "modules/mod-individual-progression/src/IndividualProgressionCapitalReputation.cpp",
+              "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
+              "modules/mod-individual-progression/src/IndividualProgression.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionPlayer.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionAwareness.cpp",
+              "modules/mod-character-services/src/CharacterServices.cpp",
+              "modules/mod-playerbots/src/Bot/PlayerbotMgr.cpp",
+          ]
+          entries = json.loads((build/"compile_commands.json").read_text())
+          def check(relative):
+              source = root/relative
+              matches = [e for e in entries if pathlib.Path(e["file"]).resolve() == source.resolve()]
+              assert len(matches) == 1, (relative,len(matches))
+              e = matches[0]
+              args = e.get("arguments") or shlex.split(e["command"])
+              assert pathlib.Path(args[0]).name == "clang++-18", args[0]
+              assert args.count("-c") == 1 and args.count("-o") == 1
+              assert "-fsyntax-only" not in args
+              output = args.index("-o")
+              del args[output:output+2]
+              args.remove("-c")
+              args.append("-fsyntax-only")
+              assert pathlib.Path(e["directory"]).resolve().is_relative_to(build)
+              print("SYNTAX CHECK",relative,flush=True)
+              result = subprocess.run(args,cwd=e["directory"],text=True,capture_output=True,timeout=300)
+              return relative,result.returncode,result.stdout,result.stderr
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+              results=list(pool.map(check,sources))
+          for relative,code,out,err in results:
+              print(out,err,sep="\n",end="\n")
+              print("PASS" if code==0 else "FAIL",relative,flush=True)
+          if any(code for _,code,_,_ in results):
+              raise SystemExit(1)
+          print("PASS fifteen runtime syntax checks; no objects, links or server build",flush=True)
+          PY
+# Trigger approved isolated MySQL testing
