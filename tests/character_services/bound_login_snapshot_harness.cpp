@@ -1718,7 +1718,7 @@ bool DurableOfflineReservation()
     seed->Append("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (1257,66007,1)");
     seed->Append("INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
         " VALUES (1257,1,7,1,'SYNTHETIC-RESERVATION-FIXTURE',1,1800000000)");
-    if (!Execute(seed)) return false;
+    if (!Execute(seed)) { std::puts("reservation fixture seed failed"); return false; }
     P::Quote q{9258,1257,1,9999,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
     P::Snapshot before{1257,1,40000000,P::StageBit(7),0,0,true,"0 0 0 1 0 0 0 0 "};
     auto after=P::ExpectedAfter(q,before,1800000004);
@@ -1735,20 +1735,32 @@ bool DurableOfflineReservation()
         } while (std::chrono::steady_clock::now()<until);
         return X::Result::Busy;
     };
-    if (X::SubmitOfflineReservation(p,false)!=X::Result::PreconditionRejected ||
-        !Predicate(X::Fresh(p)) ||
-        attempt([&]{return X::SubmitOfflineReservation(p,true);})!=X::Result::VerifiedCommit ||
-        !Predicate(X::ReservedBefore(p)) || MayLoadWithoutPendingPurchase(1257,true) ||
-        MayLoadWithoutPendingPurchase(1257,false) ||
-        X::ReadPendingCommittedExpansion(1257,1) ||
-        attempt([&]{return X::SubmitOfflineReservation(p,true);})!=X::Result::PreconditionRejected)
+    auto expect=[](bool ok,char const* stage)
+    {
+        std::printf("reservation %s: %s\n",stage,ok?"PASS":"FAIL");
+        return ok;
+    };
+    auto result=[&](X::Result actual,X::Result expected,char const* stage)
+    {
+        std::printf("reservation %s: result=%d expected=%d\n",stage,int(actual),int(expected));
+        return actual==expected;
+    };
+    if (!result(X::SubmitOfflineReservation(p,false),X::Result::PreconditionRejected,"detached guard") ||
+        !expect(Predicate(X::Fresh(p)),"fresh preimage") ||
+        !result(attempt([&]{return X::SubmitOfflineReservation(p,true);}),X::Result::VerifiedCommit,"reserve") ||
+        !expect(Predicate(X::ReservedBefore(p)),"reserved preimage") ||
+        !expect(!MayLoadWithoutPendingPurchase(1257,true),"admission on") ||
+        !expect(!MayLoadWithoutPendingPurchase(1257,false),"admission off") ||
+        !expect(!X::ReadPendingCommittedExpansion(1257,1),"not committed effect") ||
+        !result(attempt([&]{return X::SubmitOfflineReservation(p,true);}),X::Result::PreconditionRejected,"duplicate reservation"))
         return false;
     // A reserved-but-unpaid operation cannot use the ordinary payment lane.
-    if (attempt([&]{return X::SubmitAndSettleOffline(p,true);})!=X::Result::PreconditionRejected ||
-        X::CancelOfflineReservation(p,false)!=X::Result::PreconditionRejected ||
-        attempt([&]{return X::CancelOfflineReservation(p,true);})!=X::Result::VerifiedCommit ||
-        !Predicate(X::CancelledBeforeDebit(p)) || !MayLoadWithoutPendingPurchase(1257,true) ||
-        attempt([&]{return X::SubmitReservedAndSettleOffline(p,true);})!=X::Result::PreconditionRejected)
+    if (!result(attempt([&]{return X::SubmitAndSettleOffline(p,true);}),X::Result::PreconditionRejected,"ordinary lane refusal") ||
+        !result(X::CancelOfflineReservation(p,false),X::Result::PreconditionRejected,"cancel guard") ||
+        !result(attempt([&]{return X::CancelOfflineReservation(p,true);}),X::Result::VerifiedCommit,"cancel") ||
+        !expect(Predicate(X::CancelledBeforeDebit(p)),"unpaid cancellation proof") ||
+        !expect(MayLoadWithoutPendingPurchase(1257,true),"admission released") ||
+        !result(attempt([&]{return X::SubmitReservedAndSettleOffline(p,true);}),X::Result::PreconditionRejected,"cancelled replay"))
         return false;
     // New quote, distinct immutable operation. A prior cancellation cannot
     // be replayed or converted into a paid receipt.
@@ -1756,25 +1768,25 @@ bool DurableOfflineReservation()
     after=P::ExpectedAfter(q,before,1800000004);
     if (!after) return false;
     X::Plan next{q,before,*after,1800000004};
-    if (attempt([&]{return X::SubmitOfflineReservation(next,true);})!=X::Result::VerifiedCommit ||
-        !Predicate(X::ReservedBefore(next))) return false;
+    if (!result(attempt([&]{return X::SubmitOfflineReservation(next,true);}),X::Result::VerifiedCommit,"reserve successor") ||
+        !expect(Predicate(X::ReservedBefore(next)),"successor preimage")) return false;
     auto revoke=CharacterDatabase.BeginTransaction();
     revoke->Append("UPDATE ip_alt_legacy_authorization SET revoked=1 WHERE character_guid=1257");
-    if (!Execute(revoke) ||
-        attempt([&]{return X::SubmitReservedAndSettleOffline(next,true);})!=X::Result::PreconditionRejected ||
-        !Predicate(X::ReservedBefore(next)) || MayLoadWithoutPendingPurchase(1257,true)) return false;
+    if (!expect(Execute(revoke),"revoke eligibility") ||
+        !result(attempt([&]{return X::SubmitReservedAndSettleOffline(next,true);}),X::Result::PreconditionRejected,"revoked debit refusal") ||
+        !expect(Predicate(X::ReservedBefore(next)) && !MayLoadWithoutPendingPurchase(1257,true),"revoked reservation retained")) return false;
     auto restore=CharacterDatabase.BeginTransaction();
     restore->Append("UPDATE ip_alt_legacy_authorization SET revoked=0 WHERE character_guid=1257");
     if (!Execute(restore)) return false;
     auto fail=X::Build(next,true,true);
     X::AppendSettlement(fail,next,true,true);
     X::AppendSettlement(fail,next,true,true);
-    if (Execute(fail) || !Predicate(X::ReservedBefore(next)) ||
-        MayLoadWithoutPendingPurchase(1257,true)) return false;
-    if (attempt([&]{return X::SubmitReservedAndSettleOffline(next,true);})!=X::Result::VerifiedCommit ||
-        !Predicate(X::Settled(next)) || !MayLoadWithoutPendingPurchase(1257,true) ||
-        attempt([&]{return X::CancelOfflineReservation(next,true);})!=X::Result::PreconditionRejected ||
-        attempt([&]{return X::SubmitReservedAndSettleOffline(next,true);})!=X::Result::PreconditionRejected)
+    if (!expect(!Execute(fail),"injected rollback") ||
+        !expect(Predicate(X::ReservedBefore(next)) && !MayLoadWithoutPendingPurchase(1257,true),"rollback reservation retained")) return false;
+    if (!result(attempt([&]{return X::SubmitReservedAndSettleOffline(next,true);}),X::Result::VerifiedCommit,"settle") ||
+        !expect(Predicate(X::Settled(next)) && MayLoadWithoutPendingPurchase(1257,true),"settled proof and admission") ||
+        !result(attempt([&]{return X::CancelOfflineReservation(next,true);}),X::Result::PreconditionRejected,"settled cancel refusal") ||
+        !result(attempt([&]{return X::SubmitReservedAndSettleOffline(next,true);}),X::Result::PreconditionRejected,"settled replay refusal"))
         return false;
     return Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1257 AND money=15000000 AND online=0)"
         " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1257 AND quest IN (66008,10259))");
