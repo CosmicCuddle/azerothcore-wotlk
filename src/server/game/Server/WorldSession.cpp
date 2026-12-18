@@ -404,6 +404,16 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
 {
     // Mask any enclosing callback context during nested session updates.
     Acore::CharacterWriteOrdering::OwnerCallbackContext::Scope suppress(nullptr,nullptr,0);
+    // A detached controlled-relog buyer with a closed socket has no Player
+    // to move to the offline-session pool. Keep this session in the manager
+    // until its exact final-save future terminates. Do not run other packet
+    // handlers, script callbacks or purchase delivery on an abandoned socket.
+    if (fromWorldManager && updater.ProcessUnsafe() && !GetPlayer() &&
+        IsSocketClosed() && _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave)
+    {
+        PollControlledRelogSave(); // closed socket cancels delivery, never authorizes debit
+        return _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave;
+    }
     ///- Before we process anything:
     /// If necessary, kick the player because the client didn't send anything for too long
     /// (or they've been idling in character select)
@@ -637,6 +647,12 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
 
         if (!m_Socket)
         {
+            // The socket may have closed during this very update. Retain
+            // the manager-owned session and its admission guard until the
+            // final save completes; the next tick takes the cancellation path.
+            if (fromWorldManager && !GetPlayer() &&
+                _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave)
+                return true;
             return false;                                       //Will remove this session from the world session map
         }
     }
