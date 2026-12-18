@@ -5509,7 +5509,10 @@ bool Player::LoadFromDB(ObjectGuid playerGuid, CharacterDatabaseQueryHolder cons
     InitTaxiNodesForLevel();
     InitRunes();
 
+    m_rejectLoadFromDB = false;
     sScriptMgr->OnPlayerLoadFromDB(this);
+    if (m_rejectLoadFromDB)
+        return false;
 
     // make sure the unit is considered out of combat for proper loading
     ClearInCombat();
