@@ -2125,6 +2125,8 @@ public:
 
     WorldLocation& GetTeleportDest() { return teleportStore_dest; }
     [[nodiscard]] bool IsBeingTeleported() const { return mSemaphoreTeleport_Near != 0 || mSemaphoreTeleport_Far != 0; }
+    // Read-only pending teleport state for owning-map optional action preflight.
+    [[nodiscard]] bool HasPendingTeleport() const { return IsBeingTeleported() || HasDelayedTeleport(); }
     [[nodiscard]] bool IsBeingTeleportedNear() const { return mSemaphoreTeleport_Near != 0; }
     [[nodiscard]] bool IsBeingTeleportedFar() const { return mSemaphoreTeleport_Far != 0; }
     void SetSemaphoreTeleportNear(time_t tm) { mSemaphoreTeleport_Near = tm; }

@@ -761,6 +761,10 @@ Spell::~Spell()
     delete m_spellValue;
 
     CheckEffectExecuteData();
+
+    // No game callbacks; the optional receipt outlives this exact spell.
+    if (_retirementReceipt)
+        _retirementReceipt->MarkRetired();
 }
 
 void Spell::InitExplicitTargets(SpellCastTargets const& targets)

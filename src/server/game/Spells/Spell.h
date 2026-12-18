@@ -24,6 +24,8 @@
 #include "PathGenerator.h"
 #include "SharedDefines.h"
 #include "SpellInfo.h"
+#include "SpellCastRetirementReceipt.h"
+#include <memory>
 #include "Unit.h"
 
 class Unit;
@@ -298,6 +300,7 @@ class Spell
 {
     friend void Unit::SetCurrentCastedSpell(Spell* pSpell);
     friend class SpellScript;
+    friend class WorldObject;
 public:
     Spell(WorldObject* caster, SpellInfo const* info, TriggerCastFlags triggerFlags, ObjectGuid originalCasterGUID = ObjectGuid::Empty, bool skipCheck = false);
     ~Spell();
@@ -800,6 +803,7 @@ public:
     int32 m_timer;
 
     SpellEvent* _spellEvent;
+    std::shared_ptr<SpellCastRetirementReceipt> _retirementReceipt;
     TriggerCastFlags _triggeredCastFlags;
     bool _fromPreDeathAura{false};
     bool _suppressCastItemConsumption{false};
