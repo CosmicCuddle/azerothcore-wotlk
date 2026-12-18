@@ -1754,14 +1754,47 @@ bool DurableOfflineReservation()
         !expect(!X::ReadPendingCommittedExpansion(1257,1),"not committed effect") ||
         !result(attempt([&]{return X::SubmitOfflineReservation(p,true);}),X::Result::PreconditionRejected,"duplicate reservation"))
         return false;
+    // Reconstruct from durable journal only, as a new process would.
+    // No original in-memory quote is passed into the recovery reader.
+    auto recovered=X::ReadPendingUnpaidReservation(1257,1,X::RecoveryKind::Expansion);
+    if (!expect(recovered && recovered->quote.operationId==9258 &&
+        P::SameSnapshot(recovered->before,p.before) && P::SameSnapshot(recovered->after,p.after),
+        "durable unpaid reconstruction") ||
+        !expect(!X::ReadPendingUnpaidReservation(1257,2,X::RecoveryKind::Expansion) &&
+            !X::ReadPendingUnpaidReservation(1257,1,X::RecoveryKind::Travel),"wrong owner or service refusal"))
+        return false;
+    auto change=CharacterDatabase.BeginTransaction();
+    change->Append("UPDATE characters SET money=39999999 WHERE guid=1257");
+    if (!expect(Execute(change),"alter preimage") ||
+        !expect(!X::ReadPendingUnpaidReservation(1257,1,X::RecoveryKind::Expansion),
+            "changed preimage cannot recover") ||
+        !result(attempt([&]{return X::CancelOfflineReservation(*recovered,true);}),
+            X::Result::PreconditionRejected,"changed preimage cannot cancel") ||
+        !expect(!MayLoadWithoutPendingPurchase(1257,true),"changed preimage held"))
+        return false;
+    auto restorePreimage=CharacterDatabase.BeginTransaction();
+    restorePreimage->Append("UPDATE characters SET money=40000000 WHERE guid=1257");
+    if (!Execute(restorePreimage)) return false;
+    // Startup cancellation is permitted even if eligibility was revoked;
+    // no new purchase is authorized by recovery.
+    auto revokeFirst=CharacterDatabase.BeginTransaction();
+    revokeFirst->Append("UPDATE ip_alt_legacy_authorization SET revoked=1 WHERE character_guid=1257");
+    if (!Execute(revokeFirst)) return false;
+    recovered=X::ReadPendingUnpaidReservation(1257,1,X::RecoveryKind::Expansion);
+    if (!expect(bool(recovered),"revoked eligibility remains cancellable")) return false;
     // A reserved-but-unpaid operation cannot use the ordinary payment lane.
     if (!result(attempt([&]{return X::SubmitAndSettleOffline(p,true);}),X::Result::PreconditionRejected,"ordinary lane refusal") ||
         !result(X::CancelOfflineReservation(p,false),X::Result::PreconditionRejected,"cancel guard") ||
-        !result(attempt([&]{return X::CancelOfflineReservation(p,true);}),X::Result::VerifiedCommit,"cancel") ||
+        !result(attempt([&]{return X::CancelOfflineReservation(*recovered,true);}),X::Result::VerifiedCommit,"cancel reconstructed unpaid reservation") ||
         !expect(Predicate(X::CancelledBeforeDebit(p)),"unpaid cancellation proof") ||
         !expect(MayLoadWithoutPendingPurchase(1257,true),"admission released") ||
         !result(attempt([&]{return X::SubmitReservedAndSettleOffline(p,true);}),X::Result::PreconditionRejected,"cancelled replay"))
         return false;
+    if (!expect(!X::ReadPendingUnpaidReservation(1257,1,X::RecoveryKind::Expansion),
+        "cancelled reservation not recoverable")) return false;
+    auto restoreFirst=CharacterDatabase.BeginTransaction();
+    restoreFirst->Append("UPDATE ip_alt_legacy_authorization SET revoked=0 WHERE character_guid=1257");
+    if (!Execute(restoreFirst)) return false;
     // New quote, distinct immutable operation. A prior cancellation cannot
     // be replayed or converted into a paid receipt.
     q.operationId=9259;
@@ -1784,7 +1817,8 @@ bool DurableOfflineReservation()
     if (!expect(!Execute(fail),"injected rollback") ||
         !expect(Predicate(X::ReservedBefore(next)) && !MayLoadWithoutPendingPurchase(1257,true),"rollback reservation retained")) return false;
     if (!result(attempt([&]{return X::SubmitReservedAndSettleOffline(next,true);}),X::Result::VerifiedCommit,"settle") ||
-        !expect(Predicate(X::Settled(next)) && MayLoadWithoutPendingPurchase(1257,true),"settled proof and admission") ||
+        !expect(Predicate(X::Settled(next)) && MayLoadWithoutPendingPurchase(1257,true) &&
+            !X::ReadPendingUnpaidReservation(1257,1,X::RecoveryKind::Expansion),"settled proof and admission") ||
         !result(attempt([&]{return X::CancelOfflineReservation(next,true);}),X::Result::PreconditionRejected,"settled cancel refusal") ||
         !result(attempt([&]{return X::SubmitReservedAndSettleOffline(next,true);}),X::Result::PreconditionRejected,"settled replay refusal"))
         return false;
