@@ -326,6 +326,21 @@ void DatabaseWorkerPool<T>::DirectCommitTransaction(SQLTransaction<T>& transacti
 }
 
 template <class T>
+bool DatabaseWorkerPool<T>::DirectCommitTransactionWithResult(SQLTransaction<T>& transaction)
+{
+    if (!transaction || !transaction->GetSize())
+        return false;
+
+    T* connection = GetFreeConnection();
+    // No automatic replay after ambiguous COMMIT. Caller reconciles durable state.
+    int const errorCode = connection->ExecuteTransaction(transaction);
+    if (errorCode)
+        transaction->Cleanup();
+    connection->Unlock();
+    return errorCode == 0;
+}
+
+template <class T>
 PreparedStatement<T>* DatabaseWorkerPool<T>::GetPreparedStatement(PreparedStatementIndex index)
 {
     return new PreparedStatement<T>(index, _preparedStatementSize[index]);
