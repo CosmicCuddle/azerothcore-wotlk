@@ -616,6 +616,7 @@ void WorldSession::HandleCharCreateOpcode(WorldPacket& recvData)
 
 void WorldSession::HandleCharDeleteOpcode(WorldPacket& recvData)
 {
+    if (HasControlledRelogSavePending()) { SendCharDelete(CHAR_DELETE_FAILED); return; }
     ObjectGuid guid;
     recvData >> guid;
 
@@ -686,6 +687,11 @@ void WorldSession::HandleCharDeleteOpcode(WorldPacket& recvData)
 
 void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
 {
+    if (HasControlledRelogSavePending())
+    {
+        SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+        return;
+    }
     if (!sWorld->getBoolConfig(CONFIG_REALM_LOGIN_ENABLED))
     {
         SendCharLoginFailed(LoginFailureReason::NoWorld);
@@ -879,6 +885,7 @@ SQLQueryHolderCallback& WorldSession::QueueCharacterLoginQuery(std::shared_ptr<L
 
 void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
 {
+    if (HasControlledRelogSavePending()) return;
     using Mode = Acore::CharacterWriteOrdering::LoginReadMode;
     bool purchaseSchemaRequired=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false);
     if (holder._submission.IsBound())
@@ -1524,6 +1531,7 @@ void WorldSession::HandleCharRenameOpcode(WorldPacket& recvData)
 
 void WorldSession::HandleCharRenameCallBack(std::shared_ptr<CharacterRenameInfo> renameInfo, PreparedQueryResult result)
 {
+    if (HasControlledRelogSavePending()) { SendCharRename(CHAR_CREATE_ERROR,renameInfo.get()); return; }
     if (!result)
     {
         SendCharRename(CHAR_CREATE_ERROR, renameInfo.get());
@@ -1813,6 +1821,7 @@ void WorldSession::HandleCharCustomize(WorldPacket& recvData)
 
 void WorldSession::HandleCharCustomizeCallback(std::shared_ptr<CharacterCustomizeInfo> customizeInfo, PreparedQueryResult result)
 {
+    if (HasControlledRelogSavePending()) { SendCharCustomize(CHAR_CREATE_ERROR,customizeInfo.get()); return; }
     if (!result)
     {
         SendCharCustomize(CHAR_CREATE_ERROR, customizeInfo.get());
@@ -2128,6 +2137,7 @@ void WorldSession::HandleCharFactionOrRaceChange(WorldPacket& recvData)
 
 void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<CharacterFactionChangeInfo> factionChangeInfo, PreparedQueryResult result)
 {
+    if (HasControlledRelogSavePending()) { SendCharFactionChange(CHAR_CREATE_ERROR,factionChangeInfo.get()); return; }
     if (!result)
     {
         SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());

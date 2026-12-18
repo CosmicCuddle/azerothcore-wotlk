@@ -201,6 +201,8 @@ public:
     // transaction must contain only reviewed server-built raw DML.
     // No waiting for queue drain, no legacy transaction retry.
     enum class ExclusiveIdleResult { Unavailable, Busy, PreconditionRejected, VerifiedCommit, Uncertain };
+    // Actual connection count; pool lifecycle is fixed while sessions run.
+    [[nodiscard]] bool HasSingleAsyncConnection() const { return _connections[IDX_ASYNC].size()==1; }
     [[nodiscard]] ExclusiveIdleResult TryExclusiveIdleTransactionOnce(
         std::string_view precondition,SQLTransaction<T> const& transaction,
         std::string_view committedProof);

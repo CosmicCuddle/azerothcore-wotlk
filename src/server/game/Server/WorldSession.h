@@ -39,6 +39,8 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <optional>
+#include <chrono>
 #include <utility>
 
 namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; }
@@ -1277,6 +1279,14 @@ public:                                                 // opcodes handlers
     // Preview only: acquire a value plan asynchronously from the exact
     // current owner and preference. Does not reserve, submit or charge.
     bool QueueManagedReferencePreview(uint8 requestedMode);
+
+#define COSMIC_CONTROLLED_RELOG_SAVE_API_VERSION 1
+    // Value-only operation identity. This stage only performs logout and
+    // final-save acknowledgement, not payment or entitlement changes.
+    bool QueueControlledRelogSave(uint64 operationId,bool (*revalidate)(Player*,uint64));
+    bool HasControlledRelogSavePending() const;
+    bool HasVerifiedControlledRelogSave(uint64 operationId,uint32 guid,uint32 account) const;
+    void CancelControlledRelogSave();
     [[nodiscard]] bool CanRequestManagedReferenceChoice() const { return _managedReferenceWriterCoverage.load(); }
     // The module supplies a stable, noncapturing policy callback, rechecked
     // on the exact world-owner callback before submitting the choice.
@@ -1321,6 +1331,19 @@ private:
     };
     ExclusiveReferenceChoiceRequest _exclusiveReferenceChoice;
     void PollExclusiveReferenceChoice();
+    enum class ControlledRelogPhase : uint8 { None, Queued, Detaching, WaitingSave, Ready };
+    struct ControlledRelogSaveRequest
+    {
+        ControlledRelogPhase phase=ControlledRelogPhase::None;
+        uint64 operation=0,generation=0;
+        uint32 guid=0,account=0;
+        bool (*revalidate)(Player*,uint64)=nullptr;
+        bool removedFromMap=false;
+        std::optional<TransactionFuture> finalSave;
+        std::chrono::steady_clock::time_point readyUntil;
+    };
+    ControlledRelogSaveRequest _controlledRelogSave;
+    void PollControlledRelogSave();
     bool _managedReferenceBlockedReported=false;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _submittedManagedReferenceChange;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _preparedManagedReferenceChange;

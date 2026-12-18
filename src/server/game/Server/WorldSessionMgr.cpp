@@ -391,6 +391,15 @@ void WorldSessionMgr::AddSession_(WorldSession* session)
         return;
     }
 
+    // Do not replace a connected controlled-relog session while its
+    // final save is pending. This save-only lane does not charge gold.
+    if (auto* existing=FindSession(session->GetAccountId()); existing && existing->HasControlledRelogSavePending())
+    {
+        session->KickPlayer("Controlled character relog save pending");
+        delete session;
+        return;
+    }
+
     // The exclusive purchase lane is not a managed coordinator owner.
     // Inspect existing attached buyers before duplicate login can kick or
     // destroy them. An absent experimental schema remains legacy-safe.

@@ -835,7 +835,20 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
                 _player->SetUInt32Value(PLAYER_FIELD_BUYBACK_PRICE_1 + eslot, 0);
                 _player->SetUInt32Value(PLAYER_FIELD_BUYBACK_TIMESTAMP_1 + eslot, 0);
             }
-            _player->SaveToDB(false, true);
+            if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !redirecting &&
+                _controlledRelogSave.guid==_player->GetGUID().GetCounter() &&
+                _controlledRelogSave.account==GetAccountId())
+            {
+                // Same ordinary full-save preparation and retry semantics,
+                // but retain the acknowledgement of this exact transaction.
+                auto tx=CharacterDatabase.BeginTransaction();
+                auto prepared=_player->PrepareFullSaveTransaction(tx,false,true);
+                auto ack=CharacterDatabase.AsyncCommitTransaction(tx);
+                if (prepared!=Player::FullSavePreparation::DeferredTeleport)
+                    _controlledRelogSave.finalSave.emplace(std::move(ack.m_future));
+            }
+            else
+                _player->SaveToDB(false, true);
         }
 
         ///- Leave all channels before player delete...
@@ -881,6 +894,9 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
         {
             _map->RemovePlayerFromMap(_player, true);
             _map->AfterPlayerUnlinkFromMap();
+            if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching &&
+                _controlledRelogSave.guid==playerGuid.GetCounter())
+                _controlledRelogSave.removedFromMap=true;
         }
 
         SetPlayer(nullptr); // pointer already deleted
@@ -903,6 +919,15 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
     m_playerSave = false;
     m_playerRecentlyLogout = true;
     SetLogoutStartTime(0);
+    if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching)
+    {
+        if (save && !redirecting && !GetPlayer() && _controlledRelogSave.removedFromMap &&
+            _controlledRelogSave.finalSave && _controlledRelogSave.finalSave->valid() &&
+            _altOwnerAttachmentGeneration==_controlledRelogSave.generation+1)
+            _controlledRelogSave.phase=ControlledRelogPhase::WaitingSave;
+        else
+            CancelControlledRelogSave();
+    }
 }
 
 /// Kick a player out of the World
@@ -1440,6 +1465,8 @@ void WorldSession::SetPlayer(Player* player)
             ++_altOwnerAttachmentGeneration;
         _managedReferencePreviewPending=false;
         _exclusiveReferenceChoice={};
+        if (!(_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !player))
+            CancelControlledRelogSave();
         _managedReferenceWriterCoverage.store(false);
         _managedReferenceBlockedReported=false;
         // The coordinator retains the durable operation for recovery.
@@ -1612,6 +1639,129 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
     return true;
 }
 
+bool WorldSession::HasControlledRelogSavePending() const
+{
+    return _controlledRelogSave.phase!=ControlledRelogPhase::None;
+}
+
+void WorldSession::CancelControlledRelogSave()
+{
+    _controlledRelogSave={};
+}
+
+bool WorldSession::QueueControlledRelogSave(uint64 operationId,bool (*revalidate)(Player*,uint64))
+{
+    auto* player=GetPlayer();
+    if (!operationId || !revalidate || !player || HasControlledRelogSavePending() ||
+        _exclusiveReferenceChoice.eligible || _managedReferencePreviewPending ||
+        _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
+        CanRequestManagedReferenceChoice() ||
+        !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) ||
+        !CharacterDatabase.HasSingleAsyncConnection() || sToCloud9Sidecar->ClusterModeEnabled() ||
+        !player->HasPaidExpansionSnapshotLoad() || IsHeadless() || IsKicked() || IsSocketClosed() ||
+        PlayerLoading() || IsLoggingOut() || GetSecurity()!=SEC_PLAYER || player->IsGameMaster() ||
+        _altOwnerAttachmentGeneration>=std::numeric_limits<uint64>::max()-1)
+        return false;
+    _controlledRelogSave.phase=ControlledRelogPhase::Queued;
+    _controlledRelogSave.operation=operationId;
+    _controlledRelogSave.generation=_altOwnerAttachmentGeneration;
+    _controlledRelogSave.guid=player->GetGUID().GetCounter();
+    _controlledRelogSave.account=GetAccountId();
+    _controlledRelogSave.revalidate=revalidate;
+    return true;
+}
+
+void WorldSession::PollControlledRelogSave()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto& request=_controlledRelogSave;
+    if (request.phase==ControlledRelogPhase::None) return;
+    auto refuse=[this]
+    {
+        if (auto* p=GetPlayer())
+            p->SendSystemMessage("Controlled relog unavailable. No purchase was submitted.");
+        CancelControlledRelogSave();
+    };
+    bool allowed=!IsSocketClosed() && !IsKicked() && !IsHeadless() &&
+        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) &&
+        sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) &&
+        CharacterDatabase.HasSingleAsyncConnection() && !sToCloud9Sidecar->ClusterModeEnabled();
+    if (!allowed)
+    {
+        if (request.phase!=ControlledRelogPhase::WaitingSave) { refuse(); return; }
+        // Cancellation while waiting does not release the admission guard
+        // before the ordinary save result has arrived.
+        request.revalidate=nullptr;
+    }
+    if (request.phase==ControlledRelogPhase::Queued)
+    {
+        auto* player=GetPlayer();
+        if (request.generation!=_altOwnerAttachmentGeneration ||
+            !IsAltProgressionOwnerCallback(player) || IsLoggingOut() ||
+            player->GetGUID().GetCounter()!=request.guid || GetAccountId()!=request.account ||
+            !player->IsAlive() || player->IsInCombat() || player->IsInFlight() ||
+            player->GetTradeData() || player->GetLootGUID() || player->duel ||
+            player->HasAura(9454) || player->GetVehicle() || !player->FindMap() ||
+            player->m_movementInfo.HasMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR) ||
+            sWorldSessionMgr->FindSession(request.account)!=this ||
+            sWorldSessionMgr->FindOfflineSession(request.account) ||
+            sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid) ||
+            !W::MayLoadWithoutPendingPurchase(request.guid,true) ||
+            !request.revalidate || !request.revalidate(player,request.operation))
+        {
+            refuse(); return;
+        }
+        request.phase=ControlledRelogPhase::Detaching;
+        WorldPackets::Character::LogoutResponse response;
+        response.LogoutResult=0;
+        response.Instant=true;
+        SendPacket(response.Write());
+        // Use the actual normal logout, not a synthetic online flag.
+        LogoutPlayer(true);
+        return;
+    }
+    if (request.phase==ControlledRelogPhase::WaitingSave)
+    {
+        if (!request.finalSave || !request.finalSave->valid()) { refuse(); return; }
+        if (request.finalSave->wait_for(std::chrono::seconds(0))!=std::future_status::ready)
+            return;
+        bool saved=false;
+        try { saved=request.finalSave->get(); } catch (...) { saved=false; }
+        request.finalSave.reset();
+        if (!saved || !request.revalidate || GetPlayer() || PlayerLoading() || PlayerLogout() ||
+            request.generation+1!=_altOwnerAttachmentGeneration ||
+            !request.removedFromMap || GetAccountId()!=request.account ||
+            !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+            sWorldSessionMgr->FindSession(request.account)!=this ||
+            sWorldSessionMgr->FindOfflineSession(request.account) ||
+            sWorldSessionMgr->FindOfflineSessionForCharacterGUID(request.guid) ||
+            ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(request.guid)) ||
+            sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid))
+        {
+            refuse(); return;
+        }
+        request.phase=ControlledRelogPhase::Ready;
+        request.readyUntil=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    }
+    if (request.phase==ControlledRelogPhase::Ready &&
+        std::chrono::steady_clock::now()>=request.readyUntil)
+        refuse(); // No payment caller yet. Never strand character selection.
+}
+
+bool WorldSession::HasVerifiedControlledRelogSave(uint64 operationId,uint32 guid,uint32 account) const
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto const& request=_controlledRelogSave;
+    return request.phase==ControlledRelogPhase::Ready &&
+        request.operation==operationId && request.guid==guid && request.account==account &&
+        GetAccountId()==account && request.generation+1==_altOwnerAttachmentGeneration &&
+        request.removedFromMap && !GetPlayer() && !PlayerLoading() && !PlayerLogout() &&
+        !IsSocketClosed() && !IsKicked() && !IsHeadless() &&
+        std::chrono::steady_clock::now()<request.readyUntil &&
+        W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration);
+}
+
 bool WorldSession::QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*),
     uint32 requestedReference,uint64 authorizationRevision)
 {
@@ -1621,7 +1771,7 @@ bool WorldSession::QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*elig
     if (!eligible || !player || !eligible(player) ||
         !((requestedMode==1 && requestedReference && requestedReference!=player->GetGUID().GetCounter() && authorizationRevision) ||
           ((requestedMode==0 || requestedMode==2) && !requestedReference && !authorizationRevision)) ||
-        _exclusiveReferenceChoice.eligible || _managedReferencePreviewPending ||
+        HasControlledRelogSavePending() || _exclusiveReferenceChoice.eligible || _managedReferencePreviewPending ||
         _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
         CanRequestManagedReferenceChoice() ||
         !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
@@ -1875,6 +2025,7 @@ void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
     {
         PollManagedReferenceChoice();
         PollExclusiveReferenceChoice();
+        PollControlledRelogSave();
     }
 }
 
