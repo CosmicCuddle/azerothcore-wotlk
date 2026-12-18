@@ -1612,13 +1612,15 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
     return true;
 }
 
-bool WorldSession::QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*))
+bool WorldSession::QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*),
+    uint32 requestedReference,uint64 authorizationRevision)
 {
     auto* player=GetPlayer();
     // Only the thread-unsafe gossip select path queues a value request.
     // No database mutation or Player pointer is retained here.
     if (!eligible || !player || !eligible(player) ||
-        (requestedMode!=0 && requestedMode!=2) ||
+        !((requestedMode==1 && requestedReference && requestedReference!=player->GetGUID().GetCounter() && authorizationRevision) ||
+          ((requestedMode==0 || requestedMode==2) && !requestedReference && !authorizationRevision)) ||
         _exclusiveReferenceChoice.eligible || _managedReferencePreviewPending ||
         _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
         CanRequestManagedReferenceChoice() ||
@@ -1628,7 +1630,7 @@ bool WorldSession::QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*elig
         GetSecurity()!=SEC_PLAYER || player->IsGameMaster())
         return false;
     _exclusiveReferenceChoice={_altOwnerAttachmentGeneration,player->GetGUID().GetCounter(),
-        GetAccountId(),requestedMode,eligible};
+        GetAccountId(),requestedMode,eligible,requestedReference,authorizationRevision};
     return true;
 }
 
@@ -1655,13 +1657,23 @@ void WorldSession::PollExclusiveReferenceChoice()
         " AND BINARY TABLE_NAME IN ('ip_alt_reference','ip_alt_active_operation','cosmic_character_owner_active')");
     if (!schema || schema->GetRowCount()!=1 || schema->Fetch()[0].IsNull() ||
         schema->Fetch()[0].Get<uint64>()!=3) { unavailable(); return; }
+    if (request.mode==1)
+    {
+        auto legacy=CharacterDatabase.Query(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
+            " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME='ip_alt_legacy_authorization'");
+        if (!legacy || legacy->GetRowCount()!=1 || legacy->Fetch()[0].IsNull() ||
+            legacy->Fetch()[0].Get<uint64>()!=1) { unavailable(); return; }
+    }
     auto plan=R::Decode(request.guid,request.account,request.mode,
-        CharacterDatabase.Query(R::ReadSql(request.guid,request.account)));
+        CharacterDatabase.Query(R::ReadSql(request.guid,request.account)),
+        request.requestedReference,request.authorizationRevision);
     if (!plan) { unavailable(); return; }
     auto result=R::Submit(*plan);
     if (result==R::Result::VerifiedCommit)
         current->SendSystemMessage(request.mode==0
             ? "Automatic reference preference saved. Eligible characters must still be verified."
+            : request.mode==1 ? "Your chosen reference has been saved. Your progression has not changed."
             : "Reference unlinked. Your progression has not changed.");
     else if (result==R::Result::Uncertain)
         current->SendSystemMessage("Reference change could not be confirmed. Review your saved preference before making another choice. No gold was charged.");

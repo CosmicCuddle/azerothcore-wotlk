@@ -1270,9 +1270,10 @@ public:                                                 // opcodes handlers
     // Free reference preference only; the normal admission caller must
     // independently verify ongoing reference writer coverage. No inference
     // from a snapshot, config option or mere local coordinator identity.
-#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 4
+#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 5
     // Separate free preference lane for experimental snapshot characters.
-    bool QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*));
+    bool QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*),
+        uint32 requestedReference=0,uint64 authorizationRevision=0);
     // Preview only: acquire a value plan asynchronously from the exact
     // current owner and preference. Does not reserve, submit or charge.
     bool QueueManagedReferencePreview(uint8 requestedMode);
@@ -1315,6 +1316,8 @@ private:
         uint32 guid=0,account=0;
         uint8 mode=0;
         bool (*eligible)(Player*)=nullptr;
+        uint32 requestedReference=0;
+        uint64 authorizationRevision=0;
     };
     ExclusiveReferenceChoiceRequest _exclusiveReferenceChoice;
     void PollExclusiveReferenceChoice();
