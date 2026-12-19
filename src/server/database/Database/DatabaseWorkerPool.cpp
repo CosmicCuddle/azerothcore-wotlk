@@ -50,7 +50,8 @@ namespace
 
     // CSA-CLA-001 reviewed protected-statement set, version
     // Fence::ProtectedStatementSetVersion. Character-scoped writes of money,
-    // ownership/deletion, rewarded quest markers and character settings.
+    // ownership/deletion, rewarded quest markers, active hidden IP markers
+    // (ordinary active quests remain neutral), and character settings.
     // Additive money is included on purpose: it is not a stale overwrite,
     // but it changes the debited balance and has no exemption while a
     // purchase is unresolved. Statements not listed here do not write these
@@ -66,6 +67,9 @@ namespace
             {CHAR_UPD_DELETE_INFO, 0},
             {CHAR_UDP_RESTORE_DELETE_INFO, 2},
             {CHAR_DEL_CHARACTER, 0},
+            {CHAR_DEL_CHAR_QUESTSTATUS, 0},
+            {CHAR_REP_CHAR_QUESTSTATUS, 0, 1},
+            {CHAR_DEL_CHAR_QUESTSTATUS_BY_QUEST, 0, 1},
             {CHAR_DEL_CHAR_QUESTSTATUS_REWARDED, 0},
             {CHAR_INS_CHAR_QUESTSTATUS_REWARDED, 0},
             {CHAR_DEL_CHAR_QUESTSTATUS_REWARDED_BY_QUEST, 0},

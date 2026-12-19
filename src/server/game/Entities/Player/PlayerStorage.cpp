@@ -7739,6 +7739,7 @@ void Player::AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirt
                     stmt->SetData(index++, statusItr->second.ItemCount[i]);
 
                 stmt->SetData(index, statusItr->second.PlayerCount);
+                BindCharacterWriteToken(stmt);
                 trans->Append(stmt);
             }
         }
@@ -7747,6 +7748,7 @@ void Player::AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirt
             stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_QUESTSTATUS_BY_QUEST);
             stmt->SetData(0, GetGUID().GetRawValue());
             stmt->SetData(1, saveItr->first);
+            BindCharacterWriteToken(stmt);
             trans->Append(stmt);
         }
     }

@@ -65,13 +65,15 @@ namespace Acore::CharacterWriteOrdering::Fence
 
     // ---- Statement classification --------------------------------------
     // Version of the reviewed protected-statement set (DatabaseWorkerPool.cpp).
-    inline constexpr std::uint32_t ProtectedStatementSetVersion = 3;
+    inline constexpr std::uint32_t ProtectedStatementSetVersion = 4;
     inline constexpr std::int16_t LastParameter = -1;
 
     struct ProtectedStatement
     {
         std::uint32_t index;
         std::int16_t guidParameter; // zero-based, or LastParameter
+        // Optional quest parameter: protect only hidden IP marker writes.
+        std::optional<std::size_t> markerQuestParameter{};
     };
 
     enum class ElementKind : std::uint8_t
@@ -99,6 +101,15 @@ namespace Acore::CharacterWriteOrdering::Fence
             [index](ProtectedStatement const& s) { return s.index == index; });
         if (it == table.end())
             return {ElementKind::Unprotected, 0};
+        if (it->markerQuestParameter)
+        {
+            auto const pos = *it->markerQuestParameter;
+            if (pos >= parameters.size() || !parameters[pos] || !*parameters[pos] ||
+                *parameters[pos] > std::numeric_limits<std::uint32_t>::max())
+                return {ElementKind::Malformed, 0};
+            if (*parameters[pos] < 66001 || *parameters[pos] > 66018)
+                return {ElementKind::Unprotected, 0};
+        }
         if (parameters.empty())
             return {ElementKind::Malformed, 0};
         std::size_t position = it->guidParameter == LastParameter ? parameters.size() - 1 :

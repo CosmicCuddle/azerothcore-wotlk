@@ -2381,6 +2381,40 @@ static bool FirstLoadStaleSaveRefused()
             Acore::CharacterWriteOrdering::Fence::BeginResult::Quarantined;
 }
 
+// Active hidden markers are part of the paid catch-up precondition.
+// Old prepared deletes must not erase that preimage after a new load.
+static bool ActiveMarkerWriterFence()
+{
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1290,94,'AltTest1290',1,1,0,60,1000,'',0,0)");
+    seed->Append("INSERT INTO character_queststatus(guid,quest,status,explored,timer) VALUES (1290,66001,3,0,0),(1290,10259,3,0,0)");
+    if (!Execute(seed)) return false;
+    auto first=CharacterLoadLease::Acquire(1290);
+    if (!first) return false;
+    auto prepare=[&](uint32 quest)
+    {
+        auto tx=CharacterDatabase.BeginTransaction();
+        auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_QUESTSTATUS_BY_QUEST);
+        stmt->SetData(0,1290u);
+        stmt->SetData(1,quest);
+        stmt->BindCharacterWriteToken(first->Token());
+        tx->Append(stmt);
+        return tx;
+    };
+    auto stale=prepare(66001);
+    auto ordinary=prepare(10259);
+    first.reset();
+    auto next=CharacterLoadLease::Acquire(1290);
+    if (!next || !Execute(ordinary) ||
+        !Predicate("NOT EXISTS (SELECT 1 FROM character_queststatus WHERE guid=1290 AND quest=10259)"))
+        return false;
+    if (CharacterDatabase.AsyncCommitCharacterTransaction(stale,{next->Token()}).m_future.get() ||
+        !CharacterDatabase.BlocksCharacterAdmission(1290))
+        return false;
+    return Predicate("EXISTS (SELECT 1 FROM character_queststatus WHERE guid=1290 AND quest=66001 AND status=3)");
+}
+
 // Focused check of the exact GM transfer preflight, using the existing
 // protected payment fixtures and an otherwise clean character.
 static bool ProtectedTransferScope()
@@ -2656,6 +2690,7 @@ int main(int argc,char** argv)
     Check(ProtectedAllServiceDelivery(),"all five protected services retain terminal hold and admit exact successor");
     Check(ProtectedTransferScope(),"owner-approved protected history transfer refusal preserves buyer and reference records");
     Check(FirstLoadStaleSaveRefused(),"explicit stale pre-first-purchase save refused without balance mutation");
+    Check(ActiveMarkerWriterFence(),"stale active IP marker delete refused; ordinary active quest remains neutral");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     Check(SeedStoppedRealmFixtures(),"seed five prior-process recovery cases for separate disposable process");

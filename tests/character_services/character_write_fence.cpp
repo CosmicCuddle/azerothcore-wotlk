@@ -24,7 +24,7 @@ namespace
 
     void Classification()
     {
-        std::vector<ProtectedStatement> table{{10, 0}, {11, LastParameter}, {12, 1}, {13, -2}};
+        std::vector<ProtectedStatement> table{{10, 0}, {11, LastParameter}, {12, 1}, {13, -2}, {14, 0, 1}};
         using P = std::vector<std::optional<std::uint64_t>>;
         assert(ClassifyPrepared(table, 99, P{1}).kind == ElementKind::Unprotected);
         auto first = ClassifyPrepared(table, 10, P{G, 5});
@@ -39,6 +39,13 @@ namespace
         assert(ClassifyPrepared(table, 10, P{std::nullopt}).kind == ElementKind::Malformed);// non-integral
         assert(ClassifyPrepared(table, 10, P{0x1'0000'0000ull}).kind == ElementKind::Malformed);
         assert(ClassifyPrepared(table, 13, P{G}).kind == ElementKind::Malformed);           // bad table row
+        assert(ClassifyPrepared(table, 14, P{G, 66001}).kind == ElementKind::Keyed);
+        assert(ClassifyPrepared(table, 14, P{G, 66018}).kind == ElementKind::Keyed);
+        assert(ClassifyPrepared(table, 14, P{G, 66000}).kind == ElementKind::Unprotected);
+        assert(ClassifyPrepared(table, 14, P{G, 66019}).kind == ElementKind::Unprotected);
+        assert(ClassifyPrepared(table, 14, P{G, 10259}).kind == ElementKind::Unprotected);
+        assert(ClassifyPrepared(table, 14, P{G, std::nullopt}).kind == ElementKind::Malformed);
+        assert(ClassifyPrepared(table, 14, P{G}).kind == ElementKind::Malformed);
     }
 
     // Admit and release once, as a logged-in buyer does before a controlled
