@@ -170,6 +170,14 @@ jobs:
             timeout 60 "$BIN/$test"
             echo "PASS $test"
           done
+      - name: Check expansion delivery policy at final debit boundary
+        if: steps.pins.outputs.mode == 'runtime'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/ip/tests/expansion_purchase_policy.cpp" -o "$RUNNER_TEMP/alt_expansion_purchase_policy"
+          timeout 60 "$RUNNER_TEMP/alt_expansion_purchase_policy"
       - name: Independently compile and run DEV-04 isolated earned policy
         if: steps.pins.outputs.mode == 'runtime' && steps.pins.outputs.earned != ''
         env:
