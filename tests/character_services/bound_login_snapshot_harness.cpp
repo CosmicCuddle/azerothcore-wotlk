@@ -2079,6 +2079,20 @@ static bool RetainedTerminalIntegration()
         if (!holderLease || CharacterLoadLease::Acquire(guid) ||
             Protected::Deliver(p)!=X::OfflineDelivery::Retained) return false;
         auto firstEpoch=holderLease->Token().epoch;
+        auto staleToken=holderLease->Token();
+        PreparedQueryResult settingRows;
+        // An idle read distinguishes failed admission from actual rows.
+        auto readUntil=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        bool read=false;
+        do
+        {
+            read=CharacterDatabase.TryReadIdleCharacterSettings(staleToken,settingRows);
+            if (!read) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (!read && std::chrono::steady_clock::now()<readUntil);
+        if (!read || !settingRows || settingRows->GetRowCount()!=1 ||
+            settingRows->Fetch()[0].Get<std::string>()!="ip_paid_expansion" ||
+            CharacterDatabase.TryReadIdleCharacterSettings({guid,firstEpoch+1},settingRows) || settingRows)
+            return false;
         auto staleWrite=CharacterDatabase.BeginTransaction();
         auto* staleMoney=CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
         staleMoney->SetData(0,1u);
@@ -2092,6 +2106,8 @@ static bool RetainedTerminalIntegration()
         auto cancelledLoad=CharacterLoadLease::Acquire(guid);
         if (!cancelledLoad || cancelledLoad->Token().epoch==firstEpoch ||
             CharacterLoadLease::Acquire(guid)) return false;
+        if (CharacterDatabase.TryReadIdleCharacterSettings(staleToken,settingRows) || settingRows)
+            return false;
         cancelledLoad.reset();
         auto terminal=paid?X::BuildOfflineDebit(p,nullptr,X::TerminalSlot::Retained):
             X::BuildOfflineCancel(p,X::TerminalSlot::Retained);

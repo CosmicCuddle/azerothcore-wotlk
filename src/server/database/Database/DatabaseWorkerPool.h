@@ -283,6 +283,10 @@ public:
         bool externalWritersProven{false}; // never set by code
     };
 
+    // Read the existing settings rows only with the caller's original
+    // lease and no outstanding character writes. False means unavailable;
+    // true with an empty result means a verified empty result set.
+    [[nodiscard]] bool TryReadIdleCharacterSettings(CharacterWriteToken token, PreparedQueryResult& result);
     Acore::CharacterWriteOrdering::Fence::Admission AdmitCharacterLoad(uint32 guid);
     Acore::CharacterWriteOrdering::Fence::ReleaseResult ReleaseCharacterLoad(CharacterWriteToken token);
     Acore::CharacterWriteOrdering::Fence::BeginResult BeginCharacterPurchaseProtection(uint32 guid, uint64 operationId);

@@ -465,6 +465,16 @@ namespace Acore::CharacterWriteOrdering::Fence
             return e.quarantine == QuarantineReason::None ? EndResult::Ended : EndResult::EndedQuarantined;
         }
 
+        // Read-only attestation; no acquisition, epoch advance or quarantine.
+        [[nodiscard]] bool OwnsLoad(Token token) const
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it=_entries.find(token.guid);
+            return token.guid && token.epoch && it!=_entries.end() &&
+                it->second.lifecycle==Lifecycle::Attached && it->second.epoch==token.epoch &&
+                it->second.quarantine==QuarantineReason::None && !it->second.uncertain;
+        }
+
         [[nodiscard]] bool BlocksAdmission(Guid guid) const
         {
             std::lock_guard<std::mutex> lock(_mutex);

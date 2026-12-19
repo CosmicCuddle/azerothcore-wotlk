@@ -90,14 +90,28 @@ namespace PlayerSettingsStore
     }
 
     // helper: load a single source row for a player and parse to vector
-    static PlayerSettingVector LoadPlayerSettings(ObjectGuid::LowType playerLowGuid, std::string const& source, bool& unsafePaidRow)
+    static PlayerSettingVector LoadPlayerSettings(ObjectGuid::LowType playerLowGuid, std::string const& source, bool& unsafePaidRow,
+        Acore::CharacterWriteOrdering::CharacterLoadLease const* writeLease=nullptr)
     {
         PlayerSettingVector result;
         unsafePaidRow = false;
 
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_SETTINGS);
-        stmt->SetData(0, playerLowGuid);
-        PreparedQueryResult dbRes = CharacterDatabase.Query(stmt);
+        PreparedQueryResult dbRes;
+        if (writeLease)
+        {
+            if (!CharacterDatabase.TryReadIdleCharacterSettings(writeLease->Token(),dbRes))
+            {
+                unsafePaidRow=true; // unavailable is not an empty settings row
+                LOG_WARN("entities.player","Offline settings read unavailable for character {}",playerLowGuid);
+                return result;
+            }
+        }
+        else
+        {
+            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_SETTINGS);
+            stmt->SetData(0, playerLowGuid);
+            dbRes=CharacterDatabase.Query(stmt);
+        }
         if (!dbRes)
             return result;
 
@@ -159,7 +173,7 @@ namespace PlayerSettingsStore
         }
 
         bool unsafePaidRow = false;
-        PlayerSettingVector settings = LoadPlayerSettings(playerLowGuid, source, unsafePaidRow);
+        PlayerSettingVector settings = LoadPlayerSettings(playerLowGuid, source, unsafePaidRow, writeLease.get());
         if (unsafePaidRow)
             return; // The original untrusted row must be preserved.
         size_t const requiredSize = static_cast<size_t>(index) + 1;

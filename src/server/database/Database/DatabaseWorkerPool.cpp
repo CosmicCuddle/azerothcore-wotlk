@@ -916,6 +916,49 @@ typename DatabaseWorkerPool<T>::PurchaseStepResult DatabaseWorkerPool<T>::TryAdm
 }
 
 template <class T>
+bool DatabaseWorkerPool<T>::TryReadIdleCharacterSettings(CharacterWriteToken token, PreparedQueryResult& result)
+{
+    result.reset();
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        (void)token;
+        return false;
+    }
+    else
+    {
+        // Do not block the world thread waiting for the async queue or
+        // a busy direct connection. All tracked publications take this gate.
+        std::unique_lock<std::mutex> gate(_characterSubmissionGate,std::try_to_lock);
+        if (!gate.owns_lock() || _characterOutstanding->load()!=0 || !_queue->Empty() ||
+            !_characterFence.OwnsLoad(token))
+            return false;
+        auto const& sync=_connections[IDX_SYNCH];
+        if (sync.empty()) return false;
+        struct Locks
+        {
+            std::vector<T*> connections;
+            ~Locks() { for (auto* connection:connections) connection->Unlock(); }
+        } locks;
+        locks.connections.reserve(sync.size());
+        for (auto const& connection:sync)
+        {
+            if (!connection->LockIfReady()) return false;
+            locks.connections.push_back(connection.get());
+        }
+        try
+        {
+            std::unique_ptr<PreparedStatement<T>> stmt(GetPreparedStatement(CHAR_SEL_CHAR_SETTINGS));
+            stmt->SetData(0,token.guid);
+            std::unique_ptr<PreparedResultSet> rows(locks.connections.front()->Query(stmt.get()));
+            if (!rows || !rows->IsFullyBuffered()) return false;
+            if (rows->GetRowCount()) result=PreparedQueryResult(rows.release());
+            return true;
+        }
+        catch (...) { return false; }
+    }
+}
+
+template <class T>
 Fence::Admission DatabaseWorkerPool<T>::AdmitCharacterLoad(uint32 guid)
 {
     if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
