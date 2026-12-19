@@ -555,6 +555,9 @@ enum CharacterDatabaseStatements : uint32
 
     CHAR_NO_OP_PROVIDE_REALM_CONTEXT,
 
+    // Append to preserve existing prepared statement indices.
+    CHAR_INS_CHAR_SPELL_COOLDOWN,
+
     MAX_CHARACTERDATABASE_STATEMENTS
 };
 

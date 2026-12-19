@@ -3851,9 +3851,6 @@ void Player::_SaveSpellCooldowns(CharacterDatabaseTransaction trans, bool logout
     uint32 curMSTime = GameTime::GetGameTimeMS().count();
     uint32 infTime = curMSTime + infinityCooldownDelayCheck;
 
-    bool first_round = true;
-    std::ostringstream ss;
-
     // remove outdated and save active
     for (SpellCooldowns::iterator itr = m_spellCooldowns.begin(); itr != m_spellCooldowns.end();)
     {
@@ -3868,25 +3865,20 @@ void Player::_SaveSpellCooldowns(CharacterDatabaseTransaction trans, bool logout
             m_spellCooldowns.erase(itr++);
         else if (itr->second.end <= infTime && (logout || itr->second.end > (curMSTime + 5 * MINUTE * IN_MILLISECONDS)))             // not save locked cooldowns, it will be reset or set at reload
         {
-            if (first_round)
-            {
-                ss << "INSERT INTO character_spell_cooldown (guid, spell, category, item, time, needSend) VALUES ";
-                first_round = false;
-            }
-            // next new/changed record prefix
-            else
-                ss << ',';
-
             uint64 cooldown = uint64(((itr->second.end - curMSTime) / IN_MILLISECONDS) + curTime);
-            ss << '(' << GetGUID().GetCounter() << ',' << itr->first << ',' << itr->second.category << "," << itr->second.itemid << ',' << cooldown << ',' << (itr->second.needSendToClient ? '1' : '0') << ')';
+            stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHAR_SPELL_COOLDOWN);
+            stmt->SetData(0, GetGUID().GetCounter());
+            stmt->SetData(1, itr->first);
+            stmt->SetData(2, itr->second.category);
+            stmt->SetData(3, itr->second.itemid);
+            stmt->SetData(4, cooldown);
+            stmt->SetData(5, uint8(itr->second.needSendToClient ? 1 : 0));
+            trans->Append(stmt);
             ++itr;
         }
         else
             ++itr;
     }
-    // if something changed execute
-    if (!first_round)
-        trans->Append(ss.str().c_str());
 }
 
 uint32 Player::resetTalentsCost() const
