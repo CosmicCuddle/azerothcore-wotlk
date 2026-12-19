@@ -1826,6 +1826,73 @@ bool DurableOfflineReservation()
         " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1257 AND quest IN (66008,10259))");
 }
 
+// Exercise the exact shared delivery function used by the runtime
+// callback, using synthetic offline buyers (not real Player ownership).
+bool AllServiceReservedDelivery()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    using Delivery=X::OfflineDelivery;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1260,1,'AltTest1260',1,1,0,60,70000000,'',0,0),"
+        "(1261,1,'AltTest1261',1,1,0,70,100000000,'',0,0)");
+    seed->Append("INSERT INTO character_settings(guid,source,data) VALUES"
+        "(1260,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),"
+        "(1261,'ip_paid_expansion','1 0 0 1 25000000 1799999999 0 0 ')");
+    seed->Append("INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision) VALUES (1260,1,1252,1)");
+    seed->Append("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (1261,66013,1)");
+    seed->Append("INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+        " VALUES (1261,1,13,2,'SYNTHETIC-ALL-SERVICES',1,1800000000)");
+    if (!Execute(seed)) return false;
+    auto attempt=[](X::Plan const& plan)
+    {
+        auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=X::DeliverReservedOffline(plan,true);
+            if (result!=Delivery::BusyBeforeReservation) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return Delivery::BusyBeforeReservation;
+    };
+    auto deliver=[&](P::Quote const& quote,P::Snapshot& before)
+    {
+        auto after=P::ExpectedAfter(quote,before,1800000005);
+        if (!after) return false;
+        X::Plan plan{quote,before,*after,1800000005};
+        if (!X::Valid(plan) || X::DeliverReservedOffline(plan,false)!=Delivery::Refused ||
+            !Predicate(X::Fresh(plan))) return false;
+        auto result=attempt(plan);
+        std::printf("shared offline service %u delivery result %d\n",
+            static_cast<unsigned>(quote.service),static_cast<int>(result));
+        if (result!=Delivery::Settled || !Predicate(X::Settled(plan)) ||
+            !MayLoadWithoutPendingPurchase(quote.buyerGuid,true) ||
+            attempt(plan)!=Delivery::Refused) return false;
+        before=*after;
+        return true;
+    };
+    P::Snapshot alt{1260,1,70000000,0,0,0,true,"0 0 0 1 0 0 0 0 "};
+    if (!deliver({9260,1260,1,9999,P::Service::NextTier,0,1,7,1252,1,1,1,1500000},alt) ||
+        !deliver({9261,1260,1,9999,P::Service::Travel,1,1,13,1252,1,2,1,500000},alt) ||
+        !deliver({9262,1260,1,9999,P::Service::Complete,1,7,7,1252,1,3,1,34500000},alt) ||
+        !X::HasSettledPurchasedVanillaFinal(1260,1) ||
+        !deliver({9263,1260,1,9999,P::Service::Tbc,7,7,0,0,0,4,1,25000000},alt))
+        return false;
+    P::Snapshot wrath{1261,1,100000000,P::StageBit(13),0,0,true,
+        "1 0 0 1 25000000 1799999999 0 0 "};
+    if (!deliver({9264,1261,1,9999,P::Service::Wrath,13,13,0,0,0,1,1,75000000},wrath))
+        return false;
+    return alt.money==8500000 && alt.rewardedMarkers==127 && alt.purchasedMarkers==127 &&
+        X::ReadSettledTravelOperation(1260,1)==9261 && wrath.money==25000000 &&
+        Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1260 AND money=8500000 AND online=0)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1261 AND money=25000000 AND online=0)"
+            " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1260 AND quest IN (66008,10259))"
+            " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1261 AND quest=66014)"
+            " AND (SELECT COUNT(*) FROM ip_alt_purchased_milestone WHERE buyer_guid=1260)=7"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid IN (1260,1261))");
+}
+
 bool FreshEventSave()
 {
     namespace O=Acore::AltProgressionObservation;
@@ -1962,6 +2029,7 @@ int main(int argc,char** argv)
     Check(NewCharacterReceipt(),"new character unpaid receipt, duplicate refusal and creation rollback");
     Check(AtomicOfflinePassage(),"atomic offline passage debit and settlement, online refusal, rollback and replay");
     Check(DurableOfflineReservation(),"durable unpaid reservation blocks admission, cancels without debit, revalidates and settles once");
+    Check(AllServiceReservedDelivery(),"shared offline reservation and settlement for all five paid services including E1");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
