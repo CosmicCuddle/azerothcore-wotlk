@@ -41,6 +41,13 @@ static uint64 Lookup(T::OccurrenceStart const& start)
     auto row=CharacterDatabase.Query(*query);
     return row && row->GetRowCount()==1 && !row->Fetch()[0].IsNull()?row->Fetch()[0].Get<uint64>():0;
 }
+static uint64 RecipientId(T::RecipientStart const& s)
+{
+    auto query=T::LookupAllocatedRecipient(s);
+    assert(query);
+    auto row=CharacterDatabase.Query(*query);
+    return row && row->GetRowCount()==1 && !row->Fetch()[0].IsNull()?row->Fetch()[0].Get<uint64>():0;
+}
 static void Test()
 {
     assert(Predicate("DATABASE()='ip_trust_writer_harness' AND CURRENT_USER() LIKE 'trustwriter@%'"));
@@ -64,20 +71,52 @@ static void Test()
     conflict=s; conflict.requestKey="different-request";
     conflictPlan=T::BuildOccurrenceAllocation(conflict);
     assert(conflictPlan && Submit(*conflictPlan)==R::PreconditionRejected);
+    T::RecipientStart a{s,id,101,1,90,99,5,6,100,72001,42,1,
+        std::string("\0base\xFF",6),"fixture-a",std::string("\0fresh\xFF",7)};
+    T::RecipientStart b=a; b.guid=72002; b.generation=102; b.epoch=100;
+    b.characterRevision=7; b.commissionAudit="fixture-b";
+    auto staleA=a; staleA.characterRevision=5;
+    auto staleAttempt=T::BuildRecipientAllocation(staleA);
+    assert(staleAttempt && Submit(*staleAttempt)==R::PreconditionRejected);
+    assert(Submit(*staleAttempt,true)==R::Uncertain);
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt)=0"));
+    auto foreign=a; foreign.account=43;
+    auto foreignPlan=T::BuildRecipientAllocation(foreign);
+    assert(foreignPlan && Submit(*foreignPlan)==R::PreconditionRejected);
+    auto planA=T::BuildRecipientAllocation(a), planB=T::BuildRecipientAllocation(b);
+    assert(planA && planB && Submit(*planA)==R::VerifiedCommit && Submit(*planB)==R::VerifiedCommit);
+    auto aid=RecipientId(a),bid=RecipientId(b);
+    assert(aid && bid && aid!=bid);
+    assert(Submit(*planA)==R::PreconditionRejected && RecipientId(a)==aid);
+    auto changed=a; changed.freshStart="not-the-original-start";
+    auto changedPlan=T::BuildRecipientAllocation(changed);
+    assert(changedPlan && Submit(*changedPlan)==R::PreconditionRejected && !RecipientId(changed));
     T::OccurrenceCompletion done{s,id,101,std::string("\0proof\xFF",7)};
     auto wrong=done; wrong.start.realmRevision=3;
     auto wrongPlan=T::BuildOccurrenceCompletion(wrong);
     assert(wrongPlan && Submit(*wrongPlan)==R::PreconditionRejected && Submit(*wrongPlan,true)==R::Uncertain);
     assert(Lookup(s)==id);
+    T::RecipientCredit creditA{a,done,aid,102,std::string("\0credit\xFF",8)};
+    auto ca=T::BuildRecipientCredit(creditA);
+    assert(ca && Submit(*ca)==R::PreconditionRejected); // occurrence not complete
     auto complete=T::BuildOccurrenceCompletion(done);
     assert(complete && Submit(*complete)==R::VerifiedCommit);
     assert(Submit(*complete)==R::PreconditionRejected && Predicate(complete->committedProof));
     assert(Submit(*plan)==R::PreconditionRejected && !Lookup(s));
+    auto staleCredit=creditA; staleCredit.start.accountRevision=4;
+    auto staleC=T::BuildRecipientCredit(staleCredit);
+    assert(staleC && Submit(*staleC)==R::PreconditionRejected && Submit(*staleC,true)==R::Uncertain);
+    assert(Submit(*ca)==R::VerifiedCommit && Submit(*ca)==R::PreconditionRejected);
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=0)=1"));
+    T::RecipientCredit creditB{b,done,bid,103,"second-recipient"};
+    auto cb=T::BuildRecipientCredit(creditB);
+    assert(cb && Submit(*cb)==R::VerifiedCommit && Submit(*cb)==R::PreconditionRejected);
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence)=1 AND"
-        " (SELECT COUNT(*) FROM ip_alt_trusted_attempt)=0 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1 AND revision=2)=2 AND"
         " (SELECT COUNT(*) FROM ip_alt_natural_authority)=0 AND"
         " (SELECT COUNT(*) FROM ip_alt_natural_event)=0"));
-    std::puts("PASS native exclusive occurrence allocation, exact binary lookup, collision/stale refusal, completion once; no recipient authority");
+    std::puts("PASS native occurrence and separate recipient allocation, exact binary credit, stale/conflicting refusal, independent pending credit; zero earned authority");
 }
 int main(int argc,char** argv)
 {

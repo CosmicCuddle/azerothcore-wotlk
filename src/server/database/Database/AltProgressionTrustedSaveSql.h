@@ -141,4 +141,123 @@ namespace Acore::AltProgressionTrustedSave
             " AND invalidate_audit IS NULL");
         return Step{pre,statement,post};
     }
+
+    struct RecipientStart
+    {
+        OccurrenceStart occurrence;
+        U64 sequence=0, generation=0, generationRevision=0, commissionedAt=0;
+        U64 epoch=0, accountRevision=0, characterRevision=0, startedAt=0;
+        U32 guid=0, account=0, baselineVersion=0;
+        std::string baseline, commissionAudit, freshStart;
+    };
+    struct RecipientCredit
+    {
+        RecipientStart start;
+        OccurrenceCompletion completed;
+        U64 attempt=0, creditedAt=0;
+        std::string exactCredit;
+    };
+    inline bool Valid(RecipientStart const& s)
+    {
+        return Valid(s.occurrence) && s.sequence && s.generation && s.generationRevision &&
+            s.commissionedAt && s.epoch && s.accountRevision && s.characterRevision &&
+            s.startedAt>=s.commissionedAt && s.startedAt>=s.occurrence.startedAt &&
+            s.guid && s.account && s.baselineVersion &&
+            !s.baseline.empty() && s.baseline.size()<=2048 &&
+            !s.commissionAudit.empty() && s.commissionAudit.size()<=128 &&
+            !s.freshStart.empty() && s.freshStart.size()<=2048;
+    }
+    inline std::string RecipientGate(RecipientStart const& s)
+    {
+        return Realm(s.occurrence)+
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid="+Number(s.guid)+
+            " AND account="+Number(s.account)+" AND deleteDate IS NULL)"+
+            " AND EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=1 AND scope_id="+
+            Number(s.account)+" AND account_id="+Number(s.account)+" AND state=1 AND revision="+
+            Number(s.accountRevision)+")"+
+            " AND EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id="+
+            Number(s.guid)+" AND account_id="+Number(s.account)+" AND state=1 AND revision="+
+            Number(s.characterRevision)+")"+
+            " AND EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE generation="+Number(s.generation)+
+            " AND character_guid="+Number(s.guid)+" AND account_id="+Number(s.account)+
+            " AND policy_version="+Number(s.occurrence.policyVersion)+" AND baseline_version="+
+            Number(s.baselineVersion)+" AND BINARY baseline="+Binary(s.baseline)+
+            " AND BINARY commission_audit="+Binary(s.commissionAudit)+" AND commissioned_at="+
+            Number(s.commissionedAt)+" AND state=1 AND revision="+Number(s.generationRevision)+
+            " AND suspended_at IS NULL AND suspend_audit IS NULL AND closed_at IS NULL AND close_audit IS NULL)";
+    }
+    inline std::string RecipientIdentity(RecipientStart const& s)
+    {
+        return "allocation_domain="+Number(s.occurrence.domain)+" AND occurrence_sequence="+
+            Number(s.sequence)+" AND character_guid="+Number(s.guid);
+    }
+    inline std::string ExactRecipientStart(RecipientStart const& s)
+    {
+        auto const& o=s.occurrence;
+        return RecipientIdentity(s)+" AND account_id="+Number(s.account)+
+            " AND generation="+Number(s.generation)+" AND policy_version="+Number(o.policyVersion)+
+            " AND stage="+Number(o.stage)+" AND event_kind="+Number(o.kind)+" AND event_id="+Number(o.eventId)+
+            " AND preparation_epoch="+Number(s.epoch)+" AND generation_revision="+Number(s.generationRevision)+
+            " AND realm_revision="+Number(o.realmRevision)+" AND account_revision="+Number(s.accountRevision)+
+            " AND character_revision="+Number(s.characterRevision)+" AND BINARY fresh_start="+Binary(s.freshStart)+
+            " AND started_at="+Number(s.startedAt);
+    }
+    inline std::string RecipientStarted()
+    {
+        return " AND state=0 AND revision=1 AND credit_proof IS NULL AND credited_at IS NULL"
+            " AND terminal_at IS NULL AND invalidate_audit IS NULL";
+    }
+    inline std::string AttemptExists(std::string const& where)
+    {
+        return "EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE "+where+")";
+    }
+    inline std::optional<Step> BuildRecipientAllocation(RecipientStart const& s)
+    {
+        if (!Valid(s)) return std::nullopt;
+        auto const& o=s.occurrence;
+        auto gate=RecipientGate(s)+" AND "+Exists("sequence_id="+Number(s.sequence)+" AND "+ExactStart(o)+Started());
+        auto pre=gate+" AND NOT "+AttemptExists(RecipientIdentity(s));
+        // The CHECK on preparation_epoch forces a stale in-transaction
+        // insert to fail. Still only a pending attempt, never authority.
+        auto statement="INSERT INTO ip_alt_trusted_attempt"
+            "(character_guid,account_id,generation,policy_version,allocation_domain,occurrence_sequence,"
+            "stage,event_kind,event_id,preparation_epoch,generation_revision,realm_revision,"
+            "account_revision,character_revision,fresh_start,started_at,state,revision) SELECT "+
+            Number(s.guid)+","+Number(s.account)+","+Number(s.generation)+","+Number(o.policyVersion)+","+
+            Number(o.domain)+","+Number(s.sequence)+","+Number(o.stage)+","+Number(o.kind)+","+Number(o.eventId)+
+            ",CASE WHEN ("+pre+") THEN "+Number(s.epoch)+" ELSE 0 END,"+Number(s.generationRevision)+","+
+            Number(o.realmRevision)+","+Number(s.accountRevision)+","+Number(s.characterRevision)+","+
+            Binary(s.freshStart)+","+Number(s.startedAt)+",0,1";
+        return Step{pre,statement,gate+" AND "+AttemptExists(ExactRecipientStart(s)+RecipientStarted()+" AND attempt_id>0")};
+    }
+    inline std::optional<std::string> LookupAllocatedRecipient(RecipientStart const& s)
+    {
+        if (!Valid(s)) return std::nullopt;
+        return "SELECT attempt_id FROM ip_alt_trusted_attempt WHERE "+ExactRecipientStart(s)+RecipientStarted()+
+            " AND attempt_id>0 AND "+RecipientGate(s)+" AND "+
+            Exists("sequence_id="+Number(s.sequence)+" AND "+ExactStart(s.occurrence)+Started());
+    }
+    inline std::optional<Step> BuildRecipientCredit(RecipientCredit const& c)
+    {
+        auto const& s=c.start; auto const& o=c.completed;
+        if (!Valid(s) || !Valid(o.start) || s.sequence!=o.sequence || !c.attempt ||
+            ExactStart(s.occurrence)!=ExactStart(o.start) || o.completedAt<s.startedAt ||
+            c.creditedAt<o.completedAt || o.exactProof.empty() || o.exactProof.size()>2048 ||
+            c.exactCredit.empty() || c.exactCredit.size()>2048) return std::nullopt;
+        auto gate=RecipientGate(s)+" AND "+Exists("sequence_id="+Number(s.sequence)+" AND "+ExactStart(o.start)+
+            " AND state=1 AND revision=2 AND terminal_at="+Number(o.completedAt)+
+            " AND BINARY completion_proof="+Binary(o.exactProof)+" AND invalidate_audit IS NULL");
+        auto where="attempt_id="+Number(c.attempt)+" AND "+ExactRecipientStart(s);
+        auto pre=gate+" AND "+AttemptExists(where+RecipientStarted());
+        auto statement="UPDATE ip_alt_trusted_attempt SET state=1,revision=2,credit_proof="+Binary(c.exactCredit)+
+            ",credited_at="+Number(c.creditedAt)+" WHERE "+where+RecipientStarted()+" AND "+gate;
+        auto post=gate+" AND "+AttemptExists(where+" AND state=1 AND revision=2 AND BINARY credit_proof="+
+            Binary(c.exactCredit)+" AND credited_at="+Number(c.creditedAt)+
+            " AND terminal_at IS NULL AND invalidate_audit IS NULL");
+        return Step{pre,statement,post};
+    }
+    // The live caller must additionally prove the current in-memory
+    // preparation token under the submission gate; matching the persisted
+    // epoch field alone is not ownership. These builders are not wired to
+    // gameplay and cannot settle or certify an event.
 }
