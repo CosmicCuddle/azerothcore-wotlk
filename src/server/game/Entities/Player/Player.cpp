@@ -11838,8 +11838,16 @@ Player::NpcVendorPurchaseResult Player::TryBuyQuotedVendorItem(ObjectGuid vendor
     uint8 count, uint8 bag, uint8 slot, uint32 expectedCopper)
 {
     NpcVendorPurchaseResult receipt = NpcVendorPurchaseResult::Refused;
-    if (RequiresNativeNpcServicePricing() && count)
-        BuyItemFromVendorSlotInternal(vendorguid, vendorslot, item, count, bag, slot, &expectedCopper, receipt);
+    if (!RequiresNativeNpcServicePricing() || !count)
+        return receipt;
+    if (m_delegatedVendorReconciliationPending)
+        return NpcVendorPurchaseResult::Uncertain;
+    BuyItemFromVendorSlotInternal(vendorguid, vendorslot, item, count, bag, slot, &expectedCopper, receipt);
+    if (receipt == NpcVendorPurchaseResult::Uncertain || receipt == NpcVendorPurchaseResult::CustomHandled)
+    {
+        m_delegatedVendorReconciliationPending = true;
+        LOG_ERROR("entities.player", "Challenge delegated vendor reconciliation pending for {} item {}; further delegated purchases fenced for this Player lifetime", GetGUID().ToString(), item);
+    }
     return receipt;
 }
 

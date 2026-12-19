@@ -1404,6 +1404,7 @@ public:
     }
     void SendNewItem(Item* item, uint32 count, bool received, bool created, bool broadcast = false, bool sendChatMessage = true);
     enum class NpcVendorPurchaseResult { Refused, Delivered, CustomHandled, Uncertain };
+    bool HasDelegatedVendorReconciliationPending() const { return m_delegatedVendorReconciliationPending; }
     bool ResolveChallengeVendorCopper(Creature const* vendor, ItemTemplate const* proto, VendorItem const* offer,
         uint8 count, float discount, uint32& copper) const;
     bool BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot);
@@ -3166,6 +3167,7 @@ private:
     bool m_confirmedTaxiDepartureInProgress = false;
     bool m_confirmedTrainerPurchaseInProgress = false;
     bool m_confirmedVendorPurchaseInProgress = false;
+    bool m_delegatedVendorReconciliationPending = false; // Session-lifetime fence; not a durable recovery ledger.
     bool BuyItemFromVendorSlotInternal(ObjectGuid vendorguid, uint32 vendorslot, uint32 item, uint8 count,
         uint8 bag, uint8 slot, uint32 const* expectedCopper, NpcVendorPurchaseResult& receipt);
     // In-memory only, owned by this Player/session; never restored on login.
