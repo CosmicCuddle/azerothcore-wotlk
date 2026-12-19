@@ -141,7 +141,15 @@ public:                                                 // finishers
     void SendReturnToSender(uint32 sender_acc, ObjectGuid::LowType sender_guid, ObjectGuid::LowType receiver_guid, CharacterDatabaseTransaction trans);
     void SendMailTo(CharacterDatabaseTransaction trans, MailReceiver const& receiver, MailSender const& sender, MailCheckMask checked = MAIL_CHECK_MASK_NONE, uint32 deliver_delay = 0, uint32 custom_expiration = 0, bool deleteMailItemsFromDB = false, bool sendMail = true);
 
+    // Dedicated synchronous delivery: transaction includes the caller's claim.
+    // Transfers ownership of new draft items; publishes only after acknowledged commit.
+    [[nodiscard]] bool SendMailToWithCommit(CharacterDatabaseTransaction trans, MailReceiver const& receiver,
+        MailSender const& sender, MailCheckMask checked = MAIL_CHECK_MASK_NONE);
+
 private:
+    bool SendMailToInternal(CharacterDatabaseTransaction trans, MailReceiver const& receiver,
+        MailSender const& sender, MailCheckMask checked, uint32 deliver_delay, uint32 custom_expiration,
+        bool deleteMailItemsFromDB, bool sendMail, bool commitBeforePublish);
     void deleteIncludedItems(CharacterDatabaseTransaction trans, bool inDB = false);
     void prepareItems(Player* receiver, CharacterDatabaseTransaction trans);                // called from SendMailTo for generate mailTemplateBase items
 
