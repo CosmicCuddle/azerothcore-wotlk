@@ -5,6 +5,7 @@
 #include "alt_leased_purchase_lifecycle.h"
 #include "BoundLoginSnapshot.h"
 #include "CharacterPurchaseAdmissionGuard.h"
+#include "CharacterLoadLease.h"
 #include "AltProgressionObservationSql.h"
 #include "PaidExpansionNewCharacterSql.h"
 #include "ExclusiveReferencePreference.h"
@@ -2071,10 +2072,21 @@ static bool RetainedTerminalIntegration()
         auto after=P::ExpectedAfter(q,before,1800000006);
         if (!after) return false;
         X::Plan p{q,before,*after,1800000006};
-        auto initial=CharacterDatabase.AdmitCharacterLoad(guid);
         namespace Protected=IndividualProgressionProtectedPurchase;
-        if (!initial.Allowed() || Protected::Deliver(p)!=X::OfflineDelivery::Retained ||
-            CharacterDatabase.ReleaseCharacterLoad(initial.token)!=F::ReleaseResult::Released) return false;
+        // Synthetic holder -> Player ownership transfer and destruction.
+        // The exact RAII lease is shared with the experimental login path.
+        auto holderLease=CharacterLoadLease::Acquire(guid);
+        if (!holderLease || CharacterLoadLease::Acquire(guid) ||
+            Protected::Deliver(p)!=X::OfflineDelivery::Retained) return false;
+        auto firstEpoch=holderLease->Token().epoch;
+        auto playerLease=std::move(holderLease);
+        if (holderLease || !playerLease || playerLease->Token().epoch!=firstEpoch ||
+            CharacterLoadLease::Acquire(guid)) return false;
+        playerLease.reset();
+        auto cancelledLoad=CharacterLoadLease::Acquire(guid);
+        if (!cancelledLoad || cancelledLoad->Token().epoch==firstEpoch ||
+            CharacterLoadLease::Acquire(guid)) return false;
+        cancelledLoad.reset();
         auto terminal=paid?X::BuildOfflineDebit(p,nullptr,X::TerminalSlot::Retained):
             X::BuildOfflineCancel(p,X::TerminalSlot::Retained);
         if (paid)
