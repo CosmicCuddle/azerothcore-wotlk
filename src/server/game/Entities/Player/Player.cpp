@@ -1677,21 +1677,23 @@ void Player::ProcessDelayedOperations()
     if (m_DelayedOperations & DELAYED_RESURRECT_PLAYER)
     {
         ResurrectPlayer(0.0f, false);
+        if (IsAlive())
+        {
+            if (GetMaxHealth() > m_resurrectHealth)
+                SetHealth(m_resurrectHealth);
+            else
+                SetFullHealth();
 
-        if (GetMaxHealth() > m_resurrectHealth)
-            SetHealth(m_resurrectHealth);
-        else
-            SetFullHealth();
+            if (GetMaxPower(POWER_MANA) > m_resurrectMana)
+                SetPower(POWER_MANA, m_resurrectMana);
+            else
+                SetPower(POWER_MANA, GetMaxPower(POWER_MANA));
 
-        if (GetMaxPower(POWER_MANA) > m_resurrectMana)
-            SetPower(POWER_MANA, m_resurrectMana);
-        else
-            SetPower(POWER_MANA, GetMaxPower(POWER_MANA));
+            SetPower(POWER_RAGE, 0);
+            SetPower(POWER_ENERGY, GetMaxPower(POWER_ENERGY));
 
-        SetPower(POWER_RAGE, 0);
-        SetPower(POWER_ENERGY, GetMaxPower(POWER_ENERGY));
-
-        SpawnCorpseBones();
+            SpawnCorpseBones();
+        }
     }
 
     if (m_DelayedOperations & DELAYED_SAVE_PLAYER)
@@ -5045,7 +5047,8 @@ void Player::RepopAtGraveyard()
     if ((!IsAlive() && zone && zone->flags & AREA_FLAG_NEED_FLY) /*|| GetTransport()*/ || GetPositionZ() < GetMap()->GetMinHeight(GetPositionX(), GetPositionY()))
     {
         ResurrectPlayer(0.5f);
-        SpawnCorpseBones();
+        if (IsAlive())
+            SpawnCorpseBones();
     }
 
     GraveyardStruct const* ClosestGrave = nullptr;
@@ -13262,6 +13265,10 @@ uint32 Player::GetBaseWeaponSkillValue(WeaponAttackType attType) const
 
 void Player::ResurectUsingRequestData()
 {
+    // Do not teleport a character whose resurrection is vetoed.
+    if (!sScriptMgr->OnPlayerCanResurrect(this))
+        return;
+
     /// Teleport before resurrecting by player, otherwise the player might get attacked from creatures near his corpse
     TeleportTo(m_resurrectMap, m_resurrectX, m_resurrectY, m_resurrectZ, GetOrientation());
 
@@ -13272,6 +13279,8 @@ void Player::ResurectUsingRequestData()
     }
 
     ResurrectPlayer(0.0f, false);
+    if (!IsAlive())
+        return;
 
     if (GetMaxHealth() > m_resurrectHealth)
         SetHealth(m_resurrectHealth);
