@@ -288,7 +288,7 @@ jobs:
           echo 'PASS alt_bound_login_snapshot_harness'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of twenty-one actual runtime translation units (no worldserver build)
+      - name: Isolated syntax checks of twenty-three actual runtime translation units (no worldserver build)
         if: steps.pins.outputs.mode == 'runtime'
         shell: bash
         run: |
@@ -305,7 +305,7 @@ jobs:
           cp -a "$GITHUB_WORKSPACE/pb" "$GITHUB_WORKSPACE/core/modules/mod-playerbots"
           export CC=clang-18 CXX=clang++-18
           cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-runtime-syntax" \
-            -DAPPS_BUILD=world-only -DSCRIPTS=none -DMODULES=static -DTOOLS_BUILD=none \
+            -DAPPS_BUILD=world-only -DSCRIPTS=minimal-static -DMODULES=static -DTOOLS_BUILD=none \
             -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
             -DCOSMIC_ALT_PROGRESSION_TESTS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           python3 - <<'PY'
@@ -314,6 +314,8 @@ jobs:
           build = pathlib.Path(os.environ["RUNNER_TEMP"],"alt-runtime-syntax").resolve()
           sources = [
               "src/server/game/Handlers/CharacterHandler.cpp",
+              "src/server/game/Accounts/AccountMgr.cpp",
+              "src/server/scripts/Commands/cs_character.cpp",
               "src/server/game/Guilds/Guild.cpp",
               "src/server/game/Handlers/TradeHandler.cpp",
               "src/server/game/Handlers/MailHandler.cpp",
@@ -358,6 +360,6 @@ jobs:
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS twenty-one runtime syntax checks; no objects, links or server build",flush=True)
+          print("PASS twenty-three runtime syntax checks; no objects, links or server build",flush=True)
           PY
 # Trigger approved isolated MySQL testing
