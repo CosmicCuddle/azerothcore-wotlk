@@ -362,9 +362,26 @@ jobs:
           echo 'RUN alt_bound_login_snapshot_harness'
           timeout 180 "$BIN/alt_bound_login_snapshot_harness" "$CONN"
           echo 'PASS alt_bound_login_snapshot_harness'
+          # Separate exact-operation command candidate, hard fixture-only.
+          REC="$BIN/alt_stopped_realm_recovery_candidate"
+          expect_exit() {
+            local expected="$1"
+            shift
+            local actual=0
+            timeout 60 "$@" || actual=$?
+            test "$actual" = "$expected"
+          }
+          expect_exit 2 "$REC" "$CONN" apply-disposable 1291 94 9298 unpaid
+          expect_exit 2 "$REC" "$CONN" apply-disposable 1291 93 9299 unpaid
+          expect_exit 3 "$REC" "$CONN" apply-disposable 1291 93 9298 committed-effect
+          timeout 60 "$REC" "$CONN" inspect 1291 93 9298 unpaid
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid=1291 AND operation_id=9298')" = 1
+          timeout 60 "$REC" "$CONN" apply-disposable 1291 93 9298 unpaid
+          expect_exit 3 "$REC" "$CONN" apply-disposable 1291 93 9298 unpaid
+          echo 'PASS separate stopped-realm command inspection, exact cancellation, refusal and replay'
           timeout 180 "$BIN/alt_bound_login_snapshot_harness" "$CONN" --reconcile-disposable-fixtures
-          echo 'PASS prior-process recovery dispositions'
-          echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
+          echo 'PASS prior-process recovery dispositions and independent command postimage'
+          echo 'PASS five database test programs and one fixture-only recovery command (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
       - name: Isolated runtime and exact diagnostic origin syntax checks (no worldserver build)
         if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'origin'
