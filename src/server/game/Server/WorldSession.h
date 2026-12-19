@@ -302,6 +302,7 @@ enum CharterTypes
 
 // Shared login-query submission API for the matched Playerbots adapter.
 #define COSMIC_SHARED_CHARACTER_LOGIN_QUERY_API_VERSION 2
+#define COSMIC_PROTECTED_SUCCESSOR_LOGIN_API_VERSION 1
 #define COSMIC_ALT_PROGRESSION_WORLD_CALLBACK_API_VERSION 1
 #define COSMIC_MANAGED_SESSION_ATTACHMENT_API_VERSION 1
 
@@ -722,6 +723,9 @@ public:                                                 // opcodes handlers
     // Common submission boundary for normal and bot character loads.
     // v2 returns null on refused submission. v1 is retained for older
     // modules but cannot authorize experimental snapshot delivery.
+    // One trusted module supplies exact retained-payment SQL. Register
+    // during script loading only, before sessions or worker login requests.
+    static bool RegisterProtectedSuccessorProvider(Acore::CharacterWriteOrdering::CharacterLoadLease::SuccessorProvider provider);
     SQLQueryHolderCallback* TryQueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder);
     SQLQueryHolderCallback& QueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder);
     void HandlePlayerLoginFromDB(LoginQueryHolder const& holder);

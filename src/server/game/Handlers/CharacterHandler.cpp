@@ -859,6 +859,25 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
     });
 }
 
+namespace
+{
+    Acore::CharacterWriteOrdering::CharacterLoadLease::SuccessorProvider ProtectedSuccessorProvider=nullptr;
+    bool ProtectedSuccessorProviderConflict=false;
+}
+
+bool WorldSession::RegisterProtectedSuccessorProvider(Acore::CharacterWriteOrdering::CharacterLoadLease::SuccessorProvider provider)
+{
+    if (!provider || ProtectedSuccessorProviderConflict) return false;
+    if (ProtectedSuccessorProvider && ProtectedSuccessorProvider!=provider)
+    {
+        ProtectedSuccessorProvider=nullptr;
+        ProtectedSuccessorProviderConflict=true;
+        return false;
+    }
+    ProtectedSuccessorProvider=provider;
+    return true;
+}
+
 SQLQueryHolderCallback* WorldSession::TryQueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder)
 {
     using Mode = Acore::CharacterWriteOrdering::LoginReadMode;
@@ -872,9 +891,25 @@ SQLQueryHolderCallback* WorldSession::TryQueueCharacterLoginQuery(std::shared_pt
     if (mode == Mode::ExperimentalSnapshot)
     {
         auto guid=holder->GetGuid().GetCounter();
-        if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid,true))
-            return nullptr;
-        holder->_writeLease=Acore::CharacterWriteOrdering::CharacterLoadLease::Acquire(guid);
+        if (CharacterDatabase.PendingCharacterHoldRelease(guid))
+        {
+            // Only the normal authenticated human login may release a
+            // same-process hold. No bots, clusters or legacy fallback.
+            if (IsHeadless() || IsSocketClosed() || GetSecurity()!=SEC_PLAYER ||
+                sToCloud9Sidecar->ClusterModeEnabled() || !IsLegitCharacterForAccount(holder->GetGuid()) ||
+                sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),guid) ||
+                sWorldSessionMgr->FindOfflineSessionForCharacterGUID(guid) ||
+                ObjectAccessor::FindConnectedPlayer(holder->GetGuid()))
+                return nullptr;
+            holder->_writeLease=Acore::CharacterWriteOrdering::CharacterLoadLease::AcquireSuccessor(
+                guid,GetAccountId(),ProtectedSuccessorProvider);
+        }
+        else
+        {
+            if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid,true))
+                return nullptr;
+            holder->_writeLease=Acore::CharacterWriteOrdering::CharacterLoadLease::Acquire(guid);
+        }
         if (!holder->_writeLease)
             return nullptr;
         holder->_requiresWriteLease=true;
