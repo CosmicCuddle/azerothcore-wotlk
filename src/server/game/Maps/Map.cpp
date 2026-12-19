@@ -3060,7 +3060,13 @@ void Map::LogEncounterFinished(EncounterCreditType type, uint32 creditEntry)
             playersInfo += buffer;
         }
     CleanStringForMysqlQuery(playersInfo);
-    CharacterDatabase.Execute("INSERT INTO log_encounter VALUES(NOW(), {}, {}, {}, {}, '{}')", GetId(), (uint32)GetDifficulty(), type, creditEntry, playersInfo);
+    auto* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_LOG_ENCOUNTER);
+    stmt->SetData(0, GetId());
+    stmt->SetData(1, uint32(GetDifficulty()));
+    stmt->SetData(2, type);
+    stmt->SetData(3, creditEntry);
+    stmt->SetData(4, playersInfo);
+    CharacterDatabase.Execute(stmt);
 }
 
 bool Map::AllTransportsEmpty() const

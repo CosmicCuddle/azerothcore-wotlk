@@ -9,8 +9,11 @@ namespace Acore::PaidExpansionNewCharacter
     inline bool Append(CharacterDatabaseTransaction const& tx,uint32 guid)
     {
         if (!tx || !guid) return false;
-        tx->Append(Acore::StringFormat(
-            "INSERT INTO character_settings(guid,source,data) VALUES ({},'ip_paid_expansion','0 0 0 1 0 0 0 0 ')",guid));
+        // This writes a protected settings row. The integrated writer fence
+        // must classify parameter 0 as the character GUID before activation.
+        auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_INS_ALT_UNPAID_RECEIPT);
+        stmt->SetData(0,guid);
+        tx->Append(stmt);
         return true;
     }
 }

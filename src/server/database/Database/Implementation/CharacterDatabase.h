@@ -558,6 +558,8 @@ enum CharacterDatabaseStatements : uint32
     // Append to preserve existing prepared statement indices.
     CHAR_INS_CHAR_SPELL_COOLDOWN,
     CHAR_INS_LOG_MONEY,
+    CHAR_INS_LOG_ENCOUNTER,
+    CHAR_INS_ALT_UNPAID_RECEIPT,
 
     MAX_CHARACTERDATABASE_STATEMENTS
 };
