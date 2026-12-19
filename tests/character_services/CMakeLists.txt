@@ -79,4 +79,6 @@ if(DEFINED ALT_PROGRESSION_EARNED_SOURCE AND NOT "${ALT_PROGRESSION_EARNED_SOURC
   alt_progression_test(alt_earned_authority_read_mysql
     "${CMAKE_CURRENT_LIST_DIR}/earned_authority_read_mysql.cpp" TRUE)
   target_include_directories(alt_earned_authority_read_mysql PRIVATE "${ALT_PROGRESSION_EARNED_SOURCE}/src")
+  target_include_directories(alt_bound_login_snapshot_harness PRIVATE "${ALT_PROGRESSION_EARNED_SOURCE}/src")
+  target_compile_definitions(alt_bound_login_snapshot_harness PRIVATE COSMIC_TEST_BOUND_EARNED_EVIDENCE=1)
 endif()

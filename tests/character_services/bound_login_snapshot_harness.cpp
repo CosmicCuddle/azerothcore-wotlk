@@ -15,6 +15,9 @@
 #include "IndividualProgressionManagedPurchaseSql.h"
 #include "IndividualProgressionExclusiveExpansionSql.h"
 #include "IndividualProgressionProtectedPurchaseSql.h"
+#ifdef COSMIC_TEST_BOUND_EARNED_EVIDENCE
+#include "IndividualProgressionEarnedEvidencePredicate.h"
+#endif
 #include "OrderedCharacterTransactionDispatcher.h"
 #include <chrono>
 #include <thread>
@@ -2472,6 +2475,117 @@ static bool NaturalHistoryTransferScope()
 // The previous process creates real-schema holds; a fresh process has
 // no in-memory release authority. This test alone is the stopped-realm
 // executor, restricted to SafeConnection and the disposable fixtures.
+#ifdef COSMIC_TEST_BOUND_EARNED_EVIDENCE
+// The additional evidence is synthetic and never authorizes a purchase by
+// itself. All buyers retain the existing audited-final eligibility proof.
+static bool BoundEarnedDebitAssertions()
+{
+    namespace A=IndividualProgressionEarnedAuthority;
+    namespace E=A::EvidencePredicate;
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    namespace Protected=IndividualProgressionProtectedPurchase;
+    auto seed=CharacterDatabase.BeginTransaction();
+    for (uint32 g:{1301u,1302u,1303u})
+    {
+        seed->Append(StringFormat("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+            " VALUES ({},{} ,'AltTest{}',1,1,0,60,40000000,'',0,0)",g,g,g));
+        seed->Append(StringFormat("INSERT INTO character_settings(guid,source,data)"
+            " VALUES ({},'ip_paid_expansion','0 0 0 1 0 0 0 0 ')",g));
+        seed->Append(StringFormat("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES ({},66007,1)",g));
+        seed->Append(StringFormat("INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+            " VALUES ({},{},7,1,'SYNTHETIC-BOUND-DEBIT',1,1800000000)",g,g));
+        seed->Append(StringFormat("INSERT INTO ip_alt_natural_authority VALUES ({},{},1,0)",g,g));
+        seed->Append(StringFormat("INSERT INTO ip_alt_natural_event VALUES ({},{},1,7,0,351019,1,0xA1,123)",g,g));
+    }
+    if (!Execute(seed)) return false;
+    auto idle=[]()
+    {
+        auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while (CharacterDatabase.DescribeCharacterWriteDiagnostics().outstanding &&
+            std::chrono::steady_clock::now()<until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    };
+    auto plan=[](uint32 g)
+    {
+        P::Quote q{9300u+g-1300u,g,g,9999,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
+        P::Snapshot before{g,g,40000000,P::StageBit(7),0,0,true,"0 0 0 1 0 0 0 0 "};
+        return X::Plan{q,before,*P::ExpectedAfter(q,before,1800000010),1800000010};
+    };
+    auto bind=[](X::Plan const& p)
+    {
+        auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+        auto snap=A::ReadSql::Read(query,p.quote.buyerGuid,p.quote.account,1,true);
+        return snap?E::Bind(p.quote.operationId,p.quote.buyerGuid,p.quote.account,1,*snap,true):
+            std::optional<E::BoundAssertion>{};
+    };
+    auto advance=[](uint32 guid)
+    {
+        auto tx=CharacterDatabase.BeginTransaction();
+        tx->Append(StringFormat("UPDATE ip_alt_natural_authority SET revision=2 WHERE character_guid={}",guid));
+        return Execute(tx);
+    };
+
+    auto staleHold=plan(1301);
+    auto holdEvidence=bind(staleHold);
+    if (!holdEvidence || !advance(1301)) return false;
+    idle();
+    auto hold=X::BuildOfflineHold(staleHold,nullptr,&*holdEvidence);
+    if (X::SubmitExclusiveOfflineStep(hold)!=X::Result::PreconditionRejected ||
+        Predicate(hold.precondition)) return false;
+    // Fault injection only: deliberately bypass outer predicate to prove
+    // the real phase-59 assertion rolls back the journal/hold creation.
+    if (CharacterDatabase.TryExclusiveIdleTransactionOnce("1",hold.transaction,hold.proof)!=X::Result::Uncertain ||
+        !Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_operation WHERE operation_id=9301)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_managed_assertion WHERE operation_id=9301)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1301)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1301 AND money=40000000)"))
+        return false;
+
+    auto staleDebit=plan(1302);
+    auto debitEvidence=bind(staleDebit);
+    if (!debitEvidence || X::ExactEarnedEvidence(staleDebit,&*holdEvidence)!=" AND 0") return false;
+    idle();
+    if (X::SubmitExclusiveOfflineStep(X::BuildOfflineHold(staleDebit,nullptr,&*debitEvidence))!=X::Result::VerifiedCommit ||
+        !advance(1302)) return false;
+    idle();
+    auto debit=X::BuildOfflineDebit(staleDebit,nullptr,X::TerminalSlot::Released,&*debitEvidence);
+    if (X::SubmitExclusiveOfflineStep(debit)!=X::Result::PreconditionRejected ||
+        Predicate(debit.precondition)) return false;
+    // Same deliberate injection at the actual phase-60 assertion. The
+    // conservative uncertain result is NOT permission to retry payment.
+    if (CharacterDatabase.TryExclusiveIdleTransactionOnce("1",debit.transaction,debit.proof)!=X::Result::Uncertain ||
+        !Predicate(X::ReservedBefore(staleDebit)) ||
+        !Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1302 AND money=40000000)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_resolution WHERE operation_id=9302)"))
+        return false;
+    // Separate synthetic stopped-realm-style cancellation of the exact
+    // proven unchanged unpaid preimage. No stale evidence required.
+    idle();
+    if (X::SubmitExclusiveOfflineStep(X::BuildOfflineCancel(staleDebit))!=X::Result::VerifiedCommit ||
+        !Predicate(X::CancelledBeforeDebit(staleDebit))) return false;
+
+    auto current=plan(1303);
+    auto currentEvidence=bind(current);
+    auto lease=CharacterLoadLease::Acquire(1303);
+    if (!currentEvidence || !lease) return false;
+    lease.reset();
+    idle();
+    if (Protected::Deliver(current,nullptr,&*currentEvidence)!=X::OfflineDelivery::Settled ||
+        !Predicate(X::ReservedTerminalProof(current,X::TerminalSlot::Retained))) return false;
+    auto provider=+[](uint32 g,uint32 account,F::Admission& result)
+    {
+        return Protected::AdmitRetainedSuccessor(g,account,result)==
+            decltype(CharacterDatabase)::PurchaseStepResult::VerifiedCommit;
+    };
+    auto successor=CharacterLoadLease::AcquireSuccessor(1303,1303,provider);
+    return successor && Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1303 AND money=15000000)"
+        " AND EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=1303 AND revision=1)"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1303)");
+}
+#endif
+
 static bool SeedStoppedRealmFixtures()
 {
     namespace X=IndividualProgressionExclusiveExpansion;
@@ -2724,6 +2838,9 @@ int main(int argc,char** argv)
     Check(ProtectedAllServiceDelivery(),"all five protected services retain terminal hold and admit exact successor");
     Check(ProtectedTransferScope(),"owner-approved protected history transfer refusal preserves buyer and reference records");
     Check(NaturalHistoryTransferScope(),"natural and revoked history transfer refused; clean history remains eligible");
+#ifdef COSMIC_TEST_BOUND_EARNED_EVIDENCE
+    Check(BoundEarnedDebitAssertions(),"bound evidence stale hold/debit rolled back, exact protected delivery once");
+#endif
     Check(FirstLoadStaleSaveRefused(),"explicit stale pre-first-purchase save refused without balance mutation");
     Check(ActiveMarkerWriterFence(),"stale active IP marker delete refused; ordinary active quest remains neutral");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
