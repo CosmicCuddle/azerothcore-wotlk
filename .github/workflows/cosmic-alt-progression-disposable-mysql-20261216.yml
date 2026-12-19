@@ -52,7 +52,7 @@ jobs:
               if "readcheck" in pins:
                   assert pins["readcheck"] == pins["earned"] == "e831c00f6232400650c4800dcd69fcd7c34e7959"
               if "origincheck" in pins:
-                  assert pins["origincheck"] == pins["earnedcore"] == "c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4"
+                  assert pins["origincheck"] == pins["earnedcore"] and pins["earnedcore"] in ("c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4", "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6")
               if "fence" in pins:
                   assert pins["core"] == "a014873a49bb95b51999cd8bba2e153ff48d51aa"
                   assert pins["fence"] == "d3e3e115c2af833749659c7479e28fb8a7f19ccc"
@@ -370,7 +370,11 @@ jobs:
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git -C earnedcore rev-parse HEAD)" = "$PIN_ORIGIN"
-          if [ "$PIN_ORIGIN" = b405ae28bfc5e1f7578c67aaf24cb31f799fbb52 ]; then
+          if [ "$PIN_ORIGIN" = 14f59505b97fb877ef03fd1a03fa1a6cf94e00e6 ]; then
+            test "$(git -C earnedcore hash-object tests/character_services/alt_natural_origin.cpp)" = 39290226765d02dc7c1249e0dedec541cdcaf1f7
+            test "$(git -C earnedcore hash-object src/server/game/Entities/Player/AltProgressionNaturalOrigin.h)" = 348662981e0b2031e4cbf4fe192d6d845611da70
+            test "$(git -C earnedcore hash-object src/server/game/Handlers/QuestHandler.cpp)" = 48fa48ae3dd2ed4b86fa8b01bf007d133cf7bad2
+          elif [ "$PIN_ORIGIN" = b405ae28bfc5e1f7578c67aaf24cb31f799fbb52 ]; then
             test "$(git -C earnedcore hash-object tests/character_services/alt_natural_origin.cpp)" = dcc750dbc52867044fc011f2dfdf97d0c8596f82
             test "$(git -C earnedcore hash-object src/server/game/Entities/Player/AltProgressionNaturalOrigin.h)" = 2c3a9fc1377cb9367de84e8591db85e5fc0432ca
           fi
@@ -627,12 +631,12 @@ jobs:
               assert os.environ["TEST_MODE"] == "runtime"
               raise SystemExit(0)
           assert subprocess.check_output(["git","-C",str(delegate),"rev-parse","HEAD"],text=True).strip() == os.environ["PIN_ORIGIN"]
-          assert os.environ["PIN_ORIGIN"] in ("c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4", "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52")
+          assert os.environ["PIN_ORIGIN"] in ("c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4", "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52", "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6")
           overlay = [
-              ("src/server/game/Entities/Player/AltProgressionNaturalOrigin.h", None, "2c3a9fc1377cb9367de84e8591db85e5fc0432ca" if os.environ["PIN_ORIGIN"] == "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52" else "9905b1fdac17f21c9472f6ece3784fb9d94dec63"),
+              ("src/server/game/Entities/Player/AltProgressionNaturalOrigin.h", None, "348662981e0b2031e4cbf4fe192d6d845611da70" if os.environ["PIN_ORIGIN"] == "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6" else "2c3a9fc1377cb9367de84e8591db85e5fc0432ca" if os.environ["PIN_ORIGIN"] == "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52" else "9905b1fdac17f21c9472f6ece3784fb9d94dec63"),
               ("src/server/game/Entities/Player/Player.h", "5b1aa2f0432e493ce66963a45e062aed35af9cce", "4e88a3b86c3f2697a90c50213eb28c5a7ebfefe7"),
               ("src/server/game/Entities/Player/PlayerQuest.cpp", "c2d7c4599231c33fd83a29a0fa15f134d955e0f2", "a21dcade4232140b4561cb84688e1053b6d6e35c"),
-              ("src/server/game/Handlers/QuestHandler.cpp", "ed9699a93e9d6b0ca31b515ae76788911eba6196", "4c309356c97958eb92bc0dfc25a560bbe2248feb"),
+              ("src/server/game/Handlers/QuestHandler.cpp", "ed9699a93e9d6b0ca31b515ae76788911eba6196", "48fa48ae3dd2ed4b86fa8b01bf007d133cf7bad2" if os.environ["PIN_ORIGIN"] == "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6" else "4c309356c97958eb92bc0dfc25a560bbe2248feb"),
               ("src/server/game/Scripting/ScriptDefines/PlayerScript.cpp", "745197d9969091a00e3ed77f95b1e05bee921bfe", "7dd0ed196df93bc8963ea7b1ff2c3562a7a3ea56"),
               ("src/server/game/Scripting/ScriptDefines/PlayerScript.h", "0ae0bf094cb6ccdf052c40e735d8a0fef52b97c0", "b16dbc8dec9448bdb9913e01a4ec8d23e4129ff4"),
               ("src/server/game/Scripting/ScriptMgr.h", "8d8dc1a49a1199a3f4cbbbcee02b44ed8420372e", "f7564ecfabd597db24646214d4cd8393584ba07b"),
@@ -655,6 +659,14 @@ jobs:
               "modules/mod-individual-progression/src/IndividualProgressionPlayer.cpp",
               "modules/mod-character-services/src/CharacterServices.cpp",
           ]
+          if os.environ["PIN_ORIGIN"] == "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6" and os.environ["TEST_MODE"] == "origin":
+              # Only changed accept path and direct observation/header consumers.
+              origin_sources = [
+                  "src/server/game/Handlers/QuestHandler.cpp",
+                  "src/server/game/Entities/Player/PlayerQuest.cpp",
+                  "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
+                  "src/server/game/Entities/Player/KillRewarder.cpp",
+              ]
           with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
               results=list(pool.map(check,origin_sources))
           for relative,code,out,err in results:
@@ -662,6 +674,6 @@ jobs:
               print("ORIGIN OVERLAY PASS" if code==0 else "ORIGIN OVERLAY FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS ten diagnostic origin overlay syntax checks; no merge or certified writer",flush=True)
+          print(f"PASS {len(origin_sources)} diagnostic origin overlay syntax checks; no merge or certified writer",flush=True)
           PY
 # Trigger approved isolated MySQL testing
