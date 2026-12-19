@@ -5,6 +5,8 @@
 #include "Field.h"
 #include "MySQLThreading.h"
 #include "IndividualProgressionEarnedAuthorityReadSql.h"
+#include "IndividualProgressionEarnedEvidencePredicate.h"
+#include <fstream>
 #include <cassert>
 #include <charconv>
 #include <cstdlib>
@@ -13,6 +15,7 @@
 
 namespace A=IndividualProgressionEarnedAuthority;
 namespace R=A::ReadSql;
+namespace E=A::EvidencePredicate;
 static bool Env(char const* key,std::string_view expected)
 {
     auto* value=std::getenv(key);
@@ -60,6 +63,48 @@ static void Test()
     assert(revokedLegacy && revokedLegacy->size()==1 && revokedLegacy->front().legacy &&
         revokedLegacy->front().legacy->revoked);
     std::puts("PASS real read-only ResultSet, exact binary keys, independent revisions, owner/marker/source and missing buyer checks");
+    auto exact=E::Exact(71001,701,1,*all);
+    auto singleExact=E::Exact(71002,701,1,*single,true);
+    auto check=[&](std::optional<std::string> const& sql,bool expected)
+    {
+        assert(sql);
+        auto result=query("SELECT IF("+*sql+",1,0)");
+        assert(result && result->GetRowCount()==1 && !result->Fetch()[0].IsNull() &&
+            result->Fetch()[0].Get<uint64>()==static_cast<uint64>(expected));
+    };
+    check(exact,true);
+    check(singleExact,true);
+    auto changed=*all;
+    changed[1].natural->revision++;
+    check(E::Exact(71001,701,1,changed),false);
+    changed=*all;
+    changed[1].legacy->revision++;
+    check(E::Exact(71001,701,1,changed),false);
+    changed=*all;
+    changed[1].origins[0].key=std::string("\0A\xFE",3);
+    check(E::Exact(71001,701,1,changed),false);
+    changed=*all;
+    changed[2].character.markers=63;
+    check(E::Exact(71001,701,1,changed),false);
+    changed=*all;
+    changed.pop_back();
+    check(E::Exact(71001,701,1,changed),false);
+    changed=*all;
+    changed[0].natural=A::NaturalSnapshot{71001,701,1,false,{}};
+    check(E::Exact(71001,701,1,changed),false);
+    changed=*all;
+    changed[1].origins[1].key=changed[1].origins[0].key;
+    assert(!E::Exact(71001,701,1,changed));
+    assert(!E::Exact(71099,701,1,*all));
+    // Export only the fixed synthetic SELECT for subsequent separate
+    // fixture writes by the hosted runner. No executable DML or real data.
+    auto* temp=std::getenv("RUNNER_TEMP");
+    assert(temp && *temp);
+    std::ofstream out(std::string(temp)+"/alt-earned-evidence-predicate.sql");
+    out<<"SELECT IF("<<*exact<<",1,0);\n";
+    out.close();
+    assert(out.good());
+    std::puts("PASS exact single and account SQL predicates, changed input/absence rejection");
 }
 
 int main(int argc,char** argv)
