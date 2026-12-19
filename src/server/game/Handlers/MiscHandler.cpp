@@ -674,6 +674,8 @@ void WorldSession::HandleReclaimCorpseOpcode(WorldPacket& recv_data)
 
     // resurrect
     _player->ResurrectPlayer(_player->InBattleground() ? 1.0f : 0.5f);
+    if (!_player->IsAlive())
+        return; // Preserve corpse when resurrection was denied.
 
     // spawn bones
     _player->SpawnCorpseBones();
