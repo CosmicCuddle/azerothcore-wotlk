@@ -578,6 +578,11 @@ bool IsNodeIncludedInShortenedPath(TaxiPathNodeEntry const* p1, TaxiPathNodeEntr
 
 bool FlightPathMovementGenerator::LoadPath(Player* player)
 {
+    return LoadPath(player, player->m_taxi);
+}
+
+bool FlightPathMovementGenerator::LoadPath(Player* player, PlayerTaxi const& route)
+{
     i_path.clear();
     _pointsForPathSwitch.clear();
     auto fail = [&]()
@@ -587,11 +592,11 @@ bool FlightPathMovementGenerator::LoadPath(Player* player)
         return false;
     };
 
-    std::deque<uint32> const& taxi = player->m_taxi.GetPath();
-    auto const& quotedFares = player->m_taxi.GetQuotedFares();
+    std::deque<uint32> const& taxi = route.GetPath();
+    auto const& quotedFares = route.GetQuotedFares();
     if (!quotedFares.empty() && quotedFares.size() + 1 != taxi.size())
         return fail();
-    float discount = player->GetReputationPriceDiscount(player->m_taxi.GetFlightMasterFactionTemplate());
+    float discount = player->GetReputationPriceDiscount(route.GetFlightMasterFactionTemplate());
     for (uint32 src = 0, dst = 1; dst < taxi.size(); src = dst++)
     {
         uint32 path, cost;
@@ -638,7 +643,6 @@ bool FlightPathMovementGenerator::LoadPath(Player* player)
     if (GetCurrentNode() >= i_path.size())
     {
         std::string paths;
-        std::deque<uint32> const& taxi = player->m_taxi.GetPath();
         for (uint32 src = 0, dst = 1; dst < taxi.size(); src = dst++)
         {
             uint32 path, cost;

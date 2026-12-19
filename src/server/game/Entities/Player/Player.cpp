@@ -60,6 +60,7 @@
 #include "LootItemStorage.h"
 #include "MapMgr.h"
 #include "MiscPackets.h"
+#include "MoveSpline.h"
 #include "MovementTypedefs.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -89,6 +90,7 @@
 #include "Util.h"
 #include "Vehicle.h"
 #include "Weather.h"
+#include "WaypointMovementGenerator.h"
 #include "World.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
@@ -10753,8 +10755,133 @@ bool Player::QuoteNpcTaxiRoute(Creature* npc, std::vector<uint32> const& nodes, 
     return true;
 }
 
+bool Player::TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint32> const& nodes, std::vector<uint32> const& expectedFares)
+{
+    if (m_confirmedTaxiDepartureInProgress)
+        return false;
+    m_confirmedTaxiDepartureInProgress = true;
+    struct ResetGuard
+    {
+        bool& value;
+        ~ResetGuard() { value = false; }
+    } guard{m_confirmedTaxiDepartureInProgress};
+
+    // This candidate supports normal flight movement only. Instant taxi
+    // teleports need a separate success/rollback contract before admission.
+    auto const eligible = [&]()
+    {
+        return RequiresNativeNpcServicePricing() && IsInWorld() && IsAlive() &&
+            !GetSession()->IsLoggingOut() && !IsBeingTeleported() && !IsInCombat() &&
+            !HasUnitState(UNIT_STATE_STUNNED) && !HasUnitState(UNIT_STATE_ROOT) &&
+            !HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) && !IsMounted() && !IsInDisallowedMountForm() &&
+            !IsNonMeleeSpellCast(false) && !GetVehicle() && !GetTransGUID() && !IsInFlight() &&
+            m_taxi.empty() && GetMotionMaster()->GetCurrentMovementGeneratorType() != FLIGHT_MOTION_TYPE &&
+            !(sWorld->getIntConfig(CONFIG_INSTANT_TAXI) == 1 ||
+              (sWorld->getIntConfig(CONFIG_INSTANT_TAXI) == 2 && m_isInstantFlightOn));
+    };
+    if (!eligible())
+        return false;
+
+    Creature* npc = GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER);
+    uint32 total = 0;
+    std::vector<uint32> fares;
+    if (!QuoteNpcTaxiRoute(npc, nodes, total, fares) || fares != expectedFares || !eligible())
+        return false;
+    uint32 const faction = npc->GetFaction();
+    uint32 const source = nodes.front();
+    uint32 sourcepath = 0, nativeCost = 0;
+    sObjectMgr->GetTaxiPath(source, nodes[1], sourcepath, nativeCost);
+    uint32 const mount = sObjectMgr->GetTaxiMountDisplayId(source, GetTeamId(true),
+        source == 315 && IsClass(CLASS_DEATH_KNIGHT, CLASS_CONTEXT_TAXI));
+    if (!sourcepath || !mount)
+        return false;
+
+    // Preflight the same path builder without placing unpaid destinations
+    // in the player's persisted taxi state.
+    PlayerTaxi prepared;
+    prepared.SetFlightMasterFactionTemplateId(faction);
+    for (uint32 node : nodes)
+        prepared.AddTaxiDestination(node);
+    if (!prepared.SetQuotedFares(fares, true))
+        return false;
+    FlightPathMovementGenerator preview;
+    float const speed = sWorld->getFloatConfig(CONFIG_TAXI_FLIGHT_SPEED);
+    if (!std::isfinite(speed) || speed <= 0.0f || !preview.LoadPath(this, prepared) ||
+        preview.GetPath().size() < 2 || preview.GetPathAtMapEnd() <= preview.GetCurrentNode() ||
+        preview.GetPath().front()->mapid != GetMapId())
+        return false;
+
+    uint32 const before = GetMoney();
+    auto const stillQuoted = [&]()
+    {
+        if (!eligible())
+            return false;
+        Creature* current = GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER);
+        uint32 currentTotal = 0;
+        std::vector<uint32> currentFares;
+        return current && current->GetFaction() == faction &&
+            QuoteNpcTaxiRoute(current, nodes, currentTotal, currentFares) &&
+            currentTotal == total && currentFares == fares && eligible();
+    };
+    if (!TryDebitExactNpcServiceMoney(total, stillQuoted))
+        return false;
+
+    // A reversal is limited to the exact debit for a departure that never
+    // started. Do not infer or overwrite intervening money changes.
+    auto const reverseStartupDebit = [&]()
+    {
+        if (GetMoney() == before - total)
+        {
+            if (total)
+                SetMoney(before);
+            if (GetMoney() == before)
+                return;
+        }
+        LOG_ERROR("entities.player", "Confirmed taxi startup debit requires reconciliation for {}", GetGUID().ToString());
+    };
+
+    if (!eligible() || !GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER) ||
+        !m_taxi.AdoptPreparedJourney(prepared))
+    {
+        reverseStartupDebit();
+        return false;
+    }
+
+    CombatStop();
+    StopCastingCharm();
+    StopCastingBindSight();
+    TradeCancel(true);
+    m_flightSpellActivated = 0;
+    uint32 const previousSpline = movespline->GetId();
+    GetSession()->SendDoFlight(mount, sourcepath);
+    if (!IsInFlight() || GetMotionMaster()->GetCurrentMovementGeneratorType() != FLIGHT_MOTION_TYPE ||
+        movespline->Finalized() || movespline->GetId() == previousSpline || !m_taxi.HasPrepaidFares())
+    {
+        if (GetMotionMaster()->GetCurrentMovementGeneratorType() == FLIGHT_MOTION_TYPE)
+            GetMotionMaster()->MovementExpired(false);
+        CleanupAfterTaxiFlight();
+        ClearUnitState(UNIT_STATE_IN_FLIGHT);
+        StopMoving();
+        reverseStartupDebit();
+        GetSession()->SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
+        return false;
+    }
+
+    UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_FLIGHT_PATHS_TAKEN, 1);
+    UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GOLD_SPENT_FOR_TRAVELLING, total);
+    GetSession()->SendActivateTaxiReply(ERR_TAXIOK);
+    return true;
+}
+
 bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc /*= nullptr*/, uint32 spellid /*= 1*/)
 {
+    // Pricing participants must use the server-confirmed full-payment path.
+    // The final client and bot confirmation adapters are separate work.
+    if (npc && RequiresNativeNpcServicePricing())
+    {
+        GetSession()->SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
+        return false;
+    }
     if (nodes.size() < 2)
         return false;
 

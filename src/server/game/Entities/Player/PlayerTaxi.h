@@ -65,6 +65,20 @@ public:
     // leg, including the current leg. Prepaid is set only after full debit.
     bool SetQuotedFares(std::vector<uint32> const& fares, bool prepaid = false);
     [[nodiscard]] bool HasPrepaidFares() const { return m_prepaidFares; }
+    // Transfer only the journey, never the character's discovered-node mask.
+    bool AdoptPreparedJourney(PlayerTaxi& prepared)
+    {
+        if (!m_TaxiDestinations.empty() || !m_quotedFares.empty() ||
+            !prepared.m_prepaidFares || prepared.m_TaxiDestinations.size() < 2 ||
+            prepared.m_quotedFares.size() + 1 != prepared.m_TaxiDestinations.size())
+            return false;
+        m_TaxiDestinations.swap(prepared.m_TaxiDestinations);
+        m_quotedFares.swap(prepared.m_quotedFares);
+        m_flightMasterFactionId = prepared.m_flightMasterFactionId;
+        m_prepaidFares = true;
+        prepared.ClearTaxiDestinations();
+        return true;
+    }
     [[nodiscard]] std::deque<uint32> const& GetQuotedFares() const { return m_quotedFares; }
     void AddTaxiDestination(uint32 dest) { m_TaxiDestinations.push_back(dest); }
     [[nodiscard]] uint32 GetTaxiSource() const { return m_TaxiDestinations.empty() ? 0 : m_TaxiDestinations.front(); }

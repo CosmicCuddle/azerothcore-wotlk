@@ -1164,6 +1164,9 @@ public:
     bool ActivateTaxiPathTo(uint32 taxi_path_id, uint32 spellid = 1);
     // Read-only route quote for the opt-in native pricing interface.
     bool QuoteNpcTaxiRoute(Creature* npc, std::vector<uint32> const& nodes, uint32& total, std::vector<uint32>& fares);
+    // Trusted server-side confirmation caller only; never deserialize prices
+    // from client input. The caller must consume its pending quote once.
+    bool TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint32> const& nodes, std::vector<uint32> const& expectedFares);
     bool ResolveNpcTaxiFares(Creature const* npc, float discount, std::vector<uint32>& fares, bool& quoted) const;
     void CleanupAfterTaxiFlight();
     void ContinueTaxiFlight();
@@ -3138,6 +3141,7 @@ private:
     bool m_rejectLoadFromDB = false;
     bool m_automatedMaintenanceBlocked = false;
     bool m_nativeNpcServicePricingRequired = false;
+    bool m_confirmedTaxiDepartureInProgress = false;
 
     Seconds m_creationTime;
 

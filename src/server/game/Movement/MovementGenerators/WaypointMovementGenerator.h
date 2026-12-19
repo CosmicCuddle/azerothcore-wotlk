@@ -109,6 +109,7 @@ class FlightPathMovementGenerator : public MovementGeneratorMedium< Player, Flig
             _preloadTargetNode = 0;
         }
         bool LoadPath(Player* player);
+        bool LoadPath(Player* player, PlayerTaxi const& route);
         void DoInitialize(Player*);
         void DoReset(Player*);
         void DoFinalize(Player*);
