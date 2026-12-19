@@ -82,6 +82,7 @@ namespace Trainer
 
             private:
             bool TeachSpellInternal(Creature* npc, Player* player, uint32 spellId, uint32 const* expectedCopper);
+            bool TeachChallengeSpell(Creature* npc, Player* player, uint32 spellId, uint32 const* expectedCopper);
             bool ResolvePayablePrice(Creature* npc, Player* player, Spell const* trainerSpell, int32& moneyCost, bool& verifyDirectLearning) const;
             SpellState GetSpellState(Player const* player, Spell const* trainerSpell) const;
             SpellState GetDefaultSpellState(Player const* player, Spell const* trainerSpell) const;

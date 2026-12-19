@@ -1088,6 +1088,7 @@ class Player : public Unit, public GridObject<Player>
 {
     friend class WorldSession;
     friend class CinematicMgr;
+    friend class Trainer::Trainer;
     friend void Item::AddToUpdateQueueOf(Player* player);
     friend void Item::RemoveFromUpdateQueueOf(Player* player);
 public:
@@ -3157,6 +3158,7 @@ private:
     bool m_automatedMaintenanceBlocked = false;
     bool m_nativeNpcServicePricingRequired = false;
     bool m_confirmedTaxiDepartureInProgress = false;
+    bool m_confirmedTrainerPurchaseInProgress = false;
     // In-memory only, owned by this Player/session; never restored on login.
     struct PendingNpcTaxiConfirmation
     {
