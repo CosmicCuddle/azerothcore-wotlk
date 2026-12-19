@@ -45,4 +45,28 @@ namespace Acore::CharacterWriteOrdering
         return active && active->GetRowCount()==1 && !active->Fetch()[0].IsNull() &&
             active->Fetch()[0].Get<uint64>()==0;
     }
+
+    // Owner-approved release scope: defer cross-account migration of any
+    // protected purchase or reference history (Coordination #61).
+    // Read-only preflight, not a writer lock or permission to transfer an
+    // attached character. Caller must own the offline lease and recheck
+    // durable admission. Extend with approved natural evidence storage
+    // when that schema is integrated; do not silently drop history.
+    inline bool MayTransferWithoutProtectedHistory(uint32 guid,uint32 account)
+    {
+        if (!guid || !account || !MayLoadWithoutPendingPurchase(guid,true))
+            return false;
+        auto clean=CharacterDatabase.Query(
+            "SELECT IF(EXISTS(SELECT 1 FROM characters WHERE guid={} AND account={} AND online=0 AND deleteDate IS NULL)"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_operation WHERE buyer_guid={} OR reference_guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_reference WHERE buyer_guid={} OR reference_guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_legacy_authorization WHERE character_guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_event_observation WHERE character_guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM cosmic_character_owner_epoch WHERE guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM character_settings WHERE guid={} AND source='ip_paid_expansion'"
+            " AND BINARY data<>BINARY '0 0 0 1 0 0 0 0 '),1,0)",
+            guid,account,guid,guid,guid,guid,guid,guid,guid,guid);
+        return clean && clean->GetRowCount()==1 && !clean->Fetch()[0].IsNull() &&
+            clean->Fetch()[0].Get<uint32>()==1;
+    }
 }

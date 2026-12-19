@@ -2341,6 +2341,31 @@ static bool RetainedTerminalIntegration()
     return true;
 }
 
+// Focused check of the exact GM transfer preflight, using the existing
+// protected payment fixtures and an otherwise clean character.
+static bool ProtectedTransferScope()
+{
+    using Acore::CharacterWriteOrdering::MayTransferWithoutProtectedHistory;
+    if (!MayTransferWithoutProtectedHistory(1267,2) ||
+        MayTransferWithoutProtectedHistory(1267,1) ||
+        MayTransferWithoutProtectedHistory(1280,92) ||
+        MayTransferWithoutProtectedHistory(1281,92) ||
+        MayTransferWithoutProtectedHistory(1282,92))
+        return false;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1288,2,'AltTest1288',1,1,0,60,1000,'',0,0)");
+    if (!Execute(seed) || !MayTransferWithoutProtectedHistory(1288,2)) return false;
+    auto preference=CharacterDatabase.BeginTransaction();
+    preference->Append("INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision) VALUES (1267,1,1288,1)");
+    return Execute(preference) &&
+        !MayTransferWithoutProtectedHistory(1267,2) &&
+        !MayTransferWithoutProtectedHistory(1288,2) &&
+        Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1267 AND account=2 AND money=1000)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1288 AND account=2 AND money=1000)"
+            " AND EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid=1267 AND reference_guid=1288 AND revision=1)");
+}
+
 // The previous process creates real-schema holds; a fresh process has
 // no in-memory release authority. This test alone is the stopped-realm
 // executor, restricted to SafeConnection and the disposable fixtures.
@@ -2589,6 +2614,7 @@ int main(int argc,char** argv)
     Check(RetainedTerminalIntegration(),"real IP retained paid/cancelled terminal and exact successor admission");
     Check(GuardedAccountTransfer(),"guarded account transfer compares original owner and preserves money");
     Check(ProtectedAllServiceDelivery(),"all five protected services retain terminal hold and admit exact successor");
+    Check(ProtectedTransferScope(),"owner-approved protected history transfer refusal preserves buyer and reference records");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     Check(SeedStoppedRealmFixtures(),"seed five prior-process recovery cases for separate disposable process");

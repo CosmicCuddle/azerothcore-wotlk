@@ -1163,20 +1163,9 @@ public:
                 if (!writeLease || !W::MayLoadWithoutPendingPurchase(guid,true))
                     return false;
 
-                // Account-bound progression history cannot be silently
-                // reassigned. Until its migration policy is approved, only
-                // a character with no such records can use this candidate.
-                auto clean=CharacterDatabase.Query(
-                    "SELECT IF(EXISTS(SELECT 1 FROM characters WHERE guid={} AND account={} AND online=0 AND deleteDate IS NULL)"
-                    " AND NOT EXISTS(SELECT 1 FROM ip_alt_operation WHERE buyer_guid={} OR reference_guid={})"
-                    " AND NOT EXISTS(SELECT 1 FROM ip_alt_reference WHERE buyer_guid={} OR reference_guid={})"
-                    " AND NOT EXISTS(SELECT 1 FROM ip_alt_legacy_authorization WHERE character_guid={})"
-                    " AND NOT EXISTS(SELECT 1 FROM ip_alt_event_observation WHERE character_guid={})"
-                    " AND NOT EXISTS(SELECT 1 FROM cosmic_character_owner_epoch WHERE guid={})"
-                    " AND NOT EXISTS(SELECT 1 FROM character_settings WHERE guid={} AND source='ip_paid_expansion'"
-                    " AND BINARY data<>BINARY '0 0 0 1 0 0 0 0 '),1,0)",
-                    guid,oldAccount,guid,guid,guid,guid,guid,guid,guid,guid);
-                if (!clean || clean->GetRowCount()!=1 || clean->Fetch()[0].IsNull() || clean->Fetch()[0].Get<uint32>()!=1)
+                // Protected history portability is explicitly deferred
+                // for this release. Preserve all records and legacy policy.
+                if (!W::MayTransferWithoutProtectedHistory(guid,oldAccount))
                 {
                     handler->SendSysMessage("Character account transfer requires progression-history review.");
                     return false;
