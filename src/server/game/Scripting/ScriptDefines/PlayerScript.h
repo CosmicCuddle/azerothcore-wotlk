@@ -251,6 +251,7 @@ enum PlayerHook
     PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD,
     PLAYERHOOK_ON_FINAL_XP,
     PLAYERHOOK_AFTER_XP_MODIFIER,
+    PLAYERHOOK_LIMIT_XP_LEVEL,
     PLAYERHOOK_END
 };
 
@@ -337,6 +338,9 @@ public:
     // Default leaves all existing module ordering and rates untouched.
     virtual void OnPlayerAfterXPModifier(Player* /*player*/, std::string const& /*modifier*/,
         uint32 /*before*/, uint32& /*amount*/) { }
+
+    // Reduce the effective cap for XP awards; does not affect GM level commands.
+    virtual void OnPlayerLimitXPLevel(Player* /*player*/, uint32& /*maxLevel*/) { }
 
     // Called when a player's reputation changes (before it is actually changed)
     virtual bool OnPlayerReputationChange(Player* /*player*/, uint32 /*factionID*/, int32& /*standing*/, bool /*incremental*/) { return true; }
