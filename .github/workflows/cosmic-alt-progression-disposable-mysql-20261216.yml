@@ -47,7 +47,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "a63f3647532f93262dcc316a5cfac8a652f21fff"
+                  assert pins["trustwriter"] == pins["core"] == "3fd8c4d56211042eb414d29bafe9134bcfbf8d45"
                   assert pins["earned"] == "c6b9bac5bf259ee1e9dbd05ac598b24243c4533a"
                   assert pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "trustcheck" in pins:
@@ -220,7 +220,7 @@ jobs:
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
-      - name: Verify audited scope suspension and source-specific revocation
+      - name: Verify suspended attempt invalidation and terminal generation closure
         if: steps.pins.outputs.mode == 'trustwriter'
         shell: bash
         run: |
@@ -280,7 +280,10 @@ jobs:
           CONN="127.0.0.1;$port;trustwriter;trustwriter;ip_trust_writer_harness"
           timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN"
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=1 AND revision=2')" = 2
-          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1 AND revision=2')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1 AND revision=2')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=3 AND revision=3 AND credit_proof IS NOT NULL')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_generation WHERE generation=101 AND state=2 AND revision=2')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72001 AND natural_revision=2')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=2 AND revision=3')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72001')" = 0
