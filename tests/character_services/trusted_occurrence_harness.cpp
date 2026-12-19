@@ -177,6 +177,38 @@ static void Test()
         " (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=3 AND revoked=0)=1 AND"
         " (SELECT COUNT(*) FROM characters WHERE money=1000)=2"));
     std::puts("PASS native atomic recipient settlement, persisted marker/source refusal, forced rollback, independent recipient, append once; synthetic only");
+
+    // Suspend A before a hypothetical administrative intervention.
+    T::ScopeSnapshot scopeA{2,1,72001,42,6,1,89,std::nullopt,"fixture-a","synthetic"};
+    T::ScopeSnapshot scopeB{2,1,72002,42,7,3,89,std::nullopt,"fixture-b","synthetic"};
+    T::ScopeSuspension suspend{scopeA,109,"fixture-suspend-a","fixture-intervention"};
+    auto wrongSuspend=suspend; wrongSuspend.before.revision=5;
+    auto wsp=T::BuildScopeSuspension(wrongSuspend);
+    assert(wsp && Submit(*wsp)==R::PreconditionRejected && Submit(*wsp,true)==R::Uncertain);
+    auto sp=T::BuildScopeSuspension(suspend);
+    assert(sp && Submit(*sp)==R::VerifiedCommit && Submit(*sp)==R::PreconditionRejected);
+    assert(!Predicate(T::RecipientGate(a)) && Predicate(T::RecipientGate(b)));
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72001 AND state=1)=1"));
+    assert(SubmitSettlement(*sa)==R::PreconditionRejected);
+
+    // Revoke B's one natural head without changing its scope state, legacy
+    // authorization, source rewards, settled attempts, or either balance.
+    T::NaturalRevocation rev{scopeB,102,3,110,std::string("\0revoke\xFF",8)};
+    auto staleRev=rev; staleRev.character.naturalRevision=2;
+    auto sr=T::BuildNaturalRevocation(staleRev);
+    assert(sr && SubmitSettlement(*sr)==R::PreconditionRejected && SubmitSettlement(*sr,true)==R::Uncertain);
+    auto rp=T::BuildNaturalRevocation(rev);
+    assert(rp && SubmitSettlement(*rp,false,true)==R::Uncertain);
+    assert(Predicate(qs->committedProof));
+    assert(SubmitSettlement(*rp)==R::VerifiedCommit && SubmitSettlement(*rp)==R::PreconditionRejected);
+    assert(Predicate(rp->committedProof) && !Predicate(qs->committedProof));
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72002 AND state=2)=2 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72002 AND state=1 AND revision=7 AND natural_revision=4)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0 AND earned_final_mask=1)=1 AND"
+        " (SELECT COUNT(*) FROM character_queststatus_rewarded)=3 AND"
+        " (SELECT COUNT(*) FROM characters WHERE money=1000)=2"));
+    std::puts("PASS audited scoped suspension and terminal natural revocation, forced rollback, independent legacy and historical evidence retained; synthetic only");
 }
 int main(int argc,char** argv)
 {

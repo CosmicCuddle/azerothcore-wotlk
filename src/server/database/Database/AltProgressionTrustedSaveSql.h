@@ -383,6 +383,97 @@ namespace Acore::AltProgressionTrustedSave
             " AND "+head(next)+" AND "+settled+" AND "+events(ordinal)+" AND "+exactEvent;
         return SettlementPlan{pre,post,{writeHead,settle,advance,insertEvent}};
     }
-    // No live caller, real certification, commissioning or actual source
-    // save integration. Shape/SQL success alone is not canonical proof.
+
+    struct ScopeSnapshot
+    {
+        U8 kind=0,state=0;
+        U32 id=0,account=0;
+        U64 revision=0,naturalRevision=0,changedAt=0;
+        std::optional<U64> domain;
+        std::string audit,reason;
+    };
+    inline bool Valid(ScopeSnapshot const& s)
+    {
+        return s.state<=1 && s.revision && s.changedAt &&
+            !s.audit.empty() && s.audit.size()<=128 && !s.reason.empty() && s.reason.size()<=256 &&
+            ((s.kind==0 && s.id==1 && !s.account && s.domain && *s.domain && !s.naturalRevision) ||
+             (s.kind==1 && s.id && s.account==s.id && !s.domain && !s.naturalRevision) ||
+             (s.kind==2 && s.id && s.account && !s.domain));
+    }
+    inline std::string ExactScope(ScopeSnapshot const& s)
+    {
+        return "scope_kind="+Number(s.kind)+" AND scope_id="+Number(s.id)+" AND account_id="+Number(s.account)+
+            " AND state="+Number(s.state)+" AND revision="+Number(s.revision)+" AND natural_revision="+
+            Number(s.naturalRevision)+" AND changed_at="+Number(s.changedAt)+
+            (s.domain?" AND allocation_domain="+Number(*s.domain):" AND allocation_domain IS NULL")+
+            " AND BINARY audit_id="+Binary(s.audit)+" AND BINARY reason="+Binary(s.reason);
+    }
+    inline std::string ScopeExists(ScopeSnapshot const& s)
+    {
+        return "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE "+ExactScope(s)+")";
+    }
+    struct ScopeSuspension
+    {
+        ScopeSnapshot before;
+        U64 at=0;
+        std::string audit,reason;
+    };
+    // Persist the audited gate BEFORE any affected intervention. Unknown
+    // scope must be handled by the operator as realm-wide suspension.
+    // Does not resume, revoke other sources or erase pending/history rows.
+    inline std::optional<Step> BuildScopeSuspension(ScopeSuspension const& x)
+    {
+        auto const& s=x.before;
+        if (!Valid(s) || s.state!=1 || s.revision==std::numeric_limits<U64>::max() ||
+            x.at<s.changedAt || x.audit.empty() || x.audit.size()>128 ||
+            x.reason.empty() || x.reason.size()>256) return std::nullopt;
+        auto after=s; after.state=0; ++after.revision; after.changedAt=x.at;
+        after.audit=x.audit; after.reason=x.reason;
+        auto statement="UPDATE ip_alt_trust_scope SET state=0,revision="+Number(after.revision)+
+            ",changed_at="+Number(x.at)+",audit_id="+Binary(x.audit)+",reason="+Binary(x.reason)+
+            " WHERE "+ExactScope(s);
+        return Step{ScopeExists(s),statement,ScopeExists(after)};
+    }
+    struct NaturalRevocation
+    {
+        ScopeSnapshot character;
+        U64 generation=0,headRevision=0,at=0;
+        std::string audit;
+    };
+    // Source-specific terminal revocation of ONE natural head. Independent
+    // legacy rows, other generations, settled purchases and events untouched.
+    // Scope state is unchanged; separate audited suspension is required
+    // before intervention. No reactivation or generation commissioning here.
+    inline std::optional<SettlementPlan> BuildNaturalRevocation(NaturalRevocation const& x)
+    {
+        auto const& s=x.character;
+        if (!Valid(s) || s.kind!=2 || !s.naturalRevision ||
+            s.naturalRevision==std::numeric_limits<U64>::max() ||
+            !x.generation || !x.headRevision || x.headRevision>s.naturalRevision ||
+            x.at<s.changedAt || x.audit.empty() || x.audit.size()>128) return std::nullopt;
+        auto after=s; ++after.naturalRevision;
+        auto identity="character_guid="+Number(s.id)+" AND account_id="+Number(s.account)+
+            " AND generation="+Number(x.generation);
+        auto original=identity+" AND revision="+Number(x.headRevision)+
+            " AND revoked=0 AND revoked_at IS NULL AND revoke_audit IS NULL";
+        auto originalExists="EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE "+original+")";
+        auto generationExists="EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE "+identity+
+            " AND commissioned_at<="+Number(x.at)+")";
+        auto pre=ScopeExists(s)+" AND "+originalExists+" AND "+generationExists;
+        // Both writes in the exclusive checked lane. Advance only the
+        // captured source revision; no scope state or legacy revision edit.
+        auto advance="UPDATE ip_alt_trust_scope SET natural_revision="+Number(after.naturalRevision)+
+            " WHERE "+ExactScope(s)+" AND "+originalExists+" AND "+generationExists;
+        // CHECK revision>0 forces transaction rollback on missed scope CAS.
+        auto revoke="UPDATE ip_alt_natural_authority SET revoked=1,revision=CASE WHEN ("+
+            ScopeExists(after)+" AND "+generationExists+") THEN "+Number(after.naturalRevision)+
+            " ELSE 0 END,revoked_at="+Number(x.at)+",revoke_audit="+Binary(x.audit)+" WHERE "+original;
+        auto post=ScopeExists(after)+" AND "+generationExists+
+            " AND EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE "+identity+
+            " AND revision="+Number(after.naturalRevision)+" AND revoked=1 AND revoked_at="+Number(x.at)+
+            " AND BINARY revoke_audit="+Binary(x.audit)+")";
+        return SettlementPlan{pre,post,{advance,revoke}};
+    }
+    // No live administrative hook, actual canonical proof, commissioning,
+    // recovery/resumption procedure or gameplay integration here.
 }
