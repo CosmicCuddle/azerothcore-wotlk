@@ -1340,10 +1340,22 @@ bool ExclusiveFreeReference()
         } while (std::chrono::steady_clock::now()<until);
         return R::Result::Busy;
     };
+    auto initialize=[](R::Plan const& p)
+    {
+        auto const until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=R::InitializeDefault(p);
+            if (result!=R::Result::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return R::Result::Busy;
+    };
     auto first=read(0);
     if (!first || first->priorRevision!=0 ||
-        attempt(*first)!=R::Result::VerifiedCommit ||
-        !Predicate(R::Saved(*first))) return false;
+        initialize(*first)!=R::Result::VerifiedCommit ||
+        !Predicate(R::Saved(*first)) ||
+        initialize(*first)!=R::Result::PreconditionRejected) return false;
     auto second=read(2);
     if (!second || second->priorRevision!=1 || second->priorMode!=0 ||
         attempt(*second)!=R::Result::VerifiedCommit ||
@@ -1352,6 +1364,8 @@ bool ExclusiveFreeReference()
         attempt(*second)!=R::Result::PreconditionRejected) return false;
     auto third=read(0);
     if (!third || third->priorMode!=2 || third->priorRevision!=2 ||
+        initialize(*third)!=R::Result::PreconditionRejected ||
+        !Predicate(R::Saved(*second)) ||
         attempt(*third)!=R::Result::VerifiedCommit ||
         !Predicate(R::Saved(*third))) return false;
     auto bad=*third;

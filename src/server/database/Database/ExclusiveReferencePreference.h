@@ -127,4 +127,13 @@ namespace Acore::CharacterWriteOrdering::ExclusiveReferencePreference
                 p.guid,p.requestedMode,ReferenceValue(p),Owner(p)+ReferenceProof(p)));
         return CharacterDatabase.TryExclusiveIdleTransactionOnce(Fresh(p),tx,Saved(p));
     }
+
+    // Initialization is not a preference change. Only a positively
+    // decoded absent row may enter the existing insert-only CAS.
+    inline Result InitializeDefault(Plan const& p)
+    {
+        if (p.priorRevision || p.requestedMode!=0 || !Valid(p))
+            return Result::PreconditionRejected;
+        return Submit(p);
+    }
 }

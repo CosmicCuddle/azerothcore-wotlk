@@ -1274,10 +1274,13 @@ public:                                                 // opcodes handlers
     // Free reference preference only; the normal admission caller must
     // independently verify ongoing reference writer coverage. No inference
     // from a snapshot, config option or mere local coordinator identity.
-#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 5
+#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 6
     // Separate free preference lane for experimental snapshot characters.
     bool QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*),
         uint32 requestedReference=0,uint64 authorizationRevision=0);
+    // First eligible Vezrath visit only: persist the implicit automatic
+    // preference if absent. Never overwrite a saved manual/unlinked choice.
+    bool QueueDefaultReferenceInitialization(bool (*eligible)(Player*));
     // Preview only: acquire a value plan asynchronously from the exact
     // current owner and preference. Does not reserve, submit or charge.
     bool QueueManagedReferencePreview(uint8 requestedMode);
@@ -1355,8 +1358,10 @@ private:
         bool (*eligible)(Player*)=nullptr;
         uint32 requestedReference=0;
         uint64 authorizationRevision=0;
+        bool initializeOnly=false;
     };
     ExclusiveReferenceChoiceRequest _exclusiveReferenceChoice;
+    bool _defaultReferenceChecked=false;
     void PollExclusiveReferenceChoice();
     enum class ControlledRelogPhase : uint8 { None, Queued, Detaching, WaitingSave, Ready, Quarantined };
     struct ControlledRelogSaveRequest
