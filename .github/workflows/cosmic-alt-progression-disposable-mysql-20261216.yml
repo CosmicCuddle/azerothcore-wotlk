@@ -43,9 +43,11 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"}, required | {"naxx", "backupcheck"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"}, required | {"naxx", "backupcheck"}, required | {"earned", "policycheck"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              print("mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              if "policycheck" in pins:
+                  assert pins["policycheck"] == pins["earned"] == "50085133a18164d16ef3f9845de5e546db6f867c"
               if "backupcheck" in pins:
                   assert pins["core"] == pins["backupcheck"] == "fa4e3035b337ca375c96b68f1c444d0e3b7f1b33"
                   assert pins["naxx"] == "78105b65a8e615141b7a1ac739b6cb514162a72d"
@@ -129,13 +131,31 @@ jobs:
           path: ip
           persist-credentials: false
       - name: Checkout isolated DEV-04 earned policy candidate
-        if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'read') && steps.pins.outputs.earned != ''
+        if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'read' || steps.pins.outputs.mode == 'policy') && steps.pins.outputs.earned != ''
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
           ref: ${{ steps.pins.outputs.earned }}
           path: earned
           persist-credentials: false
+      - name: Verify exact duplicate-origin policy only
+        if: steps.pins.outputs.mode == 'policy'
+        env:
+          PIN_EARNED: ${{ steps.pins.outputs.earned }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C earned rev-parse HEAD)" = "$PIN_EARNED"
+          test "$(git -C earned hash-object src/IndividualProgressionEarnedAuthority.h)" = 7e3e1ccebd1560460b260cdecb33f980adfe2993
+          test "$(git -C earned hash-object tests/alt_earned_authority_revocation.cpp)" = b207085d588c09de55f152e89156e6c55365ee47
+          for compiler in g++ clang++; do
+            for test in alt_earned_authority alt_earned_authority_read alt_earned_authority_revocation; do
+              "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/earned/tests/$test.cpp" -o "$RUNNER_TEMP/$test"
+              timeout 60 "$RUNNER_TEMP/$test"
+              echo "PASS $test $compiler"
+            done
+          done
       - name: Checkout isolated DEV-04 Core origin candidate
         if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'origin') && steps.pins.outputs.earnedcore != ''
         uses: actions/checkout@v4
