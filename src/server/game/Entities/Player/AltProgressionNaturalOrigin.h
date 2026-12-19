@@ -1,6 +1,7 @@
 // CosmicCuddle: typed origin observations; these are NOT earned authority.
 #pragma once
 #include <cstdint>
+#include <array>
 #include <optional>
 #include <string>
 
@@ -10,9 +11,22 @@ namespace Acore::AltProgressionNaturalOrigin
 {
     enum class Path : std::uint8_t
     {
-        Unknown, ClientQuestTurnIn, AdministrativeQuestReward, RewardedCreatureKill, AdministrativeKill
+        Unknown, ClientQuestTurnIn, AdministrativeQuestReward, RewardedCreatureKill, AdministrativeKill, ClientQuestAccept
     };
     enum class Kind : std::uint8_t { Quest, Encounter };
+    // Raw facts at the validated manual accept boundary. They are not a
+    // commissioned baseline or evidence of subsequent item acquisition.
+    struct QuestAcceptFacts
+    {
+        bool priorStatusAbsent=false,priorLogAbsent=false,priorRewardAbsent=false;
+        bool priorObjectiveRowAbsent=false,activeIncompleteAfter=false;
+        bool objectiveRowAfter=false,exploredAfter=false;
+        std::uint32_t playerCreditAfter=0;
+        std::array<std::uint32_t,6> requiredItemIds{},requiredItemCounts{},itemsOwnedBefore{},itemCreditAfter{};
+        std::array<std::int32_t,4> requiredNpcOrGo{};
+        std::array<std::uint32_t,4> requiredNpcOrGoCounts{},npcOrGoCreditAfter{};
+        bool reputationObjective=false,moneyObjective=false,sourceSpell=false;
+    };
     struct Observation
     {
         Path path=Path::Unknown;
@@ -21,6 +35,7 @@ namespace Acore::AltProgressionNaturalOrigin
         std::uint64_t sourceGuid=0;
         std::uint32_t map=0,instance=0;
         bool normalRecipient=false,recipientEligible=false;
+        std::optional<QuestAcceptFacts> questAccept{};
     };
     constexpr bool IsQuestMilestone(std::uint32_t id)
     {

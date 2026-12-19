@@ -107,4 +107,15 @@ int main()
     altKilled.credit.recipientEligible=false;
     assert(!PendingShapeMatches(altTrust,altRaid,altKilled,1));
     assert(!MayCertify(killed.credit));
+    auto acceptance=q;
+    acceptance.path=Path::ClientQuestAccept;
+    acceptance.questAccept.emplace();
+    acceptance.questAccept->priorStatusAbsent=true;
+    acceptance.questAccept->activeIncompleteAfter=true;
+    acceptance.questAccept->objectiveRowAfter=true;
+    // Acceptance facts must never be accepted as a reward or certification,
+    // even if a caller accidentally sets the recipient eligibility bit.
+    assert(!IsOrdinaryPathCandidate(acceptance) && !MayCertify(acceptance));
+    changed=completed; changed.credit=acceptance;
+    assert(!PendingShapeMatches(trust,attempt,changed,1));
 }
