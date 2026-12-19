@@ -10766,6 +10766,20 @@ void Player::CancelNpcServiceConfirmation()
         m_npcServiceConfirmationInvalidated = true;
 }
 
+bool Player::CanPrepareConfirmedNpcTaxi() const
+{
+    // Normal-flight candidate only. Refuse unsupported instant transport
+    // before issuing a payable confirmation, not only at departure.
+    return RequiresNativeNpcServicePricing() && !m_npcServiceConfirmationInvalidated && GetSession() && IsInWorld() && IsAlive() &&
+        !GetSession()->IsLoggingOut() && !IsBeingTeleported() && !IsInCombat() &&
+        !HasUnitState(UNIT_STATE_STUNNED) && !HasUnitState(UNIT_STATE_ROOT) &&
+        !HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) && !IsMounted() && !IsInDisallowedMountForm() &&
+        !IsNonMeleeSpellCast(false) && !GetVehicle() && !GetTransGUID() && !IsInFlight() &&
+        m_taxi.empty() && GetMotionMaster()->GetCurrentMovementGeneratorType() != FLIGHT_MOTION_TYPE &&
+        !(sWorld->getIntConfig(CONFIG_INSTANT_TAXI) == 1 ||
+          (sWorld->getIntConfig(CONFIG_INSTANT_TAXI) == 2 && m_isInstantFlightOn));
+}
+
 bool Player::PrepareNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> const& nodes, uint64& requestId, uint32& copper)
 {
     requestId = 0;
@@ -10780,12 +10794,7 @@ bool Player::PrepareNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> 
         bool& value;
         ~ResetGuard() { value = false; }
     } guard{m_npcServiceConfirmationBusy};
-    auto const eligible = [&]()
-    {
-        return RequiresNativeNpcServicePricing() && GetSession() && IsInWorld() && IsAlive() &&
-            !GetSession()->IsLoggingOut() && !IsBeingTeleported() && !IsInFlight() &&
-            m_taxi.empty() && !m_npcServiceConfirmationInvalidated;
-    };
+    auto const eligible = [&]() { return CanPrepareConfirmedNpcTaxi(); };
     if (!eligible() || m_nextNpcServiceConfirmationId == std::numeric_limits<uint64>::max())
         return false;
     WorldSession const* const session = GetSession();
@@ -10795,7 +10804,7 @@ bool Player::PrepareNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> 
     std::vector<uint32> fares;
     if (!QuoteNpcTaxiRoute(npc, nodes, total, fares) || !eligible() ||
         session != GetSession() || map != GetMapId() || instance != GetInstanceId() ||
-        !GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER))
+        GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER) != npc)
         return false;
 
     // Short-lived engineering default; no persistent entitlement or charge.
@@ -10831,7 +10840,7 @@ bool Player::ConfirmNpcTaxiRoute(uint64 requestId)
         std::chrono::steady_clock::now() >= quote.expires)
         return false;
 
-    return TryStartConfirmedNpcTaxiRoute(quote.npc, quote.nodes, quote.fares);
+    return TryStartConfirmedNpcTaxiRoute(quote);
 }
 
 bool Player::CanConfirmNpcRepair() const
@@ -11024,8 +11033,11 @@ bool Player::ConfirmNpcRepair(uint64 requestId)
     return true;
 }
 
-bool Player::TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint32> const& nodes, std::vector<uint32> const& expectedFares)
+bool Player::TryStartConfirmedNpcTaxiRoute(PendingNpcTaxiConfirmation const& quote)
 {
+    ObjectGuid const npcGuid = quote.npc;
+    auto const& nodes = quote.nodes;
+    auto const& expectedFares = quote.fares;
     if (m_confirmedTaxiDepartureInProgress)
         return false;
     m_confirmedTaxiDepartureInProgress = true;
@@ -11035,18 +11047,13 @@ bool Player::TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint3
         ~ResetGuard() { value = false; }
     } guard{m_confirmedTaxiDepartureInProgress};
 
-    // This candidate supports normal flight movement only. Instant taxi
-    // teleports need a separate success/rollback contract before admission.
+    // Retain the original confirmation context across all quote hooks
+    // and the exact debit revalidation, not just on entry to Confirm.
     auto const eligible = [&]()
     {
-        return RequiresNativeNpcServicePricing() && !m_npcServiceConfirmationInvalidated && GetSession() && IsInWorld() && IsAlive() &&
-            !GetSession()->IsLoggingOut() && !IsBeingTeleported() && !IsInCombat() &&
-            !HasUnitState(UNIT_STATE_STUNNED) && !HasUnitState(UNIT_STATE_ROOT) &&
-            !HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) && !IsMounted() && !IsInDisallowedMountForm() &&
-            !IsNonMeleeSpellCast(false) && !GetVehicle() && !GetTransGUID() && !IsInFlight() &&
-            m_taxi.empty() && GetMotionMaster()->GetCurrentMovementGeneratorType() != FLIGHT_MOTION_TYPE &&
-            !(sWorld->getIntConfig(CONFIG_INSTANT_TAXI) == 1 ||
-              (sWorld->getIntConfig(CONFIG_INSTANT_TAXI) == 2 && m_isInstantFlightOn));
+        return CanPrepareConfirmedNpcTaxi() && GetSession() == quote.session &&
+            GetMapId() == quote.map && GetInstanceId() == quote.instance &&
+            std::chrono::steady_clock::now() < quote.expires;
     };
     if (!eligible())
         return false;
@@ -11054,7 +11061,8 @@ bool Player::TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint3
     Creature* npc = GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER);
     uint32 total = 0;
     std::vector<uint32> fares;
-    if (!QuoteNpcTaxiRoute(npc, nodes, total, fares) || fares != expectedFares || !eligible())
+    if (!QuoteNpcTaxiRoute(npc, nodes, total, fares) || fares != expectedFares || !eligible() ||
+        GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER) != npc)
         return false;
     uint32 const faction = npc->GetFaction();
     uint32 const source = nodes.front();
@@ -11090,7 +11098,8 @@ bool Player::TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint3
         std::vector<uint32> currentFares;
         return current && current->GetFaction() == faction &&
             QuoteNpcTaxiRoute(current, nodes, currentTotal, currentFares) &&
-            currentTotal == total && currentFares == fares && eligible();
+            currentTotal == total && currentFares == fares && eligible() &&
+            GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER) == current;
     };
     if (!TryDebitExactNpcServiceMoney(total, stillQuoted))
         return false;

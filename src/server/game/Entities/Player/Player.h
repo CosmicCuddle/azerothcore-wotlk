@@ -3220,7 +3220,8 @@ private:
     uint64 m_nextNpcServiceConfirmationId = 0;
     bool m_npcServiceConfirmationBusy = false;
     bool m_npcServiceConfirmationInvalidated = false;
-    bool TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint32> const& nodes, std::vector<uint32> const& expectedFares);
+    bool CanPrepareConfirmedNpcTaxi() const;
+    bool TryStartConfirmedNpcTaxiRoute(PendingNpcTaxiConfirmation const& quote);
 
     Seconds m_creationTime;
 
