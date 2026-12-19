@@ -43,9 +43,11 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"}, required | {"naxx", "backupcheck"}, required | {"earned", "policycheck"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"}, required | {"naxx", "backupcheck"}, required | {"earned", "policycheck"}, required | {"trustcheck"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              print("mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              if "trustcheck" in pins:
+                  assert pins["trustcheck"] == pins["ip"] == "665ce143d93b128d9a092b0360e3344af45494fe"
               if "policycheck" in pins:
                   assert pins["policycheck"] == pins["earned"] == "50085133a18164d16ef3f9845de5e546db6f867c"
               if "backupcheck" in pins:
@@ -64,6 +66,24 @@ jobs:
                   print(f"{key}={sha}", file=out)
                   print(f"Validated {key}: {sha}")
           PY
+      - name: Checkout approved forward trust schema candidate
+        if: steps.pins.outputs.mode == 'trust'
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: ${{ steps.pins.outputs.trustcheck }}
+          path: trust
+          persist-credentials: false
+      - name: Verify six-table forward trust schema on fresh disposable MySQL
+        if: steps.pins.outputs.mode == 'trust'
+        env:
+          PIN_TRUST: ${{ steps.pins.outputs.trustcheck }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C trust rev-parse HEAD)" = "$PIN_TRUST"
+          python3 trust/tests/db_harness/validate_forward_trust_schema.py
       - name: Checkout exact authorized natural schema candidate
         if: steps.pins.outputs.mode == 'natural'
         uses: actions/checkout@v4
@@ -84,7 +104,7 @@ jobs:
           sudo systemctl start mysql
           python3 natural/tests/db_harness/validate_natural_authority_schema.py
       - name: Checkout pinned Core
-        if: steps.pins.outputs.mode != 'natural'
+        if: steps.pins.outputs.mode != 'natural' && steps.pins.outputs.mode != 'trust'
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.pins.outputs.core }}
