@@ -1,6 +1,7 @@
 {
-  "core": "0f4b9872d02887b8f603ef8eb1784c9a9a542380",
+  "core": "a014873a49bb95b51999cd8bba2e153ff48d51aa",
   "ip": "c7fb6d4b45d86addf4de7b4798d85dff22ef9dfe",
   "cs": "f1fc0329e0e2a96d37e09fd4e5483ddf75238fc3",
-  "pb": "7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe"
+  "pb": "7a3d4b7144e08026e8e2deb7ab959be9b1cc17fe",
+  "fence": "d3e3e115c2af833749659c7479e28fb8a7f19ccc"
 }

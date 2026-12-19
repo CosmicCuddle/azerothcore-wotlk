@@ -48,7 +48,7 @@ jobs:
               print("mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "fence" in pins:
                   assert pins["core"] == "831247cc2df3c1371cd3bc6279ebe9883de6a1ea"
-                  assert pins["fence"] == "b929c99dc6615082d7793b00602174745d8dd5aa"
+                  assert pins["fence"] == "d3e3e115c2af833749659c7479e28fb8a7f19ccc"
               for key in sorted(pins):
                   sha = pins[key]
                   assert isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha), key
@@ -228,7 +228,7 @@ jobs:
           text = source.read_text()
           pattern = r'PrepareStatement\(\s*(\w+)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),\s*(CONNECTION_\w+)\s*\);'
           entries = re.findall(pattern, text)
-          assert len(entries) == text.count("PrepareStatement(") == (486 if os.environ["TEST_MODE"] == "fence" else 490), "unexpected statement catalogue"
+          assert len(entries) == text.count("PrepareStatement(") == 490, "unexpected statement catalogue"
           command = ["mysql", "--no-defaults", "--protocol=tcp", "-h127.0.0.1", "-P"+os.environ["ALT_TEST_PORT"], "-uharness", "ip_paid_harness"]
           env = dict(os.environ, MYSQL_PWD="harness")
           permitted = {"CHAR_DEL_GUILD_MEMBER_WITHDRAW": "guild_member_withdraw", "CHAR_DEL_ALL_GM_TICKETS": "gm_ticket"}
@@ -260,7 +260,7 @@ jobs:
             echo "PASS prepare-only permission correction: $table"
           done < "$RUNNER_TEMP/alt_prepare_missing_drop"
           if [ "$TEST_MODE" = fence ]; then
-            test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM characters WHERE guid BETWEEN 2201 AND 2209 AND money=1000")" = 9
+            test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM characters WHERE guid BETWEEN 2201 AND 2211 AND money=1000")" = 11
             test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM ip_alt_active_operation")" = 0
             CONN="127.0.0.1;$port;harness;harness;ip_paid_harness"
             BIN="$RUNNER_TEMP/alt-build/alt-progression-tests"
