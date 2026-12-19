@@ -145,7 +145,13 @@ void ScriptMgr::OnPlayerBeforeSendLoot(Player* player, ObjectGuid lootGuid, Loot
 void ScriptMgr::OnPlayerGiveXP(Player* player, uint32& amount, Unit* victim, uint8 xpSource)
 {
     uint32 const baseAmount = amount;
-    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GIVE_EXP, script->OnPlayerGiveXP(player, amount, victim, xpSource));
+    for (auto const& modifier : ScriptRegistry<PlayerScript>::EnabledHooks[PLAYERHOOK_ON_GIVE_EXP])
+    {
+        uint32 const before = amount;
+        modifier->OnPlayerGiveXP(player, amount, victim, xpSource);
+        CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_AFTER_XP_MODIFIER,
+            script->OnPlayerAfterXPModifier(player, modifier->GetName(), before, amount));
+    }
     // Preserve all existing module decisions before applying final rule restrictions.
     if (!amount)
         return;
