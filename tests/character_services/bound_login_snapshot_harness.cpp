@@ -2440,6 +2440,35 @@ static bool ProtectedTransferScope()
             " AND EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid=1267 AND reference_guid=1288 AND revision=1)");
 }
 
+// The natural tables are present in the complete disposable schema.
+// No synthetic row is runtime authority. Even a revoked/empty head is
+// protected history, and must not be migrated to a different account.
+static bool NaturalHistoryTransferScope()
+{
+    using Acore::CharacterWriteOrdering::MayTransferWithoutProtectedHistory;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1292,94,'AltTest1292',1,1,0,60,1000,'',0,0),"
+        "(1293,94,'AltTest1293',1,1,0,60,1000,'',0,0),"
+        "(1294,94,'AltTest1294',1,1,0,60,1000,'',0,0)");
+    if (!Execute(seed) || !MayTransferWithoutProtectedHistory(1292,94) ||
+        !MayTransferWithoutProtectedHistory(1293,94) ||
+        !MayTransferWithoutProtectedHistory(1294,94))
+        return false;
+    auto history=CharacterDatabase.BeginTransaction();
+    history->Append("INSERT INTO ip_alt_natural_authority VALUES (1292,94,1,0),(1293,94,5,1)");
+    history->Append("INSERT INTO ip_alt_natural_event VALUES (1292,94,1,7,0,351019,1,0xA101,123)");
+    if (!Execute(history)) return false;
+    return !MayTransferWithoutProtectedHistory(1292,94) &&
+        !MayTransferWithoutProtectedHistory(1293,94) &&
+        MayTransferWithoutProtectedHistory(1294,94) &&
+        !MayTransferWithoutProtectedHistory(1294,95) &&
+        Predicate("EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=1292 AND account_id=94 AND revision=1 AND revoked=0)"
+            " AND EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=1293 AND account_id=94 AND revision=5 AND revoked=1)"
+            " AND EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=1292 AND account_id=94 AND ordinal=1 AND HEX(origin_key)='A101')"
+            " AND (SELECT COUNT(*) FROM characters WHERE guid BETWEEN 1292 AND 1294 AND account=94 AND money=1000)=3");
+}
+
 // The previous process creates real-schema holds; a fresh process has
 // no in-memory release authority. This test alone is the stopped-realm
 // executor, restricted to SafeConnection and the disposable fixtures.
@@ -2694,6 +2723,7 @@ int main(int argc,char** argv)
     Check(GuardedAccountTransfer(),"guarded account transfer compares original owner and preserves money");
     Check(ProtectedAllServiceDelivery(),"all five protected services retain terminal hold and admit exact successor");
     Check(ProtectedTransferScope(),"owner-approved protected history transfer refusal preserves buyer and reference records");
+    Check(NaturalHistoryTransferScope(),"natural and revoked history transfer refused; clean history remains eligible");
     Check(FirstLoadStaleSaveRefused(),"explicit stale pre-first-purchase save refused without balance mutation");
     Check(ActiveMarkerWriterFence(),"stale active IP marker delete refused; ordinary active quest remains neutral");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),

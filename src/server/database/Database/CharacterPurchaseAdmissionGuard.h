@@ -50,8 +50,10 @@ namespace Acore::CharacterWriteOrdering
     // protected purchase or reference history (Coordination #61).
     // Read-only preflight, not a writer lock or permission to transfer an
     // attached character. Caller must own the offline lease and recheck
-    // durable admission. Extend with approved natural evidence storage
-    // when that schema is integrated; do not silently drop history.
+    // durable admission. The complete 21-table release candidate includes
+    // natural authority and event history. A missing/incomplete schema
+    // refuses experimental transfers; do not silently drop history.
+    // The legacy (experiment disabled) transfer path remains unchanged.
     inline bool MayTransferWithoutProtectedHistory(uint32 guid,uint32 account)
     {
         if (!guid || !account || !MayLoadWithoutPendingPurchase(guid,true))
@@ -62,10 +64,12 @@ namespace Acore::CharacterWriteOrdering
             " AND NOT EXISTS(SELECT 1 FROM ip_alt_reference WHERE buyer_guid={} OR reference_guid={})"
             " AND NOT EXISTS(SELECT 1 FROM ip_alt_legacy_authorization WHERE character_guid={})"
             " AND NOT EXISTS(SELECT 1 FROM ip_alt_event_observation WHERE character_guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_natural_authority WHERE character_guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_natural_event WHERE character_guid={})"
             " AND NOT EXISTS(SELECT 1 FROM cosmic_character_owner_epoch WHERE guid={})"
             " AND NOT EXISTS(SELECT 1 FROM character_settings WHERE guid={} AND source='ip_paid_expansion'"
             " AND BINARY data<>BINARY '0 0 0 1 0 0 0 0 '),1,0)",
-            guid,account,guid,guid,guid,guid,guid,guid,guid,guid);
+            guid,account,guid,guid,guid,guid,guid,guid,guid,guid,guid,guid);
         return clean && clean->GetRowCount()==1 && !clean->Fetch()[0].IsNull() &&
             clean->Fetch()[0].Get<uint32>()==1;
     }
