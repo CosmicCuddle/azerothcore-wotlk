@@ -1622,6 +1622,8 @@ public:
         QuestSaveDirtyHandling questDirtyHandling = QuestSaveDirtyHandling::LegacyConsume);
     void SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans);                    // fast save function for item/money cheating preventing
     void SaveGoldToDB(CharacterDatabaseTransaction trans);
+    // Capture the exact Player-owned epoch on an individual statement.
+    void BindCharacterWriteToken(CharacterDatabasePreparedStatement* stmt) const;
     // Candidate money-only capture, not a replacement for existing save calls.
     [[nodiscard]] bool CaptureManagedMoneySave(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableCharacterFence const& fence, uint64 saveId,

@@ -103,7 +103,10 @@ namespace
         parameters.reserve(statement->GetParameters().size());
         for (auto const& parameter : statement->GetParameters())
             parameters.push_back(NonNegativeIntegral(parameter));
-        return Fence::ClassifyPrepared(CharacterProtectedStatements(), statement->GetIndex(), parameters);
+        auto element=Fence::ClassifyPrepared(CharacterProtectedStatements(), statement->GetIndex(), parameters);
+        if (element.kind==Fence::ElementKind::Keyed)
+            element.preparedToken=statement->GetCharacterWriteToken();
+        return element;
     }
 
     // Raw text is never attributed. Plainly read-only text has no effect on

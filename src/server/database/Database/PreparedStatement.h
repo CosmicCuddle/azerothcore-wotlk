@@ -18,6 +18,7 @@
 #ifndef _PREPAREDSTATEMENT_H
 #define _PREPAREDSTATEMENT_H
 
+#include "CharacterWriteFence.h"
 #include "Define.h"
 #include "Duration.h"
 #include "SQLOperation.h"
@@ -120,6 +121,21 @@ public:
         SetDataTuple(std::make_tuple(std::forward<Args>(args)...));
     }
 
+    // Bind at state preparation. Rebinding to a different epoch or
+    // character invalidates the statement; never refresh stale authority.
+    void BindCharacterWriteToken(Acore::CharacterWriteOrdering::Fence::Token token)
+    {
+        if (!_characterWriteToken)
+            _characterWriteToken=token;
+        else if (_characterWriteToken->guid!=token.guid || _characterWriteToken->epoch!=token.epoch)
+            _characterWriteToken=Acore::CharacterWriteOrdering::Fence::Token{};
+    }
+
+    [[nodiscard]] std::optional<Acore::CharacterWriteOrdering::Fence::Token> const& GetCharacterWriteToken() const
+    {
+        return _characterWriteToken;
+    }
+
     [[nodiscard]] uint32 GetIndex() const { return m_index; }
     [[nodiscard]] std::vector<PreparedStatementData> const& GetParameters() const { return statement_data; }
 
@@ -143,6 +159,7 @@ protected:
         );
     }
 
+    std::optional<Acore::CharacterWriteOrdering::Fence::Token> _characterWriteToken;
     uint32 m_index;
 
     //- Buffer of parameters, not tied to MySQL in any way yet

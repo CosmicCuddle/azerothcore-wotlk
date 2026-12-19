@@ -15302,6 +15302,12 @@ void Player::SetMap(Map* map)
     m_mapRef.link(map, this);
 }
 
+void Player::BindCharacterWriteToken(CharacterDatabasePreparedStatement* stmt) const
+{
+    if (stmt && _characterWriteLease)
+        stmt->BindCharacterWriteToken(_characterWriteLease->Token());
+}
+
 void Player::_SaveCharacter(bool create, CharacterDatabaseTransaction trans)
 {
     CharacterDatabasePreparedStatement* stmt = nullptr;
@@ -15575,6 +15581,7 @@ void Player::_SaveCharacter(bool create, CharacterDatabaseTransaction trans)
         stmt->SetData(index++, GetGUID().GetRawValue());
     }
 
+    BindCharacterWriteToken(stmt);
     trans->Append(stmt);
 }
 

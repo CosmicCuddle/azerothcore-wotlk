@@ -418,6 +418,7 @@ void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans,bool create)
             continue;
 
         CharacterDatabasePreparedStatement* stmt = PlayerSettingsStore::PrepareReplaceStatement(GetGUID().GetCounter(), source, settings);
+        BindCharacterWriteToken(stmt);
         trans->Append(stmt);
     }
 }

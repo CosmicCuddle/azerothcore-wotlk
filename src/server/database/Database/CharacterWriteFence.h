@@ -86,6 +86,8 @@ namespace Acore::CharacterWriteOrdering::Fence
     {
         ElementKind kind{ElementKind::Malformed};
         Guid guid{0};
+        // Producer-captured at preparation, not inferred at publication.
+        std::optional<Token> preparedToken{};
     };
 
     // Parameters are pre-converted by the caller: integral non-negative
@@ -521,10 +523,17 @@ namespace Acore::CharacterWriteOrdering::Fence
                         if (it == _entries.end() || !it->second.managed)
                             break; // legacy: never in a purchase in this process
                         auto const& e = it->second;
+                        auto matches=[&](Token const& t)
+                        {
+                            return t.guid == element.guid && t.epoch == e.epoch;
+                        };
+                        // An explicitly captured stale token cannot borrow
+                        // another statement's current token in a mixed batch.
+                        bool const bound = element.preparedToken
+                            ? matches(*element.preparedToken)
+                            : std::any_of(tokens.begin(), tokens.end(), matches);
                         bool fresh = e.quarantine == QuarantineReason::None && !e.uncertain &&
-                            e.lifecycle == Lifecycle::Attached &&
-                            std::any_of(tokens.begin(), tokens.end(), [&](Token const& t)
-                                { return t.guid == element.guid && t.epoch == e.epoch; });
+                            e.lifecycle == Lifecycle::Attached && bound;
                         if (!fresh)
                         {
                             ++result.refusedKeyed;

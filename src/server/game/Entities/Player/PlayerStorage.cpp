@@ -7374,6 +7374,7 @@ void Player::SaveGoldToDB(CharacterDatabaseTransaction trans)
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
     stmt->SetData(0, GetMoney());
     stmt->SetData(1, GetGUID().GetRawValue());
+    BindCharacterWriteToken(stmt);
     trans->Append(stmt);
 }
 
@@ -7762,6 +7763,7 @@ void Player::AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirt
 
         stmt->SetData(0, GetGUID().GetRawValue());
         stmt->SetData(1, saveItr->first);
+        BindCharacterWriteToken(stmt);
         trans->Append(stmt);
     }
 
