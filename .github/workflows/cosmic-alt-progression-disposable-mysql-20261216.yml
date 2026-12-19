@@ -43,11 +43,12 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"}, required | {"naxx", "backupcheck"}, required | {"earned", "policycheck"}, required | {"trustcheck"}, required | {"trustwriter"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"}, required | {"naxx", "backupcheck"}, required | {"earned", "policycheck"}, required | {"trustcheck"}, required | {"trustwriter"}, required | {"trustwriter", "earned"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "9bd9df409157eda07c9a0a67249758b91ddad46b"
+                  assert pins["trustwriter"] == pins["core"] == "4b36aab86ae190dbe6da1a857739ff62486a2ab4"
+                  assert pins["earned"] == "c6b9bac5bf259ee1e9dbd05ac598b24243c4533a"
                   assert pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "trustcheck" in pins:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
@@ -154,7 +155,7 @@ jobs:
           path: ip
           persist-credentials: false
       - name: Checkout isolated DEV-04 earned policy candidate
-        if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'read' || steps.pins.outputs.mode == 'policy') && steps.pins.outputs.earned != ''
+        if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'read' || steps.pins.outputs.mode == 'policy' || steps.pins.outputs.mode == 'trustwriter') && steps.pins.outputs.earned != ''
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
@@ -219,12 +220,20 @@ jobs:
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
-      - name: Verify native occurrence allocation and completion only
+      - name: Verify native occurrence and recipient allocation and pending credit
         if: steps.pins.outputs.mode == 'trustwriter'
         shell: bash
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C earned rev-parse HEAD)" = c6b9bac5bf259ee1e9dbd05ac598b24243c4533a
+          test "$(git -C earned hash-object src/IndividualProgressionForwardEvidence.h)" = 651f8a1b4c9ef19d4f2beea3aaeae66f6d2f11b0
+          test "$(git -C earned hash-object tests/alt_forward_evidence.cpp)" = 665b4e12655fe57acab9a3f1baa0a8a8ce557fd1
+          for compiler in g++ clang++-18; do
+            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/earned/tests/alt_forward_evidence.cpp" -o "$RUNNER_TEMP/alt_forward_evidence"
+            timeout 60 "$RUNNER_TEMP/alt_forward_evidence"
+            echo "PASS independent forward evidence model $compiler"
+          done
           export CC=clang-18 CXX=clang++-18
           cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/trust-writer-build" \
             -DAPPS_BUILD=auth-only -DSCRIPTS=none -DMODULES=none -DTOOLS_BUILD=none \
@@ -255,11 +264,26 @@ jobs:
           test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ip_trust_writer_harness'")" = 0
           test "$(git -C ip hash-object tests/db_harness/alt_forward_trust_schema_candidate.sql)" = 52bd3b7935282a10f88bd2a05ee7f88bc2f9ae4f
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_forward_trust_schema_candidate.sql"
-          mysql_root ip_trust_writer_harness -e "INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES (0,1,0,1,4,0,91,'fixture-domain','synthetic',99)"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/characters.sql"
+          mysql_root ip_trust_writer_harness <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
+            (72001,42,'TrustA',1,1,0,60,1000,'',0,0),(72002,42,'TrustB',1,1,0,60,1000,'',0,0);
+          INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES
+            (0,1,0,1,4,0,91,'fixture-domain','synthetic',89),
+            (1,42,42,1,5,0,NULL,'fixture-account','synthetic',89),
+            (2,72001,42,1,6,1,NULL,'fixture-a','synthetic',89),
+            (2,72002,42,1,7,1,NULL,'fixture-b','synthetic',89);
+          INSERT INTO ip_alt_trust_generation(generation,character_guid,account_id,policy_version,baseline_version,baseline,commission_audit,commissioned_at,state,revision) VALUES
+            (101,72001,42,1,1,0x0062617365FF,'fixture-a',90,1,1),
+            (102,72002,42,1,1,0x0062617365FF,'fixture-b',90,1,1);
+          SQL
           CONN="127.0.0.1;$port;trustwriter;trustwriter;ip_trust_writer_harness"
           timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN"
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=1 AND revision=2')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1 AND revision=2')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_authority')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE money=1000')" = 2
       - name: Focused DEV-04 earned reader standalone and real MySQL verification
         if: steps.pins.outputs.mode == 'read'
         env:
