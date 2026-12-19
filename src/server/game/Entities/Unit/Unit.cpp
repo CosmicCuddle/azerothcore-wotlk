@@ -13761,7 +13761,18 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
             }
         }
 
-        player->RewardPlayerAndGroupAtKill(victim, false);
+        {
+            namespace N=Acore::AltProgressionNaturalOrigin;
+            Player* actor=killer ? killer->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+            auto* actorSession=actor ? actor->GetSession() : nullptr;
+            bool const privileged=actor && (actor->IsGameMaster() ||
+                (actorSession && actorSession->GetSecurity()!=SEC_PLAYER));
+            bool const normal=actorSession && !actorSession->IsHeadless() && !privileged;
+            // Context covers exactly this native reward call. It describes
+            // immediate credit only, not canonical encounter history.
+            N::RewardScope origin(victim,player,normal,privileged);
+            player->RewardPlayerAndGroupAtKill(victim, false);
+        }
     }
 
     // Do KILL and KILLED procs. KILL proc is called only for the unit who landed the killing blow (and its owner - for pets and totems) regardless of who tapped the victim

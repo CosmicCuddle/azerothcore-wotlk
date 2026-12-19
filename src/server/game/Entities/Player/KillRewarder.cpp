@@ -16,6 +16,7 @@
  */
 
 #include "KillRewarder.h"
+#include "AltProgressionNaturalOrigin.h"
 #include "Creature.h"
 #include "Formulas.h"
 #include "Group.h"
@@ -204,6 +205,18 @@ void KillRewarder::_RewardKillCredit(Player* player)
         {
             player->KilledMonster(target->GetCreatureTemplate(), target->GetGUID());
             player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE_TYPE, target->GetCreatureType(), 1, target);
+            namespace N=Acore::AltProgressionNaturalOrigin;
+            if (N::IsBossMilestone(target->GetEntry()))
+            {
+                auto* session=player->GetSession();
+                N::Observation observation{N::RewardScope::Match(_victim,_killer),
+                    N::Kind::Encounter,player->GetGUID().GetCounter(),
+                    session ? session->GetAccountId() : 0,target->GetEntry(),
+                    target->GetGUID().GetRawValue(),target->GetMapId(),target->GetInstanceId(),
+                    session && !session->IsHeadless() && session->GetSecurity()==SEC_PLAYER && !player->IsGameMaster(),
+                    player->IsAtLootRewardDistance(target)};
+                sScriptMgr->OnPlayerAltNaturalOriginObservation(player,observation);
+            }
         }
 }
 

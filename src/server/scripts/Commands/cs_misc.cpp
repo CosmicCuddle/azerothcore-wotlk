@@ -1181,6 +1181,7 @@ public:
 
         if (target->IsAlive())
         {
+            Acore::AltProgressionNaturalOrigin::AdministrativeKillScope origin;
             if (sWorld->getBoolConfig(CONFIG_DIE_COMMAND_MODE))
             {
                 if (target->IsCreature() && handler->GetSession()->GetSecurity() == SEC_CONSOLE) // pussywizard

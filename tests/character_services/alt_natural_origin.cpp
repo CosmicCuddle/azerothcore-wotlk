@@ -18,6 +18,33 @@ int main()
     bad=q; bad.milestoneId=66007; assert(!IsOrdinaryPathCandidate(bad));
     Observation b{Path::RewardedCreatureKill,Kind::Encounter,10,42,351019,124,533,1,true,true};
     assert(IsOrdinaryPathCandidate(b) && !MayCertify(b));
+    auto other=b; other.milestoneId=23863; assert(!IsOrdinaryPathCandidate(other));
+    other=b; other.recipientEligible=false; assert(!IsOrdinaryPathCandidate(other));
     b.path=Path::AdministrativeKill; assert(!IsOrdinaryPathCandidate(b) && !MayCertify(b));
+    int victim=0,leader=0,nested=0;
+    assert(RewardScope::Match(&victim,&leader)==Path::Unknown);
+    {
+        RewardScope scope(&victim,&leader,true,false);
+        assert(RewardScope::Match(&victim,&leader)==Path::RewardedCreatureKill);
+        assert(RewardScope::Match(&victim,&nested)==Path::Unknown);
+        assert(RewardScope::Match(&nested,&leader)==Path::Unknown);
+        {
+            RewardScope inner(&nested,&leader,false,false);
+            assert(RewardScope::Match(&nested,&leader)==Path::Unknown);
+            assert(RewardScope::Match(&victim,&leader)==Path::Unknown);
+        }
+        assert(RewardScope::Match(&victim,&leader)==Path::RewardedCreatureKill);
+        {
+            AdministrativeKillScope admin;
+            RewardScope inner(&nested,&leader,true,false);
+            assert(RewardScope::Match(&nested,&leader)==Path::AdministrativeKill);
+        }
+        assert(RewardScope::Match(&victim,&leader)==Path::RewardedCreatureKill);
+    }
+    assert(RewardScope::Match(&victim,&leader)==Path::Unknown);
+    {
+        RewardScope privileged(&victim,&leader,true,true);
+        assert(RewardScope::Match(&victim,&leader)==Path::AdministrativeKill);
+    }
     assert(!MayCertify({}));
 }
