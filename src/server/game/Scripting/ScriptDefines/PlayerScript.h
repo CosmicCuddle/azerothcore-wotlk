@@ -253,6 +253,7 @@ enum PlayerHook
     PLAYERHOOK_ON_GET_XP_AWARD_LEVEL_CAP,
     PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD,
     PLAYERHOOK_ON_CAN_REWARD_QUEST,
+    PLAYERHOOK_ON_PERSONAL_CAP_QUEST_MONEY,
     PLAYERHOOK_END
 };
 
@@ -1023,6 +1024,11 @@ public:
 
     // Narrow XP-award ceiling only. Return the input to preserve ordinary behavior.
     virtual uint32 GetPlayerXPAwardLevelCap(Player* /*player*/, uint32 maxLevel) { return maxLevel; }
+
+    // Only called on the ordinary XP reward branch, before the award.
+    // Never add a second personal compensation to native max-level money.
+#define COSMIC_PERSONAL_CAP_QUEST_MONEY_API_VERSION 1
+    virtual uint32 GetPlayerPersonalCapQuestMoney(Player* /*player*/, Quest const* /*quest*/) { return 0; }
 };
 
 #endif

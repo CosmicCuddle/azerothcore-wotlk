@@ -32,6 +32,8 @@
 #include "SpellAuraEffects.h"
 #include "SpellMgr.h"
 #include "WorldSession.h"
+#include <limits>
+#include <algorithm>
 
 /*********************************************************/
 /***                    QUEST SYSTEM                   ***/
@@ -771,12 +773,21 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
 
     sScriptMgr->OnPlayerQuestComputeXP(this, quest, XP);
     int32 moneyRew = 0;
+    bool personalCapCompensation = false;
     if (GetLevel() >= sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL) || sScriptMgr->OnPlayerShouldBeRewardedWithMoneyInsteadOfExp(this))
     {
         moneyRew = quest->GetRewMoneyMaxLevel();
     }
     else
     {
+        // Resolve compensation against the PRE-award character state:
+        // a quest that reaches the cap is still an XP reward, not both.
+        auto const copper=sScriptMgr->GetPlayerPersonalCapQuestMoney(this,quest);
+        if (copper)
+        {
+            moneyRew=static_cast<int32>(std::min<uint32>(copper,std::numeric_limits<int32>::max()));
+            personalCapCompensation=true;
+        }
         sScriptMgr->OnPlayerGiveXP(this, XP, nullptr, isLFGReward ? PlayerXPSource::XPSOURCE_QUEST_DF : PlayerXPSource::XPSOURCE_QUEST);
         GiveXP(XP, nullptr, 1.0f, isLFGReward);
     }
@@ -784,7 +795,11 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
     // Give player extra money if GetRewOrReqMoney > 0 and get ReqMoney if negative
     if (int32 rewOrReqMoney = quest->GetRewOrReqMoney(GetLevel()))
     {
-        moneyRew += rewOrReqMoney;
+        if (personalCapCompensation)
+            moneyRew=static_cast<int32>(std::clamp<int64>(int64(moneyRew)+rewOrReqMoney,
+                std::numeric_limits<int32>::min(),std::numeric_limits<int32>::max()));
+        else
+            moneyRew += rewOrReqMoney;
     }
 
     // CAIS reduces quest money, mirroring looted money and XP. Applied here as well as at the

@@ -504,6 +504,7 @@ public: /* PlayerScript */
     void OnPlayerLearnTaxiNode(Player const* player, uint32 nodeId);
     void OnPlayerBeforeGetLevelForXPGain(Player const* player, uint8& level);
     uint32 GetPlayerXPAwardLevelCap(Player* player, uint32 maxLevel);
+    uint32 GetPlayerPersonalCapQuestMoney(Player* player, Quest const* quest);
     void OnPlayerAfterTakeItemFromMail(Player* player, Item* item, uint32 count);
     bool OnPlayerCanLearnSpell(Player* player, uint32 spellId);
     bool OnPlayerCanResetLearnedSpell(Player const* player, uint32 spellId);

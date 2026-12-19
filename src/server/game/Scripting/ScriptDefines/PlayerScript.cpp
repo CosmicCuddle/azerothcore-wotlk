@@ -1044,6 +1044,15 @@ uint32 ScriptMgr::GetPlayerXPAwardLevelCap(Player* player, uint32 maxLevel)
     return maxLevel;
 }
 
+uint32 ScriptMgr::GetPlayerPersonalCapQuestMoney(Player* player, Quest const* quest)
+{
+    uint32 copper=0;
+    // A single compensation, not a sum of independently calculated awards.
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_PERSONAL_CAP_QUEST_MONEY,
+        copper=std::max(copper,script->GetPlayerPersonalCapQuestMoney(player,quest)));
+    return copper;
+}
+
 void ScriptMgr::OnPlayerAfterTakeItemFromMail(Player* player, Item* item, uint32 count)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_AFTER_TAKE_ITEM_FROM_MAIL, script->OnPlayerAfterTakeItemFromMail(player, item, count));
