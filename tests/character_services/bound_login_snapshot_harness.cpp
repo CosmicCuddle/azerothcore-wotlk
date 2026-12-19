@@ -1944,6 +1944,20 @@ bool ExactDetachedReferenceSelection()
     auto guard=X::CaptureReferenceSelection(plan,1,0);
     if (!guard || !Predicate(X::Fresh(plan)+X::ExactReferenceSelection(plan,&*guard)) ||
         X::CaptureReferenceSelection(plan,2,0)) return false;
+    // A valid change of the selected receipt, with the same authority
+    // revision and same effective Vanilla ceiling, must not replace
+    // the originally confirmed snapshot while waiting for relog.
+    auto receiptChange=CharacterDatabase.BeginTransaction();
+    receiptChange->Append("UPDATE character_settings SET data='1 0 0 1 25000000 1800000000 0 0 '"
+        " WHERE guid=1263 AND source='ip_paid_expansion'");
+    if (!Execute(receiptChange) || !X::CaptureReferenceSelection(plan,1,0) ||
+        attempt([&]{return X::SubmitOfflineReservation(plan,true,&*guard);})!=X::Result::PreconditionRejected)
+        return false;
+    auto receiptRestore=CharacterDatabase.BeginTransaction();
+    receiptRestore->Append("UPDATE character_settings SET data='0 0 0 1 0 0 0 0 '"
+        " WHERE guid=1263 AND source='ip_paid_expansion'");
+    if (!Execute(receiptRestore) || !Predicate(X::Fresh(plan)+X::ExactReferenceSelection(plan,&*guard)))
+        return false;
     // A newly authorised higher reference must invalidate automatic
     // selection even when the Vanilla tariff/ceiling remain identical.
     auto higher=CharacterDatabase.BeginTransaction();
