@@ -1836,6 +1836,8 @@ bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRe
         !CharacterDatabase.HasSingleAsyncConnection() || sToCloud9Sidecar->ClusterModeEnabled() ||
         !player->HasPaidExpansionSnapshotLoad() || IsHeadless() || IsKicked() || IsSocketClosed() ||
         PlayerLoading() || IsLoggingOut() || GetSecurity()!=SEC_PLAYER || player->IsGameMaster() ||
+        player->HasAtLoginFlag(AT_LOGIN_RENAME) || player->HasAtLoginFlag(AT_LOGIN_CUSTOMIZE) ||
+        player->HasAtLoginFlag(AT_LOGIN_CHANGE_RACE) || player->HasAtLoginFlag(AT_LOGIN_CHANGE_FACTION) ||
         _altOwnerAttachmentGeneration>=std::numeric_limits<uint64>::max()-1)
         return false;
     _controlledRelogSave.phase=ControlledRelogPhase::Queued;
@@ -1884,6 +1886,8 @@ void WorldSession::PollControlledRelogSave()
             !IsAltProgressionOwnerCallback(player) || IsLoggingOut() ||
             player->GetGUID().GetCounter()!=request.guid || GetAccountId()!=request.account ||
             !player->IsAlive() || player->IsInCombat() || player->IsInFlight() ||
+            player->HasAtLoginFlag(AT_LOGIN_RENAME) || player->HasAtLoginFlag(AT_LOGIN_CUSTOMIZE) ||
+            player->HasAtLoginFlag(AT_LOGIN_CHANGE_RACE) || player->HasAtLoginFlag(AT_LOGIN_CHANGE_FACTION) ||
             player->GetTradeData() || player->GetLootGUID() || player->duel ||
             player->HasAura(9454) || player->GetVehicle() || !player->FindMap() ||
             player->m_movementInfo.HasMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR) ||
