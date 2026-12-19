@@ -3,23 +3,33 @@
  * offline purchases. Process-local, character database pool only.
  *
  * What this provides:
- *  - A preparation/ownership epoch per character GUID. BeginProtection()
- *    advances the epoch BEFORE any purchase step, so every producer that
- *    prepared protected state earlier (its token or no token) is refused
- *    when it publishes later, including after successor admission.
- *  - Explicit authorised purchase steps (Reserve, SettleDebit, Cancel)
- *    under the same GUID and operation key. There is no generic bypass.
- *  - Refusal of classified protected writes and of unclassified raw
- *    writes while any purchase protection is unresolved.
+ *  - A verified load lifecycle per character: AdmitLoad() issues a fresh
+ *    epoch token only to a detached character (never a reacquisition);
+ *    ReleaseLoad() retires it, so a token from an earlier login is stale
+ *    after logout/relog.
+ *  - A preparation/ownership epoch. BeginProtection() requires a detached
+ *    character and advances the epoch BEFORE any purchase step, so every
+ *    producer that prepared protected state earlier is refused when it
+ *    publishes later, including after successor admission.
+ *  - Explicit authorised purchase steps under the same GUID and operation
+ *    key: Hold (durable, verified, no money) -> optional Reserve ->
+ *    SettleDebit | Cancel. There is no generic bypass.
+ *  - Quarantine as a sticky overlay: it never weakens purchase protection.
+ *    An unresolved hold stays unresolved whatever the quarantine reason.
+ *  - Raw SQL is never refused (unrelated gameplay writes are not lost) and
+ *    never attributed. A raw write published while a purchase is
+ *    unresolved taints it: no further Hold/Reserve/SettleDebit (only
+ *    Cancel). A raw write after a verified debit, before successor
+ *    admission, quarantines the buyer for reconciliation.
  *
  * What this does NOT provide (see the CSA-CLA-001 handover):
  *  - Proof about writers outside this process (other worldservers, web or
  *    GM tools, direct SQL, cron jobs). These are deployment preconditions.
- *  - Attribution of raw SQL to a character. Raw character writes are
- *    refused while a protection is unresolved and reported as uncovered
- *    afterwards. Diagnostics are not an attestation.
- *  - Durable state. A restart discards this registry; durable uncertainty
- *    remains in the purchase journal and blocks login there.
+ *  - Protection against raw SQL published after successor admission. Raw
+ *    writers are inventoried as uncovered and must be migrated or shown
+ *    absent before sales are enabled. Diagnostics are not an attestation.
+ *  - Durable state. A restart discards this registry; the durable hold
+ *    written by the verified Hold step blocks login until reconciled.
  *
  * The class holds no SQL, Player or session pointers and never waits.
  */
@@ -31,6 +41,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace Acore::CharacterWriteOrdering::Fence
@@ -39,8 +50,8 @@ namespace Acore::CharacterWriteOrdering::Fence
     using OperationId = std::uint64_t;
     using Epoch = std::uint64_t;
 
-    // Bound to a transaction by the producer that read the character's
-    // state. Epoch 0 means "issued while the GUID was never managed".
+    // Bound to a write by the producer that read the character's state.
+    // Issued only by AdmitLoad(); epoch 0 is never a valid managed token.
     struct Token
     {
         Guid guid{0};
@@ -60,9 +71,9 @@ namespace Acore::CharacterWriteOrdering::Fence
 
     enum class ElementKind : std::uint8_t
     {
-        Unprotected, // prepared statement outside the reviewed protected set
+        Unprotected, // prepared statement outside the protected set, or plainly read-only raw text
         Keyed,       // protected statement with a valid character GUID
-        Raw,         // ad hoc SQL text; never attributed to a character
+        Raw,         // raw SQL text that may write; never attributed to a character
         Malformed    // protected statement without a usable GUID
     };
 
@@ -93,39 +104,110 @@ namespace Acore::CharacterWriteOrdering::Fence
         return {ElementKind::Keyed, static_cast<Guid>(*value)};
     }
 
+    // Conservative read-only test for raw query text. Multi-statements are
+    // disabled on this connector (client flags 0), so one statement is
+    // executed. True only for a leading SELECT or SHOW after whitespace,
+    // ordinary comments and opening parentheses. Executable comments
+    // ("/*!...*/") and every other verb count as possible writes. Stored
+    // functions called from a SELECT are not analysed (handover residual).
+    inline bool IsPlainlyReadOnlySql(std::string_view sql)
+    {
+        std::size_t i = 0;
+        auto const n = sql.size();
+        auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
+        while (i < n)
+        {
+            char c = sql[i];
+            if (space(c) || c == '(')
+                ++i;
+            else if (c == '/' && i + 1 < n && sql[i + 1] == '*')
+            {
+                if (i + 2 < n && (sql[i + 2] == '!' || sql[i + 2] == '+'))
+                    return false; // executed / hint comment: not analysed
+                auto end = sql.find("*/", i + 2);
+                if (end == std::string_view::npos)
+                    return false;
+                i = end + 2;
+            }
+            else if (c == '#' || (c == '-' && i + 2 < n && sql[i + 1] == '-' && space(sql[i + 2])))
+            {
+                auto end = sql.find('\n', i);
+                if (end == std::string_view::npos)
+                    return false;
+                i = end + 1;
+            }
+            else
+                break;
+        }
+        auto word = [&](std::string_view w)
+        {
+            if (n - i < w.size())
+                return false;
+            for (std::size_t k = 0; k < w.size(); ++k)
+            {
+                char c = sql[i + k];
+                if (c >= 'a' && c <= 'z')
+                    c = static_cast<char>(c - 'a' + 'A');
+                if (c != w[k])
+                    return false;
+            }
+            if (n - i == w.size())
+                return true;
+            char next = sql[i + w.size()];
+            return !((next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') ||
+                (next >= '0' && next <= '9') || next == '_' || next == '$');
+        };
+        return word("SELECT") || word("SHOW");
+    }
+
     // ---- Registry ------------------------------------------------------
-    enum class Phase : std::uint8_t { Protected, AwaitingSuccessor, Open, Quarantined };
-    enum class QuarantineReason : std::uint8_t { None, UncertainStep, RefusedWrite };
-    enum class Step : std::uint8_t { Reserve, SettleDebit, Cancel };
+    enum class Lifecycle : std::uint8_t
+    {
+        Detached,          // no admitted load in this process
+        Attached,          // one admitted load holds the current token
+        Protected,         // purchase protection begun, not ended
+        AwaitingSuccessor  // purchase ended; next admitted load gets a new epoch
+    };
+    enum class QuarantineReason : std::uint8_t { None, UncertainStep, RefusedWrite, RawAfterDebit };
+    enum class Step : std::uint8_t { Hold, Reserve, SettleDebit, Cancel };
     enum class StepOutcome : std::uint8_t { VerifiedCommit, PreconditionRejected, Uncertain };
 
-    enum class BeginResult : std::uint8_t { Protected, Invalid, AlreadyProtected, Quarantined, Exhausted };
-    enum class EndResult : std::uint8_t
+    enum class BeginResult : std::uint8_t
     {
-        AwaitingSuccessor,     // ended; next writer needs a fresh token
+        Protected, Invalid, NotAdmitted, Attached, AlreadyProtected, AwaitingSuccessor, Quarantined, Exhausted
+    };
+    enum class StepAuthorization : std::uint8_t
+    {
+        Authorized,
         NotProtected,
         WrongOperation,
-        Quarantined,
-        ReservationUnresolved  // committed reservation has no verified settle/cancel
+        OutOfSequence,  // Hold must verify first; Reserve at most once; one terminal step
+        Tainted,        // raw write while unresolved, or a refused keyed write: only Cancel
+        Uncertain,      // an earlier step is uncertain: no further step in this process
+        Terminal        // settled or cancelled already
     };
-    enum class AcquireResult : std::uint8_t
+    enum class EndResult : std::uint8_t
     {
-        Unmanaged,          // never protected in this process; legacy token
-        SuccessorAdmitted,  // AwaitingSuccessor -> Open at a new epoch
-        Open,
-        Protected,
-        Quarantined,
-        Invalid
+        Ended,             // next admitted load needs a fresh token
+        EndedQuarantined,  // ended, but admission stays blocked for reconciliation
+        NotProtected,
+        WrongOperation,
+        HoldUnresolved,    // verified hold without a verified settle/cancel
+        UncertainOutcome   // an uncertain step: never inferred, never cleared here
     };
+    enum class AdmitResult : std::uint8_t
+    {
+        Admitted, SuccessorAdmitted, Invalid, AlreadyAttached, Protected, Quarantined, Exhausted
+    };
+    enum class ReleaseResult : std::uint8_t { Released, Stale };
 
-    struct Acquire
+    struct Admission
     {
-        AcquireResult result{AcquireResult::Invalid};
+        AdmitResult result{AdmitResult::Invalid};
         Token token{};
         [[nodiscard]] bool Allowed() const
         {
-            return result == AcquireResult::Unmanaged || result == AcquireResult::SuccessorAdmitted ||
-                result == AcquireResult::Open;
+            return result == AdmitResult::Admitted || result == AdmitResult::SuccessorAdmitted;
         }
     };
 
@@ -133,53 +215,123 @@ namespace Acore::CharacterWriteOrdering::Fence
     {
         bool allowed{true};
         std::size_t refusedKeyed{0};
-        std::size_t refusedRaw{0};
         std::size_t malformed{0};
+        std::size_t raw{0};
+        std::size_t tainted{0};      // unresolved purchases this publication tainted
+        std::size_t quarantined{0};  // buyers quarantined by a raw write after debit
     };
 
     struct Diagnostics
     {
-        std::size_t protectedGuids{0}, awaitingSuccessor{0}, openManaged{0}, quarantined{0};
-        std::uint64_t refusedKeyedWrites{0}, refusedRawWrites{0}, refusedMalformedWrites{0};
-        std::uint64_t rawWritesWhileManaged{0}; // allowed, unattributed: uncovered
-        std::uint64_t uncertainSteps{0};
+        std::size_t attached{0}, detachedManaged{0}, protectedGuids{0}, awaitingSuccessor{0};
+        std::size_t quarantined{0}, tainted{0}, unresolvedHolds{0};
+        std::uint64_t refusedKeyedWrites{0}, refusedMalformedWrites{0};
+        std::uint64_t rawWritesWhileUnresolved{0}; // tainted or quarantined a purchase
+        std::uint64_t rawWritesUncovered{0};       // allowed, unattributed, not proven safe
+        std::uint64_t uncertainSteps{0}, refusedAdmissions{0}, staleReleases{0};
         std::uint32_t protectedStatementSetVersion{ProtectedStatementSetVersion};
     };
 
     class Registry
     {
     public:
+        // Verified load lifecycle. The caller must call this before reading
+        // the character's state for a load (online login or an offline
+        // producer) and bind the token to every protected write it makes.
+        Admission AdmitLoad(Guid guid)
+        {
+            if (!guid)
+                return {AdmitResult::Invalid, {}};
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto& e = _entries[guid];
+            AdmitResult refused = AdmitResult::Invalid;
+            if (e.quarantine != QuarantineReason::None || e.uncertain)
+                refused = AdmitResult::Quarantined;
+            else if (e.lifecycle == Lifecycle::Protected)
+                refused = AdmitResult::Protected;
+            else if (e.lifecycle == Lifecycle::Attached)
+                refused = AdmitResult::AlreadyAttached; // no reacquisition
+            else if (!Advance(e))
+                refused = AdmitResult::Exhausted;
+            if (refused != AdmitResult::Invalid)
+            {
+                ++_diagnostics.refusedAdmissions;
+                return {refused, {}};
+            }
+            bool successor = e.lifecycle == Lifecycle::AwaitingSuccessor;
+            e.lifecycle = Lifecycle::Attached;
+            return {successor ? AdmitResult::SuccessorAdmitted : AdmitResult::Admitted, {guid, e.epoch}};
+        }
+
+        // Called after the load's final write has been published. Retires
+        // the token: any write still bound to it is stale.
+        ReleaseResult ReleaseLoad(Token token)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it = _entries.find(token.guid);
+            if (!token.guid || it == _entries.end() || it->second.lifecycle != Lifecycle::Attached ||
+                it->second.epoch != token.epoch || !Advance(it->second))
+            {
+                ++_diagnostics.staleReleases;
+                return ReleaseResult::Stale;
+            }
+            it->second.lifecycle = Lifecycle::Detached;
+            return ReleaseResult::Released;
+        }
+
         BeginResult BeginProtection(Guid guid, OperationId operation)
         {
             if (!guid || !operation)
                 return BeginResult::Invalid;
             std::lock_guard<std::mutex> lock(_mutex);
             auto it = _entries.find(guid);
-            Epoch previous = 0;
-            if (it != _entries.end())
+            // Detachment must be proven by a released admission in this
+            // process, not assumed from the absence of a record.
+            if (it == _entries.end() || !it->second.epoch)
+                return BeginResult::NotAdmitted;
+            auto& e = it->second;
+            if (e.quarantine != QuarantineReason::None || e.uncertain)
+                return BeginResult::Quarantined;
+            switch (e.lifecycle)
             {
-                if (it->second.phase == Phase::Quarantined)
-                    return BeginResult::Quarantined;
-                if (it->second.phase != Phase::Open)
-                    return BeginResult::AlreadyProtected;
-                previous = it->second.epoch;
+                case Lifecycle::Attached: return BeginResult::Attached;
+                case Lifecycle::Protected: return BeginResult::AlreadyProtected;
+                case Lifecycle::AwaitingSuccessor: return BeginResult::AwaitingSuccessor;
+                case Lifecycle::Detached: break;
             }
-            if (previous >= std::numeric_limits<Epoch>::max() - 2)
+            if (!Advance(e))
                 return BeginResult::Exhausted;
-            _entries[guid] = Entry{Phase::Protected, operation, previous + 1};
+            e.lifecycle = Lifecycle::Protected;
+            e.managed = true;
+            e.operation = operation;
+            e.holdCommitted = e.reserveCommitted = e.terminalCommitted = e.debited = e.tainted = false;
             return BeginResult::Protected;
         }
 
-        [[nodiscard]] bool AuthorizesStep(Guid guid, OperationId operation, Step step) const
+        [[nodiscard]] StepAuthorization AuthorizeStep(Guid guid, OperationId operation, Step step) const
         {
             std::lock_guard<std::mutex> lock(_mutex);
             auto it = _entries.find(guid);
-            if (!guid || !operation || it == _entries.end())
-                return false;
+            if (!guid || !operation || it == _entries.end() || it->second.lifecycle != Lifecycle::Protected)
+                return StepAuthorization::NotProtected;
             auto const& e = it->second;
-            if (e.phase != Phase::Protected || e.operation != operation || e.terminalCommitted)
-                return false;
-            return step == Step::Reserve ? !e.reserveCommitted : e.reserveCommitted;
+            if (e.operation != operation)
+                return StepAuthorization::WrongOperation;
+            if (e.uncertain)
+                return StepAuthorization::Uncertain;
+            if (e.terminalCommitted)
+                return StepAuthorization::Terminal;
+            bool const sequenced =
+                step == Step::Hold ? !e.holdCommitted :
+                step == Step::Reserve ? e.holdCommitted && !e.reserveCommitted :
+                e.holdCommitted;
+            if (!sequenced)
+                return StepAuthorization::OutOfSequence;
+            // Cancel is always allowed to release a verified hold; nothing
+            // else may proceed once the purchase window was tainted.
+            if (step != Step::Cancel && (e.tainted || e.quarantine != QuarantineReason::None))
+                return StepAuthorization::Tainted;
+            return StepAuthorization::Authorized;
         }
 
         // Called only while the caller still excludes all publication, so
@@ -189,103 +341,88 @@ namespace Acore::CharacterWriteOrdering::Fence
             std::lock_guard<std::mutex> lock(_mutex);
             auto it = _entries.find(guid);
             if (it == _entries.end() || it->second.operation != operation ||
-                it->second.phase != Phase::Protected)
+                it->second.lifecycle != Lifecycle::Protected)
                 return;
             auto& e = it->second;
             if (outcome == StepOutcome::Uncertain)
             {
-                // Do not assume a reservation row exists or not.
-                e.phase = Phase::Quarantined;
-                e.reason = QuarantineReason::UncertainStep;
+                // Do not assume any row exists or not. Sticky in-process;
+                // durable state is the verified hold (or nothing moved).
+                e.uncertain = true;
+                if (e.quarantine == QuarantineReason::None)
+                    e.quarantine = QuarantineReason::UncertainStep;
                 ++_diagnostics.uncertainSteps;
                 return;
             }
             if (outcome != StepOutcome::VerifiedCommit)
                 return;
-            if (step == Step::Reserve)
-                e.reserveCommitted = true;
-            else
-                e.terminalCommitted = true;
+            switch (step)
+            {
+                case Step::Hold: e.holdCommitted = true; break;
+                case Step::Reserve: e.reserveCommitted = true; break;
+                case Step::SettleDebit: e.terminalCommitted = e.debited = true; break;
+                case Step::Cancel: e.terminalCommitted = true; break;
+            }
         }
 
         EndResult EndProtection(Guid guid, OperationId operation)
         {
             std::lock_guard<std::mutex> lock(_mutex);
             auto it = _entries.find(guid);
-            if (it == _entries.end())
+            if (it == _entries.end() || it->second.lifecycle != Lifecycle::Protected)
                 return EndResult::NotProtected;
             auto& e = it->second;
-            if (e.phase == Phase::Quarantined)
-                return EndResult::Quarantined;
-            if (e.phase != Phase::Protected)
-                return EndResult::NotProtected;
             if (e.operation != operation)
                 return EndResult::WrongOperation;
-            if (e.reserveCommitted && !e.terminalCommitted)
-                return EndResult::ReservationUnresolved;
-            e.phase = Phase::AwaitingSuccessor;
-            ++e.epoch;
-            return EndResult::AwaitingSuccessor;
-        }
-
-        // The successor's load path calls this before reading state; the
-        // returned token must be bound to every protected write it makes.
-        Acquire AcquireToken(Guid guid)
-        {
-            if (!guid)
-                return {AcquireResult::Invalid, {}};
-            std::lock_guard<std::mutex> lock(_mutex);
-            auto it = _entries.find(guid);
-            if (it == _entries.end())
-                return {AcquireResult::Unmanaged, {guid, 0}};
-            auto& e = it->second;
-            switch (e.phase)
-            {
-                case Phase::Protected:
-                    return {AcquireResult::Protected, {}};
-                case Phase::Quarantined:
-                    return {AcquireResult::Quarantined, {}};
-                case Phase::AwaitingSuccessor:
-                    e.phase = Phase::Open;
-                    ++e.epoch;
-                    return {AcquireResult::SuccessorAdmitted, {guid, e.epoch}};
-                case Phase::Open:
-                    return {AcquireResult::Open, {guid, e.epoch}};
-            }
-            return {AcquireResult::Invalid, {}};
+            if (e.uncertain)
+                return EndResult::UncertainOutcome;
+            if (e.holdCommitted && !e.terminalCommitted)
+                return EndResult::HoldUnresolved;
+            if (!Advance(e))
+                return EndResult::HoldUnresolved; // unreachable in practice; stay protected
+            e.lifecycle = Lifecycle::AwaitingSuccessor;
+            return e.quarantine == QuarantineReason::None ? EndResult::Ended : EndResult::EndedQuarantined;
         }
 
         [[nodiscard]] bool BlocksAdmission(Guid guid) const
         {
             std::lock_guard<std::mutex> lock(_mutex);
             auto it = _entries.find(guid);
-            return it != _entries.end() && it->second.phase != Phase::Open;
+            return it != _entries.end() && (it->second.quarantine != QuarantineReason::None ||
+                it->second.uncertain || it->second.lifecycle == Lifecycle::Protected);
         }
 
         [[nodiscard]] bool IsQuarantined(Guid guid) const
         {
             std::lock_guard<std::mutex> lock(_mutex);
             auto it = _entries.find(guid);
-            return it != _entries.end() && it->second.phase == Phase::Quarantined;
+            return it != _entries.end() && (it->second.quarantine != QuarantineReason::None || it->second.uncertain);
         }
 
-        // Raw SQL cannot be attributed, so it is refused while any purchase
-        // is unresolved or any DB outcome is uncertain.
-        [[nodiscard]] bool RawBarrierActive() const
+        [[nodiscard]] QuarantineReason Reason(Guid guid) const
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            return RawBarrierLocked();
+            auto it = _entries.find(guid);
+            return it == _entries.end() ? QuarantineReason::None : it->second.quarantine;
         }
 
-        // Decide one publication atomically. On refusal nothing of the
-        // operation may be published; keyed refusals quarantine the GUID
-        // because that character's write was lost and needs reconciliation.
+        // True while a raw write would taint or quarantine a purchase.
+        [[nodiscard]] bool RawSensitive() const
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            return std::any_of(_entries.begin(), _entries.end(),
+                [](auto const& kv) { return RawSensitiveEntry(kv.second); });
+        }
+
+        // Decide one publication atomically. Keyed refusals refuse the whole
+        // operation (nothing is published) and quarantine the managed GUID
+        // because that character's write was lost. Raw elements are never
+        // refused; if the operation is published they taint or quarantine
+        // the purchases they could have raced.
         Publication CheckPublication(std::vector<Element> const& elements, std::vector<Token> const& tokens)
         {
             Publication result;
             std::lock_guard<std::mutex> lock(_mutex);
-            bool const rawBarrier = RawBarrierLocked();
-            std::size_t raw = 0;
             std::vector<Guid> refusedGuids;
             for (auto const& element : elements)
             {
@@ -297,18 +434,16 @@ namespace Acore::CharacterWriteOrdering::Fence
                         ++result.malformed;
                         break;
                     case ElementKind::Raw:
-                        if (rawBarrier)
-                            ++result.refusedRaw;
-                        else
-                            ++raw;
+                        ++result.raw;
                         break;
                     case ElementKind::Keyed:
                     {
                         auto it = _entries.find(element.guid);
-                        if (it == _entries.end())
-                            break;
+                        if (it == _entries.end() || !it->second.managed)
+                            break; // legacy: never in a purchase in this process
                         auto const& e = it->second;
-                        bool fresh = e.phase == Phase::Open &&
+                        bool fresh = e.quarantine == QuarantineReason::None && !e.uncertain &&
+                            e.lifecycle == Lifecycle::Attached &&
                             std::any_of(tokens.begin(), tokens.end(), [&](Token const& t)
                                 { return t.guid == element.guid && t.epoch == e.epoch; });
                         if (!fresh)
@@ -320,24 +455,21 @@ namespace Acore::CharacterWriteOrdering::Fence
                     }
                 }
             }
-            result.allowed = !result.refusedKeyed && !result.refusedRaw && !result.malformed;
+            result.allowed = !result.refusedKeyed && !result.malformed;
             if (!result.allowed)
             {
                 for (Guid guid : refusedGuids)
                 {
                     auto& e = _entries[guid];
-                    if (e.phase != Phase::Quarantined)
-                    {
-                        e.phase = Phase::Quarantined;
-                        e.reason = QuarantineReason::RefusedWrite;
-                    }
+                    if (e.quarantine == QuarantineReason::None)
+                        e.quarantine = QuarantineReason::RefusedWrite;
                 }
                 _diagnostics.refusedKeyedWrites += result.refusedKeyed;
-                _diagnostics.refusedRawWrites += result.refusedRaw;
                 _diagnostics.refusedMalformedWrites += result.malformed;
+                return result;
             }
-            else if (raw && !_entries.empty())
-                _diagnostics.rawWritesWhileManaged += raw;
+            if (result.raw)
+                ApplyRawLocked(result);
             return result;
         }
 
@@ -345,16 +477,22 @@ namespace Acore::CharacterWriteOrdering::Fence
         {
             std::lock_guard<std::mutex> lock(_mutex);
             Diagnostics d = _diagnostics;
-            for (auto const& [guid, e] : _entries)
+            for (auto const& kv : _entries)
             {
-                (void)guid;
-                switch (e.phase)
+                auto const& e = kv.second;
+                switch (e.lifecycle)
                 {
-                    case Phase::Protected: ++d.protectedGuids; break;
-                    case Phase::AwaitingSuccessor: ++d.awaitingSuccessor; break;
-                    case Phase::Open: ++d.openManaged; break;
-                    case Phase::Quarantined: ++d.quarantined; break;
+                    case Lifecycle::Attached: ++d.attached; break;
+                    case Lifecycle::Detached: if (e.managed) ++d.detachedManaged; break;
+                    case Lifecycle::Protected: ++d.protectedGuids; break;
+                    case Lifecycle::AwaitingSuccessor: ++d.awaitingSuccessor; break;
                 }
+                if (e.quarantine != QuarantineReason::None || e.uncertain)
+                    ++d.quarantined;
+                if (e.lifecycle == Lifecycle::Protected && e.tainted)
+                    ++d.tainted;
+                if (e.lifecycle == Lifecycle::Protected && e.holdCommitted && !e.terminalCommitted)
+                    ++d.unresolvedHolds;
             }
             return d;
         }
@@ -362,22 +500,53 @@ namespace Acore::CharacterWriteOrdering::Fence
     private:
         struct Entry
         {
-            Phase phase{Phase::Open};
-            OperationId operation{0};
+            Lifecycle lifecycle{Lifecycle::Detached};
+            bool managed{false};   // has been in a purchase in this process
             Epoch epoch{0};
-            bool reserveCommitted{false};
-            bool terminalCommitted{false};
-            QuarantineReason reason{QuarantineReason::None};
+            OperationId operation{0};
+            bool holdCommitted{false}, reserveCommitted{false}, terminalCommitted{false};
+            bool debited{false}, tainted{false}, uncertain{false};
+            QuarantineReason quarantine{QuarantineReason::None};
         };
 
-        [[nodiscard]] bool RawBarrierLocked() const
+        static bool Advance(Entry& e)
         {
-            return std::any_of(_entries.begin(), _entries.end(), [](auto const& kv)
+            if (e.epoch >= std::numeric_limits<Epoch>::max() - 1)
+                return false;
+            ++e.epoch;
+            return true;
+        }
+
+        static bool RawSensitiveEntry(Entry const& e)
+        {
+            return e.lifecycle == Lifecycle::Protected ||
+                (e.lifecycle == Lifecycle::AwaitingSuccessor && e.debited);
+        }
+
+        void ApplyRawLocked(Publication& result)
+        {
+            for (auto& kv : _entries)
             {
-                auto const& e = kv.second;
-                return e.phase == Phase::Protected || e.phase == Phase::AwaitingSuccessor ||
-                    (e.phase == Phase::Quarantined && e.reason == QuarantineReason::UncertainStep);
-            });
+                auto& e = kv.second;
+                if (!RawSensitiveEntry(e))
+                    continue;
+                if (e.debited)
+                {
+                    // Raw SQL ordered after a verified debit may overwrite it.
+                    if (e.quarantine == QuarantineReason::None)
+                        e.quarantine = QuarantineReason::RawAfterDebit;
+                    ++result.quarantined;
+                }
+                else if (!e.terminalCommitted)
+                {
+                    e.tainted = true; // no debit may follow; Cancel only
+                    ++result.tainted;
+                }
+            }
+            if (result.tainted || result.quarantined)
+                _diagnostics.rawWritesWhileUnresolved += result.raw;
+            else if (std::any_of(_entries.begin(), _entries.end(), [](auto const& kv) { return kv.second.managed; }))
+                _diagnostics.rawWritesUncovered += result.raw;
         }
 
         mutable std::mutex _mutex;

@@ -105,20 +105,34 @@ namespace
         return Fence::ClassifyPrepared(CharacterProtectedStatements(), statement->GetIndex(), parameters);
     }
 
+    // Raw text is never attributed. Plainly read-only text has no effect on
+    // the fence; anything else counts as a possible character write.
+    Fence::Element ClassifyCharacterRawSql(std::string_view sql)
+    {
+        return {Fence::IsPlainlyReadOnlySql(sql) ? Fence::ElementKind::Unprotected : Fence::ElementKind::Raw, 0};
+    }
+
     Fence::Element ClassifyCharacterElement(SQLElementData const& element)
     {
         if (element.type == SQL_ELEMENT_RAW)
-            return {Fence::ElementKind::Raw, 0};
+        {
+            auto const* sql = std::get_if<std::string>(&element.element);
+            return sql ? ClassifyCharacterRawSql(*sql) : Fence::Element{Fence::ElementKind::Raw, 0};
+        }
         auto const* statement = std::get_if<PreparedStatementBase*>(&element.element);
         return ClassifyCharacterStatement(statement ? *statement : nullptr);
+    }
+
+    // True when the element cannot change the fence: no gate is needed.
+    bool FenceNeutral(Fence::Element const& element)
+    {
+        return element.kind == Fence::ElementKind::Unprotected;
     }
 
     char const* DescribeRefusal(Fence::Publication const& p)
     {
         if (p.refusedKeyed)
             return "protected character write without a current fence token";
-        if (p.refusedRaw)
-            return "unattributed raw character write while a purchase is unresolved";
         return "protected character statement without a usable GUID";
     }
 }
@@ -198,8 +212,8 @@ void DatabaseWorkerPool<T>::Close()
         // refund or clear them here.
         auto const fence = _characterFence.Describe();
         if (fence.protectedGuids || fence.awaitingSuccessor || fence.quarantined)
-            LOG_WARN("sql.driver", "Character write fence at shutdown: {} protected, {} awaiting successor, {} quarantined; durable purchase journal must be reconciled before sales resume",
-                fence.protectedGuids, fence.awaitingSuccessor, fence.quarantined);
+            LOG_WARN("sql.driver", "Character write fence at shutdown: {} protected ({} with an unresolved hold), {} awaiting successor, {} quarantined; the durable hold rows must be reconciled before sales resume",
+                fence.protectedGuids, fence.unresolvedHolds, fence.awaitingSuccessor, fence.quarantined);
     }
 
     // Gracefully close async query queue, worker threads will block when the destructor
@@ -268,10 +282,22 @@ bool DatabaseWorkerPool<T>::PrepareStatements()
 template <class T>
 QueryResult DatabaseWorkerPool<T>::Query(std::string_view sql)
 {
+    // Character pool: text that is not plainly read-only is a possible raw
+    // write and goes through the fence (never refused, may taint).
+    bool fenced = false;
+    if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
+    {
+        auto element = ClassifyCharacterRawSql(sql);
+        if (!FenceNeutral(element))
+            fenced = AdmitDirectCharacterWrite({element}, {}, "Query(raw)");
+    }
+
     auto connection = GetFreeConnection();
 
     ResultSet* result = connection->Query(sql);
     connection->Unlock();
+    if (fenced)
+        FinishDirectCharacterWrite();
 
     if (!result || !result->GetRowCount() || !result->NextRow())
     {
@@ -285,9 +311,27 @@ QueryResult DatabaseWorkerPool<T>::Query(std::string_view sql)
 template <class T>
 PreparedQueryResult DatabaseWorkerPool<T>::Query(PreparedStatement<T>* stmt)
 {
+    // A protected statement run through Query is a write like any other.
+    bool fenced = false;
+    if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
+    {
+        auto element = ClassifyCharacterStatement(stmt);
+        if (!FenceNeutral(element))
+        {
+            if (!AdmitDirectCharacterWrite({element}, {}, "Query(prepared)"))
+            {
+                delete stmt;
+                return PreparedQueryResult(nullptr); // refused: reported as no result
+            }
+            fenced = true;
+        }
+    }
+
     auto connection = GetFreeConnection();
     PreparedResultSet* ret = connection->Query(stmt);
     connection->Unlock();
+    if (fenced)
+        FinishDirectCharacterWrite();
 
     //! Delete proxy-class. Not needed anymore
     delete stmt;
@@ -307,13 +351,40 @@ QueryCallback DatabaseWorkerPool<T>::AsyncQuery(std::string_view sql)
     BasicStatementTask* task = new BasicStatementTask(sql, true);
     // Store future result before enqueueing - task might get already processed and deleted before returning from this method
     QueryResultFuture result = task->GetFuture();
-    Enqueue(task);
+    if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
+    {
+        // Raw text is never refused; possible writes may taint a purchase.
+        if (!PublishCharacterWrite(task, {ClassifyCharacterRawSql(sql)}, {}, "AsyncQuery(raw)"))
+        {
+            delete task;
+            QueryResultPromise refused;
+            refused.set_value(QueryResult(nullptr));
+            return QueryCallback(refused.get_future());
+        }
+    }
+    else
+        Enqueue(task);
     return QueryCallback(std::move(result));
 }
 
 template <class T>
 QueryCallback DatabaseWorkerPool<T>::AsyncQuery(PreparedStatement<T>* stmt)
 {
+    if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
+    {
+        auto element = ClassifyCharacterStatement(stmt);
+        auto task = std::make_unique<PreparedStatementTask>(stmt, true);
+        PreparedQueryResultFuture result = task->GetFuture();
+        if (!PublishCharacterWrite(task.get(), {element}, {}, "AsyncQuery(prepared)"))
+        {
+            // Refused: the task deletes its statement; report no result.
+            PreparedQueryResultPromise refused;
+            refused.set_value(PreparedQueryResult(nullptr));
+            return QueryCallback(refused.get_future());
+        }
+        task.release();
+        return QueryCallback(std::move(result));
+    }
     PreparedStatementTask* task = new PreparedStatementTask(stmt, true);
     // Store future result before enqueueing - task might get already processed and deleted before returning from this method
     PreparedQueryResultFuture result = task->GetFuture();
@@ -638,11 +709,12 @@ template <class T>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryExclusiveIdleTransactionOnce(
     std::string_view precondition,SQLTransaction<T> const& transaction,std::string_view committedProof)
 {
-    // Unattributable raw DML: never while a purchase protection is open.
+    // Unattributable raw DML: deferred (Busy) while it would taint or
+    // quarantine a purchase, instead of running and harming it.
     auto result=ExclusiveIdleCore(precondition,transaction,committedProof,
-        [this] { return !_characterFence.RawBarrierActive(); },
+        [this] { return !_characterFence.RawSensitive(); },
         [](ExclusiveIdleResult) {});
-    if (result==ExclusiveIdleResult::Unavailable && _characterFence.RawBarrierActive())
+    if (result==ExclusiveIdleResult::Unavailable && _characterFence.RawSensitive())
         return ExclusiveIdleResult::Busy;
     return result;
 }
@@ -670,8 +742,10 @@ Fence::BeginResult DatabaseWorkerPool<T>::BeginCharacterPurchaseProtection(uint3
 template <class T>
 typename DatabaseWorkerPool<T>::PurchaseStepResult DatabaseWorkerPool<T>::TryAuthorizedPurchaseStepOnce(
     uint32 guid, uint64 operationId, CharacterPurchaseStep step, std::string_view precondition,
-    SQLTransaction<T> const& transaction, std::string_view committedProof)
+    SQLTransaction<T> const& transaction, std::string_view committedProof, Fence::StepAuthorization* refusal)
 {
+    if (refusal)
+        *refusal = Fence::StepAuthorization::Authorized;
     if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
     {
         (void)guid; (void)operationId; (void)step; (void)precondition; (void)transaction; (void)committedProof;
@@ -679,9 +753,17 @@ typename DatabaseWorkerPool<T>::PurchaseStepResult DatabaseWorkerPool<T>::TryAut
     }
     else
     {
-        bool authorized = false;
+        // Authorisation is decided under the gate, after the idle check,
+        // so no publication can interleave with it or with the effect.
+        auto authorization = Fence::StepAuthorization::Authorized;
+        bool reached = false;
         auto result = ExclusiveIdleCore(precondition, transaction, committedProof,
-            [&] { return authorized = _characterFence.AuthorizesStep(guid, operationId, step); },
+            [&]
+            {
+                reached = true;
+                authorization = _characterFence.AuthorizeStep(guid, operationId, step);
+                return authorization == Fence::StepAuthorization::Authorized;
+            },
             [&](ExclusiveIdleResult outcome)
             {
                 auto recorded = outcome == ExclusiveIdleResult::VerifiedCommit ? Fence::StepOutcome::VerifiedCommit :
@@ -700,9 +782,13 @@ typename DatabaseWorkerPool<T>::PurchaseStepResult DatabaseWorkerPool<T>::TryAut
             case ExclusiveIdleResult::Uncertain: return PurchaseStepResult::Uncertain;
             case ExclusiveIdleResult::Unavailable: break;
         }
-        // Distinguish "not authorised" only when authorisation was reached.
-        return (!authorized && !_characterFence.AuthorizesStep(guid, operationId, step)) ?
-            PurchaseStepResult::NotAuthorized : PurchaseStepResult::Unavailable;
+        if (reached && authorization != Fence::StepAuthorization::Authorized)
+        {
+            if (refusal)
+                *refusal = authorization;
+            return PurchaseStepResult::NotAuthorized;
+        }
+        return PurchaseStepResult::Unavailable;
     }
 }
 
@@ -722,17 +808,41 @@ Fence::EndResult DatabaseWorkerPool<T>::EndCharacterPurchaseProtection(uint32 gu
 }
 
 template <class T>
-Fence::Acquire DatabaseWorkerPool<T>::AcquireCharacterWriteToken(uint32 guid)
+Fence::Admission DatabaseWorkerPool<T>::AdmitCharacterLoad(uint32 guid)
 {
     if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
     {
         (void)guid;
-        return {Fence::AcquireResult::Invalid, {}};
+        return {Fence::AdmitResult::Invalid, {}};
     }
     else
     {
         std::lock_guard<std::mutex> gate(_characterSubmissionGate);
-        return _characterFence.AcquireToken(guid);
+        auto admission = _characterFence.AdmitLoad(guid);
+        if (!admission.Allowed())
+            LOG_WARN("sql.sql", "Character write fence refused load admission of character {} (result {})",
+                guid, static_cast<uint32>(admission.result));
+        return admission;
+    }
+}
+
+template <class T>
+Fence::ReleaseResult DatabaseWorkerPool<T>::ReleaseCharacterLoad(CharacterWriteToken token)
+{
+    if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
+    {
+        (void)token;
+        return Fence::ReleaseResult::Stale;
+    }
+    else
+    {
+        // Under the gate: every write published before this returns was
+        // checked against the token being retired.
+        std::lock_guard<std::mutex> gate(_characterSubmissionGate);
+        auto result = _characterFence.ReleaseLoad(token);
+        if (result != Fence::ReleaseResult::Released)
+            LOG_ERROR("sql.sql", "Character write fence: stale load release for character {} epoch {}", token.guid, token.epoch);
+        return result;
     }
 }
 
@@ -767,10 +877,11 @@ bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<
     auto decision = _characterFence.CheckPublication(elements, tokens);
     if (!decision.allowed)
     {
-        LOG_ERROR("sql.sql", "Character write fence refused {} ({} keyed, {} raw, {} malformed): {}. Nothing was published.",
-            api, decision.refusedKeyed, decision.refusedRaw, decision.malformed, DescribeRefusal(decision));
+        LOG_ERROR("sql.sql", "Character write fence refused {} ({} keyed, {} malformed): {}. Nothing was published.",
+            api, decision.refusedKeyed, decision.malformed, DescribeRefusal(decision));
         return false;
     }
+    LogRawEffect(decision, api);
     op->TrackOutstanding(_characterOutstanding);
     _queue->Push(op);
     return true;
@@ -784,12 +895,21 @@ bool DatabaseWorkerPool<T>::AdmitDirectCharacterWrite(std::vector<Fence::Element
     auto decision = _characterFence.CheckPublication(elements, tokens);
     if (!decision.allowed)
     {
-        LOG_ERROR("sql.sql", "Character write fence refused {} ({} keyed, {} raw, {} malformed): {}. Nothing was executed.",
-            api, decision.refusedKeyed, decision.refusedRaw, decision.malformed, DescribeRefusal(decision));
+        LOG_ERROR("sql.sql", "Character write fence refused {} ({} keyed, {} malformed): {}. Nothing was executed.",
+            api, decision.refusedKeyed, decision.malformed, DescribeRefusal(decision));
         return false;
     }
+    LogRawEffect(decision, api);
     _characterOutstanding->fetch_add(1);
     return true;
+}
+
+template <class T>
+void DatabaseWorkerPool<T>::LogRawEffect(Fence::Publication const& decision, char const* api)
+{
+    if (decision.tainted || decision.quarantined)
+        LOG_ERROR("sql.sql", "Character write fence: raw character SQL via {} while a purchase is unresolved; {} purchase(s) may now only cancel, {} debited buyer(s) quarantined for reconciliation",
+            api, decision.tainted, decision.quarantined);
 }
 
 template <class T>
@@ -995,7 +1115,7 @@ void DatabaseWorkerPool<T>::Execute(std::string_view sql)
     if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
     {
         auto task = std::make_unique<BasicStatementTask>(sql);
-        if (PublishCharacterWrite(task.get(), {{Fence::ElementKind::Raw, 0}}, {}, "Execute(raw)"))
+        if (PublishCharacterWrite(task.get(), {ClassifyCharacterRawSql(sql)}, {}, "Execute(raw)"))
             task.release();
         return;
     }
@@ -1006,14 +1126,21 @@ void DatabaseWorkerPool<T>::Execute(std::string_view sql)
 template <class T>
 void DatabaseWorkerPool<T>::Execute(PreparedStatement<T>* stmt)
 {
+    ExecuteCharacterWrite(stmt, {});
+}
+
+template <class T>
+void DatabaseWorkerPool<T>::ExecuteCharacterWrite(PreparedStatement<T>* stmt, std::vector<CharacterWriteToken> const& tokens)
+{
     if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
     {
         auto element = ClassifyCharacterStatement(stmt);
         auto task = std::make_unique<PreparedStatementTask>(stmt);
-        if (PublishCharacterWrite(task.get(), {element}, {}, "Execute(prepared)"))
+        if (PublishCharacterWrite(task.get(), {element}, tokens, "Execute(prepared)"))
             task.release();
         return; // a refused task deletes its statement
     }
+    (void)tokens;
     PreparedStatementTask* task = new PreparedStatementTask(stmt);
     Enqueue(task);
 }
@@ -1025,7 +1152,7 @@ void DatabaseWorkerPool<T>::DirectExecute(std::string_view sql)
         return;
 
     if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
-        if (!AdmitDirectCharacterWrite({{Fence::ElementKind::Raw, 0}}, {}, "DirectExecute(raw)"))
+        if (!AdmitDirectCharacterWrite({ClassifyCharacterRawSql(sql)}, {}, "DirectExecute(raw)"))
             return;
     T* connection = GetFreeConnection();
     connection->Execute(sql);
@@ -1037,8 +1164,15 @@ void DatabaseWorkerPool<T>::DirectExecute(std::string_view sql)
 template <class T>
 void DatabaseWorkerPool<T>::DirectExecute(PreparedStatement<T>* stmt)
 {
+    DirectExecuteCharacterWrite(stmt, {});
+}
+
+template <class T>
+void DatabaseWorkerPool<T>::DirectExecuteCharacterWrite(PreparedStatement<T>* stmt, std::vector<CharacterWriteToken> const& tokens)
+{
+    (void)tokens;
     if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
-        if (!AdmitDirectCharacterWrite({ClassifyCharacterStatement(stmt)}, {}, "DirectExecute(prepared)"))
+        if (!AdmitDirectCharacterWrite({ClassifyCharacterStatement(stmt)}, tokens, "DirectExecute(prepared)"))
         {
             delete stmt;
             return;

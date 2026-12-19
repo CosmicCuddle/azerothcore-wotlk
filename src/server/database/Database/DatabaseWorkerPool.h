@@ -204,33 +204,57 @@ public:
     enum class ExclusiveIdleResult { Unavailable, Busy, PreconditionRejected, VerifiedCommit, Uncertain };
     // Actual connection count; pool lifecycle is fixed while sessions run.
     [[nodiscard]] bool HasSingleAsyncConnection() const { return _connections[IDX_ASYNC].size()==1; }
-    // Legacy reviewed (non-purchase) form: refused as Busy while any purchase
-    // protection is unresolved, because its raw DML cannot be attributed.
+    // Legacy reviewed (non-purchase) form. Its raw DML cannot be attributed,
+    // so it reports Busy (never runs) while a raw write could taint or
+    // quarantine a purchase; the caller's existing Busy handling applies.
     [[nodiscard]] ExclusiveIdleResult TryExclusiveIdleTransactionOnce(
         std::string_view precondition,SQLTransaction<T> const& transaction,
         std::string_view committedProof);
 
     /*
      * CSA-CLA-001 character write fence (character pool only; other pools
-     * return Unavailable/false and keep legacy scheduling).
+     * return Unavailable/Invalid/false and keep legacy scheduling).
      *
-     * Sequence for one protected offline purchase of character GUID G:
-     *  1. BeginCharacterPurchaseProtection(G, op) once the old owner's final
-     *     save is acknowledged. Advances G's epoch atomically with the
-     *     publication gate: from here every classified protected write for
-     *     G, and every raw character write, is refused at publication.
-     *  2. TryAuthorizedPurchaseStepOnce(G, op, Reserve|SettleDebit|Cancel,..)
-     *     Requires the pool idle (all earlier publications finished) and
-     *     records the outcome before publication resumes. Uncertain
-     *     quarantines G; no further step is authorised in this process.
-     *  3. EndCharacterPurchaseProtection(G, op) only with no committed
-     *     reservation, or with a verified settle/cancel.
-     *  4. The successor load calls AcquireCharacterWriteToken(G) before it
-     *     reads state and passes the token with every protected write
-     *     (CommitCharacterTransaction / AsyncCommitCharacterTransaction).
+     * Load lifecycle (every load of character G, online or offline):
+     *  - AdmitCharacterLoad(G) before reading G's state. Issues a fresh token
+     *    only to a detached character; a second admission while attached is
+     *    refused (no reacquisition). Bind the token to every protected write.
+     *  - ReleaseCharacterLoad(token) after the load's final write has been
+     *    published (logout/detach). The token is then stale.
+     *
+     * One protected offline purchase of G (G released/detached first):
+     *  1. BeginCharacterPurchaseProtection(G, op): advances G's epoch under
+     *     the publication gate; earlier producers of G are stale from here.
+     *  2. TryAuthorizedPurchaseStepOnce(G, op, step, ...) in the order
+     *     Hold -> [Reserve] -> SettleDebit | Cancel. Pool must be idle; the
+     *     outcome is recorded before publication resumes. Uncertain stops
+     *     every further step in this process.
+     *  3. EndCharacterPurchaseProtection(G, op): refused while a verified
+     *     hold has no verified settle/cancel, or after an uncertain step.
+     *  4. The successor's AdmitCharacterLoad(G) gets the next epoch.
+     *
+     * TRUSTED CALLER CONTRACT for TryAuthorizedPurchaseStepOnce. The fence
+     * authorises the GUID, operation key and step order only; it cannot
+     * inspect the SQL. The caller (IP purchase code, reviewed by DEV-01)
+     * must supply, for exactly this buyer and operation id:
+     *  - Hold: one transaction that inserts the durable active-operation
+     *    row (production: ip_alt_active_operation for buyer_guid) and moves
+     *    no money; proof = that exact row exists with this operation id.
+     *  - Reserve (optional): ledger reservation only, no money; proof = the
+     *    exact reservation and the hold row.
+     *  - SettleDebit: debit, receipt and DELETE of the hold row in ONE
+     *    transaction; precondition = hold row present, no receipt; proof =
+     *    receipt present AND hold row absent.
+     *  - Cancel: release of the reservation and DELETE of the hold row in
+     *    ONE transaction, no money; proof = hold row absent, no receipt.
+     * Never a generic or caller-chosen statement, never another GUID, never
+     * a retry after Uncertain. Raw DML outside these steps is ordinary raw
+     * SQL and taints an unresolved purchase.
+     *
      * Refused writes are never published, partly applied or retried. The
-     * future-returning forms report false; void forms can only log.
-     * Diagnostics are not an attestation; external writers are unproven.
+     * future/result-returning forms report failure (false/null); void forms
+     * can only log. Diagnostics are not an attestation; writers outside
+     * this process are unproven.
      */
     using CharacterWriteToken = Acore::CharacterWriteOrdering::Fence::Token;
     using CharacterPurchaseStep = Acore::CharacterWriteOrdering::Fence::Step;
@@ -243,20 +267,23 @@ public:
         bool externalWritersProven{false}; // never set by code
     };
 
+    Acore::CharacterWriteOrdering::Fence::Admission AdmitCharacterLoad(uint32 guid);
+    Acore::CharacterWriteOrdering::Fence::ReleaseResult ReleaseCharacterLoad(CharacterWriteToken token);
     Acore::CharacterWriteOrdering::Fence::BeginResult BeginCharacterPurchaseProtection(uint32 guid, uint64 operationId);
     [[nodiscard]] PurchaseStepResult TryAuthorizedPurchaseStepOnce(uint32 guid, uint64 operationId,
         CharacterPurchaseStep step, std::string_view precondition, SQLTransaction<T> const& transaction,
-        std::string_view committedProof);
+        std::string_view committedProof,
+        Acore::CharacterWriteOrdering::Fence::StepAuthorization* refusal = nullptr);
     Acore::CharacterWriteOrdering::Fence::EndResult EndCharacterPurchaseProtection(uint32 guid, uint64 operationId);
-    Acore::CharacterWriteOrdering::Fence::Acquire AcquireCharacterWriteToken(uint32 guid);
     [[nodiscard]] bool BlocksCharacterAdmission(uint32 guid) const;
     [[nodiscard]] CharacterWriteDiagnostics DescribeCharacterWriteDiagnostics() const;
 
-    //! Token-carrying forms of CommitTransaction/AsyncCommitTransaction for
-    //! producers of protected state of a managed character.
+    //! Token-carrying forms for producers of protected state of a character.
     void CommitCharacterTransaction(SQLTransaction<T> transaction, std::vector<CharacterWriteToken> const& tokens);
     TransactionCallback AsyncCommitCharacterTransaction(SQLTransaction<T> transaction,
         std::vector<CharacterWriteToken> const& tokens);
+    void ExecuteCharacterWrite(PreparedStatement<T>* stmt, std::vector<CharacterWriteToken> const& tokens);
+    void DirectExecuteCharacterWrite(PreparedStatement<T>* stmt, std::vector<CharacterWriteToken> const& tokens);
 
     //! Method used to execute ad-hoc statements in a diverse context.
     //! Will be wrapped in a transaction if valid object is present, otherwise executed standalone.
@@ -303,11 +330,13 @@ private:
     // Returns false (nothing published) if the fence refuses the write.
     bool PublishCharacterWrite(SQLOperation* op, std::vector<Acore::CharacterWriteOrdering::Fence::Element> const& elements,
         std::vector<CharacterWriteToken> const& tokens, char const* api);
-    // Direct (synchronous) writes: check under the gate and count as
-    // outstanding until finished, so an exclusive step cannot overlap them.
+    // Direct (synchronous) writes and possibly-writing sync queries: check
+    // under the gate and count as outstanding until finished, so an
+    // exclusive step cannot overlap them.
     bool AdmitDirectCharacterWrite(std::vector<Acore::CharacterWriteOrdering::Fence::Element> const& elements,
         std::vector<CharacterWriteToken> const& tokens, char const* api);
     void FinishDirectCharacterWrite();
+    void LogRawEffect(Acore::CharacterWriteOrdering::Fence::Publication const& decision, char const* api);
 
     template <typename Authorize, typename Record>
     ExclusiveIdleResult ExclusiveIdleCore(std::string_view precondition, SQLTransaction<T> const& transaction,
