@@ -508,7 +508,8 @@ public:
                 return false;
             }
 
-            player->RewardQuest(quest, 0, player);
+            player->RewardQuestWithOrigin(quest, 0, player, true, false,
+                Acore::AltProgressionNaturalOrigin::Path::AdministrativeQuestReward);
         }
         else
         {

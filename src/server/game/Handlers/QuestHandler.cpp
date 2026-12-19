@@ -281,7 +281,8 @@ void WorldSession::HandleQuestgiverChooseRewardOpcode(WorldPacket& recvData)
         }
         if (_player->CanRewardQuest(quest, reward, true))
         {
-            _player->RewardQuest(quest, reward, object);
+            _player->RewardQuestWithOrigin(quest, reward, object, true, false,
+                Acore::AltProgressionNaturalOrigin::Path::ClientQuestTurnIn);
 
             // Special dialog status update (client does not query this)
             if (!quest->GetQuestMethod())

@@ -42,6 +42,11 @@ void ScriptMgr::OnPlayerCompleteQuest(Player* player, Quest const* quest)
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_PLAYER_COMPLETE_QUEST, script->OnPlayerCompleteQuest(player, quest));
 }
 
+void ScriptMgr::OnPlayerAltNaturalOriginObservation(Player* player, Acore::AltProgressionNaturalOrigin::Observation const& observation)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_ALT_NATURAL_ORIGIN_OBSERVATION, script->OnPlayerAltNaturalOriginObservation(player, observation));
+}
+
 void ScriptMgr::OnPlayerSendInitialPacketsBeforeAddToMap(Player* player, WorldPacket& data)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_SEND_INITIAL_PACKETS_BEFORE_ADD_TO_MAP, script->OnPlayerSendInitialPacketsBeforeAddToMap(player, data));

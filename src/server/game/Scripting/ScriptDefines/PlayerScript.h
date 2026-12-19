@@ -18,6 +18,7 @@
 #ifndef SCRIPT_OBJECT_PLAYER_SCRIPT_H_
 #define SCRIPT_OBJECT_PLAYER_SCRIPT_H_
 
+#include "AltProgressionNaturalOrigin.h"
 #include "ScriptObject.h"
 #include "SharedDefines.h"
 #include "DBCStructure.h"
@@ -254,6 +255,7 @@ enum PlayerHook
     PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD,
     PLAYERHOOK_ON_CAN_REWARD_QUEST,
     PLAYERHOOK_ON_PERSONAL_CAP_QUEST_MONEY,
+    PLAYERHOOK_ON_ALT_NATURAL_ORIGIN_OBSERVATION,
     PLAYERHOOK_END
 };
 
@@ -280,6 +282,9 @@ public:
 
     // Called when a player completes a quest
     virtual void OnPlayerCompleteQuest(Player* /*player*/, Quest const* /*quest_id*/) { }
+
+    // Diagnostic only; no progression/reward modification or certification.
+    virtual void OnPlayerAltNaturalOriginObservation(Player* /*player*/, Acore::AltProgressionNaturalOrigin::Observation const& /*observation*/) { }
 
     // Called when a player kills another player
     virtual void OnPlayerPVPKill(Player* /*killer*/, Player* /*killed*/) { }

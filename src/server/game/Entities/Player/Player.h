@@ -18,6 +18,7 @@
 #ifndef _PLAYER_H
 #define _PLAYER_H
 
+#include "AltProgressionNaturalOrigin.h"
 #include "ArenaTeam.h"
 #include "Battleground.h"
 #include "CharmInfo.h"
@@ -1474,6 +1475,9 @@ public:
     void CompleteQuest(uint32 quest_id);
     void IncompleteQuest(uint32 quest_id);
     void RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, bool announce = true, bool isLFGReward = false);
+    // Explicit immediate path only; never certifies objective history.
+    void RewardQuestWithOrigin(Quest const* quest, uint32 reward, Object* questGiver, bool announce, bool isLFGReward,
+        Acore::AltProgressionNaturalOrigin::Path origin);
     void SetRewardedQuest(uint32 quest_id);
     void FailQuest(uint32 quest_id);
     void FailQuestsOnDeath();
