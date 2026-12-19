@@ -249,6 +249,7 @@ enum PlayerHook
     PLAYERHOOK_CAN_RESET_LEARNED_SPELL,
     PLAYERHOOK_ON_CALCULATE_ADDITIONAL_FERAL_WEAPON_AP,
     PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD,
+    PLAYERHOOK_ON_FINAL_XP,
     PLAYERHOOK_END
 };
 
@@ -326,6 +327,10 @@ public:
 
     // Called when a player gains XP (before anything is given)
     virtual void OnPlayerGiveXP(Player* /*player*/, uint32& /*amount*/, Unit* /*victim*/, uint8 /*xpSource*/) { }
+
+    // Final rule stage, after ordinary XP hooks. A zero amount cannot be restored.
+    virtual void OnPlayerFinalXP(Player* /*player*/, uint32 /*baseAmount*/, uint32& /*amount*/,
+        Unit* /*victim*/, uint8 /*xpSource*/) { }
 
     // Called when a player's reputation changes (before it is actually changed)
     virtual bool OnPlayerReputationChange(Player* /*player*/, uint32 /*factionID*/, int32& /*standing*/, bool /*incremental*/) { return true; }
