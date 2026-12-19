@@ -1381,6 +1381,7 @@ private:
         ControlledRelogRevalidate revalidate;
         ControlledRelogDeliver deliver;
         std::optional<Acore::CharacterWriteOrdering::ControlledRelogOffer::Confirmation> confirmation;
+        std::optional<Acore::CharacterWriteOrdering::Fence::Token> writeToken;
         bool removedFromMap=false;
         std::optional<TransactionFuture> finalSave;
         std::optional<TransactionFuture> offlineSave;

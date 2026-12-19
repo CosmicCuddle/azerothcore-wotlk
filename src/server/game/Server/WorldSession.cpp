@@ -1826,6 +1826,9 @@ bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRe
     auto* player=GetPlayer();
     if (!operationId || !revalidate || !player || HasControlledRelogSavePending() ||
         (deliver && (!sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false) ||
+            !player->_characterWriteLease ||
+            player->_characterWriteLease->Token().guid!=player->GetGUID().GetCounter() ||
+            !player->_characterWriteLease->Token().epoch ||
             !_controlledQuoteIdentity || _controlledQuoteIdentity->operationId!=operationId ||
             !MatchesControlledQuoteIdentity(player,*_controlledQuoteIdentity))) ||
         _exclusiveReferenceChoice.eligible || _managedReferencePreviewPending ||
@@ -1847,7 +1850,10 @@ bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRe
     _controlledRelogSave.account=GetAccountId();
     _controlledRelogSave.revalidate=std::move(revalidate);
     if (deliver)
+    {
         _controlledRelogSave.confirmation=_controlledConfirmation;
+        _controlledRelogSave.writeToken=player->_characterWriteLease->Token();
+    }
     _controlledRelogSave.deliver=std::move(deliver);
     _controlledQuoteIdentity.reset();
     return true;
@@ -1906,7 +1912,10 @@ void WorldSession::PollControlledRelogSave()
         // retain their existing behavior and do not require an NPC offer.
         auto confirmedHere=[&]()
         {
-            return !request.deliver || (request.confirmation &&
+            return !request.deliver || (request.confirmation && request.writeToken &&
+                player->_characterWriteLease &&
+                request.writeToken->guid==player->_characterWriteLease->Token().guid &&
+                request.writeToken->epoch==player->_characterWriteLease->Token().epoch &&
                 request.confirmation->MatchesBeforeDetach(_altOwnerAttachmentGeneration,
                     player->GetGUID().GetCounter(),GetAccountId(),request.confirmation->npc,
                     std::chrono::steady_clock::now()) &&
