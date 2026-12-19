@@ -43,9 +43,12 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"}, required | {"naxx", "backupcheck"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              print("mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              if "backupcheck" in pins:
+                  assert pins["core"] == pins["backupcheck"] == "fa4e3035b337ca375c96b68f1c444d0e3b7f1b33"
+                  assert pins["naxx"] == "78105b65a8e615141b7a1ac739b6cb514162a72d"
               if "readcheck" in pins:
                   assert pins["readcheck"] == pins["earned"] == "1c818644ca22cbabe07dc33cd000b03ffec58390"
               if "origincheck" in pins:
@@ -86,7 +89,7 @@ jobs:
           path: core
           persist-credentials: false
       - name: Checkout pinned Naxxramas migration review
-        if: steps.pins.outputs.mode == 'migration'
+        if: steps.pins.outputs.mode == 'migration' || steps.pins.outputs.mode == 'backup'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/Mod-Naxxramas-Core
@@ -105,6 +108,18 @@ jobs:
           test "$(git -C core rev-parse HEAD)" = "$PIN_CORE"
           test "$(git -C naxx rev-parse HEAD)" = "$PIN_NAXX"
           python3 naxx/docs/alt-progression-schema-review/validate_disposable_schema.py "$GITHUB_WORKSPACE/core"
+      - name: Rehearse exact synthetic backup and restore only
+        if: steps.pins.outputs.mode == 'backup'
+        env:
+          PIN_NAXX: ${{ steps.pins.outputs.naxx }}
+          PIN_CORE: ${{ steps.pins.outputs.core }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = "$PIN_CORE"
+          test "$(git -C naxx rev-parse HEAD)" = "$PIN_NAXX"
+          python3 core/tests/character_services/validate_disposable_recovery_backup.py
       - name: Checkout pinned Individual Progression
         if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin' || steps.pins.outputs.mode == 'read'
         uses: actions/checkout@v4
