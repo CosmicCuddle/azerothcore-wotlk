@@ -288,7 +288,7 @@ jobs:
           echo 'PASS alt_bound_login_snapshot_harness'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of twenty-three actual runtime translation units (no worldserver build)
+      - name: Isolated syntax checks of twenty-four actual runtime translation units (no worldserver build)
         if: steps.pins.outputs.mode == 'runtime'
         shell: bash
         run: |
@@ -314,6 +314,7 @@ jobs:
           build = pathlib.Path(os.environ["RUNNER_TEMP"],"alt-runtime-syntax").resolve()
           sources = [
               "src/server/game/Handlers/CharacterHandler.cpp",
+              "src/server/game/World/World.cpp",
               "src/server/game/Accounts/AccountMgr.cpp",
               "src/server/scripts/Commands/cs_character.cpp",
               "src/server/game/Guilds/Guild.cpp",
@@ -360,6 +361,6 @@ jobs:
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS twenty-three runtime syntax checks; no objects, links or server build",flush=True)
+          print("PASS twenty-four runtime syntax checks; no objects, links or server build",flush=True)
           PY
 # Trigger approved isolated MySQL testing
