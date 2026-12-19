@@ -218,7 +218,7 @@ jobs:
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
           mysql_root ip_paid_harness < "$H/alt_managed_purchase_schema_candidate.sql"
           fi
-          # The real pool prepares its entire 487-statement catalogue, not just
+          # The real pool prepares its entire pinned statement catalogue, not just
           # the statements used by these tests. Diagnose preparation without
           # executing any of those statements or weakening safety guards.
           export ALT_TEST_PORT="$port"
@@ -228,7 +228,7 @@ jobs:
           text = source.read_text()
           pattern = r'PrepareStatement\(\s*(\w+)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),\s*(CONNECTION_\w+)\s*\);'
           entries = re.findall(pattern, text)
-          assert len(entries) == text.count("PrepareStatement(") == (486 if os.environ["TEST_MODE"] == "fence" else 487), "unexpected statement catalogue"
+          assert len(entries) == text.count("PrepareStatement(") == (486 if os.environ["TEST_MODE"] == "fence" else 488), "unexpected statement catalogue"
           command = ["mysql", "--no-defaults", "--protocol=tcp", "-h127.0.0.1", "-P"+os.environ["ALT_TEST_PORT"], "-uharness", "ip_paid_harness"]
           env = dict(os.environ, MYSQL_PWD="harness")
           permitted = {"CHAR_DEL_GUILD_MEMBER_WITHDRAW": "guild_member_withdraw", "CHAR_DEL_ALL_GM_TICKETS": "gm_ticket"}
@@ -288,7 +288,7 @@ jobs:
           echo 'PASS alt_bound_login_snapshot_harness'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of sixteen actual runtime translation units (no worldserver build)
+      - name: Isolated syntax checks of twenty actual runtime translation units (no worldserver build)
         if: steps.pins.outputs.mode == 'runtime'
         shell: bash
         run: |
@@ -314,6 +314,10 @@ jobs:
           build = pathlib.Path(os.environ["RUNNER_TEMP"],"alt-runtime-syntax").resolve()
           sources = [
               "src/server/game/Handlers/CharacterHandler.cpp",
+              "src/server/game/Guilds/Guild.cpp",
+              "src/server/game/Handlers/TradeHandler.cpp",
+              "src/server/game/Handlers/MailHandler.cpp",
+              "src/server/game/AuctionHouse/AuctionHouseMgr.cpp",
               "src/server/game/Server/WorldSession.cpp",
               "src/server/game/Server/WorldSessionMgr.cpp",
               "src/server/game/Entities/Player/PlayerSettings.cpp",
@@ -353,6 +357,6 @@ jobs:
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS sixteen runtime syntax checks; no objects, links or server build",flush=True)
+          print("PASS twenty runtime syntax checks; no objects, links or server build",flush=True)
           PY
 # Trigger approved isolated MySQL testing
