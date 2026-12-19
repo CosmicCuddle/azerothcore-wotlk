@@ -47,7 +47,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "324592d5c574dbf2a9d4dee1562cb7e46545e454"
+                  assert pins["trustwriter"] == pins["core"] == "a63f3647532f93262dcc316a5cfac8a652f21fff"
                   assert pins["earned"] == "c6b9bac5bf259ee1e9dbd05ac598b24243c4533a"
                   assert pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "trustcheck" in pins:
