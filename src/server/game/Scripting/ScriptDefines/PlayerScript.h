@@ -253,6 +253,7 @@ enum PlayerHook
     PLAYERHOOK_AFTER_XP_MODIFIER,
     PLAYERHOOK_LIMIT_XP_LEVEL,
     PLAYERHOOK_CAN_LOAD_PERSISTENT_STATE,
+    PLAYERHOOK_FINAL_TRAINER_PRICE,
     PLAYERHOOK_END
 };
 
@@ -1008,6 +1009,10 @@ public:
     // Shared NPC-specific offer policy, called for display and purchase. Default no-op.
     // Scripts may veto but must not restore a veto; direct learning verification is opt-in.
     virtual void OnPlayerModifyTrainerOffer(Player const* /*player*/, Creature const* /*trainer*/, uint32 /*spellId*/, uint32 /*baseCost*/, bool /*buying*/, bool& /*allowed*/, int32& /*cost*/, bool& /*verifyDirectLearning*/) {}
+
+    // Final effective copper price, shared by trainer list and debit. A veto
+    // must not be undone. Does not replace existing offer/eligibility hooks.
+    virtual bool OnPlayerFinalTrainerPrice(Player const* /*player*/, Creature const* /*trainer*/, uint32 /*trainerType*/, uint32 /*spellId*/, int32& /*cost*/) { return true; }
 
     /**
      * @brief This hook is called when a trainer resolves the state of one of its spells for a
