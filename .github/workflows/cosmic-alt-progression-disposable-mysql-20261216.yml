@@ -293,6 +293,9 @@ jobs:
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
           mysql_root ip_paid_harness < "$H/alt_managed_purchase_schema_candidate.sql"
+          # Complete reviewed schema candidate: fresh disposable synthetic
+          # only, DEV-00 #61 7874656099. No certified writer or backfill.
+          mysql_root ip_paid_harness < "$H/alt_natural_authority_schema_candidate.sql"
           fi
           # The real pool prepares its entire pinned statement catalogue, not just
           # the statements used by these tests. Diagnose preparation without
