@@ -258,6 +258,12 @@ void ScriptMgr::OnPlayerLogin(Player* player)
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LOGIN, script->OnPlayerLogin(player));
 }
 
+bool ScriptMgr::OnPlayerCanLoadPersistentState(Player* player, uint32 savedHealth, uint32 savedFlags)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_LOAD_PERSISTENT_STATE,
+        !script->OnPlayerCanLoadPersistentState(player, savedHealth, savedFlags));
+}
+
 void ScriptMgr::OnPlayerLoadFromDB(Player* player)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LOAD_FROM_DB, script->OnPlayerLoadFromDB(player));
