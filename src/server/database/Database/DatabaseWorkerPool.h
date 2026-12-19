@@ -18,6 +18,7 @@
 #ifndef _DATABASEWORKERPOOL_H
 #define _DATABASEWORKERPOOL_H
 
+#include "CharacterWriteFence.h"
 #include "DatabaseEnvFwd.h"
 #include "Define.h"
 #include "StringFormat.h"
@@ -203,9 +204,59 @@ public:
     enum class ExclusiveIdleResult { Unavailable, Busy, PreconditionRejected, VerifiedCommit, Uncertain };
     // Actual connection count; pool lifecycle is fixed while sessions run.
     [[nodiscard]] bool HasSingleAsyncConnection() const { return _connections[IDX_ASYNC].size()==1; }
+    // Legacy reviewed (non-purchase) form: refused as Busy while any purchase
+    // protection is unresolved, because its raw DML cannot be attributed.
     [[nodiscard]] ExclusiveIdleResult TryExclusiveIdleTransactionOnce(
         std::string_view precondition,SQLTransaction<T> const& transaction,
         std::string_view committedProof);
+
+    /*
+     * CSA-CLA-001 character write fence (character pool only; other pools
+     * return Unavailable/false and keep legacy scheduling).
+     *
+     * Sequence for one protected offline purchase of character GUID G:
+     *  1. BeginCharacterPurchaseProtection(G, op) once the old owner's final
+     *     save is acknowledged. Advances G's epoch atomically with the
+     *     publication gate: from here every classified protected write for
+     *     G, and every raw character write, is refused at publication.
+     *  2. TryAuthorizedPurchaseStepOnce(G, op, Reserve|SettleDebit|Cancel,..)
+     *     Requires the pool idle (all earlier publications finished) and
+     *     records the outcome before publication resumes. Uncertain
+     *     quarantines G; no further step is authorised in this process.
+     *  3. EndCharacterPurchaseProtection(G, op) only with no committed
+     *     reservation, or with a verified settle/cancel.
+     *  4. The successor load calls AcquireCharacterWriteToken(G) before it
+     *     reads state and passes the token with every protected write
+     *     (CommitCharacterTransaction / AsyncCommitCharacterTransaction).
+     * Refused writes are never published, partly applied or retried. The
+     * future-returning forms report false; void forms can only log.
+     * Diagnostics are not an attestation; external writers are unproven.
+     */
+    using CharacterWriteToken = Acore::CharacterWriteOrdering::Fence::Token;
+    using CharacterPurchaseStep = Acore::CharacterWriteOrdering::Fence::Step;
+    enum class PurchaseStepResult { NotAuthorized, Unavailable, Busy, PreconditionRejected, VerifiedCommit, Uncertain };
+    struct CharacterWriteDiagnostics
+    {
+        Acore::CharacterWriteOrdering::Fence::Diagnostics fence;
+        std::size_t outstanding{0};
+        std::size_t asyncConnections{0}, syncConnections{0};
+        bool externalWritersProven{false}; // never set by code
+    };
+
+    Acore::CharacterWriteOrdering::Fence::BeginResult BeginCharacterPurchaseProtection(uint32 guid, uint64 operationId);
+    [[nodiscard]] PurchaseStepResult TryAuthorizedPurchaseStepOnce(uint32 guid, uint64 operationId,
+        CharacterPurchaseStep step, std::string_view precondition, SQLTransaction<T> const& transaction,
+        std::string_view committedProof);
+    Acore::CharacterWriteOrdering::Fence::EndResult EndCharacterPurchaseProtection(uint32 guid, uint64 operationId);
+    Acore::CharacterWriteOrdering::Fence::Acquire AcquireCharacterWriteToken(uint32 guid);
+    [[nodiscard]] bool BlocksCharacterAdmission(uint32 guid) const;
+    [[nodiscard]] CharacterWriteDiagnostics DescribeCharacterWriteDiagnostics() const;
+
+    //! Token-carrying forms of CommitTransaction/AsyncCommitTransaction for
+    //! producers of protected state of a managed character.
+    void CommitCharacterTransaction(SQLTransaction<T> transaction, std::vector<CharacterWriteToken> const& tokens);
+    TransactionCallback AsyncCommitCharacterTransaction(SQLTransaction<T> transaction,
+        std::vector<CharacterWriteToken> const& tokens);
 
     //! Method used to execute ad-hoc statements in a diverse context.
     //! Will be wrapped in a transaction if valid object is present, otherwise executed standalone.
@@ -248,6 +299,20 @@ private:
 
     void Enqueue(SQLOperation* op);
 
+    // Character pool: classify and publish atomically under the gate.
+    // Returns false (nothing published) if the fence refuses the write.
+    bool PublishCharacterWrite(SQLOperation* op, std::vector<Acore::CharacterWriteOrdering::Fence::Element> const& elements,
+        std::vector<CharacterWriteToken> const& tokens, char const* api);
+    // Direct (synchronous) writes: check under the gate and count as
+    // outstanding until finished, so an exclusive step cannot overlap them.
+    bool AdmitDirectCharacterWrite(std::vector<Acore::CharacterWriteOrdering::Fence::Element> const& elements,
+        std::vector<CharacterWriteToken> const& tokens, char const* api);
+    void FinishDirectCharacterWrite();
+
+    template <typename Authorize, typename Record>
+    ExclusiveIdleResult ExclusiveIdleCore(std::string_view precondition, SQLTransaction<T> const& transaction,
+        std::string_view committedProof, Authorize&& authorize, Record&& record);
+
     //! Gets a free connection in the synchronous connection pool.
     //! Caller MUST call t->Unlock() after touching the MySQL context to prevent deadlocks.
     T* GetFreeConnection();
@@ -259,6 +324,8 @@ private:
     std::mutex _characterSubmissionGate;
     std::shared_ptr<std::atomic<std::size_t>> _characterOutstanding =
         std::make_shared<std::atomic<std::size_t>>(0);
+    // Lock order: _characterSubmissionGate, then the registry's own mutex.
+    Acore::CharacterWriteOrdering::Fence::Registry _characterFence;
 
     //! Queue shared by async worker threads.
     std::unique_ptr<ProducerConsumerQueue<SQLOperation*>> _queue;

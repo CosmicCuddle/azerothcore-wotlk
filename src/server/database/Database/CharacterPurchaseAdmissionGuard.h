@@ -14,6 +14,10 @@ namespace Acore::CharacterWriteOrdering
     inline bool MayLoadWithoutPendingPurchase(uint32 guid,bool schemaRequired)
     {
         if (!guid) return false;
+        // CSA-CLA-001: an unresolved, awaiting-successor or quarantined
+        // in-process write fence refuses every load path. A successor load
+        // first obtains its token with AcquireCharacterWriteToken().
+        if (CharacterDatabase.BlocksCharacterAdmission(guid)) return false;
         auto table=CharacterDatabase.Query(
             "SELECT COUNT(*),COALESCE(SUM(TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB'),0)"
             " FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
