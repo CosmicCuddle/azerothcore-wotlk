@@ -419,5 +419,44 @@ jobs:
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
           print("PASS twenty-five runtime syntax checks; no objects, links or server build",flush=True)
+
+          # Separate diagnostic-only DEV-04 candidate verification. No Git
+          # merge or source branch modification. Verify the exact agreed base
+          # blobs and submitted blobs before overlaying these eight files
+          # in this disposable hosted checkout; refuse all overlap.
+          import shutil
+          delegate = pathlib.Path(os.environ["GITHUB_WORKSPACE"],"earnedcore").resolve()
+          overlay = [
+              ("src/server/game/Entities/Player/AltProgressionNaturalOrigin.h", None, "3b1fcbfab11b24015a4a0992ecf053e07679b316"),
+              ("src/server/game/Entities/Player/Player.h", "5b1aa2f0432e493ce66963a45e062aed35af9cce", "4e88a3b86c3f2697a90c50213eb28c5a7ebfefe7"),
+              ("src/server/game/Entities/Player/PlayerQuest.cpp", "c2d7c4599231c33fd83a29a0fa15f134d955e0f2", "a21dcade4232140b4561cb84688e1053b6d6e35c"),
+              ("src/server/game/Handlers/QuestHandler.cpp", "ed9699a93e9d6b0ca31b515ae76788911eba6196", "4c309356c97958eb92bc0dfc25a560bbe2248feb"),
+              ("src/server/game/Scripting/ScriptDefines/PlayerScript.cpp", "745197d9969091a00e3ed77f95b1e05bee921bfe", "7dd0ed196df93bc8963ea7b1ff2c3562a7a3ea56"),
+              ("src/server/game/Scripting/ScriptDefines/PlayerScript.h", "0ae0bf094cb6ccdf052c40e735d8a0fef52b97c0", "b16dbc8dec9448bdb9913e01a4ec8d23e4129ff4"),
+              ("src/server/game/Scripting/ScriptMgr.h", "8d8dc1a49a1199a3f4cbbbcee02b44ed8420372e", "f7564ecfabd597db24646214d4cd8393584ba07b"),
+              ("src/server/scripts/Commands/cs_quest.cpp", "8f70636651739aae571bf589f82e60809621c1d1", "df7928d99326290f03330a4663cb09a80b942df5"),
+          ]
+          def blob(path):
+              return subprocess.check_output(["git","hash-object",str(path)],text=True).strip()
+          for relative,base_sha,submitted_sha in overlay:
+              target,source=root/relative,delegate/relative
+              assert (not target.exists() if base_sha is None else blob(target)==base_sha), relative
+              assert blob(source)==submitted_sha, relative
+          for relative,base_sha,submitted_sha in overlay:
+              shutil.copyfile(delegate/relative,root/relative)
+              assert blob(root/relative)==submitted_sha, relative
+          origin_sources = [relative for relative,_,_ in overlay if relative.endswith(".cpp")] + [
+              "src/server/game/Entities/Player/Player.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionPlayer.cpp",
+              "modules/mod-character-services/src/CharacterServices.cpp",
+          ]
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              results=list(pool.map(check,origin_sources))
+          for relative,code,out,err in results:
+              print(out,err,sep="\n",end="\n")
+              print("ORIGIN OVERLAY PASS" if code==0 else "ORIGIN OVERLAY FAIL",relative,flush=True)
+          if any(code for _,code,_,_ in results):
+              raise SystemExit(1)
+          print("PASS seven diagnostic origin overlay syntax checks; no merge or certified writer",flush=True)
           PY
 # Trigger approved isolated MySQL testing
