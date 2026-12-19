@@ -240,7 +240,7 @@ public:
         }
 
         namespace W=Acore::CharacterWriteOrdering;
-        bool const experimental=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false);
+        bool const experimental=WorldSession::ProtectedWriteOwnershipEnabled();
         if (!W::MayLoadWithoutPendingPurchase(delInfo.lowGuid,experimental))
         {
             handler->SendSysMessage("Character restoration refused: purchase reconciliation required or admission unavailable.");
@@ -1137,7 +1137,7 @@ public:
             namespace W=Acore::CharacterWriteOrdering;
             auto guid=player->GetGUID().GetCounter();
             auto const* cache=sCharacterCache->GetCharacterCacheByGuid(player->GetGUID());
-            bool const experimental=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false);
+            bool const experimental=WorldSession::ProtectedWriteOwnershipEnabled();
             if (!cache || !cache->AccountId || !W::MayLoadWithoutPendingPurchase(guid,experimental))
             {
                 handler->SendSysMessage("Character account transfer refused: owner or purchase admission unavailable.");

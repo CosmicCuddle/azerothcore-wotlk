@@ -152,7 +152,7 @@ namespace PlayerSettingsStore
         // snapshot. In experimental mode admit an offline producer BEFORE
         // its read; an online caller must instead use its owning Player.
         std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> writeLease;
-        if (sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false))
+        if (WorldSession::ProtectedWriteOwnershipEnabled())
         {
             auto guid=ObjectGuid::Create<HighGuid::Player>(playerLowGuid);
             if (!playerLowGuid || sToCloud9Sidecar->ClusterModeEnabled() ||

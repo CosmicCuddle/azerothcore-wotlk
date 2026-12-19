@@ -729,6 +729,10 @@ public:                                                 // opcodes handlers
     // One trusted module supplies exact retained-payment SQL. Register
     // during script loading only, before sessions or worker login requests.
     static bool RegisterProtectedSuccessorProvider(Acore::CharacterWriteOrdering::CharacterLoadLease::SuccessorProvider provider);
+    // Development-only ownership mode is frozen at startup; never
+    // switch live managed/unmanaged Player lifetimes on config reload.
+    static void InitializeProtectedWriteOwnership(bool requested);
+    [[nodiscard]] static bool ProtectedWriteOwnershipEnabled();
     SQLQueryHolderCallback* TryQueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder);
     SQLQueryHolderCallback& QueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder);
     void HandlePlayerLoginFromDB(LoginQueryHolder const& holder);

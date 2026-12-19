@@ -186,6 +186,11 @@ void World::LoadConfigSettings(bool reload)
 
     sScriptMgr->OnBeforeConfigLoad(reload);
 
+    // Separate the existing snapshot experiment from ownership fencing.
+    // The startup setting is intentionally not a live config toggle.
+    WorldSession::InitializeProtectedWriteOwnership(
+        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalWriteOwnership",false));
+
     // load update time related configs
     sWorldUpdateTime.LoadFromConfig();
 

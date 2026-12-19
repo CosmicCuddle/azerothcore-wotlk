@@ -1539,7 +1539,8 @@ bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering:
     bool exclusiveDrainVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
-    if (sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
+    if (ProtectedWriteOwnershipEnabled() ||
+        sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
         !exclusiveDrainVerified || !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
         !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
         GetPlayer() || PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
@@ -1562,7 +1563,8 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
     bool exclusiveReferenceWritersVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
-    if (sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
+    if (ProtectedWriteOwnershipEnabled() ||
+        sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
         !initializationWritersCovered || !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
         !_managedSessionToken || GetPlayer() || !PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
         key.account!=GetAccountId() || !_loginSubmissionOwner.HasPending())
@@ -1820,12 +1822,35 @@ void WorldSession::CancelControlledRelogSave()
     _controlledRelogSave={};
 }
 
+namespace
+{
+    // Set once in World::LoadConfigSettings before sessions are admitted.
+    std::optional<bool> ProtectedWriteOwnershipAtStartup;
+}
+
+void WorldSession::InitializeProtectedWriteOwnership(bool requested)
+{
+    if (ProtectedWriteOwnershipAtStartup.has_value())
+    {
+        if (*ProtectedWriteOwnershipAtStartup!=requested)
+            LOG_WARN("server.loading","ExperimentalWriteOwnership is startup-only; restart required to change its value");
+        return;
+    }
+    ProtectedWriteOwnershipAtStartup=requested;
+}
+
+bool WorldSession::ProtectedWriteOwnershipEnabled()
+{
+    return ProtectedWriteOwnershipAtStartup.value_or(false);
+}
+
 bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRevalidate revalidate,
     ControlledRelogDeliver deliver)
 {
     auto* player=GetPlayer();
     if (!operationId || !revalidate || !player || HasControlledRelogSavePending() ||
-        (deliver && (!sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false) ||
+        (deliver && (!ProtectedWriteOwnershipEnabled() ||
+            !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false) ||
             !player->_characterWriteLease ||
             player->_characterWriteLease->Token().guid!=player->GetGUID().GetCounter() ||
             !player->_characterWriteLease->Token().epoch ||
@@ -1876,7 +1901,8 @@ void WorldSession::PollControlledRelogSave()
         CancelControlledRelogSave();
     };
     bool allowed=!IsSocketClosed() && !IsKicked() && !IsHeadless() &&
-        (!request.deliver || sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false)) &&
+        (!request.deliver || (ProtectedWriteOwnershipEnabled() &&
+            sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false))) &&
         sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) &&
         sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) &&
         CharacterDatabase.HasSingleAsyncConnection() && !sToCloud9Sidecar->ClusterModeEnabled();

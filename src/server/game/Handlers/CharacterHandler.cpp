@@ -757,7 +757,8 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
         // experimental admission path while this account has an offline owner.
         // Keep the old session intact; its normal retirement is unchanged.
         // The default-OFF option must not alter the established reconnect path.
-        if (sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false))
+        if (ProtectedWriteOwnershipEnabled() ||
+            sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false))
         {
             SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
             return;
@@ -893,8 +894,11 @@ SQLQueryHolderCallback* WorldSession::TryQueueCharacterLoginQuery(std::shared_pt
         ? Mode::ExperimentalSnapshot : Mode::Legacy;
     if (holder->_requiresWriteLease || holder->_writeLease || _loginSubmissionOwner.HasPending())
         return nullptr;
-    if (mode == Mode::ExperimentalSnapshot)
+    if (ProtectedWriteOwnershipEnabled())
     {
+        if (mode!=Mode::ExperimentalSnapshot || sToCloud9Sidecar->ClusterModeEnabled() ||
+            !CharacterDatabase.HasSingleAsyncConnection())
+            return nullptr;
         auto guid=holder->GetGuid().GetCounter();
         if (CharacterDatabase.PendingCharacterHoldRelease(guid))
         {
@@ -990,7 +994,8 @@ void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
         return;
     }
 
-    if (holder._requiresWriteLease && (!holder._writeLease ||
+    if ((ProtectedWriteOwnershipEnabled() || holder._requiresWriteLease) &&
+        (!holder._requiresWriteLease || !holder._writeLease ||
         holder._writeLease->Token().guid!=playerGuid.GetCounter() ||
         holder.GetAccountId()!=GetAccountId()))
     {
@@ -2196,7 +2201,7 @@ void WorldSession::HandleCharFactionOrRaceChange(WorldPacket& recvData)
 
     factionChangeInfo->FactionChange = (recvData.GetOpcode() == CMSG_CHAR_FACTION_CHANGE);
 
-    if (sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false))
+    if (ProtectedWriteOwnershipEnabled())
     {
         auto guid=factionChangeInfo->Guid.GetCounter();
         if (HasControlledRelogSavePending() ||
@@ -2233,8 +2238,7 @@ void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<Charact
 
     ObjectGuid::LowType lowGuid = factionChangeInfo->Guid.GetCounter();
 
-    if (factionChangeInfo->writeLease ||
-        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false))
+    if (factionChangeInfo->writeLease || ProtectedWriteOwnershipEnabled())
     {
         if (!factionChangeInfo->writeLease || factionChangeInfo->writeLease->Token().guid!=lowGuid ||
             !IsLegitCharacterForAccount(factionChangeInfo->Guid) ||

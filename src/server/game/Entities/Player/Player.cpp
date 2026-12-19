@@ -4128,7 +4128,7 @@ bool Player::TryDeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool
     std::function<void()> const& beforeDelete)
 {
     namespace W=Acore::CharacterWriteOrdering;
-    bool const experimental=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false);
+    bool const experimental=WorldSession::ProtectedWriteOwnershipEnabled();
     if (!W::MayLoadWithoutPendingPurchase(lowGuid,experimental))
     {
         LOG_WARN("entities.player","Character deletion refused: retained purchase or unavailable admission for {}",lowGuid);

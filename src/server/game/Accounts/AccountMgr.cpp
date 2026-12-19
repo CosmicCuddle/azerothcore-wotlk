@@ -119,7 +119,7 @@ AccountOpResult AccountMgr::DeleteAccount(uint32 accountId)
     // Cross-database account deletion is not one atomic character
     // mutation. Do not begin destructive cleanup in the experimental
     // writer candidate until account-wide ownership is implemented.
-    if (sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false))
+    if (WorldSession::ProtectedWriteOwnershipEnabled())
     {
         LOG_WARN("entities.player","Account deletion unavailable during experimental character writer mode");
         return AOR_DB_INTERNAL_ERROR;
