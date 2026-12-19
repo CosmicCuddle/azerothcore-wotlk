@@ -14,6 +14,13 @@ namespace Acore::CharacterWriteOrdering
     inline bool MayLoadWithoutPendingPurchase(uint32 guid,bool schemaRequired)
     {
         if (!guid) return false;
+        // CSA-CLA-001: a purchase still under protection, or a quarantined
+        // character (uncertain step, refused write, raw SQL after debit),
+        // refuses every load path. This check issues no token: a load that
+        // passes must still be admitted with AdmitCharacterLoad(), which
+        // refuses a second concurrent attachment. The durable hold row
+        // (ip_alt_active_operation) is checked below and survives restart.
+        if (CharacterDatabase.BlocksCharacterAdmission(guid)) return false;
         auto table=CharacterDatabase.Query(
             "SELECT COUNT(*),COALESCE(SUM(TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB'),0)"
             " FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
