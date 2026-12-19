@@ -47,7 +47,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "bcdbb5cea456a940a3af06a1a81d1e8442826666"
+                  assert pins["trustwriter"] == pins["core"] == "324592d5c574dbf2a9d4dee1562cb7e46545e454"
                   assert pins["earned"] == "c6b9bac5bf259ee1e9dbd05ac598b24243c4533a"
                   assert pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "trustcheck" in pins:
@@ -220,7 +220,7 @@ jobs:
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
-      - name: Verify atomic recipient settlement against persisted source proof
+      - name: Verify audited scope suspension and source-specific revocation
         if: steps.pins.outputs.mode == 'trustwriter'
         shell: bash
         run: |
@@ -262,10 +262,12 @@ jobs:
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_forward_trust_schema_candidate.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/characters.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_queststatus_rewarded.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_purchase_schema_candidate.sql"
           mysql_root ip_trust_writer_harness <<'SQL'
           INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
             (72001,42,'TrustA',1,1,0,60,1000,'',0,0),(72002,42,'TrustB',1,1,0,60,1000,'',0,0);
           INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,66007,1),(72002,66004,1);
+          INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES (72002,42,7,1,'fixture-independent-legacy',9,90,0);
           INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES
             (0,1,0,1,4,0,91,'fixture-domain','synthetic',89),
             (1,42,42,1,5,0,NULL,'fixture-account','synthetic',89),
@@ -282,7 +284,9 @@ jobs:
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=2 AND revision=3')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72001')" = 0
-          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=3 AND revoked=0')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=4 AND revoked=1')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72001 AND state=0 AND revision=7')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus_rewarded')" = 3
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE money=1000')" = 2
       - name: Focused DEV-04 earned reader standalone and real MySQL verification
