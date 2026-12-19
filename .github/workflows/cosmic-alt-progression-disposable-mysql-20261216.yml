@@ -42,9 +42,11 @@ jobs:
               return result
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
-          assert isinstance(pins, dict) and set(pins) == {"core", "ip", "cs", "pb"}
+          required = {"core", "ip", "cs", "pb"}
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              for key in ("core", "ip", "cs", "pb"):
+              print("mode=migration" if "naxx" in pins else "mode=runtime", file=out)
+              for key in sorted(pins):
                   sha = pins[key]
                   assert isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha), key
                   print(f"{key}={sha}", file=out)
@@ -56,7 +58,28 @@ jobs:
           ref: ${{ steps.pins.outputs.core }}
           path: core
           persist-credentials: false
+      - name: Checkout pinned Naxxramas migration review
+        if: steps.pins.outputs.mode == 'migration'
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/Mod-Naxxramas-Core
+          ref: ${{ steps.pins.outputs.naxx }}
+          path: naxx
+          persist-credentials: false
+      - name: Validate exact consolidated migration on disposable MySQL only
+        if: steps.pins.outputs.mode == 'migration'
+        env:
+          PIN_NAXX: ${{ steps.pins.outputs.naxx }}
+          PIN_CORE: ${{ steps.pins.outputs.core }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = "$PIN_CORE"
+          test "$(git -C naxx rev-parse HEAD)" = "$PIN_NAXX"
+          python3 naxx/docs/alt-progression-schema-review/validate_disposable_schema.py "$GITHUB_WORKSPACE/core"
       - name: Checkout pinned Individual Progression
+        if: steps.pins.outputs.mode == 'runtime'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
@@ -64,6 +87,7 @@ jobs:
           path: ip
           persist-credentials: false
       - name: Checkout pinned Character Services
+        if: steps.pins.outputs.mode == 'runtime'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-character-services
@@ -71,6 +95,7 @@ jobs:
           path: cs
           persist-credentials: false
       - name: Checkout pinned Playerbots
+        if: steps.pins.outputs.mode == 'runtime'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-playerbots
@@ -78,6 +103,7 @@ jobs:
           path: pb
           persist-credentials: false
       - name: Verify exact revisions and install isolated runner dependencies
+        if: steps.pins.outputs.mode == 'runtime'
         env:
           PIN_CORE: ${{ steps.pins.outputs.core }}
           PIN_IP: ${{ steps.pins.outputs.ip }}
@@ -94,6 +120,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
       - name: Configure and compile only the approved test targets (-j8)
+        if: steps.pins.outputs.mode == 'runtime'
         shell: bash
         run: |
           set -euo pipefail
@@ -107,6 +134,7 @@ jobs:
           cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_policy_build -j8
           cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_db_build -j8
       - name: Execute the eleven standalone tests
+        if: steps.pins.outputs.mode == 'runtime'
         shell: bash
         run: |
           set -euo pipefail
@@ -117,6 +145,7 @@ jobs:
             echo "PASS $test"
           done
       - name: Create fresh disposable MySQL and run real database tests
+        if: steps.pins.outputs.mode == 'runtime'
         shell: bash
         run: |
           set -euo pipefail
@@ -232,6 +261,7 @@ jobs:
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
       - name: Isolated syntax checks of sixteen actual runtime translation units (no worldserver build)
+        if: steps.pins.outputs.mode == 'runtime'
         shell: bash
         run: |
           set -euo pipefail
