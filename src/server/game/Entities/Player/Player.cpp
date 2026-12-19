@@ -4975,9 +4975,25 @@ bool Player::ResolveDurabilityRepairPrice(Item const* item, float discountMod, b
     }
 
     uint32 dmultiplier = dcost->multiplier[ItemSubClassToDurabilityMultiplierId(ditemProto->Class, ditemProto->SubClass)];
-    uint32 costs = uint32(lostDurability * dmultiplier * double(dQualitymodEntry->quality_mod));
-
-    costs = uint32(costs * discountMod * sWorld->getRate(RATE_REPAIRCOST));
+    uint32 costs = 0;
+    if (RequiresNativeNpcServicePricing())
+    {
+        // Widen before multiplying and check before converting floating
+        // point values. Do not turn an invalid price into a cheap repair.
+        double const base = uint64(lostDurability) * dmultiplier * double(dQualitymodEntry->quality_mod);
+        if (!std::isfinite(base) || base < 0.0 || base > MAX_MONEY_AMOUNT)
+            return false;
+        costs = uint32(base);
+        double const effective = costs * discountMod * sWorld->getRate(RATE_REPAIRCOST);
+        if (!std::isfinite(effective) || effective < 0.0 || effective > MAX_MONEY_AMOUNT)
+            return false;
+        costs = uint32(effective);
+    }
+    else
+    {
+        costs = uint32(lostDurability * dmultiplier * double(dQualitymodEntry->quality_mod));
+        costs = uint32(costs * discountMod * sWorld->getRate(RATE_REPAIRCOST));
+    }
 
     if (costs == 0)                                   //fix for ITEM_QUALITY_ARTIFACT
         costs = 1;
@@ -10790,8 +10806,13 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
     if (npc)
     {
         float discount = GetReputationPriceDiscount(npc);
-        totalcost = uint32(ceil(totalcost * discount));
-        firstcost = uint32(ceil(firstcost * discount));
+        // Active pricing uses validated per-leg arithmetic instead of
+        // converting a possibly invalid legacy aggregate before quoting.
+        if (!RequiresNativeNpcServicePricing())
+        {
+            totalcost = uint32(ceil(totalcost * discount));
+            firstcost = uint32(ceil(firstcost * discount));
+        }
         m_taxi.SetFlightMasterFactionTemplateId(npc->GetFaction());
         // Retain ordinary aggregate rounding unless a script explicitly
         // supplies a frozen route quote. Use the native per-leg discount.
@@ -11305,6 +11326,14 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
         uint32 bundlePrice = uint32(std::floor(pProto->BuyPrice * discount));
         bool useBundlePrice = false;
         if (!sScriptMgr->OnPlayerFinalVendorPrice(this, creature, pProto, crItem->ExtendedCost, bundlePrice, useBundlePrice))
+        {
+            SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item, 0);
+            return false;
+        }
+        // A displayed zero bundle quote must not silently charge an
+        // unquoted positive aggregate (or erase a positive native charge).
+        // Hold this rare rounding case pending the pricing contract decision.
+        if (RequiresNativeNpcServicePricing() && price && !bundlePrice)
         {
             SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item, 0);
             return false;
