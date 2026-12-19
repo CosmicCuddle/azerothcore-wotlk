@@ -2520,16 +2520,16 @@ static bool BoundEarnedDebitAssertions()
         return snap?E::Bind(p.quote.operationId,p.quote.buyerGuid,p.quote.account,1,*snap,true):
             std::optional<E::BoundAssertion>{};
     };
-    auto advance=[](uint32 guid)
+    auto revokeNatural=[](uint32 guid)
     {
         auto tx=CharacterDatabase.BeginTransaction();
-        tx->Append(StringFormat("UPDATE ip_alt_natural_authority SET revision=2 WHERE character_guid={}",guid));
+        tx->Append(StringFormat("UPDATE ip_alt_natural_authority SET revision=2,revoked=1 WHERE character_guid={}",guid));
         return Execute(tx);
     };
 
     auto staleHold=plan(1301);
     auto holdEvidence=bind(staleHold);
-    if (!holdEvidence || !advance(1301)) return false;
+    if (!holdEvidence || !revokeNatural(1301)) return false;
     idle();
     auto hold=X::BuildOfflineHold(staleHold,nullptr,&*holdEvidence);
     if (X::SubmitExclusiveOfflineStep(hold)!=X::Result::PreconditionRejected ||
@@ -2548,7 +2548,7 @@ static bool BoundEarnedDebitAssertions()
     if (!debitEvidence || X::ExactEarnedEvidence(staleDebit,&*holdEvidence)!=" AND 0") return false;
     idle();
     if (X::SubmitExclusiveOfflineStep(X::BuildOfflineHold(staleDebit,nullptr,&*debitEvidence))!=X::Result::VerifiedCommit ||
-        !advance(1302)) return false;
+        !revokeNatural(1302)) return false;
     idle();
     auto debit=X::BuildOfflineDebit(staleDebit,nullptr,X::TerminalSlot::Released,&*debitEvidence);
     if (X::SubmitExclusiveOfflineStep(debit)!=X::Result::PreconditionRejected ||
@@ -2566,8 +2566,25 @@ static bool BoundEarnedDebitAssertions()
     if (X::SubmitExclusiveOfflineStep(X::BuildOfflineCancel(staleDebit))!=X::Result::VerifiedCommit ||
         !Predicate(X::CancelledBeforeDebit(staleDebit))) return false;
 
+    // Natural revocation must invalidate an old confirmation even when
+    // independently valid legacy authority continues to support TBC.
+    // A newly captured exact snapshot can support a new purchase; the
+    // revoked natural source itself grants nothing and remains retained.
     auto current=plan(1303);
+    auto oldEvidence=bind(current);
+    if (!oldEvidence || !revokeNatural(1303)) return false;
+    idle();
+    if (Predicate(X::BuildOfflineHold(current,nullptr,&*oldEvidence).precondition))
+        return false;
     auto currentEvidence=bind(current);
+    auto currentRows=A::ReadSql::Read([](std::string const& sql){return CharacterDatabase.Query(sql);},
+        1303,1303,1,true);
+    if (!currentRows || currentRows->size()!=1) return false;
+    auto projected=A::ProjectEvidenceSources(currentRows->front(),1303,1303,1);
+    if (!projected || !projected->natural || projected->natural->earnedCeiling ||
+        projected->natural->earnedFinalMask || !projected->legacy ||
+        projected->legacy->earnedCeiling!=7 || projected->legacy->earnedFinalMask!=1)
+        return false;
     auto lease=CharacterLoadLease::Acquire(1303);
     if (!currentEvidence || !lease) return false;
     lease.reset();
@@ -2581,7 +2598,9 @@ static bool BoundEarnedDebitAssertions()
     };
     auto successor=CharacterLoadLease::AcquireSuccessor(1303,1303,provider);
     return successor && Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1303 AND money=15000000)"
-        " AND EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=1303 AND revision=1)"
+        " AND EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=1303 AND revision=2 AND revoked=1)"
+        " AND EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=1303 AND ordinal=1 AND HEX(origin_key)='A1')"
+        " AND EXISTS (SELECT 1 FROM ip_alt_legacy_authorization WHERE character_guid=1303 AND revision=1 AND revoked=0)"
         " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1303)");
 }
 #endif
@@ -2839,7 +2858,7 @@ int main(int argc,char** argv)
     Check(ProtectedTransferScope(),"owner-approved protected history transfer refusal preserves buyer and reference records");
     Check(NaturalHistoryTransferScope(),"natural and revoked history transfer refused; clean history remains eligible");
 #ifdef COSMIC_TEST_BOUND_EARNED_EVIDENCE
-    Check(BoundEarnedDebitAssertions(),"bound evidence stale hold/debit rolled back, exact protected delivery once");
+    Check(BoundEarnedDebitAssertions(),"bound source revocation stale hold/debit rolled back, independent legacy delivery once");
 #endif
     Check(FirstLoadStaleSaveRefused(),"explicit stale pre-first-purchase save refused without balance mutation");
     Check(ActiveMarkerWriterFence(),"stale active IP marker delete refused; ordinary active quest remains neutral");
