@@ -1850,6 +1850,7 @@ bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRe
     auto* player=GetPlayer();
     if (!operationId || !revalidate || !player || HasControlledRelogSavePending() ||
         (deliver && (!ProtectedWriteOwnershipEnabled() ||
+            !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalVezrathPurchases",false) ||
             !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false) ||
             !player->_characterWriteLease ||
             player->_characterWriteLease->Token().guid!=player->GetGUID().GetCounter() ||
@@ -1902,6 +1903,7 @@ void WorldSession::PollControlledRelogSave()
     };
     bool allowed=!IsSocketClosed() && !IsKicked() && !IsHeadless() &&
         (!request.deliver || (ProtectedWriteOwnershipEnabled() &&
+            sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalVezrathPurchases",false) &&
             sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false))) &&
         sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) &&
         sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) &&
