@@ -2032,6 +2032,82 @@ bool FreshEventSave()
             " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1252 AND quest=66014)");
 }
 
+// Real IP schema + corrected Core fence. Synthetic offline buyers only;
+// no Player/session admission or runtime writer coverage is implied.
+static bool RetainedTerminalIntegration()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    using R=decltype(CharacterDatabase)::PurchaseStepResult;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1265,1,'AltTest1265',1,1,0,60,40000000,'',0,0),"
+        "(1266,1,'AltTest1266',1,1,0,60,40000000,'',0,0)");
+    seed->Append("INSERT INTO character_settings(guid,source,data) VALUES"
+        "(1265,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),(1266,'ip_paid_expansion','0 0 0 1 0 0 0 0 ')");
+    seed->Append("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (1265,66007,1),(1266,66007,1)");
+    seed->Append("INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+        " VALUES (1265,1,7,1,'SYNTHETIC-RETAINED',1,1800000000),(1266,1,7,1,'SYNTHETIC-RETAINED',1,1800000000)");
+    if (!Execute(seed)) return false;
+    auto attempt=[](auto const& submit)
+    {
+        auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=submit();
+            if (result!=R::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return R::Busy;
+    };
+    for (bool paid:{true,false})
+    {
+        uint32 guid=paid?1265:1266;
+        uint64 op=paid?9270:9271;
+        P::Quote q{op,guid,1,9999,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
+        P::Snapshot before{guid,1,40000000,P::StageBit(7),0,0,true,"0 0 0 1 0 0 0 0 "};
+        auto after=P::ExpectedAfter(q,before,1800000006);
+        if (!after) return false;
+        X::Plan p{q,before,*after,1800000006};
+        auto initial=CharacterDatabase.AdmitCharacterLoad(guid);
+        if (!initial.Allowed() || CharacterDatabase.ReleaseCharacterLoad(initial.token)!=F::ReleaseResult::Released ||
+            CharacterDatabase.BeginCharacterPurchaseProtection(guid,op)!=F::BeginResult::Protected) return false;
+        auto dispatch=[&](X::OfflineStepSql const& step,F::Step kind)
+        {
+            return attempt([&]{return CharacterDatabase.TryAuthorizedPurchaseStepOnce(step.guid,step.operation,kind,
+                step.precondition,step.transaction,step.proof);});
+        };
+        if (dispatch(X::BuildOfflineHold(p),F::Step::Hold)!=R::VerifiedCommit ||
+            MayLoadWithoutPendingPurchase(guid,true)) return false;
+        auto terminal=paid?X::BuildOfflineDebit(p,nullptr,X::TerminalSlot::Retained):
+            X::BuildOfflineCancel(p,X::TerminalSlot::Retained);
+        if (dispatch(terminal,paid?F::Step::SettleDebit:F::Step::Cancel)!=R::VerifiedCommit ||
+            !Predicate(terminal.proof) || MayLoadWithoutPendingPurchase(guid,true) ||
+            CharacterDatabase.EndCharacterPurchaseProtection(guid,op)!=F::EndResult::Ended ||
+            CharacterDatabase.PendingCharacterHoldRelease(guid)!=op) return false;
+        auto release=X::BuildRetainedRelease(p,paid?X::RetainedOutcome::Paid:X::RetainedOutcome::Cancelled);
+        auto wrong=X::BuildRetainedRelease(p,paid?X::RetainedOutcome::Cancelled:X::RetainedOutcome::Paid);
+        F::Admission admission{};
+        auto submitRelease=[&](X::OfflineStepSql const& step,uint64 operation)
+        {
+            return attempt([&]{return CharacterDatabase.TryAdmitSuccessorAfterReleaseOnce(guid,operation,
+                step.precondition,step.transaction,step.proof,admission);});
+        };
+        if (X::SubmitExclusiveOfflineStep(release)!=X::Result::PreconditionRejected ||
+            submitRelease(release,op+100)!=R::NotAuthorized || admission.Allowed() ||
+            submitRelease(wrong,op)!=R::PreconditionRejected || admission.Allowed() ||
+            !Predicate(terminal.proof) || MayLoadWithoutPendingPurchase(guid,false)) return false;
+        if (submitRelease(release,op)!=R::VerifiedCommit || !admission.Allowed() ||
+            admission.result!=F::AdmitResult::SuccessorAdmitted || !Predicate(release.proof) ||
+            CharacterDatabase.PendingCharacterHoldRelease(guid) ||
+            !MayLoadWithoutPendingPurchase(guid,true) ||
+            CharacterDatabase.ReleaseCharacterLoad(admission.token)!=F::ReleaseResult::Released) return false;
+        std::printf("retained terminal %s exact successor release PASS\n",paid?"paid":"cancelled");
+    }
+    return true;
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !SafeConnection(argv[1])) return 2;
@@ -2142,6 +2218,7 @@ int main(int argc,char** argv)
     Check(DurableOfflineReservation(),"durable unpaid reservation blocks admission, cancels without debit, revalidates and settles once");
     Check(AllServiceReservedDelivery(),"shared offline reservation and settlement for all five paid services including E1");
     Check(ExactDetachedReferenceSelection(),"exact detached reference selection, automatic higher candidate, stale receipt and safe cancellation");
+    Check(RetainedTerminalIntegration(),"real IP retained paid/cancelled terminal and exact successor admission");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
