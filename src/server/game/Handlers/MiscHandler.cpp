@@ -430,6 +430,7 @@ void WorldSession::HandleWhoOpcode(WorldPacket& recvData)
 void WorldSession::HandleLogoutRequestOpcode(WorldPackets::Character::LogoutRequest& /*logoutRequest*/)
 {
     LOG_DEBUG("network", "WORLD: Recvd CMSG_LOGOUT_REQUEST Message, security - {}", GetSecurity());
+    GetPlayer()->CancelNpcServiceConfirmation();
 
     if (ObjectGuid lguid = GetPlayer()->GetLootGUID())
         DoLootRelease(lguid);

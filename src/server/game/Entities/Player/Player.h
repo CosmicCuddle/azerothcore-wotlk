@@ -41,6 +41,7 @@
 #include "TradeData.h"
 #include "Unit.h"
 #include "WorldSession.h"
+#include <chrono>
 #include <functional>
 #include <set>
 #include <string>
@@ -1164,9 +1165,11 @@ public:
     bool ActivateTaxiPathTo(uint32 taxi_path_id, uint32 spellid = 1);
     // Read-only route quote for the opt-in native pricing interface.
     bool QuoteNpcTaxiRoute(Creature* npc, std::vector<uint32> const& nodes, uint32& total, std::vector<uint32>& fares);
-    // Trusted server-side confirmation caller only; never deserialize prices
-    // from client input. The caller must consume its pending quote once.
-    bool TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint32> const& nodes, std::vector<uint32> const& expectedFares);
+    // Server-owned quote. The UI receives only the request ID and display
+    // total; confirmation must not accept client-supplied fares or routes.
+    bool PrepareNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> const& nodes, uint64& requestId, uint32& copper);
+    bool ConfirmNpcTaxiRoute(uint64 requestId);
+    void CancelNpcServiceConfirmation();
     bool ResolveNpcTaxiFares(Creature const* npc, float discount, std::vector<uint32>& fares, bool& quoted) const;
     void CleanupAfterTaxiFlight();
     void ContinueTaxiFlight();
@@ -1603,7 +1606,12 @@ public:
     void SetAutomatedMaintenanceBlocked(bool blocked) { m_automatedMaintenanceBlocked = blocked; }
     [[nodiscard]] bool IsAutomatedMaintenanceBlocked() const { return m_automatedMaintenanceBlocked; }
     // Derived from the active persistent pricing profile, not independently saved.
-    void SetNativeNpcServicePricingRequired(bool required) { m_nativeNpcServicePricingRequired = required; }
+    void SetNativeNpcServicePricingRequired(bool required)
+    {
+        if (m_nativeNpcServicePricingRequired != required)
+            CancelNpcServiceConfirmation();
+        m_nativeNpcServicePricingRequired = required;
+    }
     [[nodiscard]] bool RequiresNativeNpcServicePricing() const { return m_nativeNpcServicePricingRequired; }
 
     [[nodiscard]] bool isBeingLoaded() const override;
@@ -2056,7 +2064,12 @@ public:
     void RemovedInsignia(Player* looterPlr);
 
     [[nodiscard]] WorldSession* GetSession() const { return m_session; }
-    void SetSession(WorldSession* sess) { m_session = sess; }
+    void SetSession(WorldSession* sess)
+    {
+        if (m_session != sess)
+            CancelNpcServiceConfirmation();
+        m_session = sess;
+    }
 
     void BuildCreateUpdateBlockForPlayer(UpdateData* data, Player* target) override;
     void DestroyForPlayer(Player* target, bool onDeath = false) const override;
@@ -3142,6 +3155,23 @@ private:
     bool m_automatedMaintenanceBlocked = false;
     bool m_nativeNpcServicePricingRequired = false;
     bool m_confirmedTaxiDepartureInProgress = false;
+    // In-memory only, owned by this Player/session; never restored on login.
+    struct PendingNpcTaxiConfirmation
+    {
+        uint64 id;
+        ObjectGuid npc;
+        uint32 map;
+        uint32 instance;
+        WorldSession const* session;
+        std::chrono::steady_clock::time_point expires;
+        std::vector<uint32> nodes;
+        std::vector<uint32> fares;
+    };
+    Optional<PendingNpcTaxiConfirmation> m_pendingNpcTaxiConfirmation;
+    uint64 m_nextNpcServiceConfirmationId = 0;
+    bool m_npcServiceConfirmationBusy = false;
+    bool m_npcServiceConfirmationInvalidated = false;
+    bool TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint32> const& nodes, std::vector<uint32> const& expectedFares);
 
     Seconds m_creationTime;
 

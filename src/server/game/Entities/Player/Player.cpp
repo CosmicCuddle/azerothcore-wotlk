@@ -99,6 +99,7 @@
 #include "WorldStateDefines.h"
 #include "WorldStatePackets.h"
 #include <cmath>
+#include <limits>
 #include <queue>
 
 /// @todo: this import is not necessary for compilation and marked as unused by the IDE
@@ -1408,6 +1409,7 @@ void Player::SendTeleportAckPacket()
 
 bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientation, uint32 options /*= 0*/, Unit* target /*= nullptr*/, bool newInstance /*= false*/)
 {
+    CancelNpcServiceConfirmation();
     if (!MapMgr::IsValidMapCoord(mapid, x, y, z, orientation))
     {
         LOG_ERROR("entities.player", "TeleportTo: invalid map ({}) or invalid coordinates (X: {}, Y: {}, Z: {}, O: {}) given when teleporting player ({}, name: {}, map: {}, X: {}, Y: {}, Z: {}, O: {}).",
@@ -10755,6 +10757,82 @@ bool Player::QuoteNpcTaxiRoute(Creature* npc, std::vector<uint32> const& nodes, 
     return true;
 }
 
+void Player::CancelNpcServiceConfirmation()
+{
+    m_pendingNpcTaxiConfirmation.reset();
+    // Invalidation during a quote hook must not publish a stale request.
+    if (m_npcServiceConfirmationBusy)
+        m_npcServiceConfirmationInvalidated = true;
+}
+
+bool Player::PrepareNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> const& nodes, uint64& requestId, uint32& copper)
+{
+    requestId = 0;
+    copper = 0;
+    if (m_npcServiceConfirmationBusy || m_confirmedTaxiDepartureInProgress)
+        return false;
+    CancelNpcServiceConfirmation();
+    m_npcServiceConfirmationBusy = true;
+    m_npcServiceConfirmationInvalidated = false;
+    struct ResetGuard
+    {
+        bool& value;
+        ~ResetGuard() { value = false; }
+    } guard{m_npcServiceConfirmationBusy};
+    auto const eligible = [&]()
+    {
+        return RequiresNativeNpcServicePricing() && GetSession() && IsInWorld() && IsAlive() &&
+            !GetSession()->IsLoggingOut() && !IsBeingTeleported() && !IsInFlight() &&
+            m_taxi.empty() && !m_npcServiceConfirmationInvalidated;
+    };
+    if (!eligible() || m_nextNpcServiceConfirmationId == std::numeric_limits<uint64>::max())
+        return false;
+    WorldSession const* const session = GetSession();
+    uint32 const map = GetMapId(), instance = GetInstanceId();
+    Creature* npc = GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER);
+    uint32 total = 0;
+    std::vector<uint32> fares;
+    if (!QuoteNpcTaxiRoute(npc, nodes, total, fares) || !eligible() ||
+        session != GetSession() || map != GetMapId() || instance != GetInstanceId() ||
+        !GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_FLIGHTMASTER))
+        return false;
+
+    // Short-lived engineering default; no persistent entitlement or charge.
+    uint64 const id = ++m_nextNpcServiceConfirmationId;
+    m_pendingNpcTaxiConfirmation = PendingNpcTaxiConfirmation{
+        id, npcGuid, map, instance, session, std::chrono::steady_clock::now() + std::chrono::seconds(30),
+        nodes, std::move(fares)};
+    requestId = id;
+    copper = total;
+    return true;
+}
+
+bool Player::ConfirmNpcTaxiRoute(uint64 requestId)
+{
+    if (m_npcServiceConfirmationBusy || m_confirmedTaxiDepartureInProgress ||
+        !requestId || !m_pendingNpcTaxiConfirmation || m_pendingNpcTaxiConfirmation->id != requestId)
+        return false;
+
+    // Consume before any script or service action, even if revalidation
+    // fails. An older ID must not consume a different pending quote.
+    PendingNpcTaxiConfirmation quote = std::move(*m_pendingNpcTaxiConfirmation);
+    m_pendingNpcTaxiConfirmation.reset();
+    m_npcServiceConfirmationBusy = true;
+    m_npcServiceConfirmationInvalidated = false;
+    struct ResetGuard
+    {
+        bool& value;
+        ~ResetGuard() { value = false; }
+    } guard{m_npcServiceConfirmationBusy};
+    if (!RequiresNativeNpcServicePricing() || !GetSession() || quote.session != GetSession() ||
+        !IsInWorld() || !IsAlive() || GetSession()->IsLoggingOut() || IsBeingTeleported() ||
+        quote.map != GetMapId() || quote.instance != GetInstanceId() ||
+        std::chrono::steady_clock::now() >= quote.expires)
+        return false;
+
+    return TryStartConfirmedNpcTaxiRoute(quote.npc, quote.nodes, quote.fares);
+}
+
 bool Player::TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint32> const& nodes, std::vector<uint32> const& expectedFares)
 {
     if (m_confirmedTaxiDepartureInProgress)
@@ -10770,7 +10848,7 @@ bool Player::TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint3
     // teleports need a separate success/rollback contract before admission.
     auto const eligible = [&]()
     {
-        return RequiresNativeNpcServicePricing() && IsInWorld() && IsAlive() &&
+        return RequiresNativeNpcServicePricing() && !m_npcServiceConfirmationInvalidated && GetSession() && IsInWorld() && IsAlive() &&
             !GetSession()->IsLoggingOut() && !IsBeingTeleported() && !IsInCombat() &&
             !HasUnitState(UNIT_STATE_STUNNED) && !HasUnitState(UNIT_STATE_ROOT) &&
             !HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) && !IsMounted() && !IsInDisallowedMountForm() &&
