@@ -127,7 +127,7 @@ void PlayerTaxi::AppendTaximaskTo(ByteBuffer& data, bool all)
     }
 }
 
-bool PlayerTaxi::SetQuotedFares(std::vector<uint32> const& fares)
+bool PlayerTaxi::SetQuotedFares(std::vector<uint32> const& fares, bool prepaid)
 {
     if (m_TaxiDestinations.size() < 2 || fares.size() != m_TaxiDestinations.size() - 1)
         return false;
@@ -139,6 +139,7 @@ bool PlayerTaxi::SetQuotedFares(std::vector<uint32> const& fares)
             return false;
     }
     m_quotedFares.assign(fares.begin(), fares.end());
+    m_prepaidFares = prepaid;
     return true;
 }
 
@@ -150,10 +151,11 @@ bool PlayerTaxi::LoadTaxiDestinationsFromString(std::string const& values, TeamI
     if (tokens.empty())
         return false;
 
-    if (tokens.front() == "naxx-fare-v1")
+    bool const prepaid = tokens.front() == "naxx-fare-v2-paid";
+    if (tokens.front() == "naxx-fare-v1" || prepaid)
     {
         // Format: marker, faction, node count, nodes, remaining leg fares.
-        // The current leg is already paid; retain it for path alignment.
+        // v1: current leg paid; v2: entire remaining route already paid.
         if (tokens.size() < 6)
             return false;
         auto const faction = Acore::StringTo<uint32>(tokens[1]);
@@ -177,7 +179,7 @@ bool PlayerTaxi::LoadTaxiDestinationsFromString(std::string const& values, TeamI
                 return false;
             fares.push_back(*fare);
         }
-        if (!SetQuotedFares(fares))
+        if (!SetQuotedFares(fares, prepaid))
             return false;
     }
     else
@@ -240,7 +242,7 @@ std::string PlayerTaxi::SaveTaxiDestinationsToString()
     if (!m_quotedFares.empty())
     {
         ASSERT(m_quotedFares.size() + 1 == m_TaxiDestinations.size());
-        ss << "naxx-fare-v1 " << m_flightMasterFactionId << ' ' << m_TaxiDestinations.size() << ' ';
+        ss << (m_prepaidFares ? "naxx-fare-v2-paid " : "naxx-fare-v1 ") << m_flightMasterFactionId << ' ' << m_TaxiDestinations.size() << ' ';
         for (uint32 node : m_TaxiDestinations)
             ss << node << ' ';
         for (uint32 fare : m_quotedFares)

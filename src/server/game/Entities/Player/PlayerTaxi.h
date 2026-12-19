@@ -60,10 +60,11 @@ public:
     bool LoadTaxiDestinationsFromString(std::string const& values, TeamId teamId);
     std::string SaveTaxiDestinationsToString();
 
-    void ClearTaxiDestinations() { m_TaxiDestinations.clear(); m_quotedFares.clear(); }
+    void ClearTaxiDestinations() { m_TaxiDestinations.clear(); m_quotedFares.clear(); m_prepaidFares = false; }
     // Empty means the original unquoted route; otherwise aligned one per
-    // leg, including the already-debited current leg.
-    bool SetQuotedFares(std::vector<uint32> const& fares);
+    // leg, including the current leg. Prepaid is set only after full debit.
+    bool SetQuotedFares(std::vector<uint32> const& fares, bool prepaid = false);
+    [[nodiscard]] bool HasPrepaidFares() const { return m_prepaidFares; }
     [[nodiscard]] std::deque<uint32> const& GetQuotedFares() const { return m_quotedFares; }
     void AddTaxiDestination(uint32 dest) { m_TaxiDestinations.push_back(dest); }
     [[nodiscard]] uint32 GetTaxiSource() const { return m_TaxiDestinations.empty() ? 0 : m_TaxiDestinations.front(); }
@@ -91,6 +92,7 @@ private:
     TaxiMask m_taximask;
     std::deque<uint32> m_TaxiDestinations;
     std::deque<uint32> m_quotedFares;
+    bool m_prepaidFares = false;
     uint32 m_flightMasterFactionId;
 };
 
