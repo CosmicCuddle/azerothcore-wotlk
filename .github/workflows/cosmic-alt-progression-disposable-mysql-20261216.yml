@@ -47,7 +47,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "fence" in pins:
-                  assert pins["core"] == "831247cc2df3c1371cd3bc6279ebe9883de6a1ea"
+                  assert pins["core"] == "a014873a49bb95b51999cd8bba2e153ff48d51aa"
                   assert pins["fence"] == "d3e3e115c2af833749659c7479e28fb8a7f19ccc"
               for key in sorted(pins):
                   sha = pins[key]
