@@ -392,13 +392,51 @@ QueryCallback DatabaseWorkerPool<T>::AsyncQuery(PreparedStatement<T>* stmt)
     return QueryCallback(std::move(result));
 }
 
+namespace
+{
+    // A refused holder completes at once with no results; the holder's
+    // buffer status stays NotChecked, so Checked/snapshot callers see it
+    // as not complete.
+    QueryResultHolderFuture RefusedHolder()
+    {
+        QueryResultHolderPromise refused;
+        refused.set_value();
+        return refused.get_future();
+    }
+}
+
+template <class T>
+bool DatabaseWorkerPool<T>::PublishHolder(SQLQueryHolderTask* task, SQLQueryHolderBase const* holder, char const* api)
+{
+    if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
+    {
+        (void)holder; (void)api;
+        Enqueue(task);
+        return true;
+    }
+    else
+    {
+        // Every queued statement is classified; unset slots are skipped.
+        std::vector<Fence::Element> elements;
+        if (holder)
+            for (std::size_t i = 0; i < holder->GetPreparedQueryCount(); ++i)
+                if (auto const* statement = holder->GetPreparedQuery(i))
+                    elements.push_back(ClassifyCharacterStatement(statement));
+        if (PublishCharacterWrite(task, elements, {}, api))
+            return true;
+        delete task; // the holder keeps its statements; nothing was executed
+        return false;
+    }
+}
+
 template <class T>
 SQLQueryHolderCallback DatabaseWorkerPool<T>::DelayQueryHolder(std::shared_ptr<SQLQueryHolder<T>> holder)
 {
     SQLQueryHolderTask* task = new SQLQueryHolderTask(holder);
     // Store future result before enqueueing - task might get already processed and deleted before returning from this method
     QueryResultHolderFuture result = task->GetFuture();
-    Enqueue(task);
+    if (!PublishHolder(task, holder.get(), "DelayQueryHolder"))
+        return { std::move(holder), RefusedHolder() };
     return { std::move(holder), std::move(result) };
 }
 
@@ -407,7 +445,8 @@ SQLQueryHolderCallback DatabaseWorkerPool<T>::DelayQueryHolderChecked(std::share
 {
     SQLQueryHolderTask* task = new SQLQueryHolderTask(holder, QueryHolderMode::Checked);
     QueryResultHolderFuture result = task->GetFuture();
-    Enqueue(task);
+    if (!PublishHolder(task, holder.get(), "DelayQueryHolderChecked"))
+        return { std::move(holder), RefusedHolder(), QueryHolderMode::Checked };
     return { std::move(holder), std::move(result), QueryHolderMode::Checked };
 }
 
@@ -416,7 +455,8 @@ SQLQueryHolderCallback DatabaseWorkerPool<T>::DelayQueryHolderSnapshotOnce(std::
 {
     SQLQueryHolderTask* task = new SQLQueryHolderTask(holder, QueryHolderMode::ReadOnlySnapshot);
     QueryResultHolderFuture result = task->GetFuture();
-    Enqueue(task);
+    if (!PublishHolder(task, holder.get(), "DelayQueryHolderSnapshotOnce"))
+        return { std::move(holder), RefusedHolder(), QueryHolderMode::ReadOnlySnapshot };
     return { std::move(holder), std::move(result), QueryHolderMode::ReadOnlySnapshot };
 }
 
@@ -804,6 +844,70 @@ Fence::EndResult DatabaseWorkerPool<T>::EndCharacterPurchaseProtection(uint32 gu
     {
         std::lock_guard<std::mutex> gate(_characterSubmissionGate);
         return _characterFence.EndProtection(guid, operationId);
+    }
+}
+
+template <class T>
+std::optional<uint64> DatabaseWorkerPool<T>::PendingCharacterHoldRelease(uint32 guid) const
+{
+    if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
+    {
+        (void)guid;
+        return std::nullopt;
+    }
+    else
+        return _characterFence.PendingRelease(guid);
+}
+
+template <class T>
+typename DatabaseWorkerPool<T>::PurchaseStepResult DatabaseWorkerPool<T>::TryAdmitSuccessorAfterReleaseOnce(
+    uint32 guid, uint64 operationId, std::string_view precondition, SQLTransaction<T> const& transaction,
+    std::string_view committedProof, Fence::Admission& admission, Fence::StepAuthorization* refusal)
+{
+    admission = {Fence::AdmitResult::Invalid, {}};
+    if (refusal)
+        *refusal = Fence::StepAuthorization::Authorized;
+    if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
+    {
+        (void)guid; (void)operationId; (void)precondition; (void)transaction; (void)committedProof;
+        return PurchaseStepResult::Unavailable;
+    }
+    else
+    {
+        auto authorization = Fence::StepAuthorization::Authorized;
+        bool reached = false;
+        auto result = ExclusiveIdleCore(precondition, transaction, committedProof,
+            [&]
+            {
+                reached = true;
+                authorization = _characterFence.AuthorizeRelease(guid, operationId);
+                return authorization == Fence::StepAuthorization::Authorized;
+            },
+            [&](ExclusiveIdleResult outcome)
+            {
+                auto recorded = outcome == ExclusiveIdleResult::VerifiedCommit ? Fence::StepOutcome::VerifiedCommit :
+                    outcome == ExclusiveIdleResult::PreconditionRejected ? Fence::StepOutcome::PreconditionRejected :
+                    Fence::StepOutcome::Uncertain;
+                admission = _characterFence.RecordReleaseAndAdmit(guid, operationId, recorded);
+                if (recorded == Fence::StepOutcome::Uncertain)
+                    LOG_ERROR("sql.sql", "Character write fence: uncertain hold release for character {} operation {}; character quarantined",
+                        guid, operationId);
+            });
+        switch (result)
+        {
+            case ExclusiveIdleResult::Busy: return PurchaseStepResult::Busy;
+            case ExclusiveIdleResult::PreconditionRejected: return PurchaseStepResult::PreconditionRejected;
+            case ExclusiveIdleResult::VerifiedCommit: return PurchaseStepResult::VerifiedCommit;
+            case ExclusiveIdleResult::Uncertain: return PurchaseStepResult::Uncertain;
+            case ExclusiveIdleResult::Unavailable: break;
+        }
+        if (reached && authorization != Fence::StepAuthorization::Authorized)
+        {
+            if (refusal)
+                *refusal = authorization;
+            return PurchaseStepResult::NotAuthorized;
+        }
+        return PurchaseStepResult::Unavailable;
     }
 }
 

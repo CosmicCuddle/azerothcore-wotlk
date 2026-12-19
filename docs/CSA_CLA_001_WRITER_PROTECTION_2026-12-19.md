@@ -1,6 +1,6 @@
 # CSA-CLA-001 — Protected offline payments: character writer protection
 
-DEV-02 (Claude) for Coordination #61. Branch `feature/csa-cla-001-writer-protection` from Core `f4fd618184cfdb1bf046cbfaa065356da9f893db`; first round `a05dc18`, correction round 1 answers DEV-01 comment 7867538142. Development review only. This change has no NPC caller, no live, stable, config, SQL-migration or production effect, and does not approve or enable sales.
+DEV-02 (Claude) for Coordination #61. Branch `feature/csa-cla-001-writer-protection` from Core `f4fd618184cfdb1bf046cbfaa065356da9f893db`; first round `a05dc18`, correction round 1 answers DEV-01 comment 7867538142, correction round 2 answers 7869237094/7869780406. Development review only. This change has no NPC caller, no live, stable, config, SQL-migration or production effect, and does not approve or enable sales.
 
 ## Correction round 1 (DEV-01 points 1–5)
 
@@ -9,8 +9,18 @@ DEV-02 (Claude) for Coordination #61. Branch `feature/csa-cla-001-writer-protect
 | 1 | A refused keyed write during a committed reservation released the raw barrier | Lifecycle (Protected/AwaitingSuccessor/...) is separate from a **sticky quarantine overlay**; quarantine never changes the lifecycle or releases a hold. An unresolved hold stays unresolved whatever the reason | `ReserveThenRefusedKeyedWriteKeepsProtection` (standalone) and `ReserveThenRefusedKeyedWrite` (DB): reserve → refused keyed write → End still `HoldUnresolved`, debit `Tainted`, a later raw write still recorded, legacy exclusive path still Busy, only Cancel resolves, admission stays blocked |
 | 2 | Query/AsyncQuery/holders bypassed classification; server-wide raw refusal loses gameplay writes | Raw SQL is **never refused**. A raw write published while a purchase is unresolved **taints** it (no Hold/Reserve/SettleDebit, Cancel only, nothing debited); a raw write after a verified debit and before successor admission **quarantines** the buyer. `Query`, `AsyncQuery` (raw and prepared) now classify; plainly read-only text (leading `SELECT`/`SHOW`) is neutral, everything else (incl. `/*!…*/`, `WITH`, `EXPLAIN`, `SET`, `CALL`) counts as a possible write. Holders: see coverage. Raw writers are inventoried below | `RawTaintBeforeDebitFailsClosed`, `RawAfterDebitQuarantines`, `ReadOnlySqlClassifier`; DB `RawTaintBeforeDebit`, `RawAfterDebit` (raw writes applied, not lost) |
 | 3 | `AcquireToken` reissued the Open epoch without proof of exclusive admission; stale token after logout/relog | Replaced by a verified load lifecycle: `AdmitCharacterLoad` issues a fresh epoch only to a **detached** character (a second admission while attached is refused: no reacquisition); `ReleaseCharacterLoad(token)` at logout retires it. `Begin` requires a released admission in this process (`NotAdmitted` otherwise) and refuses while attached | `AdmissionLifecycle`, `StaleTokenAfterLogoutRelog`, `AdmissionRace` (8 concurrent admits → exactly one); DB `StalePreparedWrite`, relog checks in `Contention` |
-| 4 | Uncertain Reserve may leave no durable row; process-local quarantine is lost on restart | New first step **Hold**: a verified durable hold row (production: `ip_alt_active_operation`) must commit **before** any other step. Settle/Cancel must delete it in the same transaction as their effect. Uncertainty is never cleared or inferred in-process. Argument below. Residual: refused-write and raw-after-debit quarantines are process-local (proposal below) | `UncertainStepsQuarantine` (all four steps); DB `Uncertain` + restart run: hold retained, `MayLoadWithoutPendingPurchase` refuses in a new process with an empty fence, no charge or refund |
+| 4 | Uncertain Reserve may leave no durable row; process-local quarantine is lost on restart | New first step **Hold**: a verified durable hold row (production: `ip_alt_active_operation`) must commit **before** any other step. Uncertainty is never cleared or inferred in-process. (Round 2 supersedes the original delete-on-settle design: see the retained hold below) | `UncertainStepsQuarantine` (all four steps); DB `Uncertain` + restart run: hold retained, `MayLoadWithoutPendingPurchase` refuses in a new process with an empty fence, no charge or refund |
 | 5 | Trusted caller contract undocumented | Contract written in `DatabaseWorkerPool.h` and below. The fence authorises key and order only; SQL exactness is the caller's (IP, reviewed by DEV-01) | Harness step helpers follow it exactly |
+
+## Correction round 2 (DEV-01 7869237094 and answers in 7869780406)
+
+| DEV-01 item | Change | Evidence |
+|---|---|---|
+| Restart after a refused protected write or raw-after-debit must be fail-closed without a marker | **Retained hold.** SettleDebit and Cancel record their exact resolution and **keep** the active (hold) row. Only `TryAdmitSuccessorAfterReleaseOnce` deletes it: an authorised, verified exact DELETE that revalidates the operation, resolution and postimage, then issues the successor's token in the same exclusive critical section, with no publication in between. Release is refused while the buyer is quarantined (refused write, raw after debit) or uncertain, so the row keeps blocking every load path across any crash or restart. No new schema, no marker | standalone `HoldSequenceAndSuccessor`, `ReserveThenRefusedKeyedWriteKeepsProtection`, `RawAfterDebitQuarantines`, `UncertainReleaseQuarantines`; DB `SettleLifecycle`, `RawAfterDebit`, `ReserveThenRefusedKeyedWrite`, `CrashAfterSettle`, `ReleaseBusyAndUncertain`, restart run |
+| A quarantined/tainted cancel must not delete the only durable guard; distinguish clean cancel from refused-write quarantine | Cancel no longer deletes the row. A clean or merely tainted cancel (nothing debited) is released at the next admission; a quarantined cancel is never released in-process | DB: `taint` (released), `refused` (release `Quarantined`, row kept) |
+| No automatic release after restart from the resolution alone | The new process has no fence state for the row, so release reports `NotAuthorized` and the row stays; recovery disposition for rows from an earlier process is IP/DEV-01's | restart run: 2208, 2209, 2210 not released |
+| Holders: modules and non-read-only prepared holder use | Narrow read-only accessor on `SQLQueryHolderBase` (approved Q2). Every `DelayQueryHolder*` statement is classified at submission; a protected or malformed statement refuses the whole holder, which completes at once with no results (status stays NotChecked) and executes nothing | DB `Holders`: ordinary SELECT holder plus an unprotected UPDATE complete normally; a protected write in a Checked holder is refused whole |
+| `CHAR_INS_ALT_UNPAID_RECEIPT` | Per DEV-01 Q1: not merged here; DEV-01 adds it (GUID parameter 0) in the combined candidate | — |
 
 ## Problem closed
 
@@ -36,13 +46,20 @@ DEV-02 (Claude) for Coordination #61. Branch `feature/csa-cla-001-writer-protect
 * The legacy `TryExclusiveIdleTransactionOnce` (unattributable raw DML) returns `Busy` without running while a raw write would taint or quarantine a purchase.
 * Refusal is whole-operation and only for keyed or malformed protected statements. Nothing in a refused operation is published, partly applied or retried. Future/result APIs report it (`false`, null result); void APIs can only log `sql.sql` errors. The managed character is quarantined because its write was lost.
 
-### Durable hold and restart (point 4)
+### Durable hold and restart (points 4 and round 2)
 
-* Hold moves no money and is verified before anything else. If Hold itself is uncertain, nothing has moved; if its row lands later it only blocks the next login (fail closed).
-* Every later step runs with a **verified** hold row present. An uncertain Reserve/SettleDebit/Cancel therefore always leaves that row unless the step's own transaction committed.
-* SettleDebit and Cancel delete the hold row in the **same transaction** as their effect. Under InnoDB atomicity, after the old process is gone (its connection closed: uncommitted work rolled back, committed work durable), "hold row absent" means that transaction committed, and the receipt says which one. This is the exact-atomic-journal argument DEV-01 allowed; it **depends on no other writer deleting hold rows** (deployment precondition below). Absence is never used to clear an in-process uncertainty: in the live process an uncertain step stays quarantined until restart and operator reconciliation.
-* After restart the fence is empty; the existing `MayLoadWithoutPendingPurchase` refuses every load path while the hold row exists. Reconciliation of a retained hold is IP's existing recovery; nothing is refunded or retried here.
-* **Residual (needs a decision):** quarantines for a *refused keyed write* or *raw SQL after debit* are process-local. After a restart before reconciliation the character would be admitted. Proposed safe scope: a Core-owned durable marker table (e.g. `cosmic_character_write_quarantine(guid, reason, first_seen)`) written by the pool on such a quarantine and checked by the admission guard; this is new schema and the write itself may fail, so it needs DEV-01/IP approval. Until then: these events are logged as `sql.sql` errors and must be reconciled before any restart (operator rule).
+The verified hold row (production: `ip_alt_active_operation`) exists from the verified Hold until the successor's verified release. A resolved hold is the active row joined with its exact resolution (production `ip_alt_resolution`, outcome 1 settled / 2 no effect), as DEV-01 confirmed for the consolidated DDL.
+
+| Crash or restart window | Durable state | After restart |
+|---|---|---|
+| Before Hold, or Hold uncertain | nothing moved; a late-landing row only blocks | admitted, or blocked by the late row (fail closed). Hold is never retried |
+| After verified Hold, before a terminal step (incl. uncertain Reserve or Settle) | active row, no resolution | blocked; IP recovery reconciles |
+| After a verified terminal step, before release (incl. raw-after-debit or refused-write quarantine) | active row + resolution | blocked; release refused (no fence state); IP recovery decides the disposition |
+| Release uncertain | row present (blocked) or deleted atomically with the release; the release was authorised only while clean | blocked, or admitted on the committed release |
+| After verified release | resolution only | admitted normally |
+
+* Absence is never used to clear an in-process uncertainty: in the live process an uncertain step stays quarantined until restart. The atomicity argument (a deleted row means its transaction committed) holds once the old process is gone, and **depends on nothing else deleting active rows** (deployment precondition).
+* Refused keyed writes are not published, so the database never holds the stale value. During a purchase they keep the hold retained (durable). After successor admission they are a **gameplay data-loss** event, not a payment risk: containment is the in-process quarantine (all loads of that character refused until restart), a `sql.sql` error naming the GUID, the statement path and the counts, and the diagnostics counter. Recovery is operator review of that log entry before the character plays on after a restart. A durable record of these would need new schema and is not proposed.
 
 ### Trusted caller contract (point 5)
 
@@ -50,12 +67,13 @@ The fence cannot inspect SQL. For exactly this buyer GUID and operation id, the 
 
 | Step | Transaction (one, exact) | Precondition | Proof |
 |---|---|---|---|
-| Hold | INSERT the durable active-operation row; no money | no active row for the buyer or operation, expected money | that exact row exists |
-| Reserve (optional) | ledger reservation only; no money | hold row present, no reservation | reservation and hold row present |
-| SettleDebit | debit + receipt + DELETE hold row (+ reservation) | hold row present, no receipt, exact money | receipt present, hold row absent, exact money |
-| Cancel | release reservation + DELETE hold row; no money | hold row present | hold row absent, no receipt |
+| Hold | INSERT the active row; no money | no active row for the buyer or operation, no resolution, expected money | that exact active row, no resolution |
+| Reserve (optional; IP uses none) | ledger reservation only; no money | active row present, no reservation | reservation and active row present |
+| SettleDebit | debit + receipt + exact resolution (outcome 1); **active row kept** | active row, no resolution, no receipt, exact money | receipt, resolution 1, active row, exact postimage |
+| Cancel | release any reservation + exact resolution (outcome 2); no money; **active row kept** | active row, no resolution | resolution 2, active row, no receipt |
+| ReleaseHold (`TryAdmitSuccessorAfterReleaseOnce` only) | exact DELETE of this buyer's active row for this operation | active row, exact resolution and outcome, exact owner and postimage | active row absent, resolution present |
 
-Never a generic or caller-chosen statement, never another GUID, never a retry after `Uncertain`. If IP's current first transaction already inserts the active-operation row and moves no money, it can be submitted as Hold unchanged; if it debits or reserves money together with the row, it must be split (IP dependency for DEV-01).
+Never a generic or caller-chosen statement, never another GUID, never a retry after `Uncertain`. Per DEV-01, IP's existing ReserveOffline (phase 59) is the Hold, and IP 811c1d0 exposes typed exact builders; the SettleDebit/Cancel builders must change from deleting the active row to keeping it (DEV-01 owns IP SQL, admission and recovery).
 
 ### Protected statement set v1 (`DatabaseWorkerPool.cpp`)
 
@@ -76,7 +94,7 @@ The following were reviewed and deliberately not classified, because they do not
 | `Execute`, `DirectExecute`, transactions (all commit forms) | prepared: classified; raw text: neutral if plainly read-only, otherwise raw |
 | `Query(sql)`, `AsyncQuery(sql)` | neutral if plainly read-only (no gate taken), otherwise raw (published, may taint) |
 | `Query(stmt)`, `AsyncQuery(stmt)` | classified; a refused protected statement returns a null result |
-| `DelayQueryHolder*` | **not classified by code** (holder statements are private to `QueryHolder.h`, outside this remit). Reviewed: all 41 Core `SetPreparedQuery` call sites use `*_SEL_*` statements. Modules not reviewed |
+| `DelayQueryHolder*` (all three modes) | every queued statement classified at submission through the new read-only `GetPreparedQueryCount`/`GetPreparedQuery` accessors; a protected or malformed statement refuses the whole holder (completes at once, no results, nothing executed). Holders carry no token, so a managed character's protected write in a holder is refused |
 | Multi-statement text | not possible: the connector sets client flags 0 (no `CLIENT_MULTI_STATEMENTS`) |
 | Stored functions/triggers called from a `SELECT` | not analysed (residual) |
 
@@ -104,7 +122,7 @@ Raw writers are never refused. Before sales are enabled, each runtime writer mus
 
 ```cpp
 // DatabaseWorkerPool<CharacterDatabaseConnection>; other pools: Unavailable/Invalid/false
-Fence::Admission     AdmitCharacterLoad(uint32 guid);            // Admitted | SuccessorAdmitted | AlreadyAttached | Protected | Quarantined | Exhausted | Invalid
+Fence::Admission     AdmitCharacterLoad(uint32 guid);            // Admitted | SuccessorAdmitted | AlreadyAttached | Protected | Quarantined | HoldRetained | Exhausted | Invalid
 Fence::ReleaseResult ReleaseCharacterLoad(Token token);          // Released | Stale
 Fence::BeginResult   BeginCharacterPurchaseProtection(uint32 guid, uint64 operationId);
                      // Protected | NotAdmitted | Attached | AlreadyProtected | AwaitingSuccessor | Quarantined | Exhausted | Invalid
@@ -114,6 +132,12 @@ PurchaseStepResult   TryAuthorizedPurchaseStepOnce(uint32 guid, uint64 operation
                      // NotAuthorized | Unavailable | Busy | PreconditionRejected | VerifiedCommit | Uncertain
 Fence::EndResult     EndCharacterPurchaseProtection(uint32 guid, uint64 operationId);
                      // Ended | EndedQuarantined | NotProtected | WrongOperation | HoldUnresolved | UncertainOutcome
+std::optional<uint64> PendingCharacterHoldRelease(uint32 guid) const; // operation whose retained hold must be released
+PurchaseStepResult   TryAdmitSuccessorAfterReleaseOnce(uint32 guid, uint64 operationId, std::string_view precondition,
+                         SQLTransaction const& exactDelete, std::string_view committedProof, Fence::Admission& admission,
+                         Fence::StepAuthorization* refusal = nullptr);
+                     // VerifiedCommit => admission = SuccessorAdmitted with the token; anything else admits nobody
+// StepAuthorization refusals: NotProtected | WrongOperation | OutOfSequence | Tainted | Quarantined | Uncertain | Terminal
 bool                 BlocksCharacterAdmission(uint32 guid) const;  // protected or quarantined
 CharacterWriteDiagnostics DescribeCharacterWriteDiagnostics() const;   // diagnostics, never attestation
 void                 CommitCharacterTransaction(SQLTransaction, std::vector<Token> const&);
@@ -130,7 +154,8 @@ void                 DirectExecuteCharacterWrite(PreparedStatement*, std::vector
 2. **Load lifecycle, bound to the Player object's lifetime (not the WorldSession):** call `AdmitCharacterLoad(guid)` after `MayLoadWithoutPendingPurchase` passes and **before** the login holder reads state (CharacterHandler.cpp login path); keep the token on the Player; call `ReleaseCharacterLoad(token)` when the Player is destroyed after its final save has been **submitted** (every logout path: normal, kick, disconnect, controlled relog detach, server shutdown). A reconnect to a Player still in world reuses its token. A missed release refuses the next login of that character (fail closed, logged).
 3. **Offline producers** of protected state (character delete/restore, faction change, GM additive money, rename/customize if they write protected statements) admit and release around their write and pass the token (`ExecuteCharacterWrite` / `DirectExecuteCharacterWrite` / `Commit*CharacterTransaction`).
 4. **Controlled relog (`Ready`)**: after the final save is verified and the load is released, call `BeginCharacterPurchaseProtection(request.guid, request.operation)`; on any result other than `Protected`, refuse without debit.
-5. **Delivery (IP)**: submit Hold, [Reserve], SettleDebit or Cancel through `TryAuthorizedPurchaseStepOnce` per the caller contract. Map `Uncertain` → `ControlledRelogDelivery::Uncertain` (existing quarantine and kick); `Busy` → retained, no retry loop; `NotAuthorized/Tainted` before a verified hold → refuse without debit; after a verified hold → Cancel. After a verified Settle/Cancel (or before any Hold) call `EndCharacterPurchaseProtection`.
+5. **Delivery (IP)**: submit Hold, SettleDebit or Cancel through `TryAuthorizedPurchaseStepOnce` per the caller contract (Settle/Cancel keep the active row). Map `Uncertain` → `ControlledRelogDelivery::Uncertain` (existing quarantine and kick); `Busy` → retained, no retry loop; `NotAuthorized` before a verified hold → refuse without debit; after a verified hold (`Tainted`/`Quarantined`) → Cancel. After a verified Settle/Cancel (or before any Hold) call `EndCharacterPurchaseProtection`.
+5a. **Successor admission**: if `PendingCharacterHoldRelease(guid)` names an operation, call `TryAdmitSuccessorAfterReleaseOnce` with IP's exact release SQL **instead of** `MayLoadWithoutPendingPurchase` + `AdmitCharacterLoad` (the guard would refuse while the row exists). Only `VerifiedCommit` admits; keep the returned token as in note 2. `Busy` → let the client retry login; `NotAuthorized` (quarantined) or `Uncertain` → refuse the login. A retained row with no pending release in this process (from an earlier process) goes to IP recovery, never to automatic release.
 6. **Token binding (required before enabling sales)**: every producer of protected state for a managed character publishes with the Player's token: `Player::SaveToDB`, `SaveInventoryAndGoldToDB`, `SaveGoldToDB` callers (Guild.cpp, MailHandler.cpp, PlayerUpdates.cpp), quest-reward markers, PlayerSettings, deletion/restore, faction change, the managed save path (`ManagedCharacterSaveSql` appends `CHAR_UDP_CHAR_MONEY`). Untokened protected writes to a managed character are refused and quarantine it (fail closed).
 7. **Raw writer migration**: see the inventory; the per-save cooldown insert and the managed journal DML are the ones that will otherwise taint most purchases.
 
@@ -144,7 +169,7 @@ alt_progression_test(alt_character_write_fence_harness "${CMAKE_CURRENT_LIST_DIR
 target_include_directories(alt_character_write_fence_harness PRIVATE "${CMAKE_SOURCE_DIR}/src/server/database/Database")
 ```
 
-Fixture: load `tests/character_services/character_write_fence_fixture.sql` into a fresh `ip_paid_harness` holding the Core characters schema and **no IP schema**: it creates a minimal stand-in `ip_alt_active_operation(buyer_guid, operation_id)` (only what the Core guard reads; `CREATE` fails loudly if the real IP table exists), plus `harness_fence_reservation`, `harness_fence_receipt`, and GUIDs 2201–2209. Run the harness once normally, then once with argument `restart` as a new process.
+Fixture: load `tests/character_services/character_write_fence_fixture.sql` into a fresh `ip_paid_harness` holding the Core characters schema and **no IP schema**: it creates minimal stand-ins `ip_alt_active_operation(buyer_guid, operation_id)` (only what the Core guard reads; `CREATE` fails loudly if the real IP table exists) and `ip_alt_resolution(operation_id, buyer_guid, outcome)` stand-in, `harness_fence_reservation`, `harness_fence_receipt`, and GUIDs 2201–2211. Run the harness once normally, then once with argument `restart` as a new process.
 
 ## Test evidence (isolated, local, 2026-12-19)
 
@@ -153,23 +178,24 @@ Linux container, disposable MySQL 8.0.46 on 127.0.0.1, fresh `ip_paid_harness` w
 | Check | Result |
 |---|---|
 | `database` library build (GCC 13.3, CI-equivalent configure flags, NOPCH, Release) | built, 0 warnings |
-| `DatabaseWorkerPool.cpp` with clang 18.1.3 `-Wall -Wextra` (syntax/semantic check) | 0 diagnostics |
-| `character_write_fence.cpp` standalone: GCC and clang `-Wall -Wextra -Werror`; GCC ThreadSanitizer; GCC ASan+UBSan | all 18 groups pass; sanitizers clean (50-round publication/Begin race, 50-round 8-thread admission race) |
-| `character_write_fence_harness` run 1 | 72/72 PASS; diagnostics quarantined=7, refusedKeyed=9, rawWhileUnresolved=4, uncertain=1 |
-| `character_write_fence_harness restart` (new process) | 5/5 PASS |
+| `DatabaseWorkerPool.cpp`, `QueryHolder.cpp` with clang 18.1.3 `-Wall -Wextra` (syntax/semantic check) | 0 diagnostics |
+| `character_write_fence.cpp` standalone: GCC and clang `-Wall -Wextra -Werror`; GCC ThreadSanitizer; GCC ASan+UBSan | all 19 groups pass; sanitizers clean (50-round publication/Begin race, 50-round 8-thread admission race) |
+| `character_write_fence_harness` run 1 | 88/88 PASS; diagnostics quarantined=8, refusedKeyed=10, rawWhileUnresolved=4, uncertain=2 |
+| `character_write_fence_harness restart` (new process) | 11/11 PASS (durable blocks without a marker, no automatic release, released rows admitted) |
 | Both runs repeated 3 times on a fresh fixture | stable, 0 failures |
 
-The uncertain case is simulated with an unverifiable proof (the effect commits, the readback cannot prove it). Real BEGIN/COMMIT/network fault injection was not performed.
+The uncertain cases (Reserve, release) are simulated with an unverifiable proof (the effect commits, the readback cannot prove it). Crash windows are simulated by ending the first process at the stated point and checking a new process. Real BEGIN/COMMIT/network fault injection and kill -9 were not performed.
 
 ## Unresolved coverage and limitations (sales must stay OFF)
 
 * **External writers are not proven.** Deployment preconditions: exactly one worldserver per character database; no web, GM tool, other-process SOAP, out-of-process bot, cron or manual SQL writer on `characters`, `character_queststatus_rewarded`, `character_settings` or the IP purchase/hold tables while sales are enabled; nothing but Settle/Cancel deletes hold rows. Code cannot verify this.
 * **Raw SQL after successor admission is uncovered** (counted in `rawWritesUncovered`). Inventory above; modules not inventoried.
 * **Availability:** until the inventory's runtime writers are migrated, purchases fail closed (tainted, Cancel only) whenever any raw character write is published in their window, and a raw write in the short window after debit holds the buyer for reconciliation.
-* **Process-local quarantines** for refused writes and raw-after-debit (proposal above). Uncertain steps are durable through the hold row.
-* **Holders** are covered by review, not code. Stored functions/triggers are not analysed.
+* **Payment windows are durable through the retained hold** (no marker). Refused writes after successor admission are a process-local data-loss containment (see above), not a payment guard.
+* **Recovery disposition** for retained rows from an earlier process is IP/DEV-01's; this branch only guarantees they are never released automatically.
+* Stored functions/triggers are not analysed.
 * Not compiled or run here: worldserver, game, IP or Services code; native gameplay; real fault injection; MySQL 8.4.
 
 ## Rollback
 
-Revert the branch commits. They only touch `DatabaseWorkerPool.cpp/.h`, `CharacterPurchaseAdmissionGuard.h`, the new `CharacterWriteFence.h`, the new tests and fixture, and this document. No schema, data, config or migration change. Before integration no caller invokes the new API: behaviour is unchanged apart from per-statement classification, the read-only check on raw query text, and outstanding counting of direct writes and possibly-writing sync queries. After integration the kill switch is the default-off purchase path (Begin never called). Durable purchase state is never refunded or reset by rollback.
+Revert the branch commits. They only touch `DatabaseWorkerPool.cpp/.h`, `CharacterPurchaseAdmissionGuard.h`, `QueryHolder.h` (read-only accessor), the new `CharacterWriteFence.h`, the new tests and fixture, and this document. No schema, data, config or migration change. Before integration no caller invokes the new API: behaviour is unchanged apart from per-statement classification, the read-only check on raw query text, holder statement classification, and outstanding counting of direct writes and possibly-writing sync queries. After integration the kill switch is the default-off purchase path (Begin never called). Durable purchase state is never refunded or reset by rollback.

@@ -26,6 +26,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 /** @file DatabaseWorkerPool.h */
@@ -46,6 +47,7 @@ template <typename T>
 class ProducerConsumerQueue;
 
 class SQLOperation;
+class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
 
 template <class T>
@@ -231,7 +233,12 @@ public:
      *     every further step in this process.
      *  3. EndCharacterPurchaseProtection(G, op): refused while a verified
      *     hold has no verified settle/cancel, or after an uncertain step.
-     *  4. The successor's AdmitCharacterLoad(G) gets the next epoch.
+     *  4. After a cancel, the successor's AdmitCharacterLoad(G) gets the
+     *     next epoch. After a settle the hold row is retained:
+     *     AdmitCharacterLoad reports HoldRetained and the successor is
+     *     admitted only by TryAdmitSuccessorAfterReleaseOnce, which deletes
+     *     the settled row (verified) and issues the token atomically. It is
+     *     refused while G is quarantined, so the row keeps blocking loads.
      *
      * TRUSTED CALLER CONTRACT for TryAuthorizedPurchaseStepOnce. The fence
      * authorises the GUID, operation key and step order only; it cannot
@@ -242,11 +249,20 @@ public:
      *    no money; proof = that exact row exists with this operation id.
      *  - Reserve (optional): ledger reservation only, no money; proof = the
      *    exact reservation and the hold row.
-     *  - SettleDebit: debit, receipt and DELETE of the hold row in ONE
-     *    transaction; precondition = hold row present, no receipt; proof =
-     *    receipt present AND hold row absent.
-     *  - Cancel: release of the reservation and DELETE of the hold row in
-     *    ONE transaction, no money; proof = hold row absent, no receipt.
+     *  - SettleDebit: debit, receipt and the exact resolution (settled,
+     *    production ip_alt_resolution outcome 1) in ONE transaction; the
+     *    hold row is KEPT. Precondition = hold row, no resolution, no
+     *    receipt, exact money; proof = receipt, resolution and hold row
+     *    present, exact money.
+     *  - Cancel: release of any reservation and the exact resolution (no
+     *    effect, outcome 2) in ONE transaction, no money; the hold row is
+     *    KEPT. Proof = resolution and hold row present, no receipt.
+     *  - ReleaseHold (TryAdmitSuccessorAfterReleaseOnce only): exact DELETE
+     *    of this buyer's hold row for this operation; precondition = hold
+     *    row, exact resolution and outcome, exact owner and postimage;
+     *    proof = hold row absent, resolution present. Refused while the
+     *    buyer is quarantined or uncertain, so the row keeps blocking
+     *    admission across any restart.
      * Never a generic or caller-chosen statement, never another GUID, never
      * a retry after Uncertain. Raw DML outside these steps is ordinary raw
      * SQL and taints an unresolved purchase.
@@ -275,6 +291,14 @@ public:
         std::string_view committedProof,
         Acore::CharacterWriteOrdering::Fence::StepAuthorization* refusal = nullptr);
     Acore::CharacterWriteOrdering::Fence::EndResult EndCharacterPurchaseProtection(uint32 guid, uint64 operationId);
+    //! Operation whose settled hold the successor must release, if any.
+    [[nodiscard]] std::optional<uint64> PendingCharacterHoldRelease(uint32 guid) const;
+    //! Successor admission after a verified settle: verified deletion of the
+    //! retained hold and token issuance in one exclusive critical section.
+    [[nodiscard]] PurchaseStepResult TryAdmitSuccessorAfterReleaseOnce(uint32 guid, uint64 operationId,
+        std::string_view precondition, SQLTransaction<T> const& transaction, std::string_view committedProof,
+        Acore::CharacterWriteOrdering::Fence::Admission& admission,
+        Acore::CharacterWriteOrdering::Fence::StepAuthorization* refusal = nullptr);
     [[nodiscard]] bool BlocksCharacterAdmission(uint32 guid) const;
     [[nodiscard]] CharacterWriteDiagnostics DescribeCharacterWriteDiagnostics() const;
 
@@ -337,6 +361,8 @@ private:
         std::vector<CharacterWriteToken> const& tokens, char const* api);
     void FinishDirectCharacterWrite();
     void LogRawEffect(Acore::CharacterWriteOrdering::Fence::Publication const& decision, char const* api);
+    // Character pool: classify every holder statement, then publish.
+    bool PublishHolder(SQLQueryHolderTask* task, SQLQueryHolderBase const* holder, char const* api);
 
     template <typename Authorize, typename Record>
     ExclusiveIdleResult ExclusiveIdleCore(std::string_view precondition, SQLTransaction<T> const& transaction,

@@ -13,7 +13,12 @@
  *    publishes later, including after successor admission.
  *  - Explicit authorised purchase steps under the same GUID and operation
  *    key: Hold (durable, verified, no money) -> optional Reserve ->
- *    SettleDebit | Cancel. There is no generic bypass.
+ *    SettleDebit | Cancel. Settle and Cancel record their resolution and
+ *    keep the hold row; only the successor's verified ReleaseHold deletes
+ *    it, atomically with admission, and never while quarantined or
+ *    uncertain. So every window in which a purchase could be unreconciled
+ *    is covered by a durable row across a crash or restart, with no
+ *    separate marker. There is no generic bypass.
  *  - Quarantine as a sticky overlay: it never weakens purchase protection.
  *    An unresolved hold stays unresolved whatever the quarantine reason.
  *  - Raw SQL is never refused (unrelated gameplay writes are not lost) and
@@ -28,8 +33,8 @@
  *  - Protection against raw SQL published after successor admission. Raw
  *    writers are inventoried as uncovered and must be migrated or shown
  *    absent before sales are enabled. Diagnostics are not an attestation.
- *  - Durable state. A restart discards this registry; the durable hold
- *    written by the verified Hold step blocks login until reconciled.
+ *  - Durable state of its own. A restart discards this registry; the
+ *    durable hold row blocks login until reconciled.
  *
  * The class holds no SQL, Player or session pointers and never waits.
  */
@@ -169,7 +174,9 @@ namespace Acore::CharacterWriteOrdering::Fence
         AwaitingSuccessor  // purchase ended; next admitted load gets a new epoch
     };
     enum class QuarantineReason : std::uint8_t { None, UncertainStep, RefusedWrite, RawAfterDebit };
-    enum class Step : std::uint8_t { Hold, Reserve, SettleDebit, Cancel };
+    // ReleaseHold is not a TryAuthorizedPurchaseStep: it runs only through
+    // the successor admission (ReleaseAndAdmit) after a verified settle.
+    enum class Step : std::uint8_t { Hold, Reserve, SettleDebit, Cancel, ReleaseHold };
     enum class StepOutcome : std::uint8_t { VerifiedCommit, PreconditionRejected, Uncertain };
 
     enum class BeginResult : std::uint8_t
@@ -182,7 +189,8 @@ namespace Acore::CharacterWriteOrdering::Fence
         NotProtected,
         WrongOperation,
         OutOfSequence,  // Hold must verify first; Reserve at most once; one terminal step
-        Tainted,        // raw write while unresolved, or a refused keyed write: only Cancel
+        Tainted,        // raw write while unresolved: only Cancel
+        Quarantined,    // refused keyed write or raw after debit: only Cancel; release refused
         Uncertain,      // an earlier step is uncertain: no further step in this process
         Terminal        // settled or cancelled already
     };
@@ -197,7 +205,8 @@ namespace Acore::CharacterWriteOrdering::Fence
     };
     enum class AdmitResult : std::uint8_t
     {
-        Admitted, SuccessorAdmitted, Invalid, AlreadyAttached, Protected, Quarantined, Exhausted
+        Admitted, SuccessorAdmitted, Invalid, AlreadyAttached, Protected, Quarantined, Exhausted,
+        HoldRetained   // settled hold still durable: admit only through ReleaseAndAdmit
     };
     enum class ReleaseResult : std::uint8_t { Released, Stale };
 
@@ -224,7 +233,7 @@ namespace Acore::CharacterWriteOrdering::Fence
     struct Diagnostics
     {
         std::size_t attached{0}, detachedManaged{0}, protectedGuids{0}, awaitingSuccessor{0};
-        std::size_t quarantined{0}, tainted{0}, unresolvedHolds{0};
+        std::size_t quarantined{0}, tainted{0}, unresolvedHolds{0}, retainedHolds{0};
         std::uint64_t refusedKeyedWrites{0}, refusedMalformedWrites{0};
         std::uint64_t rawWritesWhileUnresolved{0}; // tainted or quarantined a purchase
         std::uint64_t rawWritesUncovered{0};       // allowed, unattributed, not proven safe
@@ -251,6 +260,8 @@ namespace Acore::CharacterWriteOrdering::Fence
                 refused = AdmitResult::Protected;
             else if (e.lifecycle == Lifecycle::Attached)
                 refused = AdmitResult::AlreadyAttached; // no reacquisition
+            else if (e.lifecycle == Lifecycle::AwaitingSuccessor && e.holdRetained)
+                refused = AdmitResult::HoldRetained;
             else if (!Advance(e))
                 refused = AdmitResult::Exhausted;
             if (refused != AdmitResult::Invalid)
@@ -304,7 +315,7 @@ namespace Acore::CharacterWriteOrdering::Fence
             e.lifecycle = Lifecycle::Protected;
             e.managed = true;
             e.operation = operation;
-            e.holdCommitted = e.reserveCommitted = e.terminalCommitted = e.debited = e.tainted = false;
+            e.holdCommitted = e.reserveCommitted = e.terminalCommitted = e.debited = e.tainted = e.holdRetained = false;
             return BeginResult::Protected;
         }
 
@@ -321,17 +332,82 @@ namespace Acore::CharacterWriteOrdering::Fence
                 return StepAuthorization::Uncertain;
             if (e.terminalCommitted)
                 return StepAuthorization::Terminal;
+            if (step == Step::ReleaseHold)
+                return StepAuthorization::OutOfSequence;
             bool const sequenced =
                 step == Step::Hold ? !e.holdCommitted :
                 step == Step::Reserve ? e.holdCommitted && !e.reserveCommitted :
                 e.holdCommitted;
             if (!sequenced)
                 return StepAuthorization::OutOfSequence;
-            // Cancel is always allowed to release a verified hold; nothing
-            // else may proceed once the purchase window was tainted.
-            if (step != Step::Cancel && (e.tainted || e.quarantine != QuarantineReason::None))
+            // Cancel may always resolve a verified hold with no effect; it
+            // keeps the hold row like Settle does, so a quarantined purchase
+            // stays durably blocked until reconciliation. Nothing else may
+            // proceed once quarantined or tainted.
+            if (step != Step::Cancel && e.quarantine != QuarantineReason::None)
+                return StepAuthorization::Quarantined;
+            if (step != Step::Cancel && e.tainted)
                 return StepAuthorization::Tainted;
             return StepAuthorization::Authorized;
+        }
+
+        // Successor admission after a verified settle: the retained hold must
+        // be deleted by an authorised, verified step before a token is
+        // issued. Refused while quarantined or uncertain.
+        [[nodiscard]] StepAuthorization AuthorizeRelease(Guid guid, OperationId operation) const
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it = _entries.find(guid);
+            if (!guid || !operation || it == _entries.end() || it->second.lifecycle != Lifecycle::AwaitingSuccessor ||
+                !it->second.holdRetained)
+                return StepAuthorization::NotProtected;
+            auto const& e = it->second;
+            if (e.operation != operation)
+                return StepAuthorization::WrongOperation;
+            if (e.uncertain)
+                return StepAuthorization::Uncertain;
+            if (e.quarantine != QuarantineReason::None)
+                return StepAuthorization::Quarantined;
+            return StepAuthorization::Authorized;
+        }
+
+        // Called while the caller still excludes all publication. A verified
+        // release admits the successor in the same critical section.
+        Admission RecordReleaseAndAdmit(Guid guid, OperationId operation, StepOutcome outcome)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it = _entries.find(guid);
+            if (it == _entries.end() || it->second.operation != operation ||
+                it->second.lifecycle != Lifecycle::AwaitingSuccessor || !it->second.holdRetained)
+                return {AdmitResult::Invalid, {}};
+            auto& e = it->second;
+            if (outcome == StepOutcome::Uncertain)
+            {
+                e.uncertain = true;
+                if (e.quarantine == QuarantineReason::None)
+                    e.quarantine = QuarantineReason::UncertainStep;
+                ++_diagnostics.uncertainSteps;
+                return {AdmitResult::Quarantined, {}};
+            }
+            if (e.uncertain || e.quarantine != QuarantineReason::None)
+                return {AdmitResult::Quarantined, {}}; // a late report cannot lift it
+            if (outcome != StepOutcome::VerifiedCommit)
+                return {AdmitResult::HoldRetained, {}};
+            e.holdRetained = false;
+            if (!Advance(e))
+                return {AdmitResult::Exhausted, {}};
+            e.lifecycle = Lifecycle::Attached;
+            return {AdmitResult::SuccessorAdmitted, {guid, e.epoch}};
+        }
+
+        // The operation whose settled hold a successor must release first.
+        [[nodiscard]] std::optional<OperationId> PendingRelease(Guid guid) const
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it = _entries.find(guid);
+            if (it == _entries.end() || it->second.lifecycle != Lifecycle::AwaitingSuccessor || !it->second.holdRetained)
+                return std::nullopt;
+            return it->second.operation;
         }
 
         // Called only while the caller still excludes all publication, so
@@ -360,8 +436,11 @@ namespace Acore::CharacterWriteOrdering::Fence
             {
                 case Step::Hold: e.holdCommitted = true; break;
                 case Step::Reserve: e.reserveCommitted = true; break;
-                case Step::SettleDebit: e.terminalCommitted = e.debited = true; break;
-                case Step::Cancel: e.terminalCommitted = true; break;
+                // Settle and Cancel both keep the hold row (with its exact
+                // resolution) until the successor's verified release.
+                case Step::SettleDebit: e.terminalCommitted = e.debited = e.holdRetained = true; break;
+                case Step::Cancel: e.terminalCommitted = e.holdRetained = true; break;
+                case Step::ReleaseHold: break; // only through RecordReleaseAndAdmit
             }
         }
 
@@ -493,6 +572,8 @@ namespace Acore::CharacterWriteOrdering::Fence
                     ++d.tainted;
                 if (e.lifecycle == Lifecycle::Protected && e.holdCommitted && !e.terminalCommitted)
                     ++d.unresolvedHolds;
+                if (e.holdRetained)
+                    ++d.retainedHolds;
             }
             return d;
         }
@@ -506,6 +587,7 @@ namespace Acore::CharacterWriteOrdering::Fence
             OperationId operation{0};
             bool holdCommitted{false}, reserveCommitted{false}, terminalCommitted{false};
             bool debited{false}, tainted{false}, uncertain{false};
+            bool holdRetained{false}; // settled hold row still durable
             QuarantineReason quarantine{QuarantineReason::None};
         };
 

@@ -60,6 +60,18 @@ namespace
         }
     }
 
+    // Successor admission after a verified settle: verified hold release.
+    Token ReleaseAdmit(Registry& r, Guid guid, OperationId op)
+    {
+        assert(r.AdmitLoad(guid).result == AdmitResult::HoldRetained);
+        assert(r.PendingRelease(guid) == op);
+        assert(r.AuthorizeRelease(guid, op) == StepAuthorization::Authorized);
+        auto a = r.RecordReleaseAndAdmit(guid, op, StepOutcome::VerifiedCommit);
+        assert(a.result == AdmitResult::SuccessorAdmitted && a.Allowed());
+        assert(!r.PendingRelease(guid));
+        return a.token;
+    }
+
     void ReadOnlySqlClassifier()
     {
         for (char const* yes : {"SELECT 1", "select guid FROM characters", "  (SELECT 1)", "/* c */ SELECT 1",
@@ -124,12 +136,11 @@ namespace
         assert(r.BeginProtection(G, Op) == BeginResult::Protected);
         Settle(r, G, Op);
         assert(r.EndProtection(G, Op) == EndResult::Ended);
-        auto successor = r.AdmitLoad(G);
-        assert(successor.result == AdmitResult::SuccessorAdmitted);
-        assert(r.CheckPublication({Keyed(G)}, {successor.token}).allowed);
-        assert(r.ReleaseLoad(successor.token) == ReleaseResult::Released);
+        auto successor = ReleaseAdmit(r, G, Op);
+        assert(r.CheckPublication({Keyed(G)}, {successor}).allowed);
+        assert(r.ReleaseLoad(successor) == ReleaseResult::Released);
         // Offline: no token is current, so even the last owner's is refused.
-        assert(!r.CheckPublication({Keyed(G)}, {successor.token}).allowed);
+        assert(!r.CheckPublication({Keyed(G)}, {successor}).allowed);
         assert(r.IsQuarantined(G) && r.Reason(G) == QuarantineReason::RefusedWrite);
 
         Registry s;
@@ -137,12 +148,12 @@ namespace
         assert(s.BeginProtection(G, Op) == BeginResult::Protected);
         Settle(s, G, Op);
         assert(s.EndProtection(G, Op) == EndResult::Ended);
-        auto login1 = s.AdmitLoad(G);
-        assert(s.ReleaseLoad(login1.token) == ReleaseResult::Released);
+        auto login1 = ReleaseAdmit(s, G, Op);
+        assert(s.ReleaseLoad(login1) == ReleaseResult::Released);
         auto login2 = s.AdmitLoad(G);
-        assert(login2.result == AdmitResult::Admitted && login2.token.epoch > login1.token.epoch);
+        assert(login2.result == AdmitResult::Admitted && login2.token.epoch > login1.epoch);
         assert(s.CheckPublication({Keyed(G)}, {login2.token}).allowed);
-        auto late = s.CheckPublication({Keyed(G)}, {login1.token}); // producer of login 1
+        auto late = s.CheckPublication({Keyed(G)}, {login1}); // producer of login 1
         assert(!late.allowed && s.IsQuarantined(G));
     }
 
@@ -155,7 +166,7 @@ namespace
         assert(!p.allowed && p.refusedKeyed == 1);
         assert(r.IsQuarantined(G));                 // that character's write was lost
         assert(r.Describe().refusedKeyedWrites == 1);
-        assert(r.AuthorizeStep(G, Op, Step::Hold) == StepAuthorization::Tainted);
+        assert(r.AuthorizeStep(G, Op, Step::Hold) == StepAuthorization::Quarantined);
         assert(r.EndProtection(G, Op) == EndResult::EndedQuarantined); // nothing durable to resolve
         assert(r.BlocksAdmission(G) && r.AdmitLoad(G).result == AdmitResult::Quarantined);
         assert(r.BeginProtection(G, Op + 1) == BeginResult::Quarantined);
@@ -204,15 +215,23 @@ namespace
         assert(r.AuthorizeStep(G, Op, Step::SettleDebit) == StepAuthorization::Authorized);
         r.RecordStep(G, Op, Step::SettleDebit, StepOutcome::VerifiedCommit);
         assert(r.AuthorizeStep(G, Op, Step::Cancel) == StepAuthorization::Terminal);
+        assert(r.AuthorizeStep(G, Op, Step::ReleaseHold) == StepAuthorization::Terminal);
+        assert(r.AuthorizeRelease(G, Op) == StepAuthorization::NotProtected); // still Protected
         assert(r.EndProtection(G, Op) == EndResult::Ended);
+        assert(r.Describe().retainedHolds == 1);
         // Not released by time or absence: AwaitingSuccessor keeps the old
         // owner's producers stale and raw SQL sensitive until admission.
         assert(!r.BlocksAdmission(G) && r.RawSensitive());
         assert(r.BeginProtection(G, Op + 1) == BeginResult::AwaitingSuccessor);
-        auto successor = r.AdmitLoad(G);
-        assert(successor.result == AdmitResult::SuccessorAdmitted && successor.token.epoch > 0);
+        assert(r.AuthorizeRelease(G, Op + 1) == StepAuthorization::WrongOperation);
+        assert(r.AuthorizeRelease(H, Op) == StepAuthorization::NotProtected);
+        // A rejected release precondition keeps the hold and admits nobody.
+        assert(r.RecordReleaseAndAdmit(G, Op, StepOutcome::PreconditionRejected).result == AdmitResult::HoldRetained);
+        assert(r.PendingRelease(G) == Op);
+        Token successor = ReleaseAdmit(r, G, Op);
+        assert(successor.epoch > 0 && r.Describe().retainedHolds == 0);
         assert(!r.RawSensitive());
-        assert(r.CheckPublication({Keyed(G)}, {successor.token}).allowed);
+        assert(r.CheckPublication({Keyed(G)}, {successor}).allowed);
         // After admission raw SQL is allowed but reported uncovered.
         auto raw = r.CheckPublication({Raw()}, {});
         assert(raw.allowed && !raw.tainted && !raw.quarantined);
@@ -234,15 +253,18 @@ namespace
         assert(r.RawSensitive() && r.BlocksAdmission(G));
         assert(r.Describe().unresolvedHolds == 1 && r.Describe().protectedGuids == 1);
         assert(r.EndProtection(G, Op) == EndResult::HoldUnresolved);
-        assert(r.AuthorizeStep(G, Op, Step::SettleDebit) == StepAuthorization::Tainted);
+        assert(r.AuthorizeStep(G, Op, Step::SettleDebit) == StepAuthorization::Quarantined);
         // A raw write now is still recorded against the unresolved purchase.
         auto raw = r.CheckPublication({Raw()}, {});
         assert(raw.allowed && raw.tainted == 1);
         assert(r.Describe().rawWritesWhileUnresolved == 1 && r.Describe().rawWritesUncovered == 0);
-        // Only Cancel may resolve the hold; admission stays blocked after.
+        assert(r.RawSensitive() && r.EndProtection(G, Op) == EndResult::HoldUnresolved);
+        // Cancel may resolve it with no effect, but the hold row is kept and
+        // its release is refused: the durable guard survives any restart.
         assert(r.AuthorizeStep(G, Op, Step::Cancel) == StepAuthorization::Authorized);
         r.RecordStep(G, Op, Step::Cancel, StepOutcome::VerifiedCommit);
         assert(r.EndProtection(G, Op) == EndResult::EndedQuarantined);
+        assert(r.PendingRelease(G) == Op && r.AuthorizeRelease(G, Op) == StepAuthorization::Quarantined);
         assert(r.BlocksAdmission(G) && r.AdmitLoad(G).result == AdmitResult::Quarantined);
     }
 
@@ -270,7 +292,9 @@ namespace
         assert(s.AuthorizeStep(G, Op, Step::Cancel) == StepAuthorization::Authorized);
         s.RecordStep(G, Op, Step::Cancel, StepOutcome::VerifiedCommit);
         assert(s.EndProtection(G, Op) == EndResult::Ended);
-        assert(s.AdmitLoad(G).result == AdmitResult::SuccessorAdmitted);
+        // A clean (merely tainted, never debited) cancel keeps the hold
+        // until the successor's verified release, which is allowed.
+        ReleaseAdmit(s, G, Op);
         // Another character's purchase is unaffected by G's state.
         assert(!s.BlocksAdmission(H));
     }
@@ -286,6 +310,8 @@ namespace
         assert(r.Reason(G) == QuarantineReason::RawAfterDebit);
         assert(r.EndProtection(G, Op) == EndResult::EndedQuarantined);
         assert(r.AdmitLoad(G).result == AdmitResult::Quarantined);
+        // The settled hold row is never released while quarantined.
+        assert(r.AuthorizeRelease(G, Op) == StepAuthorization::Quarantined && r.PendingRelease(G) == Op);
 
         Registry s; // raw SQL in the AwaitingSuccessor window
         Cycle(s, G);
@@ -294,6 +320,7 @@ namespace
         assert(s.EndProtection(G, Op) == EndResult::Ended);
         assert(s.CheckPublication({Raw()}, {}).quarantined == 1);
         assert(s.BlocksAdmission(G) && s.AdmitLoad(G).result == AdmitResult::Quarantined);
+        assert(s.AuthorizeRelease(G, Op) == StepAuthorization::Quarantined);
 
         Registry c; // cancelled: nothing debited, raw SQL is harmless
         Cycle(c, G);
@@ -339,6 +366,22 @@ namespace
             r.RecordStep(G, Op, step, StepOutcome::VerifiedCommit);
             assert(r.IsQuarantined(G) && r.EndProtection(G, Op) == EndResult::UncertainOutcome);
         }
+    }
+
+    void UncertainReleaseQuarantines()
+    {
+        Registry r;
+        Cycle(r, G);
+        assert(r.BeginProtection(G, Op) == BeginResult::Protected);
+        Settle(r, G, Op);
+        assert(r.EndProtection(G, Op) == EndResult::Ended);
+        auto a = r.RecordReleaseAndAdmit(G, Op, StepOutcome::Uncertain);
+        assert(a.result == AdmitResult::Quarantined && !a.Allowed());
+        assert(r.AuthorizeRelease(G, Op) == StepAuthorization::Uncertain);
+        assert(r.AdmitLoad(G).result == AdmitResult::Quarantined && r.BlocksAdmission(G));
+        // A late report cannot lift the uncertainty.
+        assert(r.RecordReleaseAndAdmit(G, Op, StepOutcome::VerifiedCommit).result == AdmitResult::Quarantined);
+        assert(r.IsQuarantined(G) && r.BlocksAdmission(G) && r.PendingRelease(G) == Op);
     }
 
     void RecordIgnoredForWrongOperation()
@@ -431,6 +474,7 @@ int main()
     RawAfterDebitQuarantines();
     PreconditionRejectedHoldCanEnd();
     UncertainStepsQuarantine();
+    UncertainReleaseQuarantines();
     RecordIgnoredForWrongOperation();
     DiagnosticsAreCounts();
     PublicationRaceWithBegin();

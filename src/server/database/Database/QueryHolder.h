@@ -39,6 +39,13 @@ public:
     [[nodiscard]] QueryHolderBufferStatus GetBufferStatus() const { return m_bufferStatus; }
     [[nodiscard]] bool HasCompletedReadOnlySnapshot() const { return m_readOnlySnapshot; }
     PreparedQueryResult GetPreparedResult(std::size_t index) const;
+    // Read-only view of the queued statements (CSA-CLA-001 holder
+    // classification). Null for an unset index; ownership is unchanged.
+    [[nodiscard]] std::size_t GetPreparedQueryCount() const { return m_queries.size(); }
+    [[nodiscard]] PreparedStatementBase const* GetPreparedQuery(std::size_t index) const
+    {
+        return index < m_queries.size() ? m_queries[index].first : nullptr;
+    }
     void SetPreparedResult(std::size_t index, PreparedResultSet* result);
 
 protected:
