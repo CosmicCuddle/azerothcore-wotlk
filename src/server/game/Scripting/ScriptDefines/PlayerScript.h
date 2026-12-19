@@ -252,6 +252,7 @@ enum PlayerHook
     PLAYERHOOK_ON_FINAL_XP,
     PLAYERHOOK_AFTER_XP_MODIFIER,
     PLAYERHOOK_LIMIT_XP_LEVEL,
+    PLAYERHOOK_CAN_LOAD_PERSISTENT_STATE,
     PLAYERHOOK_END
 };
 
@@ -387,6 +388,10 @@ public:
 
     // Called during data loading
     virtual void OnPlayerLoadFromDB(Player* /*player*/) { };
+
+    // Before map recovery, automatic resurrection or inventory loading.
+    // Saved values are supplied explicitly; the Player is not fully loaded.
+    virtual bool OnPlayerCanLoadPersistentState(Player* /*player*/, uint32 /*savedHealth*/, uint32 /*savedFlags*/) { return true; }
 
     // Called when a player logs in.
     virtual void OnPlayerLogin(Player* /*player*/) { }
