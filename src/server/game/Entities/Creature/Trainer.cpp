@@ -84,6 +84,13 @@ namespace Trainer
 
         sScriptMgr->OnPlayerBeforeReceiveSpellListFromTrainer(player, npc, trainerList);
 
+        // Apply final player-specific price to the offers that will actually
+        // be sent. Never recreate an offer removed by an existing script.
+        std::erase_if(trainerList.Spells, [&](auto& offer)
+        {
+            return !sScriptMgr->OnPlayerFinalTrainerPrice(player, npc, AsUnderlyingType(_type),
+                static_cast<uint32>(offer.SpellID), offer.MoneyCost);
+        });
         player->SendDirectMessage(trainerList.Write());
     }
 
@@ -111,6 +118,11 @@ namespace Trainer
         bool verifyDirectLearning = false;
         sScriptMgr->OnPlayerModifyTrainerOffer(player, npc, spellId, trainerSpell->MoneyCost, true, allowed, moneyCost, verifyDirectLearning);
         if (!allowed || (verifyDirectLearning && (moneyCost < 0 || trainerSpell->IsCastable() || player->HasSpell(spellId))))
+        {
+            SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
+            return;
+        }
+        if (!sScriptMgr->OnPlayerFinalTrainerPrice(player, npc, AsUnderlyingType(_type), spellId, moneyCost))
         {
             SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
             return;
