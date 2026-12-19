@@ -341,6 +341,7 @@ public: /* PlayerScript */
     void OnPlayerSpellCast(Player* player, Spell* spell, bool skipCheck);
     void OnPlayerLogin(Player* player);
     void OnPlayerLoadFromDB(Player* player);
+    bool OnPlayerCanLoadPersistentState(Player* player, uint32 savedHealth, uint32 savedFlags);
     void OnPlayerBeforeLogout(Player* player);
     void OnPlayerLogout(Player* player);
 #if defined(COSMIC_F14_SESSION_REBIND_EXPERIMENT) && COSMIC_F14_SESSION_REBIND_EXPERIMENT >= 1
