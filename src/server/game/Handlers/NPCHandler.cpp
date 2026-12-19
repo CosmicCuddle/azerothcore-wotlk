@@ -260,6 +260,8 @@ void WorldSession::HandleSpiritHealerActivateOpcode(WorldPacket& recvData)
 void WorldSession::SendSpiritResurrect()
 {
     _player->ResurrectPlayer(0.5f, true);
+    if (!_player->IsAlive())
+        return; // Resurrection veto: preserve corpse and skip durability/teleport side effects.
 
     float durabilityLossOnSpiritResurrect = sWorld->getRate(RATE_DURABILITY_LOSS_ON_SPIRIT_RESURRECT) / 100.0f;
     if (durabilityLossOnSpiritResurrect)
