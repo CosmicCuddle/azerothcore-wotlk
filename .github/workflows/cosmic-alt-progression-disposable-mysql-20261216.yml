@@ -370,6 +370,10 @@ jobs:
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git -C earnedcore rev-parse HEAD)" = "$PIN_ORIGIN"
+          if [ "$PIN_ORIGIN" = b405ae28bfc5e1f7578c67aaf24cb31f799fbb52 ]; then
+            test "$(git -C earnedcore hash-object tests/character_services/alt_natural_origin.cpp)" = dcc750dbc52867044fc011f2dfdf97d0c8596f82
+            test "$(git -C earnedcore hash-object src/server/game/Entities/Player/AltProgressionNaturalOrigin.h)" = 2c3a9fc1377cb9367de84e8591db85e5fc0432ca
+          fi
           for compiler in g++ clang++-18; do
             "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic \
               -I "$GITHUB_WORKSPACE/earnedcore/src/server/game/Entities/Player" \
@@ -623,9 +627,9 @@ jobs:
               assert os.environ["TEST_MODE"] == "runtime"
               raise SystemExit(0)
           assert subprocess.check_output(["git","-C",str(delegate),"rev-parse","HEAD"],text=True).strip() == os.environ["PIN_ORIGIN"]
-          assert os.environ["PIN_ORIGIN"] == "c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4"
+          assert os.environ["PIN_ORIGIN"] in ("c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4", "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52")
           overlay = [
-              ("src/server/game/Entities/Player/AltProgressionNaturalOrigin.h", None, "9905b1fdac17f21c9472f6ece3784fb9d94dec63"),
+              ("src/server/game/Entities/Player/AltProgressionNaturalOrigin.h", None, "2c3a9fc1377cb9367de84e8591db85e5fc0432ca" if os.environ["PIN_ORIGIN"] == "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52" else "9905b1fdac17f21c9472f6ece3784fb9d94dec63"),
               ("src/server/game/Entities/Player/Player.h", "5b1aa2f0432e493ce66963a45e062aed35af9cce", "4e88a3b86c3f2697a90c50213eb28c5a7ebfefe7"),
               ("src/server/game/Entities/Player/PlayerQuest.cpp", "c2d7c4599231c33fd83a29a0fa15f134d955e0f2", "a21dcade4232140b4561cb84688e1053b6d6e35c"),
               ("src/server/game/Handlers/QuestHandler.cpp", "ed9699a93e9d6b0ca31b515ae76788911eba6196", "4c309356c97958eb92bc0dfc25a560bbe2248feb"),
