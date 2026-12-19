@@ -10757,6 +10757,103 @@ bool Player::QuoteNpcTaxiRoute(Creature* npc, std::vector<uint32> const& nodes, 
     return true;
 }
 
+namespace
+{
+    // Core-owned packet namespace, one-use per Player lifetime.
+    constexpr uint32 NpcServiceMenuPrefix = 0xC5000000u;
+    constexpr uint32 NpcServiceMenuMask = 0xFF000000u;
+    constexpr uint32 NpcServiceMaxRequest = 0x00FFFFFFu;
+    constexpr uint32 NpcServiceConfirmOption = 0x43530000u;
+    constexpr uint32 NpcServiceCancelOption = 0x43530001u;
+
+    std::string NpcServiceCopperText(uint32 copper)
+    {
+        return std::to_string(copper / 10000) + "g " +
+            std::to_string(copper / 100 % 100) + "s " +
+            std::to_string(copper % 100) + "c";
+    }
+}
+
+bool Player::SendNpcServiceConfirmationMenu(ObjectGuid npcGuid, uint64 requestId, uint32 copper, std::string const& service)
+{
+    if (!PlayerTalkClass || !requestId || requestId > NpcServiceMaxRequest ||
+        !RequiresNativeNpcServicePricing() || !GetSession())
+    {
+        CancelNpcServiceConfirmation();
+        return false;
+    }
+    PlayerTalkClass->ClearMenus();
+    auto& menu = PlayerTalkClass->GetGossipMenu();
+    menu.SetMenuId(NpcServiceMenuPrefix | uint32(requestId));
+    // BoxMoney MUST remain zero. Only the service backend debits.
+    menu.AddMenuItem(int32(NpcServiceConfirmOption), GOSSIP_ICON_CHAT,
+        "Confirm: " + service + " - " + NpcServiceCopperText(copper), 0, 0, "", 0, false);
+    menu.AddMenuItem(int32(NpcServiceCancelOption), GOSSIP_ICON_CHAT,
+        "Cancel (no charge)", 0, 0, "", 0, false);
+    menu.MarkNpcServiceConfirmation();
+    PlayerTalkClass->SendGossipMenu(DEFAULT_GOSSIP_MESSAGE, npcGuid);
+    return true;
+}
+
+bool Player::ShowNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> const& nodes)
+{
+    uint64 requestId = 0;
+    uint32 copper = 0;
+    if (!PrepareNpcTaxiConfirmation(npcGuid, nodes, requestId, copper))
+        return false;
+    auto const* destination = sTaxiNodesStore.LookupEntry(nodes.back());
+    if (!destination)
+    {
+        CancelNpcServiceConfirmation();
+        return false;
+    }
+    std::string const name = destination->name[0] ? destination->name[0] : "selected destination";
+    return SendNpcServiceConfirmationMenu(npcGuid, requestId, copper, "Flight to " + name);
+}
+
+bool Player::ShowNpcRepairConfirmation(ObjectGuid npcGuid, ObjectGuid itemGuid, bool guildBank)
+{
+    uint64 requestId = 0;
+    uint32 copper = 0;
+    if (!PrepareNpcRepairConfirmation(npcGuid, itemGuid, guildBank, requestId, copper))
+        return false;
+    return SendNpcServiceConfirmationMenu(npcGuid, requestId, copper,
+        itemGuid ? "Repair selected item" : "Repair all eligible items");
+}
+
+bool Player::HandleNpcServiceGossipSelection(ObjectGuid npcGuid, uint32 menuId, uint32 optionId, bool hasExtraData)
+{
+    bool const reserved = (menuId & NpcServiceMenuMask) == NpcServiceMenuPrefix &&
+        (optionId == NpcServiceConfirmOption || optionId == NpcServiceCancelOption);
+    if (!PlayerTalkClass)
+        return reserved && RequiresNativeNpcServicePricing();
+    auto& menu = PlayerTalkClass->GetGossipMenu();
+    bool const current = menu.IsNpcServiceConfirmation();
+    if (!current && !(reserved && (RequiresNativeNpcServicePricing() || m_nextNpcServiceConfirmationId)))
+        return false;
+    if (!current || !reserved || menu.GetMenuId() != menuId || menu.GetSenderGUID() != npcGuid)
+        return true; // Stale selection cannot consume the new quote.
+    uint64 const requestId = menuId & NpcServiceMaxRequest;
+    auto const* item = menu.GetItem(optionId);
+    bool const taxi = m_pendingNpcTaxiConfirmation && m_pendingNpcTaxiConfirmation->id == requestId &&
+        m_pendingNpcTaxiConfirmation->npc == npcGuid;
+    bool const repair = m_pendingNpcRepairConfirmation && m_pendingNpcRepairConfirmation->id == requestId &&
+        m_pendingNpcRepairConfirmation->npc == npcGuid;
+    bool const valid = !hasExtraData && item && !item->BoxMoney && !item->IsCoded &&
+        requestId && RequiresNativeNpcServicePricing() && (taxi != repair);
+    PlayerTalkClass->SendCloseGossip();
+    PlayerTalkClass->ClearMenus();
+    if (!valid || optionId == NpcServiceCancelOption)
+    {
+        CancelNpcServiceConfirmation();
+        return true;
+    }
+    bool const delivered = taxi ? ConfirmNpcTaxiRoute(requestId) : ConfirmNpcRepair(requestId);
+    if (!delivered && GetSession())
+        ChatHandler(GetSession()).SendSysMessage("Cost of Living: service not confirmed. Check your balance; uncertain payments require review.");
+    return true;
+}
+
 void Player::CancelNpcServiceConfirmation()
 {
     m_pendingNpcTaxiConfirmation.reset();

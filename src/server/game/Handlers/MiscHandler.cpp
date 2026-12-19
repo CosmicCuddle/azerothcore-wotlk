@@ -97,6 +97,12 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPacket& recv_data)
 
     recv_data >> guid >> menuId >> gossipListId;
 
+    if (_player->HandleNpcServiceGossipSelection(guid, menuId, gossipListId, recv_data.rpos() != recv_data.wpos()))
+    {
+        recv_data.rfinish();
+        return;
+    }
+
     if (!_player->PlayerTalkClass->GetGossipMenu().GetItem(gossipListId))
     {
         recv_data.rfinish();

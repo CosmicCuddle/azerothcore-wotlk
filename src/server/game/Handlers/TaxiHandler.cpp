@@ -84,6 +84,7 @@ void WorldSession::HandleTaxiQueryAvailableNodes(WorldPacket& recvData)
 
 void WorldSession::SendTaxiMenu(Creature* unit)
 {
+    GetPlayer()->CancelNpcServiceConfirmation();
     // find current node
     uint32 curloc = sObjectMgr->GetNearestTaxiNode(*unit, GetPlayer()->GetTeamId(true));
 
@@ -168,6 +169,24 @@ void WorldSession::HandleActivateTaxiExpressOpcode(WorldPacket& recvData)
     uint32 node_count;
 
     recvData >> guid >> node_count;
+
+    if (GetPlayer()->RequiresNativeNpcServicePricing())
+    {
+        if (node_count < 2 || node_count > TaxiMaskSize * 32u ||
+            node_count > (recvData.wpos() - recvData.rpos()) / sizeof(uint32))
+        {
+            GetPlayer()->CancelNpcServiceConfirmation();
+            recvData.rfinish();
+            SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
+            return;
+        }
+        std::vector<uint32> quotedNodes(node_count);
+        for (auto& node : quotedNodes)
+            recvData >> node;
+        if (!GetPlayer()->ShowNpcTaxiConfirmation(guid, quotedNodes))
+            SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
+        return; // No fake ERR_TAXIOK; departure sends success.
+    }
 
     Creature* npc = GetPlayer()->GetNPCIfCanInteractWith(guid, UNIT_NPC_FLAG_FLIGHTMASTER);
     if (!npc)
@@ -276,6 +295,12 @@ void WorldSession::HandleActivateTaxiOpcode(WorldPacket& recvData)
     nodes.resize(2);
     GetPlayer()->SetCanTeleport(true);
     recvData >> guid >> nodes[0] >> nodes[1];
+    if (GetPlayer()->RequiresNativeNpcServicePricing())
+    {
+        if (!GetPlayer()->ShowNpcTaxiConfirmation(guid, nodes))
+            SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
+        return;
+    }
     LOG_DEBUG("network", "WORLD: Received CMSG_ACTIVATETAXI from {} to {}", nodes[0], nodes[1]);
     Creature* npc = GetPlayer()->GetNPCIfCanInteractWith(guid, UNIT_NPC_FLAG_FLIGHTMASTER);
     if (!npc)

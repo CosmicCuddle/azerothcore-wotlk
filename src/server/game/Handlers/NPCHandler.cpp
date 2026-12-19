@@ -19,6 +19,7 @@
 #include "ConditionMgr.h"
 #include "BattlegroundMgr.h"
 #include "Creature.h"
+#include "Chat.h"
 #include "DatabaseEnv.h"
 #include "GameGraveyard.h"
 #include "NPCPackets.h"
@@ -92,6 +93,7 @@ void WorldSession::HandleTrainerListOpcode(WorldPackets::NPC::Hello& packet)
 
 void WorldSession::SendTrainerList(Creature* npc)
 {
+    GetPlayer()->CancelNpcServiceConfirmation();
     // remove fake death
     if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
         GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
@@ -138,6 +140,7 @@ void WorldSession::HandleTrainerBuySpellOpcode(WorldPackets::NPC::TrainerBuySpel
 
 void WorldSession::HandleGossipHelloOpcode(WorldPacket& recvData)
 {
+    GetPlayer()->CancelNpcServiceConfirmation();
     ObjectGuid guid;
     recvData >> guid;
 
@@ -767,11 +770,13 @@ void WorldSession::HandleRepairItemOpcode(WorldPacket& recvData)
 
     recvData >> npcGUID >> itemGUID >> guildBank;
 
-    // Active pricing requires an explicit server-owned confirmation.
-    // The player-facing adapter is deliberately not wired in this draft.
+    // Initial request only obtains a quote.
     if (GetPlayer()->RequiresNativeNpcServicePricing())
     {
-        GetPlayer()->CancelNpcServiceConfirmation();
+        if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
+            GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
+        if (!GetPlayer()->ShowNpcRepairConfirmation(npcGUID, itemGUID, guildBank != 0))
+            ChatHandler(this).SendSysMessage("Cost of Living: repair quote unavailable. Guild-funded repair is not allowed.");
         return;
     }
 

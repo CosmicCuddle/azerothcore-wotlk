@@ -860,6 +860,7 @@ void WorldSession::HandleListInventoryOpcode(WorldPackets::Item::ListInventory& 
 
 void WorldSession::SendListInventory(ObjectGuid vendorGuid, uint32 vendorEntry)
 {
+    GetPlayer()->CancelNpcServiceConfirmation();
     LOG_DEBUG("network", "WORLD: Sent SMSG_LIST_INVENTORY");
 
     sScriptMgr->OnPlayerSendListInventory(GetPlayer(), vendorGuid, vendorEntry);

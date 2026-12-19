@@ -168,7 +168,9 @@ public:
     void AddMenuItem(int32 menuItemId, uint8 icon, std::string const& message, uint32 sender, uint32 action, std::string const& boxMessage, uint32 boxMoney, bool coded = false);
     void AddMenuItem(uint32 menuId, uint32 menuItemId, uint32 sender, uint32 action, uint32 boxMoney);
 
-    void SetMenuId(uint32 menu_id) { _menuId = menu_id; }
+    void SetMenuId(uint32 menu_id) { _menuId = menu_id; _npcServiceConfirmation = false; }
+    void MarkNpcServiceConfirmation() { _npcServiceConfirmation = true; }
+    [[nodiscard]] bool IsNpcServiceConfirmation() const { return _npcServiceConfirmation; }
     [[nodiscard]] uint32 GetMenuId() const { return _menuId; }
     void SetLocale(LocaleConstant locale) { _locale = locale; }
     [[nodiscard]] LocaleConstant GetLocale() const { return _locale; }
@@ -214,7 +216,7 @@ public:
         return _menuItems;
     }
 
-    void SetSenderGUID(ObjectGuid guid) { _senderGUID = guid; }
+    void SetSenderGUID(ObjectGuid guid) { _senderGUID = guid; if (!guid) _npcServiceConfirmation = false; }
     [[nodiscard]] ObjectGuid GetSenderGUID() const { return _senderGUID; }
 
 private:
@@ -223,6 +225,7 @@ private:
     uint32 _menuId;
     LocaleConstant _locale;
     ObjectGuid _senderGUID;
+    bool _npcServiceConfirmation = false;
 };
 
 class QuestMenu

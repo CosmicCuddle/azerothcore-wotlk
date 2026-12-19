@@ -1173,6 +1173,9 @@ public:
     bool PrepareNpcRepairConfirmation(ObjectGuid npcGuid, ObjectGuid itemGuid, bool guildBank, uint64& requestId, uint32& copper);
     bool ConfirmNpcRepair(uint64 requestId);
     void CancelNpcServiceConfirmation();
+    bool ShowNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> const& nodes);
+    bool ShowNpcRepairConfirmation(ObjectGuid npcGuid, ObjectGuid itemGuid, bool guildBank);
+    bool HandleNpcServiceGossipSelection(ObjectGuid npcGuid, uint32 menuId, uint32 optionId, bool hasExtraData);
     bool ResolveNpcTaxiFares(Creature const* npc, float discount, std::vector<uint32>& fares, bool& quoted) const;
     void CleanupAfterTaxiFlight();
     void ContinueTaxiFlight();
@@ -3220,6 +3223,7 @@ private:
     uint64 m_nextNpcServiceConfirmationId = 0;
     bool m_npcServiceConfirmationBusy = false;
     bool m_npcServiceConfirmationInvalidated = false;
+    bool SendNpcServiceConfirmationMenu(ObjectGuid npcGuid, uint64 requestId, uint32 copper, std::string const& service);
     bool CanPrepareConfirmedNpcTaxi() const;
     bool TryStartConfirmedNpcTaxiRoute(PendingNpcTaxiConfirmation const& quote);
 
