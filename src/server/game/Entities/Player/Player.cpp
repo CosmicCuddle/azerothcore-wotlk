@@ -2429,7 +2429,7 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
     if ((zone == AREA_HELLFIRE_PENINSULA || zone == AREA_HELLFIRE_RAMPARTS || zone == AREA_MAGTHERIDONS_LAIR || zone == AREA_THE_BLOOD_FURNACE || zone == AREA_THE_SHATTERED_HALLS) && HasAnyAuras(32096 /*Thrallmar's Favor*/, 32098 /*Honor Hold's Favor*/))
         favored_exp_mult = 0.05f; // Thrallmar's Favor and Honor Hold's Favor
 
-    xp = uint32(xp * (1 + favored_exp_mult));
+    float const favoredAward = xp * (1 + favored_exp_mult);
     // Favored experience increase END
 
     // XP to money conversion processed in Player::RewardQuest
@@ -2444,7 +2444,12 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
     maxLevel = sScriptMgr->GetPlayerXPAwardLevelCap(this, maxLevel);
     bool const personalCapApplied = maxLevel < originalMaxLevel;
     if (personalCapApplied)
+    {
         level = GetLevel();
+        xp = Acore::PersonalXPAwardCap::ClampFavoredAward(favoredAward);
+    }
+    else
+        xp = uint32(favoredAward); // preserve legacy conversion
 
     if (level >= maxLevel)
         return;
@@ -2453,25 +2458,36 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
         xp = std::max(1u, xp / 2);
 
     uint32 bonus_xp = 0;
+    uint64 personalBonusXP = 0;
     bool recruitAFriend = GetsRecruitAFriendBonus(true);
 
     // RaF does NOT stack with rested experience
     if (recruitAFriend)
-        bonus_xp = 2 * xp; // xp + bonus_xp must add up to 3 * xp for RaF; calculation for quests done client-side
+    {
+        if (personalCapApplied)
+            personalBonusXP = Acore::PersonalXPAwardCap::RecruitBonus(xp);
+        else
+            bonus_xp = 2 * xp; // legacy RaF calculation
+    }
     else
+    {
         bonus_xp = victim ? GetXPRestBonus(xp) : 0; // XP resting bonus
+        personalBonusXP = bonus_xp;
+    }
 
     // hooks and multipliers can modify the xp with a zero or negative value
     // check again before sending invalid xp to the client
     if (xp < 1)
         return;
 
-    SendLogXPGain(xp, victim, bonus_xp, recruitAFriend, group_rate);
+    SendLogXPGain(xp, victim, personalCapApplied?
+        Acore::PersonalXPAwardCap::DisplayBonus(xp,personalBonusXP):bonus_xp,
+        recruitAFriend, group_rate);
 
     uint32 curXP = GetUInt32Value(PLAYER_XP);
     if (personalCapApplied)
     {
-        auto remaining = Acore::PersonalXPAwardCap::Apply(curXP,xp,bonus_xp,maxLevel,
+        auto remaining = Acore::PersonalXPAwardCap::Apply(curXP,xp,personalBonusXP,maxLevel,
             [this] { return GetLevel(); },
             [this] { return GetUInt32Value(PLAYER_NEXT_LEVEL_XP); },
             [this](uint32 target) { GiveLevel(static_cast<uint8>(target)); });

@@ -28,6 +28,18 @@ int main()
             [&]{return level;},[]{return 1000u;},[](uint32_t){});
         assert(level==cap-1 && remaining==999);
     }
+    // The largest possible award cannot wrap its RaF bonus or XP packet.
+    namespace XP=Acore::PersonalXPAwardCap;
+    constexpr uint32_t maxXP=std::numeric_limits<uint32_t>::max();
+    static_assert(XP::RecruitBonus(maxXP)==8589934590ULL);
+    static_assert(XP::DisplayBonus(maxXP,XP::RecruitBonus(maxXP))==0);
+    static_assert(XP::DisplayBonus(100,XP::RecruitBonus(100))==200);
+    assert(XP::ClampFavoredAward(float(maxXP)*1.05f)==maxXP);
+    assert(XP::ClampFavoredAward(105.0f)==105);
+    uint32_t rafLevel=59;
+    assert(XP::Apply(0,maxXP,XP::RecruitBonus(maxXP),60,
+        [&]{return rafLevel;},[]{return 1000u;},
+        [&](uint32_t target){rafLevel=target;})==0 && rafLevel==60);
     ControlledRelogNotice notice;
     using Notice=ControlledRelogNotice::Outcome;
     notice.Stage(123,5,10,20,Notice::Settled);
