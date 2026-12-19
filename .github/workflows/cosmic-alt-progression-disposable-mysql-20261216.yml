@@ -266,16 +266,22 @@ jobs:
         if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
         env:
           TEST_MODE: ${{ steps.pins.outputs.mode }}
+          PIN_EARNED: ${{ steps.pins.outputs.earned }}
         shell: bash
         run: |
           set -euo pipefail
           export CC=clang-18 CXX=clang++-18
+          extra=()
+          if [ -n "$PIN_EARNED" ]; then
+            test "$(git -C earned rev-parse HEAD)" = "$PIN_EARNED"
+            extra+=("-DALT_PROGRESSION_EARNED_SOURCE=$GITHUB_WORKSPACE/earned")
+          fi
           cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-build" \
             -DAPPS_BUILD=auth-only -DSCRIPTS=none -DMODULES=none -DTOOLS_BUILD=none \
             -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
             -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
             -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
-            -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs"
+            -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs" "${extra[@]}"
           if [ "$TEST_MODE" = fence ]; then
             cmake --build "$RUNNER_TEMP/alt-build" --target alt_character_write_fence alt_character_write_fence_harness -j8
             timeout 60 "$RUNNER_TEMP/alt-build/alt-progression-tests/alt_character_write_fence"
