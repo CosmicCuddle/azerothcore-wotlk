@@ -530,8 +530,18 @@ namespace Acore::CharacterWriteOrdering::Fence
                     case ElementKind::Keyed:
                     {
                         auto it = _entries.find(element.guid);
-                        if (it == _entries.end() || !it->second.managed)
-                            break; // legacy: never in a purchase in this process
+                        // An explicit preparation token is a claim of
+                        // ownership even before the first purchase. Never
+                        // treat an expired or forged claim as legacy.
+                        if (!element.preparedToken &&
+                            (it == _entries.end() || !it->second.managed))
+                            break; // untagged legacy producer; coverage pending
+                        if (it == _entries.end())
+                        {
+                            ++result.refusedKeyed;
+                            refusedGuids.push_back(element.guid);
+                            break;
+                        }
                         auto const& e = it->second;
                         auto matches=[&](Token const& t)
                         {

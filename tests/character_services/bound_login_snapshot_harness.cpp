@@ -2341,6 +2341,46 @@ static bool RetainedTerminalIntegration()
     return true;
 }
 
+// A token-bound prepared save cannot outlive its first owning load,
+// even before this character has ever bought a progression service.
+static bool FirstLoadStaleSaveRefused()
+{
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1289,94,'AltTest1289',1,1,0,60,1000,'',0,0)");
+    if (!Execute(seed)) return false;
+    auto first=CharacterLoadLease::Acquire(1289);
+    if (!first) return false;
+    auto prepare=[&](uint32 money)
+    {
+        auto tx=CharacterDatabase.BeginTransaction();
+        auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
+        stmt->SetData(0,money);
+        stmt->SetData(1,1289u);
+        stmt->BindCharacterWriteToken(first->Token());
+        tx->Append(stmt);
+        return tx;
+    };
+    auto stale=prepare(1);
+    if (!Execute(prepare(2000))) return false;
+    first.reset();
+    auto second=CharacterLoadLease::Acquire(1289);
+    if (!second) return false;
+    auto* current=CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
+    current->SetData(0,3000u);
+    current->SetData(1,1289u);
+    current->BindCharacterWriteToken(second->Token());
+    stale->Append(current);
+    if (CharacterDatabase.AsyncCommitCharacterTransaction(stale,{second->Token()}).m_future.get() ||
+        !CharacterDatabase.BlocksCharacterAdmission(1289) ||
+        !Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1289 AND money=2000)"))
+        return false;
+    second.reset();
+    return !MayLoadWithoutPendingPurchase(1289,true) &&
+        CharacterDatabase.BeginCharacterPurchaseProtection(1289,9295)==
+            Acore::CharacterWriteOrdering::Fence::BeginResult::Quarantined;
+}
+
 // Focused check of the exact GM transfer preflight, using the existing
 // protected payment fixtures and an otherwise clean character.
 static bool ProtectedTransferScope()
@@ -2615,6 +2655,7 @@ int main(int argc,char** argv)
     Check(GuardedAccountTransfer(),"guarded account transfer compares original owner and preserves money");
     Check(ProtectedAllServiceDelivery(),"all five protected services retain terminal hold and admit exact successor");
     Check(ProtectedTransferScope(),"owner-approved protected history transfer refusal preserves buyer and reference records");
+    Check(FirstLoadStaleSaveRefused(),"explicit stale pre-first-purchase save refused without balance mutation");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     Check(SeedStoppedRealmFixtures(),"seed five prior-process recovery cases for separate disposable process");

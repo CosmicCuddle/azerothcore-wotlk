@@ -101,6 +101,35 @@ namespace
         assert(r.CheckPublication({Keyed(G)}, {}).allowed);
     }
 
+    void ExplicitPreparationBeforeFirstPurchase()
+    {
+        Registry r;
+        auto first=r.AdmitLoad(G);
+        assert(first.Allowed());
+        auto prepared=Keyed(G);
+        prepared.preparedToken=first.token;
+        assert(r.CheckPublication({prepared},{}).allowed);
+        assert(r.ReleaseLoad(first.token)==ReleaseResult::Released);
+        auto successor=r.AdmitLoad(G);
+        assert(successor.Allowed());
+        // An explicit old statement must not borrow the new lease.
+        assert(!r.CheckPublication({prepared,Keyed(G)},{successor.token}).allowed);
+        assert(r.IsQuarantined(G) && r.BlocksAdmission(G));
+        assert(r.ReleaseLoad(successor.token)==ReleaseResult::Released);
+        assert(r.BeginProtection(G,Op)==BeginResult::Quarantined);
+        Registry offline;
+        auto retired=Cycle(offline,H);
+        auto stale=Keyed(H);
+        stale.preparedToken=retired;
+        assert(!offline.CheckPublication({stale},{}).allowed);
+        assert(offline.IsQuarantined(H));
+        Registry missing;
+        auto forged=Keyed(G);
+        forged.preparedToken=Token{G,1};
+        assert(!missing.CheckPublication({forged},{}).allowed);
+        assert(missing.BlocksAdmission(G));
+    }
+
     void AdmissionLifecycle()
     {
         Registry r;
@@ -463,6 +492,7 @@ int main()
     Classification();
     ReadOnlySqlClassifier();
     UnmanagedLegacy();
+    ExplicitPreparationBeforeFirstPurchase();
     AdmissionLifecycle();
     StaleTokenAfterLogoutRelog();
     StalePreparedWriteRefused();
