@@ -1443,11 +1443,18 @@ bool ExclusiveTravelPurchase()
     if (!Execute(online) ||
         attempt([&]{return X::FinishOfflineRecovery(*recovered,true);})!=X::Result::PreconditionRejected ||
         !Predicate(X::Effect(p))) return false;
+    if (X::InspectOfflineRecovery(1251,1).state!=X::OfflineRecoveryState::Unverified) return false;
     auto offline=CharacterDatabase.BeginTransaction();
     offline->Append("UPDATE characters SET online=0 WHERE guid=1251");
     if (!Execute(offline)) return false;
+    auto inspection=X::InspectOfflineRecovery(1251,1);
+    if (inspection.state!=X::OfflineRecoveryState::CommittedEffect || !inspection.plan ||
+        !P::SameQuote(inspection.plan->quote,q) || !P::SameSnapshot(inspection.plan->after,*after) ||
+        X::InspectOfflineRecovery(1251,2).state!=X::OfflineRecoveryState::Unverified)
+        return false;
     if (attempt([&]{return X::FinishOfflineRecovery(*recovered,true);})!=X::Result::VerifiedCommit ||
         !Predicate(X::Settled(p)) || X::ReadPendingCommittedTravel(1251,1) ||
+        X::InspectOfflineRecovery(1251,1).state!=X::OfflineRecoveryState::Unverified ||
         X::ReadSettledTravelOperation(1251,1)!=9253 || X::ReadSettledTravelOperation(1251,2) ||
         !MayLoadWithoutPendingPurchase(1251,false) ||
         attempt([&]{return X::Submit(p);})!=X::Result::PreconditionRejected) return false;
@@ -1771,6 +1778,12 @@ bool DurableOfflineReservation()
     // Reconstruct from durable journal only, as a new process would.
     // No original in-memory quote is passed into the recovery reader.
     auto recovered=X::ReadPendingUnpaidReservation(1257,1,X::RecoveryKind::Expansion);
+    auto inspection=X::InspectOfflineRecovery(1257,1);
+    if (!expect(inspection.state==X::OfflineRecoveryState::UnpaidReservation && inspection.plan &&
+        inspection.plan->quote.operationId==9258 &&
+        P::SameSnapshot(inspection.plan->before,p.before) &&
+        X::InspectOfflineRecovery(1257,2).state==X::OfflineRecoveryState::Unverified,
+        "unified offline recovery inspection")) return false;
     if (!expect(recovered && recovered->quote.operationId==9258 &&
         P::SameSnapshot(recovered->before,p.before) && P::SameSnapshot(recovered->after,p.after),
         "durable unpaid reconstruction") ||
@@ -1780,7 +1793,8 @@ bool DurableOfflineReservation()
     auto change=CharacterDatabase.BeginTransaction();
     change->Append("UPDATE characters SET money=39999999 WHERE guid=1257");
     if (!expect(Execute(change),"alter preimage") ||
-        !expect(!X::ReadPendingUnpaidReservation(1257,1,X::RecoveryKind::Expansion),
+        !expect(!X::ReadPendingUnpaidReservation(1257,1,X::RecoveryKind::Expansion) &&
+            X::InspectOfflineRecovery(1257,1).state==X::OfflineRecoveryState::Unverified,
             "changed preimage cannot recover") ||
         !result(attempt([&]{return X::CancelOfflineReservation(*recovered,true);}),
             X::Result::PreconditionRejected,"changed preimage cannot cancel") ||
