@@ -2341,9 +2341,137 @@ static bool RetainedTerminalIntegration()
     return true;
 }
 
+// The previous process creates real-schema holds; a fresh process has
+// no in-memory release authority. This test alone is the stopped-realm
+// executor, restricted to SafeConnection and the disposable fixtures.
+static bool SeedStoppedRealmFixtures()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    namespace Protected=IndividualProgressionProtectedPurchase;
+    using R=decltype(CharacterDatabase)::PurchaseStepResult;
+    auto seed=CharacterDatabase.BeginTransaction();
+    for (uint32 guid=1283;guid<=1287;++guid)
+    {
+        seed->Append(StringFormat("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+            " VALUES ({},93,'AltTest{}',1,1,0,60,40000000,'',0,0)",guid,guid));
+        seed->Append(StringFormat("INSERT INTO character_settings(guid,source,data)"
+            " VALUES ({},'ip_paid_expansion','0 0 0 1 0 0 0 0 ')",guid));
+        seed->Append(StringFormat("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES ({},66007,1)",guid));
+        seed->Append(StringFormat("INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+            " VALUES ({},93,7,1,'SYNTHETIC-STOPPED-REALM',1,1800000000)",guid));
+    }
+    if (!Execute(seed)) return false;
+    auto idle=[]()
+    {
+        auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while (CharacterDatabase.DescribeCharacterWriteDiagnostics().outstanding &&
+            std::chrono::steady_clock::now()<until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    };
+    auto plan=[](uint32 guid)->X::Plan
+    {
+        P::Quote q{9290u+guid-1283u,guid,93,9999,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
+        P::Snapshot before{guid,93,40000000,P::StageBit(7),0,0,true,"0 0 0 1 0 0 0 0 "};
+        return {q,before,*P::ExpectedAfter(q,before,1800000008),1800000008};
+    };
+    // Prior legacy committed effect and deliberately inconsistent unpaid
+    // reservation are useful migration/restart fixtures too.
+    idle();
+    if (X::Submit(plan(1284))!=X::Result::VerifiedCommit ||
+        X::SubmitOfflineReservation(plan(1287),true)!=X::Result::VerifiedCommit)
+        return false;
+    auto changed=CharacterDatabase.BeginTransaction();
+    changed->Append("UPDATE characters SET money=39999999 WHERE guid=1287");
+    if (!Execute(changed)) return false;
+    idle();
+    for (uint32 guid:{1285u,1286u,1283u})
+    {
+        auto p=plan(guid);
+        auto owner=CharacterLoadLease::Acquire(guid);
+        if (!owner) return false;
+        owner.reset();
+        if (guid==1285)
+        {
+            if (Protected::Deliver(p)!=X::OfflineDelivery::Settled) return false;
+            continue;
+        }
+        if (CharacterDatabase.BeginCharacterPurchaseProtection(guid,p.quote.operationId)!=F::BeginResult::Protected)
+            return false;
+        auto dispatch=[&](X::OfflineStepSql const& step,F::Step kind)
+        {
+            return CharacterDatabase.TryAuthorizedPurchaseStepOnce(step.guid,step.operation,kind,
+                step.precondition,step.transaction,step.proof);
+        };
+        if (dispatch(X::BuildOfflineHold(p),F::Step::Hold)!=R::VerifiedCommit) return false;
+        if (guid==1286 &&
+            (dispatch(X::BuildOfflineCancel(p,X::TerminalSlot::Retained),F::Step::Cancel)!=R::VerifiedCommit ||
+             CharacterDatabase.EndCharacterPurchaseProtection(guid,p.quote.operationId)!=F::EndResult::Ended))
+            return false;
+        // 1283 intentionally exits with a verified unpaid hold.
+    }
+    return Predicate("(SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid BETWEEN 1283 AND 1287)=5");
+}
+
+static bool ReconcileStoppedRealmFixtures()
+{
+    namespace Protected=IndividualProgressionProtectedPurchase;
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    using S=Protected::RecoveryState;
+    constexpr S states[]={S::UnpaidReservation,S::CommittedEffect,S::PaidRetained,S::CancelledRetained};
+    auto provider=+[](uint32 g,uint32 account,F::Admission& result)
+    {
+        return Protected::AdmitRetainedSuccessor(g,account,result)==
+            decltype(CharacterDatabase)::PurchaseStepResult::VerifiedCommit;
+    };
+    if (!Predicate("(SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid BETWEEN 1283 AND 1287)=5"))
+        return false;
+    for (uint32 i=0;i<4;++i)
+    {
+        uint32 guid=1283+i;
+        uint64 op=9290+i;
+        auto state=states[i];
+        if (CharacterDatabase.PendingCharacterHoldRelease(guid) ||
+            CharacterLoadLease::AcquireSuccessor(guid,93,provider) ||
+            MayLoadWithoutPendingPurchase(guid,true) ||
+            Protected::InspectRetained(guid,93).state!=state ||
+            Protected::BuildStoppedRealmDisposition(guid,94,op,state) ||
+            Protected::BuildStoppedRealmDisposition(guid,93,op+100,state) ||
+            Protected::BuildStoppedRealmDisposition(guid,93,op,S::Unverified) ||
+            Protected::BuildStoppedRealmDisposition(guid,93,op,states[(i+1)%4]))
+            return false;
+        auto disposition=Protected::BuildStoppedRealmDisposition(guid,93,op,state);
+        if (!disposition || !Predicate(disposition->precondition)) return false;
+        // Only the disposable stopped-realm fixture invokes the generic
+        // idle executor. No production command or automatic startup hook.
+        auto result=CharacterDatabase.TryExclusiveIdleTransactionOnce(
+            disposition->precondition,disposition->transaction,disposition->proof);
+        std::printf("stopped realm fixture %u disposition result %d\n",guid,static_cast<int>(result));
+        if (result!=X::Result::VerifiedCommit || !Predicate(disposition->proof) ||
+            !MayLoadWithoutPendingPurchase(guid,true) ||
+            Protected::BuildStoppedRealmDisposition(guid,93,op,state))
+            return false;
+    }
+    // An inconsistent record remains held; no debit, refund or release.
+    return Protected::InspectRetained(1287,93).state==S::Unverified &&
+        !Protected::BuildStoppedRealmDisposition(1287,93,9294,S::UnpaidReservation) &&
+        !MayLoadWithoutPendingPurchase(1287,true) &&
+        Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1283 AND money=40000000)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1284 AND money=15000000)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1285 AND money=15000000)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1286 AND money=40000000)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1287 AND money=39999999)"
+            " AND (SELECT COUNT(*) FROM ip_alt_resolution WHERE operation_id BETWEEN 9290 AND 9293 AND outcome=1)=2"
+            " AND (SELECT COUNT(*) FROM ip_alt_resolution WHERE operation_id BETWEEN 9290 AND 9293 AND outcome=2)=2"
+            " AND (SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid BETWEEN 1283 AND 1287)=1");
+}
+
 int main(int argc,char** argv)
 {
-    if (argc!=2 || !SafeConnection(argv[1])) return 2;
+    if ((argc!=2 && argc!=3) || !SafeConnection(argv[1]) ||
+        (argc==3 && std::string_view(argv[2])!="--reconcile-disposable-fixtures")) return 2;
     MySQL::Library_Init();
     CharacterDatabase.SetConnectionInfo(argv[1],2,1);
     if (CharacterDatabase.Open() || !CharacterDatabase.PrepareStatements()) return 2;
@@ -2352,6 +2480,13 @@ int main(int argc,char** argv)
         " AND NOT EXISTS (SELECT 1 FROM harness_alt_lease_active WHERE guid=1220)"
         " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1220)"))
     { CharacterDatabase.Close(); MySQL::Library_End(); return 2; }
+
+    if (argc==3)
+    {
+        Check(ReconcileStoppedRealmFixtures(),"fresh process exact stopped-realm dispositions preserve balances and refuse inconsistent hold");
+        CharacterDatabase.Close(); MySQL::Library_End();
+        return failures?1:0;
+    }
 
     SessionLeases leases;
     // Synthetic fixture is exclusive apart from controlled test operations.
@@ -2456,6 +2591,7 @@ int main(int argc,char** argv)
     Check(ProtectedAllServiceDelivery(),"all five protected services retain terminal hold and admit exact successor");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
+    Check(SeedStoppedRealmFixtures(),"seed five prior-process recovery cases for separate disposable process");
     CharacterDatabase.Close(); MySQL::Library_End();
     return failures?1:0;
 }
