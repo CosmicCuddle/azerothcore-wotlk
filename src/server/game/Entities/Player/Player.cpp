@@ -4944,6 +4944,88 @@ void Player::DurabilityPointLossForEquipSlot(EquipmentSlots slot)
         DurabilityPointsLoss(pItem, 1);
 }
 
+bool Player::ResolveDurabilityRepairPrice(Item const* item, float discountMod, bool guildBank, uint32& copper) const
+{
+    if (!item)
+        return false;
+    uint32 const maxDurability = item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY);
+    uint32 const curDurability = item->GetUInt32Value(ITEM_FIELD_DURABILITY);
+    if (RequiresNativeNpcServicePricing() && curDurability > maxDurability)
+        return false;
+    uint32 const lostDurability = maxDurability - curDurability;
+    copper = 0;
+    if (!maxDurability || !lostDurability)
+        return true;
+
+    ItemTemplate const* ditemProto = item->GetTemplate();
+
+    DurabilityCostsEntry const* dcost = sDurabilityCostsStore.LookupEntry(ditemProto->ItemLevel);
+    if (!dcost)
+    {
+        LOG_ERROR("entities.player", "RepairDurability: Wrong item lvl {}", ditemProto->ItemLevel);
+        return false;
+    }
+
+    uint32 dQualitymodEntryId = (ditemProto->Quality + 1) * 2;
+    DurabilityQualityEntry const* dQualitymodEntry = sDurabilityQualityStore.LookupEntry(dQualitymodEntryId);
+    if (!dQualitymodEntry)
+    {
+        LOG_ERROR("entities.player", "RepairDurability: Wrong dQualityModEntry {}", dQualitymodEntryId);
+        return false;
+    }
+
+    uint32 dmultiplier = dcost->multiplier[ItemSubClassToDurabilityMultiplierId(ditemProto->Class, ditemProto->SubClass)];
+    uint32 costs = uint32(lostDurability * dmultiplier * double(dQualitymodEntry->quality_mod));
+
+    costs = uint32(costs * discountMod * sWorld->getRate(RATE_REPAIRCOST));
+
+    if (costs == 0)                                   //fix for ITEM_QUALITY_ARTIFACT
+        costs = 1;
+
+    // Final effective price after legitimate discounts and realm rate.
+    if (!sScriptMgr->OnPlayerFinalRepairPrice(this, item, guildBank, costs))
+        return false;
+    copper = costs;
+    return true;
+}
+
+bool Player::QuoteDurabilityRepair(ObjectGuid itemGuid, float discountMod, bool guildBank, uint32& copper) const
+{
+    copper = 0;
+    if (!RequiresNativeNpcServicePricing() || !sScriptMgr->OnPlayerCanUseRepairFunding(this, guildBank))
+        return false;
+    uint64 total = 0;
+    auto add = [&](Item const* item)
+    {
+        if (!item)
+            return true;
+        uint32 price = 0;
+        if (!ResolveDurabilityRepairPrice(item, discountMod, guildBank, price))
+            return false;
+        total += price;
+        return total <= MAX_MONEY_AMOUNT;
+    };
+    if (itemGuid)
+    {
+        // Match native repair-by-GUID -> position resolution.
+        Item const* item = GetItemByGuid(itemGuid);
+        if (!item || GetItemByPos(item->GetPos()) != item || !add(item))
+            return false;
+    }
+    else
+    {
+        for (uint8 i = EQUIPMENT_SLOT_START; i < INVENTORY_SLOT_ITEM_END; ++i)
+            if (!add(GetItemByPos(INVENTORY_SLOT_BAG_0, i)))
+                return false;
+        for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+            for (uint8 slot = 0; slot < MAX_BAG_SIZE; ++slot)
+                if (!add(GetItemByPos(bag, slot)))
+                    return false;
+    }
+    copper = static_cast<uint32>(total);
+    return true;
+}
+
 uint32 Player::DurabilityRepairAll(bool cost, float discountMod, bool guildBank)
 {
     // No partial guild-funded repair, and no fallback to personal money.
@@ -4983,37 +5065,13 @@ uint32 Player::DurabilityRepair(uint16 pos, bool cost, float discountMod, bool g
 
     if (cost)
     {
+        if (RequiresNativeNpcServicePricing() && curDurability > maxDurability)
+            return TotalCost;
         uint32 LostDurability = maxDurability - curDurability;
         if (LostDurability > 0)
         {
-            ItemTemplate const* ditemProto = item->GetTemplate();
-
-            DurabilityCostsEntry const* dcost = sDurabilityCostsStore.LookupEntry(ditemProto->ItemLevel);
-            if (!dcost)
-            {
-                LOG_ERROR("entities.player", "RepairDurability: Wrong item lvl {}", ditemProto->ItemLevel);
-                return TotalCost;
-            }
-
-            uint32 dQualitymodEntryId = (ditemProto->Quality + 1) * 2;
-            DurabilityQualityEntry const* dQualitymodEntry = sDurabilityQualityStore.LookupEntry(dQualitymodEntryId);
-            if (!dQualitymodEntry)
-            {
-                LOG_ERROR("entities.player", "RepairDurability: Wrong dQualityModEntry {}", dQualitymodEntryId);
-                return TotalCost;
-            }
-
-            uint32 dmultiplier = dcost->multiplier[ItemSubClassToDurabilityMultiplierId(ditemProto->Class, ditemProto->SubClass)];
-            uint32 costs = uint32(LostDurability * dmultiplier * double(dQualitymodEntry->quality_mod));
-
-            costs = uint32(costs * discountMod * sWorld->getRate(RATE_REPAIRCOST));
-
-            if (costs == 0)                                   //fix for ITEM_QUALITY_ARTIFACT
-                costs = 1;
-
-            // Final effective price after legitimate discounts and realm
-            // rate. Veto before debit, guild withdrawal or durability change.
-            if (!sScriptMgr->OnPlayerFinalRepairPrice(this, item, guildBank, costs))
+            uint32 costs = 0;
+            if (!ResolveDurabilityRepairPrice(item, discountMod, guildBank, costs))
                 return TotalCost;
 
             if (guildBank)
@@ -10523,6 +10581,71 @@ void Player::SetRestBonus(float restBonusNew)
     SetUInt32Value(PLAYER_REST_STATE_EXPERIENCE, uint32(_restBonus));
 }
 
+bool Player::ResolveNpcTaxiFares(Creature const* npc, float discount, std::vector<uint32>& fares, bool& quoted) const
+{
+    if (!npc || fares.empty())
+        return false;
+    for (auto& cost : fares)
+    {
+        double const rounded = std::ceil(cost * discount);
+        cost = rounded >= 0.0 && rounded <= MAX_MONEY_AMOUNT ?
+            static_cast<uint32>(rounded) : MAX_MONEY_AMOUNT + 1u;
+    }
+    auto const legCount = fares.size();
+    quoted = false;
+    if (!sScriptMgr->OnPlayerFinalTaxiFares(this, npc, fares, quoted))
+        return false;
+    if (RequiresNativeNpcServicePricing() && !quoted)
+        return false;
+    if (!quoted)
+        return true;
+    if (fares.size() != legCount)
+        return false;
+    uint64 total = 0;
+    for (auto cost : fares)
+    {
+        total += cost;
+        if (total > MAX_MONEY_AMOUNT)
+            return false;
+    }
+    return true;
+}
+
+bool Player::QuoteNpcTaxiRoute(Creature* npc, std::vector<uint32> const& nodes, uint32& total, std::vector<uint32>& fares)
+{
+    total = 0;
+    fares.clear();
+    if (!RequiresNativeNpcServicePricing() || !npc || nodes.size() < 2 || nodes.size() > TaxiMaskSize * 32u ||
+        GetNPCIfCanInteractWith(npc->GetGUID(), UNIT_NPC_FLAG_FLIGHTMASTER) != npc ||
+        nodes.front() != sObjectMgr->GetNearestTaxiNode(*npc, GetTeamId(true)))
+        return false;
+    std::vector<uint32> candidate;
+    candidate.reserve(nodes.size() - 1);
+    for (std::size_t i = 0; i < nodes.size(); ++i)
+    {
+        uint32 const node = nodes[i];
+        if (!node || node > TaxiMaskSize * 32u || !sTaxiNodesStore.LookupEntry(node) ||
+            (!isTaxiCheater() && !m_taxi.IsTaximaskNodeKnown(node)))
+            return false;
+        if (!i)
+            continue;
+        uint32 path = 0, cost = 0;
+        sObjectMgr->GetTaxiPath(nodes[i - 1], node, path, cost);
+        if (!path)
+            return false;
+        candidate.push_back(cost);
+    }
+    bool quoted = false;
+    if (!ResolveNpcTaxiFares(npc, GetReputationPriceDiscount(npc), candidate, quoted) || !quoted)
+        return false;
+    uint64 sum = 0;
+    for (auto cost : candidate)
+        sum += cost;
+    total = static_cast<uint32>(sum);
+    fares = std::move(candidate);
+    return true;
+}
+
 bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc /*= nullptr*/, uint32 spellid /*= 1*/)
 {
     if (nodes.size() < 2)
@@ -10672,14 +10795,8 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
         m_taxi.SetFlightMasterFactionTemplateId(npc->GetFaction());
         // Retain ordinary aggregate rounding unless a script explicitly
         // supplies a frozen route quote. Use the native per-leg discount.
-        for (auto& cost : legCosts)
-        {
-            double const rounded = std::ceil(cost * discount);
-            cost = rounded >= 0.0 && rounded <= MAX_MONEY_AMOUNT ?
-                static_cast<uint32>(rounded) : MAX_MONEY_AMOUNT + 1u;
-        }
         bool useQuotedFares = false;
-        if (!sScriptMgr->OnPlayerFinalTaxiFares(this, npc, legCosts, useQuotedFares))
+        if (!ResolveNpcTaxiFares(npc, discount, legCosts, useQuotedFares))
         {
             GetSession()->SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
             m_taxi.ClearTaxiDestinations();

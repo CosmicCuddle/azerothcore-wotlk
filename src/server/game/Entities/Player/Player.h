@@ -1161,6 +1161,9 @@ public:
     void InitTaxiNodesForLevel() { m_taxi.InitTaxiNodesForLevel(getRace(), getClass(), GetLevel()); }
     bool ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc = nullptr, uint32 spellid = 1);
     bool ActivateTaxiPathTo(uint32 taxi_path_id, uint32 spellid = 1);
+    // Read-only route quote for the opt-in native pricing interface.
+    bool QuoteNpcTaxiRoute(Creature* npc, std::vector<uint32> const& nodes, uint32& total, std::vector<uint32>& fares);
+    bool ResolveNpcTaxiFares(Creature const* npc, float discount, std::vector<uint32>& fares, bool& quoted) const;
     void CleanupAfterTaxiFlight();
     void ContinueTaxiFlight();
     void SendTaxiNodeStatusMultiple();
@@ -2099,6 +2102,10 @@ public:
     void DurabilityPointLossForEquipSlot(EquipmentSlots slot);
     uint32 DurabilityRepairAll(bool cost, float discountMod, bool guildBank);
     uint32 DurabilityRepair(uint16 pos, bool cost, float discountMod, bool guildBank);
+    // The caller must supply the effective NPC discount, including existing
+    // repair-specific scripts; this API does not run interaction hooks.
+    bool QuoteDurabilityRepair(ObjectGuid itemGuid, float discountMod, bool guildBank, uint32& copper) const;
+    bool ResolveDurabilityRepairPrice(Item const* item, float discountMod, bool guildBank, uint32& copper) const;
 
     void UpdateMirrorTimers();
     void StopMirrorTimers()
