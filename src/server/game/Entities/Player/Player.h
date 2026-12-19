@@ -1091,6 +1091,9 @@ struct PendingSpellCastRequest
 
 class Player : public Unit, public GridObject<Player>
 {
+    // First member: keep ownership through the destructor's save hooks
+    // and other member destruction, not merely while a session is attached.
+    std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _characterWriteLease;
     friend class WorldSession;
     friend class CinematicMgr;
     friend void Item::AddToUpdateQueueOf(Player* player);

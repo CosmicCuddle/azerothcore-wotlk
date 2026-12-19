@@ -32,6 +32,7 @@
 #include "GossipDef.h"
 #include "QueryHolder.h"
 #include "CharacterLoginSubmission.h"
+#include "CharacterLoadLease.h"
 #include "ManagedSessionAttachment.h"
 #include "ControlledRelogOffer.h"
 #include "Packet.h"
@@ -316,6 +317,10 @@ public:
 private:
     friend class WorldSession;
     Acore::CharacterWriteOrdering::LoginSubmission _submission;
+    // The callback consumes this only after the exact submission binds.
+    // A cancelled/dropped holder keeps ownership until worker destruction.
+    mutable std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _writeLease;
+    bool _requiresWriteLease=false;
     uint32 _accountId;
     ObjectGuid _guid;
 };

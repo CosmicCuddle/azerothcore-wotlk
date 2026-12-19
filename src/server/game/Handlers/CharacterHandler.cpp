@@ -867,9 +867,25 @@ SQLQueryHolderCallback* WorldSession::TryQueueCharacterLoginQuery(std::shared_pt
         return nullptr;
     auto const mode = sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false)
         ? Mode::ExperimentalSnapshot : Mode::Legacy;
-    if (!_loginSubmissionOwner.Begin(holder->_submission,mode))
+    if (holder->_requiresWriteLease || holder->_writeLease)
         return nullptr;
-    // This is still NOT durable admission. No managed purchases.
+    if (mode == Mode::ExperimentalSnapshot)
+    {
+        auto guid=holder->GetGuid().GetCounter();
+        if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid,true))
+            return nullptr;
+        holder->_writeLease=Acore::CharacterWriteOrdering::CharacterLoadLease::Acquire(guid);
+        if (!holder->_writeLease)
+            return nullptr;
+        holder->_requiresWriteLease=true;
+    }
+    if (!_loginSubmissionOwner.Begin(holder->_submission,mode))
+    {
+        holder->_writeLease.reset();
+        return nullptr;
+    }
+    // Scope the exact experimental snapshot through Player lifetime.
+    // This is still NOT durable payment authority. No managed purchases.
     if (mode == Mode::ExperimentalSnapshot)
         return &AddQueryHolderCallback(CharacterDatabase.DelayQueryHolderSnapshotOnce(std::move(holder)));
     return &AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(std::move(holder)));
@@ -934,7 +950,18 @@ void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
         return;
     }
 
+    if (holder._requiresWriteLease && (!holder._writeLease ||
+        holder._writeLease->Token().guid!=playerGuid.GetCounter() ||
+        holder.GetAccountId()!=GetAccountId()))
+    {
+        m_playerLoading=false;
+        KickPlayer("Character login ownership rejected");
+        return;
+    }
     Player* pCurrChar = new Player(this);
+    // Transfer only from this consumed, verified holder. Failed loading
+    // deletes the Player, and the lease retires with its lifetime.
+    pCurrChar->_characterWriteLease=std::move(holder._writeLease);
     // for send server info and strings (config)
     ChatHandler chH = ChatHandler(pCurrChar->GetSession());
 
