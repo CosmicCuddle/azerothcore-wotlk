@@ -1,6 +1,7 @@
 // Deferred C++ source tests; no native build authorized.
 #include "../../src/server/database/Database/CharacterWriteOrdering.h"
 #include "../../src/server/game/Server/ControlledRelogOffer.h"
+#include "../../src/server/game/Entities/Player/PersonalXPAwardCap.h"
 #include <cassert>
 #include <atomic>
 #include <thread>
@@ -8,6 +9,25 @@ using namespace Acore::CharacterWriteOrdering;
 
 int main()
 {
+    // Exercise the actual reduced-cap award loop, including oversized
+    // awards, bonus XP, no banked overflow, and a rejected level grant.
+    for (uint32_t cap : {60u,70u})
+    {
+        uint32_t level=cap-1;
+        unsigned grants=0;
+        auto remaining=Acore::PersonalXPAwardCap::Apply(900,4000,8000,cap,
+            [&]{return level;},[]{return 1000u;},
+            [&](uint32_t target){level=target;++grants;});
+        assert(level==cap && grants==1 && remaining==0);
+        remaining=Acore::PersonalXPAwardCap::Apply(0,4000,8000,cap,
+            [&]{return level;},[]{return 1000u;},
+            [&](uint32_t target){level=target;++grants;});
+        assert(level==cap && grants==1 && remaining==0);
+        level=cap-1;
+        remaining=Acore::PersonalXPAwardCap::Apply(900,4000,0,cap,
+            [&]{return level;},[]{return 1000u;},[](uint32_t){});
+        assert(level==cap-1 && remaining==999);
+    }
     ControlledRelogOffer offer;
     auto now=ControlledRelogOffer::Clock::time_point{};
     auto first=offer.Stage(1,100,200,300,0,now);
