@@ -886,7 +886,7 @@ SQLQueryHolderCallback* WorldSession::TryQueueCharacterLoginQuery(std::shared_pt
         return nullptr;
     auto const mode = sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false)
         ? Mode::ExperimentalSnapshot : Mode::Legacy;
-    if (holder->_requiresWriteLease || holder->_writeLease)
+    if (holder->_requiresWriteLease || holder->_writeLease || _loginSubmissionOwner.HasPending())
         return nullptr;
     if (mode == Mode::ExperimentalSnapshot)
     {

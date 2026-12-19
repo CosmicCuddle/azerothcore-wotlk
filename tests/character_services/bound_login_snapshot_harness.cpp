@@ -2132,18 +2132,30 @@ static bool RetainedTerminalIntegration()
             submitRelease(release,op+100)!=R::NotAuthorized || admission.Allowed() ||
             submitRelease(wrong,op)!=R::PreconditionRejected || admission.Allowed() ||
             !Predicate(terminal.proof) || MayLoadWithoutPendingPurchase(guid,false)) return false;
+        auto provider=+[](uint32 g,uint32 account,F::Admission& result)
+        {
+            return Protected::AdmitRetainedSuccessor(g,account,result)==R::VerifiedCommit;
+        };
         if (Protected::AdmitRetainedSuccessor(guid,2,admission)!=R::PreconditionRejected || admission.Allowed() ||
-            attempt([&]{return Protected::AdmitRetainedSuccessor(guid,1,admission);})!=R::VerifiedCommit || !admission.Allowed() ||
-            admission.result!=F::AdmitResult::SuccessorAdmitted || !Predicate(release.proof) ||
+            CharacterLoadLease::AcquireSuccessor(guid,1,nullptr) ||
+            CharacterLoadLease::AcquireSuccessor(guid,2,provider) ||
+            !Predicate(terminal.proof)) return false;
+        // Same factory as the real login path; takes the token issued by
+        // atomic release instead of calling ordinary admission again.
+        auto successor=CharacterLoadLease::AcquireSuccessor(guid,1,provider);
+        if (!successor || !Predicate(release.proof) ||
             CharacterDatabase.PendingCharacterHoldRelease(guid) ||
-            !MayLoadWithoutPendingPurchase(guid,true)) return false;
+            !MayLoadWithoutPendingPurchase(guid,true) ||
+            CharacterLoadLease::Acquire(guid) ||
+            CharacterLoadLease::AcquireSuccessor(guid,1,provider)) return false;
+        auto successorToken=successor->Token();
         // A normal prepared gold save carries the producer's exact epoch
         // through the existing commit API, without any caller-supplied token.
         auto const balance=(paid?after->money:before.money)+1000;
         auto* fresh=CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
         fresh->SetData(0,balance);
         fresh->SetData(1,guid);
-        fresh->BindCharacterWriteToken(admission.token);
+        fresh->BindCharacterWriteToken(successorToken);
         auto current=CharacterDatabase.BeginTransaction();
         current->Append(fresh);
         if (!Execute(current) || !Predicate(StringFormat(
@@ -2153,13 +2165,13 @@ static bool RetainedTerminalIntegration()
         auto* mixed=CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
         mixed->SetData(0,balance+1);
         mixed->SetData(1,guid);
-        mixed->BindCharacterWriteToken(admission.token);
+        mixed->BindCharacterWriteToken(successorToken);
         staleWrite->Append(mixed);
-        if (CharacterDatabase.AsyncCommitCharacterTransaction(staleWrite,{admission.token}).m_future.get() ||
+        if (CharacterDatabase.AsyncCommitCharacterTransaction(staleWrite,{successorToken}).m_future.get() ||
             !Predicate(StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND money={})",guid,balance)) ||
-            !CharacterDatabase.BlocksCharacterAdmission(guid) ||
-            CharacterDatabase.ReleaseCharacterLoad(admission.token)!=F::ReleaseResult::Released ||
-            Protected::AdmitRetainedSuccessor(guid,1,admission)!=R::NotAuthorized || admission.Allowed()) return false;
+            !CharacterDatabase.BlocksCharacterAdmission(guid)) return false;
+        successor.reset();
+        if (Protected::AdmitRetainedSuccessor(guid,1,admission)!=R::NotAuthorized || admission.Allowed()) return false;
         std::printf("retained terminal %s exact successor release and statement token PASS\n",paid?"paid":"cancelled");
     }
     return true;
