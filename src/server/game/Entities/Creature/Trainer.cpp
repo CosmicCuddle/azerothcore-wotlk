@@ -86,11 +86,14 @@ namespace Trainer
 
         // Apply final player-specific price to the offers that will actually
         // be sent. Never recreate an offer removed by an existing script.
-        std::erase_if(trainerList.Spells, [&](auto& offer)
+        for (auto it = trainerList.Spells.begin(); it != trainerList.Spells.end();)
         {
-            return !sScriptMgr->OnPlayerFinalTrainerPrice(player, npc, AsUnderlyingType(_type),
-                static_cast<uint32>(offer.SpellID), offer.MoneyCost);
-        });
+            if (!sScriptMgr->OnPlayerFinalTrainerPrice(player, npc, AsUnderlyingType(_type),
+                static_cast<uint32>(it->SpellID), it->MoneyCost))
+                it = trainerList.Spells.erase(it);
+            else
+                ++it;
+        }
         player->SendDirectMessage(trainerList.Write());
     }
 
