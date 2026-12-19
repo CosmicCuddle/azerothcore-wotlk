@@ -82,3 +82,8 @@ if(DEFINED ALT_PROGRESSION_EARNED_SOURCE AND NOT "${ALT_PROGRESSION_EARNED_SOURC
   target_include_directories(alt_bound_login_snapshot_harness PRIVATE "${ALT_PROGRESSION_EARNED_SOURCE}/src")
   target_compile_definitions(alt_bound_login_snapshot_harness PRIVATE COSMIC_TEST_BOUND_EARNED_EVIDENCE=1)
 endif()
+
+# Exact isolated forward-trust occurrence persistence test; not installed.
+alt_progression_test(alt_trusted_occurrence_harness
+  "${CMAKE_CURRENT_LIST_DIR}/trusted_occurrence_harness.cpp" TRUE)
+target_include_directories(alt_trusted_occurrence_harness PRIVATE "${CMAKE_SOURCE_DIR}/src/server/database/Database")
