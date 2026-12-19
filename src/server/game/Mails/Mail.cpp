@@ -186,13 +186,40 @@ void MailDraft::SendReturnToSender(uint32 /*sender_acc*/, ObjectGuid::LowType se
 
 void MailDraft::SendMailTo(CharacterDatabaseTransaction trans, MailReceiver const& receiver, MailSender const& sender, MailCheckMask checked, uint32 deliver_delay, uint32 custom_expiration, bool deleteMailItemsFromDB, bool sendMail)
 {
+    SendMailToInternal(trans, receiver, sender, checked, deliver_delay, custom_expiration,
+        deleteMailItemsFromDB, sendMail, false);
+}
+
+bool MailDraft::SendMailToWithCommit(CharacterDatabaseTransaction trans, MailReceiver const& receiver,
+    MailSender const& sender, MailCheckMask checked)
+{
+    // New items and simple mails only. Existing mail API remains unchanged.
+    if (!trans || !receiver.GetPlayer() || m_mailTemplateId || m_items.empty() || m_money || m_COD)
+    {
+        deleteIncludedItems(CharacterDatabaseTransaction(nullptr));
+        return false;
+    }
+    return SendMailToInternal(trans, receiver, sender, checked, 0, 0, false, true, true);
+}
+
+bool MailDraft::SendMailToInternal(CharacterDatabaseTransaction trans, MailReceiver const& receiver,
+    MailSender const& sender, MailCheckMask checked, uint32 deliver_delay, uint32 custom_expiration,
+    bool deleteMailItemsFromDB, bool sendMail, bool commitBeforePublish)
+{
     sScriptMgr->OnBeforeMailDraftSendMailTo(this, receiver, sender, checked, deliver_delay, custom_expiration, deleteMailItemsFromDB, sendMail);
+
+    if (commitBeforePublish && (deleteMailItemsFromDB || !sendMail || m_items.empty() ||
+        m_mailTemplateId || m_money || m_COD))
+    {
+        deleteIncludedItems(CharacterDatabaseTransaction(nullptr));
+        return false; // Do not commit the caller's claim when a hook rejects delivery.
+    }
 
     if (deleteMailItemsFromDB) // can be changed in the hook
         deleteIncludedItems(trans, true);
 
     if (!sendMail) // can be changed in the hook
-        return;
+        return false;
 
     Player* pReceiver = receiver.GetPlayer();               // can be nullptr
 
@@ -259,6 +286,14 @@ void MailDraft::SendMailTo(CharacterDatabaseTransaction trans, MailReceiver cons
         trans->Append(stmt);
     }
 
+    if (commitBeforePublish && !CharacterDatabase.DirectCommitTransactionWithResult(trans))
+    {
+        // COMMIT may be ambiguous. No live mailbox mutation: caller must
+        // reconcile via relog, not retry blindly.
+        deleteIncludedItems(CharacterDatabaseTransaction(nullptr));
+        return false;
+    }
+
     sMailMgr->OnMailSent(receiver.GetPlayerGUIDLow());
 
     // For online receiver update in game mail status and data
@@ -309,4 +344,5 @@ void MailDraft::SendMailTo(CharacterDatabaseTransaction trans, MailReceiver cons
     {
         deleteIncludedItems(CharacterDatabaseTransaction(nullptr));
     }
+    return true;
 }
