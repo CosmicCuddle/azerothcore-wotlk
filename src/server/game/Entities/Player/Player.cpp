@@ -11127,6 +11127,7 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
     uint32 price = 0;
     if (crItem->IsGoldRequired(pProto) && pProto->BuyPrice > 0) //Assume price cannot be negative (do not know why it is int32)
     {
+        uint8 const requestedCount = count;
         uint32 maxCount = MAX_MONEY_AMOUNT / pProto->BuyPrice;
         if ((uint32)count > maxCount)
         {
@@ -11136,7 +11137,25 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
         price = pProto->BuyPrice * count; //it should not exceed MAX_MONEY_AMOUNT
 
         // reputation discount
-        price = uint32(std::floor(price * GetReputationPriceDiscount(creature)));
+        float const discount = GetReputationPriceDiscount(creature);
+        price = uint32(std::floor(price * discount));
+        uint32 bundlePrice = uint32(std::floor(pProto->BuyPrice * discount));
+        bool useBundlePrice = false;
+        if (!sScriptMgr->OnPlayerFinalVendorPrice(this, creature, pProto, crItem->ExtendedCost, bundlePrice, useBundlePrice))
+        {
+            SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item, 0);
+            return false;
+        }
+        if (useBundlePrice)
+        {
+            uint64 const total = uint64(bundlePrice) * requestedCount;
+            if (requestedCount != count || total > MAX_MONEY_AMOUNT)
+            {
+                SendBuyError(BUY_ERR_NOT_ENOUGHT_MONEY, creature, item, 0);
+                return false;
+            }
+            price = uint32(total);
+        }
 
         if (!HasEnoughMoney(price))
         {

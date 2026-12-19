@@ -38,6 +38,7 @@ namespace WorldPackets::NPC
 }
 
 struct ReputationRewardContext;
+struct ItemTemplate;
 
 enum PlayerHook
 {
@@ -254,6 +255,7 @@ enum PlayerHook
     PLAYERHOOK_LIMIT_XP_LEVEL,
     PLAYERHOOK_CAN_LOAD_PERSISTENT_STATE,
     PLAYERHOOK_FINAL_TRAINER_PRICE,
+    PLAYERHOOK_FINAL_VENDOR_PRICE,
     PLAYERHOOK_END
 };
 
@@ -1013,6 +1015,10 @@ public:
     // Final effective copper price, shared by trainer list and debit. A veto
     // must not be undone. Does not replace existing offer/eligibility hooks.
     virtual bool OnPlayerFinalTrainerPrice(Player const* /*player*/, Creature const* /*trainer*/, uint32 /*trainerType*/, uint32 /*spellId*/, int32& /*cost*/) { return true; }
+
+    // Final per-BuyCount vendor quote. Opt in to quote-times-quantity debit only
+    // for explicitly handled characters; return false to refuse the offer.
+    virtual bool OnPlayerFinalVendorPrice(Player const* /*player*/, Creature const* /*vendor*/, ItemTemplate const* /*item*/, uint32 /*extendedCost*/, uint32& /*bundlePrice*/, bool& /*useBundlePrice*/) { return true; }
 
     /**
      * @brief This hook is called when a trainer resolves the state of one of its spells for a

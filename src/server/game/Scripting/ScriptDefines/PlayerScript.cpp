@@ -1070,6 +1070,12 @@ bool ScriptMgr::OnPlayerFinalTrainerPrice(Player const* player, Creature const* 
         !script->OnPlayerFinalTrainerPrice(player, trainer, trainerType, spellId, cost));
 }
 
+bool ScriptMgr::OnPlayerFinalVendorPrice(Player const* player, Creature const* vendor, ItemTemplate const* item, uint32 extendedCost, uint32& bundlePrice, bool& useBundlePrice)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_FINAL_VENDOR_PRICE,
+        !script->OnPlayerFinalVendorPrice(player, vendor, item, extendedCost, bundlePrice, useBundlePrice));
+}
+
 void ScriptMgr::OnPlayerGetTrainerSpellState(Player const* player, uint32 trainerId, uint32 spellId, Trainer::SpellState& state)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GET_TRAINER_SPELL_STATE, script->OnPlayerGetTrainerSpellState(player, trainerId, spellId, state));
