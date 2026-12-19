@@ -99,41 +99,75 @@ namespace Trainer
 
     void Trainer::TeachSpell(Creature* npc, Player* player, uint32 spellId)
     {
+        TeachSpellInternal(npc, player, spellId, nullptr);
+    }
+
+    bool Trainer::ResolvePayablePrice(Creature* npc, Player* player, Spell const* trainerSpell, int32& moneyCost, bool& verifyDirectLearning) const
+    {
+        float reputationDiscount = player->GetReputationPriceDiscount(npc);
+        moneyCost = int32(trainerSpell->MoneyCost * reputationDiscount);
+        bool allowed = true;
+        verifyDirectLearning = false;
+        uint32 const spellId = trainerSpell->SpellId;
+        sScriptMgr->OnPlayerModifyTrainerOffer(player, npc, spellId, trainerSpell->MoneyCost, true, allowed, moneyCost, verifyDirectLearning);
+        if (!allowed || (verifyDirectLearning && (moneyCost < 0 || trainerSpell->IsCastable() || player->HasSpell(spellId))))
+            return false;
+        return sScriptMgr->OnPlayerFinalTrainerPrice(player, npc, AsUnderlyingType(_type), spellId, moneyCost);
+    }
+
+    bool Trainer::QuotePayableSpell(Creature* npc, Player* player, uint32 spellId, uint32& copper) const
+    {
+        if (!npc || !player || player->GetNPCIfCanInteractWith(npc->GetGUID(), UNIT_NPC_FLAG_TRAINER) != npc ||
+            !IsTrainerValidForPlayer(player))
+            return false;
+        auto const* spell = GetSpell(spellId);
+        if (!spell || !CanTeachSpell(player, spell))
+            return false;
+        int32 cost = 0;
+        bool direct = false;
+        if (!ResolvePayablePrice(npc, player, spell, cost, direct) || cost < 0)
+            return false;
+        copper = static_cast<uint32>(cost);
+        return true;
+    }
+
+    bool Trainer::TryTeachQuotedSpell(Creature* npc, Player* player, uint32 spellId, uint32 expectedCopper)
+    {
+        if (!npc || !player || player->GetNPCIfCanInteractWith(npc->GetGUID(), UNIT_NPC_FLAG_TRAINER) != npc)
+            return false;
+        return TeachSpellInternal(npc, player, spellId, &expectedCopper);
+    }
+
+    bool Trainer::TeachSpellInternal(Creature* npc, Player* player, uint32 spellId, uint32 const* expectedCopper)
+    {
         if (!IsTrainerValidForPlayer(player))
-            return;
+            return false;
 
         Spell const* trainerSpell = GetSpell(spellId);
         if (!trainerSpell)
         {
             SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
-            return;
+            return false;
         }
 
         if (!CanTeachSpell(player, trainerSpell))
         {
             SendTeachFailure(npc, player, spellId, FailReason::NotEnoughSkill);
-            return;
+            return false;
         }
 
-        float reputationDiscount = player->GetReputationPriceDiscount(npc);
-        int32 moneyCost = int32(trainerSpell->MoneyCost * reputationDiscount);
-        bool allowed = true;
+        int32 moneyCost = 0;
         bool verifyDirectLearning = false;
-        sScriptMgr->OnPlayerModifyTrainerOffer(player, npc, spellId, trainerSpell->MoneyCost, true, allowed, moneyCost, verifyDirectLearning);
-        if (!allowed || (verifyDirectLearning && (moneyCost < 0 || trainerSpell->IsCastable() || player->HasSpell(spellId))))
+        if (!ResolvePayablePrice(npc, player, trainerSpell, moneyCost, verifyDirectLearning) ||
+            (expectedCopper && (moneyCost < 0 || static_cast<uint32>(moneyCost) != *expectedCopper)))
         {
             SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
-            return;
-        }
-        if (!sScriptMgr->OnPlayerFinalTrainerPrice(player, npc, AsUnderlyingType(_type), spellId, moneyCost))
-        {
-            SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
-            return;
+            return false;
         }
         if (!player->HasEnoughMoney(moneyCost))
         {
             SendTeachFailure(npc, player, spellId, FailReason::NotEnoughMoney);
-            return;
+            return false;
         }
 
         player->ModifyMoney(-moneyCost);
@@ -153,12 +187,13 @@ namespace Trainer
         {
             player->ModifyMoney(moneyCost);
             SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
-            return;
+            return false;
         }
 
         SendTeachSucceeded(npc, player, spellId);
 
         sScriptMgr->OnPlayerAfterTrainSpell(player, npc, spellId);
+        return true;
     }
 
     Spell const* Trainer::GetSpell(uint32 spellId) const

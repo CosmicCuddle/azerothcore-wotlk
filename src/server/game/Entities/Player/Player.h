@@ -1595,6 +1595,9 @@ public:
     // Does not disable ordinary AI actions or persist a second source of truth.
     void SetAutomatedMaintenanceBlocked(bool blocked) { m_automatedMaintenanceBlocked = blocked; }
     [[nodiscard]] bool IsAutomatedMaintenanceBlocked() const { return m_automatedMaintenanceBlocked; }
+    // Derived from the active persistent pricing profile, not independently saved.
+    void SetNativeNpcServicePricingRequired(bool required) { m_nativeNpcServicePricingRequired = required; }
+    [[nodiscard]] bool RequiresNativeNpcServicePricing() const { return m_nativeNpcServicePricingRequired; }
 
     [[nodiscard]] bool isBeingLoaded() const override;
 
@@ -3123,6 +3126,7 @@ private:
     bool m_preserveMalformedPaidSettingsRow = false;
     bool m_rejectLoadFromDB = false;
     bool m_automatedMaintenanceBlocked = false;
+    bool m_nativeNpcServicePricingRequired = false;
 
     Seconds m_creationTime;
 

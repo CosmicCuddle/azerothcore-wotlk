@@ -72,12 +72,17 @@ namespace Trainer
             void SendSpells(Creature* npc, Player* player, LocaleConstant locale) const;
             bool CanTeachSpell(Player const* player, Spell const* trainerSpell) const;
             void TeachSpell(Creature* npc, Player* player, uint32 spellId);
+            // Native payable offer and purchase receipt for delegated NPC training.
+            bool QuotePayableSpell(Creature* npc, Player* player, uint32 spellId, uint32& copper) const;
+            bool TryTeachQuotedSpell(Creature* npc, Player* player, uint32 spellId, uint32 expectedCopper);
 
             [[nodiscard]] Type GetTrainerType() const { return _type; }
             [[nodiscard]] uint32 GetTrainerRequirement() const { return _requirement; }
             bool IsTrainerValidForPlayer(Player const* player) const;
 
             private:
+            bool TeachSpellInternal(Creature* npc, Player* player, uint32 spellId, uint32 const* expectedCopper);
+            bool ResolvePayablePrice(Creature* npc, Player* player, Spell const* trainerSpell, int32& moneyCost, bool& verifyDirectLearning) const;
             SpellState GetSpellState(Player const* player, Spell const* trainerSpell) const;
             SpellState GetDefaultSpellState(Player const* player, Spell const* trainerSpell) const;
             void SendTeachFailure(Creature const* npc, Player const* player, uint32 spellId, FailReason reason) const;
