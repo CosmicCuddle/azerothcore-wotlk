@@ -158,6 +158,16 @@ void ScriptMgr::OnPlayerGiveXP(Player* player, uint32& amount, Unit* victim, uin
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_FINAL_XP, script->OnPlayerFinalXP(player, baseAmount, amount, victim, xpSource));
 }
 
+void ScriptMgr::OnPlayerLimitXPLevel(Player* player, uint32& maxLevel)
+{
+    for (auto const& script : ScriptRegistry<PlayerScript>::EnabledHooks[PLAYERHOOK_LIMIT_XP_LEVEL])
+    {
+        uint32 proposed = maxLevel;
+        script->OnPlayerLimitXPLevel(player, proposed);
+        maxLevel = std::min(maxLevel, proposed);
+    }
+}
+
 bool ScriptMgr::OnPlayerReputationChange(Player* player, uint32 factionID, int32& standing, bool incremental)
 {
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_REPUTATION_CHANGE, !script->OnPlayerReputationChange(player, factionID, standing, incremental));
