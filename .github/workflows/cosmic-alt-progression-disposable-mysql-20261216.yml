@@ -336,7 +336,7 @@ jobs:
           echo 'PASS prior-process recovery dispositions'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of twenty-four actual runtime translation units (no worldserver build)
+      - name: Isolated syntax checks of twenty-five actual runtime translation units (no worldserver build)
         if: steps.pins.outputs.mode == 'runtime'
         shell: bash
         run: |
@@ -383,6 +383,7 @@ jobs:
               "modules/mod-individual-progression/src/IndividualProgressionAwareness.cpp",
               "modules/mod-character-services/src/CharacterServices.cpp",
               "modules/mod-playerbots/src/Bot/PlayerbotMgr.cpp",
+              "modules/mod-playerbots/src/Ai/Base/Actions/HireAction.cpp",
           ]
           entries = json.loads((build/"compile_commands.json").read_text())
           def check(relative):
@@ -409,6 +410,6 @@ jobs:
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS twenty-four runtime syntax checks; no objects, links or server build",flush=True)
+          print("PASS twenty-five runtime syntax checks; no objects, links or server build",flush=True)
           PY
 # Trigger approved isolated MySQL testing
