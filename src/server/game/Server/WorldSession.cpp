@@ -408,6 +408,11 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
     // to move to the offline-session pool. Keep this session in the manager
     // until its exact final-save future terminates. Do not run other packet
     // handlers, script callbacks or purchase delivery on an abandoned socket.
+    // Unknown submission outcome: keep the exact account guard even
+    // after the socket closes. Do not process packets or other callbacks.
+    if (fromWorldManager && updater.ProcessUnsafe() && !GetPlayer() &&
+        _controlledRelogSave.phase==ControlledRelogPhase::Quarantined)
+        return true;
     if (fromWorldManager && updater.ProcessUnsafe() && !GetPlayer() &&
         IsSocketClosed() && _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave)
     {
@@ -1678,6 +1683,8 @@ bool WorldSession::HasControlledRelogSavePending() const
 
 void WorldSession::CancelControlledRelogSave()
 {
+    // Do not let a generic cancellation release an unknown submission.
+    if (_controlledRelogSave.phase==ControlledRelogPhase::Quarantined) return;
     // Cancellation is not cancellation of already submitted DB work.
     if (_controlledRelogSave.phase==ControlledRelogPhase::WaitingSave &&
         ((_controlledRelogSave.finalSave && _controlledRelogSave.finalSave->valid()) ||
@@ -1689,10 +1696,12 @@ void WorldSession::CancelControlledRelogSave()
     _controlledRelogSave={};
 }
 
-bool WorldSession::QueueControlledRelogSave(uint64 operationId,bool (*revalidate)(Player*,uint64))
+bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRevalidate revalidate,
+    ControlledRelogDeliver deliver)
 {
     auto* player=GetPlayer();
     if (!operationId || !revalidate || !player || HasControlledRelogSavePending() ||
+        (deliver && !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false)) ||
         _exclusiveReferenceChoice.eligible || _managedReferencePreviewPending ||
         _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
         CanRequestManagedReferenceChoice() ||
@@ -1708,7 +1717,8 @@ bool WorldSession::QueueControlledRelogSave(uint64 operationId,bool (*revalidate
     _controlledRelogSave.generation=_altOwnerAttachmentGeneration;
     _controlledRelogSave.guid=player->GetGUID().GetCounter();
     _controlledRelogSave.account=GetAccountId();
-    _controlledRelogSave.revalidate=revalidate;
+    _controlledRelogSave.revalidate=std::move(revalidate);
+    _controlledRelogSave.deliver=std::move(deliver);
     return true;
 }
 
@@ -1716,7 +1726,7 @@ void WorldSession::PollControlledRelogSave()
 {
     namespace W=Acore::CharacterWriteOrdering;
     auto& request=_controlledRelogSave;
-    if (request.phase==ControlledRelogPhase::None) return;
+    if (request.phase==ControlledRelogPhase::None || request.phase==ControlledRelogPhase::Quarantined) return;
     auto refuse=[this]
     {
         if (auto* p=GetPlayer())
@@ -1724,6 +1734,7 @@ void WorldSession::PollControlledRelogSave()
         CancelControlledRelogSave();
     };
     bool allowed=!IsSocketClosed() && !IsKicked() && !IsHeadless() &&
+        (!request.deliver || sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false)) &&
         sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) &&
         sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) &&
         CharacterDatabase.HasSingleAsyncConnection() && !sToCloud9Sidecar->ClusterModeEnabled();
@@ -1805,9 +1816,42 @@ void WorldSession::PollControlledRelogSave()
         request.phase=ControlledRelogPhase::Ready;
         request.readyUntil=std::chrono::steady_clock::now()+std::chrono::seconds(15);
     }
-    if (request.phase==ControlledRelogPhase::Ready &&
-        std::chrono::steady_clock::now()>=request.readyUntil)
-        refuse(); // No payment caller yet. Never strand character selection.
+    if (request.phase!=ControlledRelogPhase::Ready) return;
+    if (std::chrono::steady_clock::now()>=request.readyUntil)
+    {
+        refuse(); return;
+    }
+    if (!request.deliver) return;
+    if (!HasVerifiedControlledRelogSave(request.operation,request.guid,request.account) ||
+        sWorldSessionMgr->FindSession(request.account)!=this ||
+        sWorldSessionMgr->FindOfflineSession(request.account) ||
+        sWorldSessionMgr->FindOfflineSessionForCharacterGUID(request.guid) ||
+        ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(request.guid)) ||
+        sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid))
+    {
+        refuse(); return;
+    }
+    // One synchronous manager-owned delivery attempt. Never replay a
+    // callback after submission, exception, timeout or loss of socket.
+    auto deliver=std::move(request.deliver);
+    auto const operation=request.operation;
+    auto const guid=request.guid,account=request.account;
+    auto outcome=ControlledRelogDelivery::Uncertain;
+    try { outcome=deliver(*this,operation,guid,account); } catch (...) { }
+    if (outcome==ControlledRelogDelivery::Uncertain)
+    {
+        request.phase=ControlledRelogPhase::Quarantined;
+        request.revalidate=nullptr;
+        LOG_ERROR("server.worldserver","Controlled relog operation {} character {}: uncertain outcome; account held for recovery",operation,guid);
+        KickPlayer("Controlled relog purchase requires recovery");
+        return;
+    }
+    if (outcome==ControlledRelogDelivery::Retained)
+    {
+        LOG_WARN("server.worldserver","Controlled relog operation {} character {}: durable unpaid reservation retained",operation,guid);
+        KickPlayer("Controlled relog reservation requires recovery");
+    }
+    CancelControlledRelogSave();
 }
 
 bool WorldSession::HasVerifiedControlledRelogSave(uint64 operationId,uint32 guid,uint32 account) const

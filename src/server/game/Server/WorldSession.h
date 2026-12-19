@@ -37,6 +37,7 @@
 #include "SharedDefines.h"
 #include "World.h"
 #include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1280,10 +1281,14 @@ public:                                                 // opcodes handlers
     // current owner and preference. Does not reserve, submit or charge.
     bool QueueManagedReferencePreview(uint8 requestedMode);
 
-#define COSMIC_CONTROLLED_RELOG_SAVE_API_VERSION 1
-    // Value-only operation identity. This stage only performs logout and
-    // final-save acknowledgement, not payment or entitlement changes.
-    bool QueueControlledRelogSave(uint64 operationId,bool (*revalidate)(Player*,uint64));
+#define COSMIC_CONTROLLED_RELOG_SAVE_API_VERSION 2
+    // Callbacks may retain immutable server-built purchase values only.
+    // Never capture a Player pointer, gossip index or client-supplied price.
+    enum class ControlledRelogDelivery : uint8 { Refused, Settled, Retained, Uncertain };
+    using ControlledRelogRevalidate=std::function<bool(Player*,uint64)>;
+    using ControlledRelogDeliver=std::function<ControlledRelogDelivery(WorldSession&,uint64,uint32,uint32)>;
+    bool QueueControlledRelogSave(uint64 operationId,ControlledRelogRevalidate revalidate,
+        ControlledRelogDeliver deliver={});
     bool HasControlledRelogSavePending() const;
     bool HasVerifiedControlledRelogSave(uint64 operationId,uint32 guid,uint32 account) const;
     void CancelControlledRelogSave();
@@ -1331,13 +1336,14 @@ private:
     };
     ExclusiveReferenceChoiceRequest _exclusiveReferenceChoice;
     void PollExclusiveReferenceChoice();
-    enum class ControlledRelogPhase : uint8 { None, Queued, Detaching, WaitingSave, Ready };
+    enum class ControlledRelogPhase : uint8 { None, Queued, Detaching, WaitingSave, Ready, Quarantined };
     struct ControlledRelogSaveRequest
     {
         ControlledRelogPhase phase=ControlledRelogPhase::None;
         uint64 operation=0,generation=0;
         uint32 guid=0,account=0;
-        bool (*revalidate)(Player*,uint64)=nullptr;
+        ControlledRelogRevalidate revalidate;
+        ControlledRelogDeliver deliver;
         bool removedFromMap=false;
         std::optional<TransactionFuture> finalSave;
         std::optional<TransactionFuture> offlineSave;
