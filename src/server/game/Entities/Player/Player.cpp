@@ -5092,23 +5092,25 @@ uint32 Player::DurabilityRepairAll(bool cost, float discountMod, bool guildBank)
         uint32 const price = static_cast<uint32>(total);
         if (plan.empty() || !HasEnoughMoney(price))
             return 0;
-        // Recheck the identity and durability of every planned item before
-        // debit. Quote hooks are expected not to mutate inventory.
-        for (auto const& entry : plan)
+        // Recheck the complete plan after the mutable money hook and before
+        // any debit. Keep ordinary repair-all behavior on its original path.
+        auto const unchanged = [&]()
         {
-            auto const* item = GetItemByPos(entry.pos);
-            if (!item || item->GetGUID() != entry.guid ||
-                item->GetUInt32Value(ITEM_FIELD_DURABILITY) != entry.durability ||
-                item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) != entry.maxDurability)
-                return 0;
-        }
-
-        uint32 const before = GetMoney();
-        if (!ModifyMoney(-static_cast<int32>(price)) || GetMoney() != before - price)
+            for (auto const& entry : plan)
+            {
+                auto const* item = GetItemByPos(entry.pos);
+                if (!item || item->GetGUID() != entry.guid ||
+                    item->GetUInt32Value(ITEM_FIELD_DURABILITY) != entry.durability ||
+                    item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) != entry.maxDurability)
+                    return false;
+            }
+            return true;
+        };
+        if (!unchanged() || !TryDebitExactNpcServiceMoney(price, unchanged))
+            return 0;
+        if (!unchanged())
         {
-            // Money scripts must preserve the authoritative debit. Refuse
-            // durability changes if the debit differs, and report for review.
-            LOG_ERROR("entities.player", "Challenge repair-all debit mismatch for {}", GetGUID().ToString());
+            LOG_ERROR("entities.player", "Challenge repair-all inventory changed during debit notifications for {}", GetGUID().ToString());
             return 0;
         }
         // Already paid once: the noncharging native restoration path
@@ -5181,6 +5183,25 @@ uint32 Player::DurabilityRepair(uint16 pos, bool cost, float discountMod, bool g
             {
                 // LOG_DEBUG("entities.player", "You do not have enough money");
                 return TotalCost;
+            }
+            else if (RequiresNativeNpcServicePricing())
+            {
+                ObjectGuid const guid = item->GetGUID();
+                auto const unchanged = [&]()
+                {
+                    auto const* current = GetItemByPos(pos);
+                    return current && current->GetGUID() == guid &&
+                        current->GetUInt32Value(ITEM_FIELD_DURABILITY) == curDurability &&
+                        current->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) == maxDurability;
+                };
+                if (!TryDebitExactNpcServiceMoney(costs, unchanged))
+                    return 0;
+                if (!unchanged())
+                {
+                    LOG_ERROR("entities.player", "Challenge single repair inventory changed during debit notifications for {}", GetGUID().ToString());
+                    return 0;
+                }
+                item = GetItemByPos(pos);
             }
             else
                 ModifyMoney(-int32(costs));
@@ -12071,6 +12092,36 @@ bool Player::IsVisibleGloballyFor(Player const* u) const
 void Player::InitPrimaryProfessions()
 {
     SetFreePrimaryProfessions(sWorld->getIntConfig(CONFIG_MAX_PRIMARY_TRADE_SKILL));
+}
+
+bool Player::TryDebitExactNpcServiceMoney(uint32 copper, std::function<bool()> const& revalidate)
+{
+    if (!RequiresNativeNpcServicePricing() || copper > MAX_MONEY_AMOUNT || !revalidate || !HasEnoughMoney(copper))
+        return false;
+
+    uint32 const before = GetMoney();
+    int32 const requested = -static_cast<int32>(copper);
+    int32 actual = requested;
+    // Preserve the existing hook for nonzero changes, but do not apply a
+    // rewritten debit (including zero, credit, or a larger charge).
+    if (copper)
+        sScriptMgr->OnPlayerMoneyChanged(this, actual);
+    if (actual != requested || GetMoney() != before || !revalidate() ||
+        !RequiresNativeNpcServicePricing() || GetMoney() != before)
+    {
+        LOG_ERROR("entities.player", "Exact NPC service debit refused after hook/revalidation for {}", GetGUID().ToString());
+        return false;
+    }
+    if (copper)
+        SetMoney(before - copper);
+    // SetMoney invokes normal quest/achievement notifications. Do not
+    // attempt a blind compensating write if a downstream callback changes it.
+    if (GetMoney() != before - copper)
+    {
+        LOG_ERROR("entities.player", "Exact NPC service post-debit balance mismatch for {}", GetGUID().ToString());
+        return false;
+    }
+    return true;
 }
 
 bool Player::ModifyMoney(int32 amount, bool sendError /*= true*/)

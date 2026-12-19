@@ -41,6 +41,7 @@
 #include "TradeData.h"
 #include "Unit.h"
 #include "WorldSession.h"
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -1644,6 +1645,9 @@ public:
 
     [[nodiscard]] uint32 GetMoney() const { return GetUInt32Value(PLAYER_FIELD_COINAGE); }
     bool ModifyMoney(int32 amount, bool sendError = true);
+    // Opt-in NPC service debit: run the existing money hook once, then
+    // reject altered amounts or stale service state before applying coinage.
+    bool TryDebitExactNpcServiceMoney(uint32 copper, std::function<bool()> const& revalidate);
     [[nodiscard]] bool HasEnoughMoney(uint32 amount) const { return (GetMoney() >= amount); }
     [[nodiscard]] bool HasEnoughMoney(int32 amount) const
     {
