@@ -34,6 +34,14 @@ static R Submit(T::Step const& step,bool inject=false)
     tx->Append(step.statement);
     return CharacterDatabase.TryExclusiveIdleTransactionOnce(inject?"1":step.precondition,tx,step.committedProof);
 }
+static R SubmitSettlement(T::SettlementPlan const& plan,bool inject=false,bool failLast=false)
+{
+    auto tx=CharacterDatabase.BeginTransaction();
+    for (auto const& sql:plan.statements) tx->Append(sql);
+    if (failLast)
+        tx->Append("UPDATE ip_alt_trust_scope SET revision=0 WHERE scope_kind=0 AND scope_id=1");
+    return CharacterDatabase.TryExclusiveIdleTransactionOnce(inject?"1":plan.precondition,tx,plan.committedProof);
+}
 static uint64 Lookup(T::OccurrenceStart const& start)
 {
     auto query=T::LookupAllocatedOccurrence(start);
@@ -117,6 +125,58 @@ static void Test()
         " (SELECT COUNT(*) FROM ip_alt_natural_authority)=0 AND"
         " (SELECT COUNT(*) FROM ip_alt_natural_event)=0"));
     std::puts("PASS native occurrence and separate recipient allocation, exact binary credit, stale/conflicting refusal, independent pending credit; zero earned authority");
+
+    // Only B has an already persisted stage-7 marker in the fixture.
+    // A's missing marker must refuse even if the outer check is bypassed.
+    T::Settlement settleA{creditA,1,0,104,0};
+    auto sa=T::BuildRecipientSettlement(settleA);
+    assert(sa && SubmitSettlement(*sa)==R::PreconditionRejected);
+    assert(SubmitSettlement(*sa,true)==R::Uncertain);
+    T::Settlement settleB{creditB,1,0,104,0};
+    auto sb=T::BuildRecipientSettlement(settleB);
+    assert(sb && SubmitSettlement(*sb,false,true)==R::Uncertain);
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_natural_event)=0 AND"
+        " (SELECT COUNT(*) FROM ip_alt_natural_authority)=0 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1)=2 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND natural_revision=1)=2"));
+    assert(SubmitSettlement(*sb)==R::VerifiedCommit && SubmitSettlement(*sb)==R::PreconditionRejected);
+    assert(Predicate(sb->committedProof));
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=2)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002 AND ordinal=1)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72001)=0"));
+
+    // Second synthetic occurrence for B: a mapped quest. The actual
+    // production template/acquisition proof is NOT established by this.
+    auto quest=s; quest.startedAt=105; quest.eventId=8743; quest.stage=4; quest.kind=1;
+    quest.requestKey="quest-request"; quest.canonicalStart="fixture-quest-start";
+    auto qp=T::BuildOccurrenceAllocation(quest);
+    assert(qp && Submit(*qp)==R::VerifiedCommit);
+    auto qid=Lookup(quest); assert(qid && qid!=id);
+    auto qb=b; qb.occurrence=quest; qb.sequence=qid; qb.startedAt=105; qb.freshStart="fixture-quest-fresh";
+    auto qbp=T::BuildRecipientAllocation(qb); assert(qbp && Submit(*qbp)==R::VerifiedCommit);
+    auto qaid=RecipientId(qb); assert(qaid && qaid!=bid);
+    T::OccurrenceCompletion qdone{quest,qid,106,"fixture-quest-proof"};
+    auto qcp=T::BuildOccurrenceCompletion(qdone); assert(qcp && Submit(*qcp)==R::VerifiedCommit);
+    T::RecipientCredit qcredit{qb,qdone,qaid,107,"fixture-quest-credit"};
+    auto qcr=T::BuildRecipientCredit(qcredit); assert(qcr && Submit(*qcr)==R::VerifiedCommit);
+    T::Settlement qsettle{qcredit,2,2,108,1};
+    auto qs=T::BuildRecipientSettlement(qsettle); assert(qs);
+    // The fixture deliberately lacks the actual rewarded source quest.
+    assert(SubmitSettlement(*qs)==R::PreconditionRejected && SubmitSettlement(*qs,true)==R::Uncertain);
+    // Test-only write of a synthetic source row, not a gameplay grant.
+    T::Step source{"NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743)",
+        "INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,8743,1)",
+        "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=1)"};
+    assert(Submit(source)==R::VerifiedCommit);
+    assert(SubmitSettlement(*qs)==R::VerifiedCommit && SubmitSettlement(*qs)==R::PreconditionRejected);
+    assert(Predicate(qs->committedProof));
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2 AND"
+        " (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72001)=0 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72002 AND natural_revision=3)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=3 AND revoked=0)=1 AND"
+        " (SELECT COUNT(*) FROM characters WHERE money=1000)=2"));
+    std::puts("PASS native atomic recipient settlement, persisted marker/source refusal, forced rollback, independent recipient, append once; synthetic only");
 }
 int main(int argc,char** argv)
 {

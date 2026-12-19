@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace Acore::AltProgressionTrustedSave
 {
@@ -256,8 +257,132 @@ namespace Acore::AltProgressionTrustedSave
             " AND terminal_at IS NULL AND invalidate_audit IS NULL");
         return Step{pre,statement,post};
     }
-    // The live caller must additionally prove the current in-memory
-    // preparation token under the submission gate; matching the persisted
-    // epoch field alone is not ownership. These builders are not wired to
-    // gameplay and cannot settle or certify an event.
+
+    struct Settlement
+    {
+        RecipientCredit credit;
+        U64 naturalRevision=0, previousHeadRevision=0, settledAt=0;
+        U8 previousEvents=0; // 0 with no head, otherwise exact contiguous count
+    };
+    struct SettlementPlan
+    {
+        std::string precondition, committedProof;
+        std::vector<std::string> statements;
+    };
+
+    // Exact encoding of the allocated shared occurrence, not recipient ID.
+    // Canonical route/mapping still requires the reviewed producer.
+    inline std::string EventKey(RecipientStart const& s)
+    {
+        std::string key="IPN1";
+        auto append=[&](U64 n,unsigned bytes)
+        {
+            for (;bytes;--bytes)
+                key.push_back(static_cast<char>((n>>(8*(bytes-1)))&255u));
+        };
+        append(s.occurrence.domain,8); append(s.sequence,8);
+        append(s.occurrence.kind,1); append(s.occurrence.stage,1);
+        append(s.occurrence.eventId,4);
+        return key;
+    }
+    inline std::string ScopeNatural(RecipientStart const& s,U64 revision)
+    {
+        return "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id="+
+            Number(s.guid)+" AND account_id="+Number(s.account)+" AND state=1 AND revision="+
+            Number(s.characterRevision)+" AND natural_revision="+Number(revision)+")";
+    }
+    inline std::string PersistedSource(RecipientStart const& s)
+    {
+        auto reward=[&](U32 quest)
+        {
+            return "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid="+
+                Number(s.guid)+" AND quest="+Number(quest)+" AND active=1)";
+        };
+        auto proof=reward(66000u+s.occurrence.stage);
+        if (s.occurrence.kind==1) proof+=" AND "+reward(s.occurrence.eventId);
+        return proof;
+    }
+
+    // Isolated candidate for the exact ALREADY persisted source/marker path.
+    // This does not write marker/source rows or infer origin from them.
+    // An actual live caller must prove current preparation ownership under
+    // the submission gate, verified canonical producer and writer exclusion.
+    // All statements must execute in ONE checked transaction, never separately.
+    // No automatic retry on an uncertain outcome.
+    inline std::optional<SettlementPlan> BuildRecipientSettlement(Settlement const& x)
+    {
+        auto const& c=x.credit; auto const& s=c.start; auto const& o=s.occurrence;
+        auto pending=BuildRecipientCredit(c);
+        if (!pending || !x.naturalRevision || x.naturalRevision==std::numeric_limits<U64>::max() ||
+            x.settledAt<c.creditedAt || x.previousEvents>=18 ||
+            (x.previousEvents==0)!=(x.previousHeadRevision==0) ||
+            x.previousHeadRevision>x.naturalRevision || x.previousHeadRevision<x.previousEvents)
+            return std::nullopt;
+        U64 const next=x.naturalRevision+1;
+        U32 const ordinal=static_cast<U32>(x.previousEvents)+1;
+        auto identity="character_guid="+Number(s.guid)+" AND generation="+Number(s.generation);
+        auto owner=identity+" AND account_id="+Number(s.account);
+        auto head=[&](U64 revision)
+        {
+            return "EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE "+owner+
+                " AND revision="+Number(revision)+" AND revoked=0 AND revoked_at IS NULL AND revoke_audit IS NULL)";
+        };
+        auto events=[&](U32 count)
+        {
+            // PK and CHECK ordinal >=1 make count=max sufficient for
+            // contiguous ordinals within this generation.
+            return "(SELECT COUNT(*) FROM ip_alt_natural_event WHERE "+identity+")="+Number(count)+
+                " AND (SELECT COALESCE(MAX(ordinal),0) FROM ip_alt_natural_event WHERE "+identity+")="+Number(count);
+        };
+        auto key=Binary(EventKey(s));
+        auto absent="NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid="+Number(s.guid)+
+            " AND ((origin_version=1 AND BINARY origin_key="+key+") OR (generation="+
+            Number(s.generation)+" AND stage="+Number(o.stage)+" AND event_kind="+Number(o.kind)+
+            " AND event_id="+Number(o.eventId)+") OR attempt_id="+Number(c.attempt)+"))";
+        auto beforeHead=x.previousEvents?head(x.previousHeadRevision):
+            "NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE "+identity+")";
+        auto pre=pending->committedProof+" AND "+PersistedSource(s)+" AND "+
+            ScopeNatural(s,x.naturalRevision)+" AND "+beforeHead+" AND "+events(x.previousEvents)+" AND "+absent;
+        // First mandatory assertion: invalid revision=0 forces CHECK failure
+        // inside this transaction if any captured preimage has changed.
+        // INSERT SELECT reads the same table safely; only append to the exact
+        // existing unrevoked head. The exclusive lane excludes other writers.
+        auto writeHead="INSERT INTO ip_alt_natural_authority(character_guid,account_id,generation,revision,revoked)"
+            " SELECT "+Number(s.guid)+","+Number(s.account)+","+Number(s.generation)+
+            ",CASE WHEN ("+pre+") THEN "+Number(next)+" ELSE 0 END,0";
+        if (x.previousEvents) writeHead+=" ON DUPLICATE KEY UPDATE revision=VALUES(revision)";
+        auto attemptWhere="attempt_id="+Number(c.attempt)+" AND "+ExactRecipientStart(s);
+        auto exactCredit=" AND BINARY credit_proof="+Binary(c.exactCredit)+" AND credited_at="+Number(c.creditedAt)+
+            " AND invalidate_audit IS NULL";
+        auto settle="UPDATE ip_alt_trusted_attempt SET state=2,revision=3,terminal_at="+Number(x.settledAt)+
+            " WHERE "+attemptWhere+" AND state=1 AND revision=2 AND terminal_at IS NULL"+exactCredit;
+        auto advance="UPDATE ip_alt_trust_scope SET natural_revision="+Number(next)+
+            " WHERE scope_kind=2 AND scope_id="+Number(s.guid)+" AND account_id="+Number(s.account)+
+            " AND state=1 AND revision="+Number(s.characterRevision)+" AND natural_revision="+Number(x.naturalRevision);
+        auto settled=AttemptExists(attemptWhere+" AND state=2 AND revision=3 AND terminal_at="+
+            Number(x.settledAt)+exactCredit);
+        auto completed=Exists("sequence_id="+Number(s.sequence)+" AND "+ExactStart(o)+
+            " AND state=1 AND revision=2 AND terminal_at="+Number(c.completed.completedAt)+
+            " AND BINARY completion_proof="+Binary(c.completed.exactProof)+" AND invalidate_audit IS NULL");
+        auto intermediate=RecipientGate(s)+" AND "+PersistedSource(s)+" AND "+completed+" AND "+
+            ScopeNatural(s,next)+" AND "+head(next)+" AND "+settled+" AND "+events(x.previousEvents)+" AND "+absent;
+        // Final mandatory assertion: force invalid ordinal on any missed
+        // intermediate CAS, so no partial head/attempt/revision can commit.
+        auto insertEvent="INSERT INTO ip_alt_natural_event"
+            "(character_guid,account_id,generation,ordinal,stage,event_kind,event_id,origin_version,origin_key,"
+            "observed_at,attempt_id,allocation_domain,occurrence_sequence) SELECT "+
+            Number(s.guid)+","+Number(s.account)+","+Number(s.generation)+",CASE WHEN ("+intermediate+
+            ") THEN "+Number(ordinal)+" ELSE 0 END,"+Number(o.stage)+","+Number(o.kind)+","+Number(o.eventId)+
+            ",1,"+key+","+Number(c.creditedAt)+","+Number(c.attempt)+","+Number(o.domain)+","+Number(s.sequence);
+        auto exactEvent="EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE "+owner+" AND ordinal="+
+            Number(ordinal)+" AND stage="+Number(o.stage)+" AND event_kind="+Number(o.kind)+" AND event_id="+
+            Number(o.eventId)+" AND origin_version=1 AND BINARY origin_key="+key+" AND observed_at="+
+            Number(c.creditedAt)+" AND attempt_id="+Number(c.attempt)+" AND allocation_domain="+
+            Number(o.domain)+" AND occurrence_sequence="+Number(s.sequence)+")";
+        auto post=RecipientGate(s)+" AND "+PersistedSource(s)+" AND "+completed+" AND "+ScopeNatural(s,next)+
+            " AND "+head(next)+" AND "+settled+" AND "+events(ordinal)+" AND "+exactEvent;
+        return SettlementPlan{pre,post,{writeHead,settle,advance,insertEvent}};
+    }
+    // No live caller, real certification, commissioning or actual source
+    // save integration. Shape/SQL success alone is not canonical proof.
 }
