@@ -69,3 +69,14 @@ alt_progression_test(alt_character_write_fence "${CMAKE_CURRENT_LIST_DIR}/charac
 add_dependencies(alt_progression_policy_build alt_character_write_fence)
 alt_progression_test(alt_character_write_fence_harness "${CMAKE_CURRENT_LIST_DIR}/character_write_fence_harness.cpp" TRUE)
 target_include_directories(alt_character_write_fence_harness PRIVATE "${CMAKE_SOURCE_DIR}/src/server/database/Database")
+
+# Independent DEV-04 read adapter verification, never installed.
+if(DEFINED ALT_PROGRESSION_EARNED_SOURCE AND NOT "${ALT_PROGRESSION_EARNED_SOURCE}" STREQUAL "")
+  if(NOT IS_ABSOLUTE "${ALT_PROGRESSION_EARNED_SOURCE}" OR
+     NOT EXISTS "${ALT_PROGRESSION_EARNED_SOURCE}/src/IndividualProgressionEarnedAuthorityReadSql.h")
+    message(FATAL_ERROR "Expected exact isolated DEV-04 read adapter checkout")
+  endif()
+  alt_progression_test(alt_earned_authority_read_mysql
+    "${CMAKE_CURRENT_LIST_DIR}/earned_authority_read_mysql.cpp" TRUE)
+  target_include_directories(alt_earned_authority_read_mysql PRIVATE "${ALT_PROGRESSION_EARNED_SOURCE}/src")
+endif()
