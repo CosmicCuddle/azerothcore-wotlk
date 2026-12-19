@@ -2115,11 +2115,17 @@ static bool RetainedTerminalIntegration()
             };
             if (dispatch(X::BuildOfflineHold(p),F::Step::Hold)!=R::VerifiedCommit ||
                 MayLoadWithoutPendingPurchase(guid,true) ||
+                Protected::InspectRetained(guid,1).state!=Protected::RecoveryState::UnpaidReservation ||
                 dispatch(terminal,F::Step::Cancel)!=R::VerifiedCommit ||
                 CharacterDatabase.EndCharacterPurchaseProtection(guid,op)!=F::EndResult::Ended) return false;
         }
         if (!Predicate(terminal.proof) || MayLoadWithoutPendingPurchase(guid,true) ||
             CharacterDatabase.PendingCharacterHoldRelease(guid)!=op) return false;
+        auto inspection=Protected::InspectRetained(guid,1);
+        if (!inspection.plan || inspection.plan->quote.operationId!=op ||
+            inspection.state!=(paid?Protected::RecoveryState::PaidRetained:Protected::RecoveryState::CancelledRetained) ||
+            Protected::InspectRetained(guid,2).state!=Protected::RecoveryState::Unverified ||
+            !Predicate(terminal.proof)) return false;
         auto release=X::BuildRetainedRelease(p,paid?X::RetainedOutcome::Paid:X::RetainedOutcome::Cancelled);
         auto wrong=X::BuildRetainedRelease(p,paid?X::RetainedOutcome::Cancelled:X::RetainedOutcome::Paid);
         F::Admission admission{};
@@ -2144,6 +2150,7 @@ static bool RetainedTerminalIntegration()
         // atomic release instead of calling ordinary admission again.
         auto successor=CharacterLoadLease::AcquireSuccessor(guid,1,provider);
         if (!successor || !Predicate(release.proof) ||
+            Protected::InspectRetained(guid,1).state!=Protected::RecoveryState::Unverified ||
             CharacterDatabase.PendingCharacterHoldRelease(guid) ||
             !MayLoadWithoutPendingPurchase(guid,true) ||
             CharacterLoadLease::Acquire(guid) ||
