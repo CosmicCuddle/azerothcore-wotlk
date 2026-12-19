@@ -806,7 +806,8 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket& recv_data)
                     if (player->GetCorpseLocation().GetMapId() == at->target_mapId)
                     {
                         player->ResurrectPlayer(0.5f);
-                        player->SpawnCorpseBones();
+                        if (player->IsAlive())
+                            player->SpawnCorpseBones();
                     }
                 }
             }
@@ -1716,6 +1717,8 @@ void WorldSession::HandleHearthAndResurrect(WorldPacket& /*recv_data*/)
 
     _player->BuildPlayerRepop();
     _player->ResurrectPlayer(1.0f);
+    if (!_player->IsAlive())
+        return;
     _player->SpawnCorpseBones();
     _player->TeleportTo(_player->m_homebindMapId, _player->m_homebindX, _player->m_homebindY, _player->m_homebindZ, _player->GetOrientation());
 }
