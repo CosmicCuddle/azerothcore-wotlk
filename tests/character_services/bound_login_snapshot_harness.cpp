@@ -1907,6 +1907,75 @@ bool AllServiceReservedDelivery()
             " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid IN (1260,1261))");
 }
 
+bool ExactDetachedReferenceSelection()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1262,91,'AltTest1262',1,1,0,60,70000000,'',0,0),"
+        "(1263,91,'AltTest1263',1,1,0,60,70000000,'',0,0),"
+        "(1264,91,'AltTest1264',1,1,0,70,70000000,'',0,0)");
+    seed->Append("INSERT INTO character_settings(guid,source,data) VALUES"
+        "(1262,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),"
+        "(1263,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),"
+        "(1264,'ip_paid_expansion','1 0 0 1 25000000 1799999999 0 0 ')");
+    seed->Append("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (1263,66007,1),(1264,66013,1)");
+    seed->Append("INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+        " VALUES (1263,91,7,1,'SYNTHETIC-REF-GUARD',1,1800000000)");
+    seed->Append("INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision) VALUES (1262,0,NULL,1)");
+    if (!Execute(seed)) return false;
+    P::Quote q{9265,1262,91,9999,P::Service::NextTier,0,1,7,1263,1,1,1,1500000};
+    P::Snapshot before{1262,91,70000000,0,0,0,true,"0 0 0 1 0 0 0 0 "};
+    auto after=P::ExpectedAfter(q,before,1800000005);
+    if (!after) return false;
+    X::Plan plan{q,before,*after,1800000005};
+    auto attempt=[](auto const& fn)
+    {
+        auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=fn();
+            if (result!=X::Result::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<until);
+        return X::Result::Busy;
+    };
+    auto guard=X::CaptureReferenceSelection(plan,1,0);
+    if (!guard || !Predicate(X::Fresh(plan)+X::ExactReferenceSelection(plan,&*guard)) ||
+        X::CaptureReferenceSelection(plan,2,0)) return false;
+    // A newly authorised higher reference must invalidate automatic
+    // selection even when the Vanilla tariff/ceiling remain identical.
+    auto higher=CharacterDatabase.BeginTransaction();
+    higher->Append("INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+        " VALUES (1264,91,13,2,'SYNTHETIC-HIGHER-REF',1,1800000000)");
+    if (!Execute(higher) || X::CaptureReferenceSelection(plan,1,0) ||
+        attempt([&]{return X::SubmitOfflineReservation(plan,true,&*guard);})!=X::Result::PreconditionRejected)
+        return false;
+    auto manual=CharacterDatabase.BeginTransaction();
+    manual->Append("UPDATE ip_alt_reference SET mode=1,reference_guid=1263,revision=2 WHERE buyer_guid=1262");
+    if (!Execute(manual)) return false;
+    plan.quote.referenceVersion=2;
+    guard=X::CaptureReferenceSelection(plan,1,0);
+    if (!guard || attempt([&]{return X::SubmitOfflineReservation(plan,true,&*guard);})!=X::Result::VerifiedCommit)
+        return false;
+    // Change exact receipt bytes after reserve (even another reference
+    // candidate). The guard is conservative: reject, then cancel unpaid.
+    auto change=CharacterDatabase.BeginTransaction();
+    change->Append("UPDATE character_settings SET data='invalid' WHERE guid=1264 AND source='ip_paid_expansion'");
+    if (!Execute(change) ||
+        attempt([&]{return X::SubmitReservedAndSettleOffline(plan,true,&*guard);})!=X::Result::PreconditionRejected ||
+        attempt([&]{return X::CancelOfflineReservation(plan,true);})!=X::Result::VerifiedCommit ||
+        !Predicate(X::CancelledBeforeDebit(plan))) return false;
+    // A fresh exact manual selection may settle once; no stale debit.
+    plan.quote.operationId=9266;
+    plan.quote.stateVersion=2;
+    guard=X::CaptureReferenceSelection(plan,1,0);
+    return guard && attempt([&]{return X::SubmitOfflineReservation(plan,true,&*guard);})==X::Result::VerifiedCommit &&
+        attempt([&]{return X::SubmitReservedAndSettleOffline(plan,true,&*guard);})==X::Result::VerifiedCommit &&
+        Predicate(X::Settled(plan)) && Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1262 AND money=68500000)");
+}
+
 bool FreshEventSave()
 {
     namespace O=Acore::AltProgressionObservation;
@@ -2044,6 +2113,7 @@ int main(int argc,char** argv)
     Check(AtomicOfflinePassage(),"atomic offline passage debit and settlement, online refusal, rollback and replay");
     Check(DurableOfflineReservation(),"durable unpaid reservation blocks admission, cancels without debit, revalidates and settles once");
     Check(AllServiceReservedDelivery(),"shared offline reservation and settlement for all five paid services including E1");
+    Check(ExactDetachedReferenceSelection(),"exact detached reference selection, automatic higher candidate, stale receipt and safe cancellation");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
