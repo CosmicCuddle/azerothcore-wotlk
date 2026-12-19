@@ -61,3 +61,8 @@ alt_progression_test(alt_bound_login_snapshot_harness
 add_custom_target(alt_progression_db_build DEPENDS alt_checked_transaction
   alt_session_lease_harness alt_leased_purchase_lifecycle_harness alt_leased_restart_harness
   alt_bound_login_snapshot_harness)
+
+# DEV-01 isolated writer-fence candidate; not part of ordinary targets.
+alt_progression_test(alt_character_write_fence "${CMAKE_CURRENT_LIST_DIR}/character_write_fence.cpp" FALSE)
+alt_progression_test(alt_character_write_fence_harness "${CMAKE_CURRENT_LIST_DIR}/character_write_fence_harness.cpp" TRUE)
+target_include_directories(alt_character_write_fence_harness PRIVATE "${CMAKE_SOURCE_DIR}/src/server/database/Database")
