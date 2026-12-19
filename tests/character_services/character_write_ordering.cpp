@@ -12,8 +12,10 @@ int main()
     auto now=ControlledRelogOffer::Clock::time_point{};
     auto first=offer.Stage(1,100,200,300,0,now);
     assert(first && offer.Confirm(first,1,100,200,300,0,now));
-    assert(offer.Take(1,100,200,300,now));
-    assert(!offer.Take(1,100,200,300,now));
+    auto confirmed=offer.TakeConfirmed(1,100,200,300,now);
+    assert(confirmed && confirmed->sequence==first && confirmed->generation==1 &&
+        confirmed->guid==100 && confirmed->account==200 && confirmed->npc==300 && confirmed->service==0);
+    assert(!offer.TakeConfirmed(1,100,200,300,now));
     auto second=offer.Stage(1,100,200,300,1,now);
     assert(second!=first && !offer.Confirm(first,1,100,200,300,1,now));
     auto third=offer.Stage(1,100,200,300,1,now);

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 namespace Acore::CharacterWriteOrdering
 {
@@ -34,12 +35,25 @@ namespace Acore::CharacterWriteOrdering
             _confirmed=true;
             return true;
         }
+        struct Confirmation
+        {
+            std::uint64_t generation,npc;
+            std::uint32_t guid,account,sequence;
+            std::uint8_t service;
+        };
+        std::optional<Confirmation> TakeConfirmed(std::uint64_t generation,std::uint32_t guid,
+            std::uint32_t account,std::uint64_t npc,Clock::time_point now)
+        {
+            std::optional<Confirmation> result;
+            if (_confirmed && Matches(generation,guid,account,npc,now))
+                result=Confirmation{_generation,_npc,_guid,_account,_token,_service};
+            Clear();
+            return result;
+        }
         bool Take(std::uint64_t generation,std::uint32_t guid,std::uint32_t account,
             std::uint64_t npc,Clock::time_point now)
         {
-            bool const matched=_confirmed && Matches(generation,guid,account,npc,now);
-            Clear();
-            return matched;
+            return TakeConfirmed(generation,guid,account,npc,now).has_value();
         }
         void Clear() { _token=0; _confirmed=false; _npc=0; }
         bool Confirmed() const { return _confirmed; }

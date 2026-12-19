@@ -1290,6 +1290,19 @@ public:                                                 // opcodes handlers
     bool ConfirmControlledRelogOffer(ObjectGuid npc,uint8 service,uint32 token);
     void ClearControlledRelogOffer();
 
+#define COSMIC_CONTROLLED_RELOG_QUOTE_IDENTITY_VERSION 1
+    // Candidate ID becomes durable only on unique journal reservation.
+    // Epoch identifies this attachment; sequence identifies the immutable
+    // confirmed offer inside it. Neither is a DB writer fence.
+    struct ControlledQuoteIdentity
+    {
+        uint64 operationId,sessionEpoch,stateVersion;
+        uint32 guid,account;
+        uint8 service;
+    };
+    std::optional<ControlledQuoteIdentity> AllocateControlledQuoteIdentity(Player* player,uint8 service);
+    bool MatchesControlledQuoteIdentity(Player const* player,ControlledQuoteIdentity const& identity) const;
+
 #define COSMIC_CONTROLLED_RELOG_SAVE_API_VERSION 2
     // Callbacks may retain immutable server-built purchase values only.
     // Never capture a Player pointer, gossip index or client-supplied price.
@@ -1362,6 +1375,10 @@ private:
     void PollControlledRelogSave();
     Acore::CharacterWriteOrdering::ControlledRelogOffer _controlledRelogOffer;
     ControlledOfferReview _controlledOfferReview;
+    std::optional<Acore::CharacterWriteOrdering::ControlledRelogOffer::Confirmation> _controlledConfirmation;
+    std::optional<ControlledQuoteIdentity> _controlledQuoteIdentity;
+    uint64 _controlledQuoteEpoch=0;
+    bool _controlledQuoteAllocationAttempted=false;
     void PollControlledRelogOffer();
     bool _managedReferenceBlockedReported=false;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _submittedManagedReferenceChange;

@@ -1503,6 +1503,7 @@ void WorldSession::SetPlayer(Player* player)
         _managedReferencePreviewPending=false;
         _exclusiveReferenceChoice={};
         ClearControlledRelogOffer();
+        _controlledQuoteEpoch=0;
         if (!(_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !player))
             CancelControlledRelogSave();
         _managedReferenceWriterCoverage.store(false);
@@ -1681,6 +1682,9 @@ void WorldSession::ClearControlledRelogOffer()
 {
     _controlledRelogOffer.Clear();
     _controlledOfferReview={};
+    _controlledConfirmation.reset();
+    _controlledQuoteIdentity.reset();
+    _controlledQuoteAllocationAttempted=false;
 }
 
 uint32 WorldSession::StageControlledRelogOffer(ObjectGuid npc,uint8 service,ControlledOfferReview review)
@@ -1721,17 +1725,78 @@ void WorldSession::PollControlledRelogOffer()
     if (!IsAltProgressionOwnerCallback(player) || HasControlledRelogSavePending() ||
         !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
         !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) ||
-        !_controlledRelogOffer.Take(_altOwnerAttachmentGeneration,
-            player->GetGUID().GetCounter(),GetAccountId(),npc.GetRawValue(),std::chrono::steady_clock::now()) ||
         !review || !player->GetNPCIfCanInteractWith(npc,UNIT_NPC_FLAG_GOSSIP))
     {
         ClearControlledRelogOffer();
         if (player) player->SendSystemMessage("Passage offer expired or changed. No gold was charged.");
         return;
     }
-    // Consume before calling: even a thrown review cannot be replayed.
+    auto confirmed=_controlledRelogOffer.TakeConfirmed(_altOwnerAttachmentGeneration,
+        player->GetGUID().GetCounter(),GetAccountId(),npc.GetRawValue(),std::chrono::steady_clock::now());
     ClearControlledRelogOffer();
-    review(player);
+    if (!confirmed)
+    {
+        player->SendSystemMessage("Passage offer expired or changed. No gold was charged.");
+        return;
+    }
+    // Scoped to this synchronous owner callback. No raw Player pointer
+    // retained, no reuse after return or exception.
+    _controlledConfirmation=*confirmed;
+    try { review(player); }
+    catch (...)
+    {
+        // Only a queued relog can have been created by this callback;
+        // payment cannot execute until the subsequent manager poll.
+        CancelControlledRelogSave();
+        LOG_ERROR("server","Controlled relog offer callback failed for account {}",GetAccountId());
+        if (GetPlayer()==player)
+            player->SendSystemMessage("Passage offer could not be processed. No gold was charged.");
+    }
+    ClearControlledRelogOffer();
+}
+
+std::optional<WorldSession::ControlledQuoteIdentity> WorldSession::AllocateControlledQuoteIdentity(Player* player,uint8 service)
+{
+    if (!_controlledConfirmation || _controlledQuoteAllocationAttempted ||
+        !IsAltProgressionOwnerCallback(player) || HasControlledRelogSavePending() ||
+        !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false))
+        return std::nullopt;
+    auto const confirmed=*_controlledConfirmation;
+    if (confirmed.service!=service || confirmed.generation!=_altOwnerAttachmentGeneration ||
+        confirmed.guid!=player->GetGUID().GetCounter() || confirmed.account!=GetAccountId())
+        return std::nullopt;
+    _controlledQuoteAllocationAttempted=true;
+    // UUID_SHORT gives a server-issued candidate, not a durable claim.
+    // The existing immutable operation PK and reservation assertions are
+    // the final uniqueness authority; restored DB/server clocks may
+    // cause collisions. Refuse known collisions, never retry a payment.
+    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT(),UUID_SHORT()");
+    if (!ids || ids->GetRowCount()!=1 || ids->Fetch()[0].IsNull() || ids->Fetch()[1].IsNull())
+        return std::nullopt;
+    uint64 const operation=ids->Fetch()[0].Get<uint64>();
+    uint64 const epoch=_controlledQuoteEpoch?_controlledQuoteEpoch:ids->Fetch()[1].Get<uint64>();
+    if (!operation || !epoch || operation==epoch) return std::nullopt;
+    auto available=CharacterDatabase.Query(
+        "SELECT IF(NOT EXISTS (SELECT 1 FROM ip_alt_operation WHERE operation_id={})"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_managed_assertion WHERE operation_id={}),1,0)",operation,operation);
+    if (!available || available->GetRowCount()!=1 || available->Fetch()[0].IsNull() ||
+        available->Fetch()[0].Get<uint32>()!=1) return std::nullopt;
+    _controlledQuoteEpoch=epoch;
+    _controlledQuoteIdentity=ControlledQuoteIdentity{operation,epoch,confirmed.sequence,
+        confirmed.guid,confirmed.account,service};
+    return _controlledQuoteIdentity;
+}
+
+bool WorldSession::MatchesControlledQuoteIdentity(Player const* player,ControlledQuoteIdentity const& id) const
+{
+    if (!_controlledConfirmation || !_controlledQuoteIdentity ||
+        !IsAltProgressionOwnerCallback(player)) return false;
+    auto const& expected=*_controlledQuoteIdentity;
+    return _controlledConfirmation->generation==_altOwnerAttachmentGeneration &&
+        expected.guid==player->GetGUID().GetCounter() && expected.account==GetAccountId() &&
+        id.operationId==expected.operationId && id.sessionEpoch==expected.sessionEpoch &&
+        id.stateVersion==expected.stateVersion && id.guid==expected.guid &&
+        id.account==expected.account && id.service==expected.service;
 }
 
 bool WorldSession::HasControlledRelogSavePending() const
@@ -1759,7 +1824,9 @@ bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRe
 {
     auto* player=GetPlayer();
     if (!operationId || !revalidate || !player || HasControlledRelogSavePending() ||
-        (deliver && !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false)) ||
+        (deliver && (!sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false) ||
+            !_controlledQuoteIdentity || _controlledQuoteIdentity->operationId!=operationId ||
+            !MatchesControlledQuoteIdentity(player,*_controlledQuoteIdentity))) ||
         _exclusiveReferenceChoice.eligible || _managedReferencePreviewPending ||
         _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
         CanRequestManagedReferenceChoice() ||
@@ -1777,6 +1844,7 @@ bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRe
     _controlledRelogSave.account=GetAccountId();
     _controlledRelogSave.revalidate=std::move(revalidate);
     _controlledRelogSave.deliver=std::move(deliver);
+    _controlledQuoteIdentity.reset();
     return true;
 }
 
