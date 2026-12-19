@@ -43,9 +43,12 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("mode=migration" if "naxx" in pins else "mode=runtime", file=out)
+              print("mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              if "fence" in pins:
+                  assert pins["core"] == "831247cc2df3c1371cd3bc6279ebe9883de6a1ea"
+                  assert pins["fence"] == "b929c99dc6615082d7793b00602174745d8dd5aa"
               for key in sorted(pins):
                   sha = pins[key]
                   assert isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha), key
@@ -79,7 +82,7 @@ jobs:
           test "$(git -C naxx rev-parse HEAD)" = "$PIN_NAXX"
           python3 naxx/docs/alt-progression-schema-review/validate_disposable_schema.py "$GITHUB_WORKSPACE/core"
       - name: Checkout pinned Individual Progression
-        if: steps.pins.outputs.mode == 'runtime'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
@@ -87,7 +90,7 @@ jobs:
           path: ip
           persist-credentials: false
       - name: Checkout pinned Character Services
-        if: steps.pins.outputs.mode == 'runtime'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-character-services
@@ -95,7 +98,7 @@ jobs:
           path: cs
           persist-credentials: false
       - name: Checkout pinned Playerbots
-        if: steps.pins.outputs.mode == 'runtime'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-playerbots
@@ -103,7 +106,7 @@ jobs:
           path: pb
           persist-credentials: false
       - name: Verify exact revisions and install isolated runner dependencies
-        if: steps.pins.outputs.mode == 'runtime'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
         env:
           PIN_CORE: ${{ steps.pins.outputs.core }}
           PIN_IP: ${{ steps.pins.outputs.ip }}
@@ -120,7 +123,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
       - name: Configure and compile only the approved test targets (-j8)
-        if: steps.pins.outputs.mode == 'runtime'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
+        env:
+          TEST_MODE: ${{ steps.pins.outputs.mode }}
         shell: bash
         run: |
           set -euo pipefail
@@ -131,8 +136,14 @@ jobs:
             -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
             -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
             -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs"
-          cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_policy_build -j8
-          cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_db_build -j8
+          if [ "$TEST_MODE" = fence ]; then
+            cmake --build "$RUNNER_TEMP/alt-build" --target alt_character_write_fence alt_character_write_fence_harness -j8
+            timeout 60 "$RUNNER_TEMP/alt-build/alt-progression-tests/alt_character_write_fence"
+            echo 'PASS corrected writer fence standalone'
+          else
+            cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_policy_build -j8
+            cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_db_build -j8
+          fi
       - name: Execute the eleven standalone tests
         if: steps.pins.outputs.mode == 'runtime'
         shell: bash
@@ -145,7 +156,9 @@ jobs:
             echo "PASS $test"
           done
       - name: Create fresh disposable MySQL and run real database tests
-        if: steps.pins.outputs.mode == 'runtime'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
+        env:
+          TEST_MODE: ${{ steps.pins.outputs.mode }}
         shell: bash
         run: |
           set -euo pipefail
@@ -192,6 +205,10 @@ jobs:
           done
           test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='recovery_item' AND column_name IN ('ItemGuid','Source','Money','RandomPropertyId','Enchantments','CreatorGuid','Bound')")" = 7
           test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='recovery_item_loot' AND engine='InnoDB'")" = 1
+          if [ "$TEST_MODE" = fence ]; then
+            test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='ip_alt_active_operation'")" = 0
+            mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/character_write_fence_fixture.sql"
+          else
           H="$GITHUB_WORKSPACE/ip/tests/db_harness"
           for f in harness_setup.sql alt_purchase_schema_candidate.sql alt_purchase_assertions.sql alt_purchase_fixtures.sql alt_session_lease_schema.sql alt_session_lease_fixtures.sql alt_leased_effect_schema.sql alt_leased_purchase_fixtures.sql alt_leased_restart_fixtures.sql; do
             echo "LOAD $f"
@@ -200,6 +217,7 @@ jobs:
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
           mysql_root ip_paid_harness < "$H/alt_managed_purchase_schema_candidate.sql"
+          fi
           # The real pool prepares its entire 487-statement catalogue, not just
           # the statements used by these tests. Diagnose preparation without
           # executing any of those statements or weakening safety guards.
@@ -210,7 +228,7 @@ jobs:
           text = source.read_text()
           pattern = r'PrepareStatement\(\s*(\w+)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),\s*(CONNECTION_\w+)\s*\);'
           entries = re.findall(pattern, text)
-          assert len(entries) == text.count("PrepareStatement(") == 487, "unexpected statement catalogue"
+          assert len(entries) == text.count("PrepareStatement(") == (486 if os.environ["TEST_MODE"] == "fence" else 487), "unexpected statement catalogue"
           command = ["mysql", "--no-defaults", "--protocol=tcp", "-h127.0.0.1", "-P"+os.environ["ALT_TEST_PORT"], "-uharness", "ip_paid_harness"]
           env = dict(os.environ, MYSQL_PWD="harness")
           permitted = {"CHAR_DEL_GUILD_MEMBER_WITHDRAW": "guild_member_withdraw", "CHAR_DEL_ALL_GM_TICKETS": "gm_ticket"}
@@ -241,6 +259,16 @@ jobs:
             MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -e "PREPARE probe FROM 'TRUNCATE TABLE $table'; DEALLOCATE PREPARE probe;"
             echo "PASS prepare-only permission correction: $table"
           done < "$RUNNER_TEMP/alt_prepare_missing_drop"
+          if [ "$TEST_MODE" = fence ]; then
+            test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM characters WHERE guid BETWEEN 2201 AND 2209 AND money=1000")" = 9
+            test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM ip_alt_active_operation")" = 0
+            CONN="127.0.0.1;$port;harness;harness;ip_paid_harness"
+            BIN="$RUNNER_TEMP/alt-build/alt-progression-tests"
+            timeout 180 "$BIN/alt_character_write_fence_harness" "$CONN"
+            timeout 180 "$BIN/alt_character_write_fence_harness" "$CONN" restart
+            echo 'PASS corrected writer fence database and restart'
+            exit 0
+          fi
           # Confirm the exact first harness preimage before using the real pool.
           test "$(MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -N -e "SELECT IF(BINARY DATABASE()=BINARY 'ip_paid_harness' AND EXISTS(SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=1000000) AND EXISTS(SELECT 1 FROM harness_checked_transaction WHERE id=1 AND value=10),1,0)")" = 1
           CONN="127.0.0.1;$port;harness;harness;ip_paid_harness"
