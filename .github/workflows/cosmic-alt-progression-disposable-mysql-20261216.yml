@@ -238,6 +238,29 @@ jobs:
           test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 3
           test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_authority')" = 4
           test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM characters WHERE money=1000')" = 8
+          # Reassert the exact captured synthetic evidence after independent
+          # DB changes. The SELECT-only reader cannot modify the fixture.
+          ASSERT="$RUNNER_TEMP/alt-earned-evidence-predicate.sql"
+          test -s "$ASSERT"
+          evidence() { MYSQL_PWD=earnedreader mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uearnedreader -N ip_earned_read_harness < "$ASSERT"; }
+          test "$(evidence)" = 1
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_natural_authority SET revision=10 WHERE character_guid=71002'
+          test "$(evidence)" = 0
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_natural_authority SET revision=9 WHERE character_guid=71002'
+          test "$(evidence)" = 1
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_legacy_authorization SET revision=21 WHERE character_guid=71002'
+          test "$(evidence)" = 0
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_legacy_authorization SET revision=20 WHERE character_guid=71002'
+          test "$(evidence)" = 1
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_natural_event SET origin_key=0x0041FE WHERE character_guid=71002 AND ordinal=1'
+          test "$(evidence)" = 0
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_natural_event SET origin_key=0x0041FF WHERE character_guid=71002 AND ordinal=1'
+          test "$(evidence)" = 1
+          mysql_root ip_earned_read_harness -e 'UPDATE characters SET deleteDate=NULL WHERE guid=71008'
+          test "$(evidence)" = 0
+          mysql_root ip_earned_read_harness -e 'UPDATE characters SET deleteDate=123 WHERE guid=71008'
+          test "$(evidence)" = 1
+          echo 'PASS exact evidence SQL reassertion against changed synthetic state; not atomic debit integration'
           echo 'PASS focused real read-only adapter; no authority writer or purchase grant'
       - name: Configure and compile only the approved test targets (-j8)
         if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
