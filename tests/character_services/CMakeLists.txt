@@ -58,9 +58,11 @@ foreach(name alt_session_lease_harness alt_leased_purchase_lifecycle_harness alt
 endforeach()
 alt_progression_test(alt_bound_login_snapshot_harness
   "${CMAKE_CURRENT_LIST_DIR}/bound_login_snapshot_harness.cpp" TRUE)
+alt_progression_test(alt_stopped_realm_recovery_candidate
+  "${CMAKE_CURRENT_LIST_DIR}/stopped_realm_recovery_candidate.cpp" TRUE)
 add_custom_target(alt_progression_db_build DEPENDS alt_checked_transaction
   alt_session_lease_harness alt_leased_purchase_lifecycle_harness alt_leased_restart_harness
-  alt_bound_login_snapshot_harness)
+  alt_bound_login_snapshot_harness alt_stopped_realm_recovery_candidate)
 
 # DEV-01 isolated writer-fence candidate; not part of ordinary targets.
 alt_progression_test(alt_character_write_fence "${CMAKE_CURRENT_LIST_DIR}/character_write_fence.cpp" FALSE)

@@ -2451,7 +2451,7 @@ static bool SeedStoppedRealmFixtures()
     namespace Protected=IndividualProgressionProtectedPurchase;
     using R=decltype(CharacterDatabase)::PurchaseStepResult;
     auto seed=CharacterDatabase.BeginTransaction();
-    for (uint32 guid=1283;guid<=1287;++guid)
+    for (uint32 guid:{1283u,1284u,1285u,1286u,1287u,1291u})
     {
         seed->Append(StringFormat("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
             " VALUES ({},93,'AltTest{}',1,1,0,60,40000000,'',0,0)",guid,guid));
@@ -2485,7 +2485,7 @@ static bool SeedStoppedRealmFixtures()
     changed->Append("UPDATE characters SET money=39999999 WHERE guid=1287");
     if (!Execute(changed)) return false;
     idle();
-    for (uint32 guid:{1285u,1286u,1283u})
+    for (uint32 guid:{1285u,1286u,1283u,1291u})
     {
         auto p=plan(guid);
         auto owner=CharacterLoadLease::Acquire(guid);
@@ -2508,9 +2508,11 @@ static bool SeedStoppedRealmFixtures()
             (dispatch(X::BuildOfflineCancel(p,X::TerminalSlot::Retained),F::Step::Cancel)!=R::VerifiedCommit ||
              CharacterDatabase.EndCharacterPurchaseProtection(guid,p.quote.operationId)!=F::EndResult::Ended))
             return false;
-        // 1283 intentionally exits with a verified unpaid hold.
+        // 1283 and 1291 intentionally exit with verified unpaid holds.
+        // The separate command-line candidate handles only 1291.
     }
-    return Predicate("(SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid BETWEEN 1283 AND 1287)=5");
+    return Predicate("(SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid BETWEEN 1283 AND 1287)=5"
+        " AND EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1291 AND operation_id=9298)");
 }
 
 static bool ReconcileStoppedRealmFixtures()
@@ -2564,7 +2566,10 @@ static bool ReconcileStoppedRealmFixtures()
             " AND EXISTS (SELECT 1 FROM characters WHERE guid=1287 AND money=39999999)"
             " AND (SELECT COUNT(*) FROM ip_alt_resolution WHERE operation_id BETWEEN 9290 AND 9293 AND outcome=1)=2"
             " AND (SELECT COUNT(*) FROM ip_alt_resolution WHERE operation_id BETWEEN 9290 AND 9293 AND outcome=2)=2"
-            " AND (SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid BETWEEN 1283 AND 1287)=1");
+            " AND (SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid BETWEEN 1283 AND 1287)=1"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1291 AND account=93 AND money=40000000)"
+            " AND EXISTS (SELECT 1 FROM ip_alt_resolution WHERE buyer_guid=1291 AND operation_id=9298 AND outcome=2)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1291)");
 }
 
 int main(int argc,char** argv)
