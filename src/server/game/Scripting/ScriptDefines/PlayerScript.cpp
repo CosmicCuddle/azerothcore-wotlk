@@ -1076,6 +1076,12 @@ bool ScriptMgr::OnPlayerFinalVendorPrice(Player const* player, Creature const* v
         !script->OnPlayerFinalVendorPrice(player, vendor, item, extendedCost, bundlePrice, useBundlePrice));
 }
 
+bool ScriptMgr::OnPlayerFinalTaxiFares(Player const* player, Creature const* flightmaster, std::vector<uint32>& legCosts, bool& useQuotedFares)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_FINAL_TAXI_FARES,
+        !script->OnPlayerFinalTaxiFares(player, flightmaster, legCosts, useQuotedFares));
+}
+
 void ScriptMgr::OnPlayerGetTrainerSpellState(Player const* player, uint32 trainerId, uint32 spellId, Trainer::SpellState& state)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GET_TRAINER_SPELL_STATE, script->OnPlayerGetTrainerSpellState(player, trainerId, spellId, state));

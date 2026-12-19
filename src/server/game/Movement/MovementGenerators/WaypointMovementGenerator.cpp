@@ -588,6 +588,9 @@ bool FlightPathMovementGenerator::LoadPath(Player* player)
     };
 
     std::deque<uint32> const& taxi = player->m_taxi.GetPath();
+    auto const& quotedFares = player->m_taxi.GetQuotedFares();
+    if (!quotedFares.empty() && quotedFares.size() + 1 != taxi.size())
+        return fail();
     float discount = player->GetReputationPriceDiscount(player->m_taxi.GetFlightMasterFactionTemplate());
     for (uint32 src = 0, dst = 1; dst < taxi.size(); src = dst++)
     {
@@ -626,7 +629,9 @@ bool FlightPathMovementGenerator::LoadPath(Player* player)
         if (!addedPathNode || i_path.empty())
             return fail();
 
-        _pointsForPathSwitch.push_back({ uint32(i_path.size() - 1), int32(ceil(cost * discount)) });
+        // Frozen quotes survive reconnects and cannot be multiplied twice.
+        int32 const legCost = quotedFares.empty() ? int32(ceil(cost * discount)) : int32(quotedFares[src]);
+        _pointsForPathSwitch.push_back({ uint32(i_path.size() - 1), legCost });
     }
 
     // TODO: fixes crash, but can be handled in a better way once we will know how to reproduce it.

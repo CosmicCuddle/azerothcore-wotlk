@@ -10600,6 +10600,9 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
     uint32 sourcepath = 0;
     uint32 totalcost = 0;
     uint32 firstcost = 0;
+    std::vector<uint32> legCosts;
+    if (npc)
+        legCosts.reserve(nodes.size() - 1);
 
     uint32 prevnode = sourcenode;
     uint32 lastnode = 0;
@@ -10618,6 +10621,8 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
         }
 
         totalcost += cost;
+        if (npc)
+            legCosts.push_back(cost);
         if (i == 1)
             firstcost = cost;
 
@@ -10653,6 +10658,35 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
         totalcost = uint32(ceil(totalcost * discount));
         firstcost = uint32(ceil(firstcost * discount));
         m_taxi.SetFlightMasterFactionTemplateId(npc->GetFaction());
+        // Retain ordinary aggregate rounding unless a script explicitly
+        // supplies a frozen route quote. Use the native per-leg discount.
+        for (auto& cost : legCosts)
+        {
+            double const rounded = std::ceil(cost * discount);
+            cost = rounded >= 0.0 && rounded <= MAX_MONEY_AMOUNT ?
+                static_cast<uint32>(rounded) : MAX_MONEY_AMOUNT + 1u;
+        }
+        bool useQuotedFares = false;
+        if (!sScriptMgr->OnPlayerFinalTaxiFares(this, npc, legCosts, useQuotedFares))
+        {
+            GetSession()->SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
+            m_taxi.ClearTaxiDestinations();
+            return false;
+        }
+        if (useQuotedFares)
+        {
+            if (!m_taxi.SetQuotedFares(legCosts))
+            {
+                GetSession()->SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
+                m_taxi.ClearTaxiDestinations();
+                return false;
+            }
+            uint64 sum = 0;
+            for (uint32 cost : legCosts)
+                sum += cost; // SetQuotedFares has checked bounds and count.
+            totalcost = static_cast<uint32>(sum);
+            firstcost = legCosts.front();
+        }
     }
     else
     {

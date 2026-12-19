@@ -19,6 +19,8 @@
 #define __PLAYER_TAXI_H__
 
 #include "DBCStructure.h"
+#include <deque>
+#include <vector>
 
 class ByteBuffer;
 
@@ -58,7 +60,11 @@ public:
     bool LoadTaxiDestinationsFromString(std::string const& values, TeamId teamId);
     std::string SaveTaxiDestinationsToString();
 
-    void ClearTaxiDestinations() { m_TaxiDestinations.clear(); }
+    void ClearTaxiDestinations() { m_TaxiDestinations.clear(); m_quotedFares.clear(); }
+    // Empty means the original unquoted route; otherwise aligned one per
+    // leg, including the already-debited current leg.
+    bool SetQuotedFares(std::vector<uint32> const& fares);
+    [[nodiscard]] std::deque<uint32> const& GetQuotedFares() const { return m_quotedFares; }
     void AddTaxiDestination(uint32 dest) { m_TaxiDestinations.push_back(dest); }
     [[nodiscard]] uint32 GetTaxiSource() const { return m_TaxiDestinations.empty() ? 0 : m_TaxiDestinations.front(); }
     [[nodiscard]] uint32 GetTaxiDestination() const { return m_TaxiDestinations.size() < 2 ? 0 : m_TaxiDestinations[1]; }
@@ -69,6 +75,8 @@ public:
             return 0;
 
         m_TaxiDestinations.pop_front();
+        if (!m_quotedFares.empty())
+            m_quotedFares.pop_front();
         return GetTaxiDestination();
     }
 
@@ -82,6 +90,7 @@ public:
 private:
     TaxiMask m_taximask;
     std::deque<uint32> m_TaxiDestinations;
+    std::deque<uint32> m_quotedFares;
     uint32 m_flightMasterFactionId;
 };
 

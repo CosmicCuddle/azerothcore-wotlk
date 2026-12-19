@@ -503,6 +503,7 @@ public: /* PlayerScript */
     void OnPlayerModifyTrainerOffer(Player const* player, Creature const* trainer, uint32 spellId, uint32 baseCost, bool buying, bool& allowed, int32& cost, bool& verifyDirectLearning);
     bool OnPlayerFinalTrainerPrice(Player const* player, Creature const* trainer, uint32 trainerType, uint32 spellId, int32& cost);
     bool OnPlayerFinalVendorPrice(Player const* player, Creature const* vendor, ItemTemplate const* item, uint32 extendedCost, uint32& bundlePrice, bool& useBundlePrice);
+    bool OnPlayerFinalTaxiFares(Player const* player, Creature const* flightmaster, std::vector<uint32>& legCosts, bool& useQuotedFares);
     void OnPlayerGetTrainerSpellState(Player const* player, uint32 trainerId, uint32 spellId, Trainer::SpellState& state);
     void OnPlayerAfterTrainSpell(Player* player, Creature* trainer, uint32 spellId);
 

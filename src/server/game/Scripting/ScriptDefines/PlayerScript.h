@@ -256,6 +256,7 @@ enum PlayerHook
     PLAYERHOOK_CAN_LOAD_PERSISTENT_STATE,
     PLAYERHOOK_FINAL_TRAINER_PRICE,
     PLAYERHOOK_FINAL_VENDOR_PRICE,
+    PLAYERHOOK_FINAL_TAXI_FARES,
     PLAYERHOOK_END
 };
 
@@ -1019,6 +1020,10 @@ public:
     // Final per-BuyCount vendor quote. Opt in to quote-times-quantity debit only
     // for explicitly handled characters; return false to refuse the offer.
     virtual bool OnPlayerFinalVendorPrice(Player const* /*player*/, Creature const* /*vendor*/, ItemTemplate const* /*item*/, uint32 /*extendedCost*/, uint32& /*bundlePrice*/, bool& /*useBundlePrice*/) { return true; }
+
+    // NPC taxi only: one effective discounted copper value per leg.
+    // Opt in to frozen leg fares for both initial debit and resumed routes.
+    virtual bool OnPlayerFinalTaxiFares(Player const* /*player*/, Creature const* /*flightmaster*/, std::vector<uint32>& /*legCosts*/, bool& /*useQuotedFares*/) { return true; }
 
     /**
      * @brief This hook is called when a trainer resolves the state of one of its spells for a

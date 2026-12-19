@@ -127,35 +127,72 @@ void PlayerTaxi::AppendTaximaskTo(ByteBuffer& data, bool all)
     }
 }
 
+bool PlayerTaxi::SetQuotedFares(std::vector<uint32> const& fares)
+{
+    if (m_TaxiDestinations.size() < 2 || fares.size() != m_TaxiDestinations.size() - 1)
+        return false;
+    uint64 total = 0;
+    for (uint32 fare : fares)
+    {
+        total += fare;
+        if (total > MAX_MONEY_AMOUNT)
+            return false;
+    }
+    m_quotedFares.assign(fares.begin(), fares.end());
+    return true;
+}
+
 bool PlayerTaxi::LoadTaxiDestinationsFromString(std::string const& values, TeamId teamId)
 {
     ClearTaxiDestinations();
 
     std::vector<std::string_view> tokens = Acore::Tokenize(values, ' ', false);
-    auto itr = tokens.begin();
-    if (itr != tokens.end())
-    {
-        if (Optional<uint32> faction = Acore::StringTo<uint32>(*itr))
-        {
-            m_flightMasterFactionId = *faction;
-        }
-        else
-        {
-            return false;
-        }
-    }
-    else
+    if (tokens.empty())
         return false;
 
-    while ((++itr) != tokens.end())
+    if (tokens.front() == "naxx-fare-v1")
     {
-        if (Optional<uint32> node = Acore::StringTo<uint32>(*itr))
+        // Format: marker, faction, node count, nodes, remaining leg fares.
+        // The current leg is already paid; retain it for path alignment.
+        if (tokens.size() < 6)
+            return false;
+        auto const faction = Acore::StringTo<uint32>(tokens[1]);
+        auto const count = Acore::StringTo<uint32>(tokens[2]);
+        if (!faction || !count || *count < 2 || (tokens.size() - 2) % 2 ||
+            *count != (tokens.size() - 2) / 2)
+            return false;
+        m_flightMasterFactionId = *faction;
+        for (std::size_t i = 0; i < *count; ++i)
         {
+            auto const node = Acore::StringTo<uint32>(tokens[3 + i]);
+            if (!node || !*node)
+                return false;
             AddTaxiDestination(*node);
         }
-        else
+        std::vector<uint32> fares;
+        for (std::size_t i = 3 + *count; i < tokens.size(); ++i)
         {
+            auto const fare = Acore::StringTo<uint32>(tokens[i]);
+            if (!fare)
+                return false;
+            fares.push_back(*fare);
+        }
+        if (!SetQuotedFares(fares))
             return false;
+    }
+    else
+    {
+        // Legacy faction-plus-node list remains unchanged.
+        auto const faction = Acore::StringTo<uint32>(tokens.front());
+        if (!faction)
+            return false;
+        m_flightMasterFactionId = *faction;
+        for (std::size_t i = 1; i < tokens.size(); ++i)
+        {
+            auto const node = Acore::StringTo<uint32>(tokens[i]);
+            if (!node)
+                return false;
+            AddTaxiDestination(*node);
         }
     }
 
@@ -200,6 +237,17 @@ std::string PlayerTaxi::SaveTaxiDestinationsToString()
     ASSERT(m_TaxiDestinations.size() >= 2);
 
     std::ostringstream ss;
+    if (!m_quotedFares.empty())
+    {
+        ASSERT(m_quotedFares.size() + 1 == m_TaxiDestinations.size());
+        ss << "naxx-fare-v1 " << m_flightMasterFactionId << ' ' << m_TaxiDestinations.size() << ' ';
+        for (uint32 node : m_TaxiDestinations)
+            ss << node << ' ';
+        for (uint32 fare : m_quotedFares)
+            ss << fare << ' ';
+        return ss.str();
+    }
+
     ss << m_flightMasterFactionId << ' ';
 
     for (std::size_t i = 0; i < m_TaxiDestinations.size(); ++i)
