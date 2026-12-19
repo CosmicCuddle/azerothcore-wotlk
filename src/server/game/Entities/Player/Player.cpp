@@ -2441,7 +2441,9 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
         if (GetSession()->IsTrialAccount())
             maxLevel = std::min(maxLevel, trialLevelCap);
 
-    if (level >= maxLevel)
+    uint32 const realmCap = maxLevel;
+    sScriptMgr->OnPlayerLimitXPLevel(this, maxLevel);
+    if (level >= maxLevel || GetLevel() >= maxLevel)
         return;
 
     if (HasPlayerFlag(PLAYER_FLAGS_PARTIAL_PLAY_TIME))
@@ -2465,20 +2467,26 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
 
     uint32 curXP = GetUInt32Value(PLAYER_XP);
     uint32 nextLvlXP = GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
-    uint32 newXP = curXP + xp + bonus_xp;
+    uint64 newXP = uint64(curXP) + xp + bonus_xp;
 
-    while (newXP >= nextLvlXP && level < maxLevel)
+    while (nextLvlXP && newXP >= nextLvlXP && level < maxLevel)
     {
+        uint8 const previousLevel = GetLevel();
+        GiveLevel(level + 1);
+        if (GetLevel() <= previousLevel)
+        {
+            // A level-up veto must not spin or consume repeated level costs.
+            newXP = std::min<uint64>(newXP, nextLvlXP - 1);
+            break;
+        }
         newXP -= nextLvlXP;
-
-        if (level < maxLevel)
-            GiveLevel(level + 1);
-
         level = GetLevel();
         nextLvlXP = GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
     }
 
-    SetUInt32Value(PLAYER_XP, newXP);
+    if (maxLevel < realmCap && GetLevel() >= maxLevel)
+        newXP = 0; // Do not bank overflow past an individual progression cap.
+    SetUInt32Value(PLAYER_XP, static_cast<uint32>(std::min<uint64>(newXP, std::numeric_limits<uint32>::max())));
 }
 
 // Update player to next level
