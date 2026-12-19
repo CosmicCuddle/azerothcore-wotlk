@@ -2191,6 +2191,25 @@ void WorldSession::HandleCharFactionOrRaceChange(WorldPacket& recvData)
 
     factionChangeInfo->FactionChange = (recvData.GetOpcode() == CMSG_CHAR_FACTION_CHANGE);
 
+    if (sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false))
+    {
+        auto guid=factionChangeInfo->Guid.GetCounter();
+        if (HasControlledRelogSavePending() ||
+            !Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid,true) ||
+            sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),guid) ||
+            sToCloud9Sidecar->ClusterModeEnabled() || !CharacterDatabase.HasSingleAsyncConnection())
+        {
+            SendCharFactionChange(CHAR_CREATE_ERROR,factionChangeInfo.get());
+            return;
+        }
+        factionChangeInfo->writeLease=Acore::CharacterWriteOrdering::CharacterLoadLease::Acquire(guid);
+        if (!factionChangeInfo->writeLease)
+        {
+            SendCharFactionChange(CHAR_CREATE_ERROR,factionChangeInfo.get());
+            return;
+        }
+    }
+
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_RACE_OR_FACTION_CHANGE_INFOS);
     stmt->SetData(0, factionChangeInfo->Guid.GetCounter());
 
@@ -2208,6 +2227,21 @@ void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<Charact
     }
 
     ObjectGuid::LowType lowGuid = factionChangeInfo->Guid.GetCounter();
+
+    if (factionChangeInfo->writeLease ||
+        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false))
+    {
+        if (!factionChangeInfo->writeLease || factionChangeInfo->writeLease->Token().guid!=lowGuid ||
+            !IsLegitCharacterForAccount(factionChangeInfo->Guid) ||
+            ObjectAccessor::FindConnectedPlayer(factionChangeInfo->Guid) ||
+            sWorldSessionMgr->FindOfflineSessionForCharacterGUID(lowGuid) ||
+            sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),lowGuid) ||
+            sToCloud9Sidecar->ClusterModeEnabled() || !CharacterDatabase.HasSingleAsyncConnection())
+        {
+            SendCharFactionChange(CHAR_CREATE_ERROR,factionChangeInfo.get());
+            return;
+        }
+    }
 
     // Race/faction conversion can rewrite money, quests and other purchase
     // state. Do not let a retained operation cross this mutation boundary.
@@ -2855,7 +2889,10 @@ void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<Charact
     stmt->SetData(1, lowGuid);
     trans->Append(stmt);
 
-    CharacterDatabase.CommitTransaction(trans);
+    if (factionChangeInfo->writeLease)
+        CharacterDatabase.CommitCharacterTransaction(trans,{factionChangeInfo->writeLease->Token()});
+    else
+        CharacterDatabase.CommitTransaction(trans);
 
     LOG_DEBUG("entities.player", "{} (IP: {}) changed race from {} to {}", GetPlayerInfo(), GetRemoteAddress(), oldRace, factionChangeInfo->Race);
 

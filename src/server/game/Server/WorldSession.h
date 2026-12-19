@@ -439,6 +439,9 @@ struct CharacterFactionChangeInfo : public CharacterCustomizeInfo
 protected:
     uint8 Race = 0;
     bool FactionChange = false;
+    // Retain ownership from the initial asynchronous read, never
+    // acquire a new epoch for the returned (possibly stale) result.
+    std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> writeLease;
 };
 
 struct PacketCounter

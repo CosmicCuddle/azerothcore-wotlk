@@ -23,6 +23,10 @@
 #include "Config.h"
 #include "AltProgressionObservationSql.h"
 #include "PaidExpansionNewCharacterSql.h"
+#include "CharacterPurchaseAdmissionGuard.h"
+#include "ObjectAccessor.h"
+#include "WorldSessionMgr.h"
+#include "TC9Sidecar.h"
 #include <ctime>
 
 /*********************************************************/
@@ -130,6 +134,30 @@ namespace PlayerSettingsStore
             sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false))
             return;
 
+        // The standalone read-modify-write API has no Player-owned
+        // snapshot. In experimental mode admit an offline producer BEFORE
+        // its read; an online caller must instead use its owning Player.
+        std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> writeLease;
+        if (sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false))
+        {
+            auto guid=ObjectGuid::Create<HighGuid::Player>(playerLowGuid);
+            if (!playerLowGuid || sToCloud9Sidecar->ClusterModeEnabled() ||
+                !CharacterDatabase.HasSingleAsyncConnection() ||
+                ObjectAccessor::FindConnectedPlayer(guid) ||
+                sWorldSessionMgr->FindOfflineSessionForCharacterGUID(playerLowGuid) ||
+                !Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(playerLowGuid,true))
+            {
+                LOG_WARN("entities.player","Offline settings writer unavailable for character {}",playerLowGuid);
+                return;
+            }
+            writeLease=Acore::CharacterWriteOrdering::CharacterLoadLease::Acquire(playerLowGuid);
+            if (!writeLease)
+            {
+                LOG_WARN("entities.player","Offline settings writer ownership refused for character {}",playerLowGuid);
+                return;
+            }
+        }
+
         bool unsafePaidRow = false;
         PlayerSettingVector settings = LoadPlayerSettings(playerLowGuid, source, unsafePaidRow);
         if (unsafePaidRow)
@@ -141,6 +169,8 @@ namespace PlayerSettingsStore
         settings[index].value = value;
 
         CharacterDatabasePreparedStatement* stmt = PlayerSettingsStore::PrepareReplaceStatement(playerLowGuid, source, settings);
+        if (writeLease)
+            stmt->BindCharacterWriteToken(writeLease->Token());
         CharacterDatabase.Execute(stmt);
     }
 }
