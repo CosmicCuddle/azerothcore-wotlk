@@ -200,7 +200,7 @@ jobs:
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/checked_transaction_fixture.sql"
           mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
           mysql_root ip_paid_harness < "$H/alt_managed_purchase_schema_candidate.sql"
-          # The real pool prepares its entire 486-statement catalogue, not just
+          # The real pool prepares its entire 487-statement catalogue, not just
           # the statements used by these tests. Diagnose preparation without
           # executing any of those statements or weakening safety guards.
           export ALT_TEST_PORT="$port"
@@ -210,7 +210,7 @@ jobs:
           text = source.read_text()
           pattern = r'PrepareStatement\(\s*(\w+)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),\s*(CONNECTION_\w+)\s*\);'
           entries = re.findall(pattern, text)
-          assert len(entries) == text.count("PrepareStatement(") == 486, "unexpected statement catalogue"
+          assert len(entries) == text.count("PrepareStatement(") == 487, "unexpected statement catalogue"
           command = ["mysql", "--no-defaults", "--protocol=tcp", "-h127.0.0.1", "-P"+os.environ["ALT_TEST_PORT"], "-uharness", "ip_paid_harness"]
           env = dict(os.environ, MYSQL_PWD="harness")
           permitted = {"CHAR_DEL_GUILD_MEMBER_WITHDRAW": "guild_member_withdraw", "CHAR_DEL_ALL_GM_TICKETS": "gm_ticket"}
