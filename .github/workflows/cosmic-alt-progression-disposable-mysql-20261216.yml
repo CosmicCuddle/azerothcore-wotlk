@@ -50,7 +50,7 @@ jobs:
                   assert pins["core"] == pins["backupcheck"] == "fa4e3035b337ca375c96b68f1c444d0e3b7f1b33"
                   assert pins["naxx"] == "78105b65a8e615141b7a1ac739b6cb514162a72d"
               if "readcheck" in pins:
-                  assert pins["readcheck"] == pins["earned"] == "1c818644ca22cbabe07dc33cd000b03ffec58390"
+                  assert pins["readcheck"] == pins["earned"] == "e831c00f6232400650c4800dcd69fcd7c34e7959"
               if "origincheck" in pins:
                   assert pins["origincheck"] == pins["earnedcore"] == "c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4"
               if "fence" in pins:
@@ -187,9 +187,13 @@ jobs:
           test "$(git -C earned rev-parse HEAD)" = "$PIN_EARNED"
           test "$(git -C earned hash-object src/IndividualProgressionEarnedAuthorityReadSql.h)" = 6eaa25ab06dff41d44c30160aa32cbfb5f2ca272
           test "$(git -C earned hash-object tests/alt_earned_authority_read.cpp)" = 15fcd3e2a60ad253c0b79ecbbbe4d04b18a409c9
+          test "$(git -C earned hash-object src/IndividualProgressionEarnedAuthority.h)" = a6d9358d5cc3a555955b45d77043062d4655c1a0
+          test "$(git -C earned hash-object tests/alt_earned_authority_revocation.cpp)" = 07ee59405a34a933b435b69596084f652aab1457
           for compiler in g++ clang++-18; do
-            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/earned/tests/alt_earned_authority_read.cpp" -o "$RUNNER_TEMP/alt_earned_authority_read"
-            timeout 60 "$RUNNER_TEMP/alt_earned_authority_read"
+            for test in alt_earned_authority alt_earned_authority_read alt_earned_authority_revocation; do
+              "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/earned/tests/$test.cpp" -o "$RUNNER_TEMP/$test"
+              timeout 60 "$RUNNER_TEMP/$test"
+            done
           done
           export CC=clang-18 CXX=clang++-18
           cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-read-build" \
@@ -234,25 +238,35 @@ jobs:
           (71005,703,'ReadRevoked',1,1,0,60,1000,'',0,0),
           (71006,704,'ReadNoQuest',1,1,0,60,1000,'',0,0),
           (71007,705,'ReadOldRev',1,1,0,60,1000,'',0,0),
-          (71008,701,'ReadDeleted',1,1,0,60,1000,'',0,0);
+          (71008,701,'ReadDeleted',1,1,0,60,1000,'',0,0),
+          (71009,703,'ReadAlt',1,1,0,60,1000,'',0,0),
+          (71010,706,'ReadReverse',1,1,0,60,1000,'',0,0),
+          (71011,707,'ReadBothRev',1,1,0,60,1000,'',0,0),
+          (71012,708,'ReadCorrupt',1,1,0,60,1000,'',0,0),
+          (71013,709,'ReadForeign',1,1,0,60,1000,'',0,0);
           UPDATE characters SET deleteDate=123 WHERE guid=71008;
           INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES
           (71002,66007,1),(71002,66013,1),
           (71003,66001,1),(71003,66002,1),(71003,66003,1),(71003,66004,1),(71003,66005,1),(71003,66006,1),(71003,66007,1),
-          (71006,66004,1);
-          INSERT INTO ip_alt_natural_authority VALUES (71002,701,9,0),(71004,799,1,0),(71005,703,4,1),(71006,704,1,0);
+          (71006,66004,1),(71005,66007,1),(71009,66013,1),(71010,66013,1);
+          INSERT INTO ip_alt_natural_authority VALUES (71002,701,9,0),(71004,799,1,0),(71005,703,4,1),(71006,704,1,0),(71009,703,1,0),(71010,706,2,0),(71011,707,3,1),(71012,708,2,1),(71013,799,2,1);
           INSERT INTO ip_alt_natural_event VALUES
           (71002,701,1,7,0,351019,1,0x0041FF,123),
           (71002,701,2,13,0,25315,1,0x0042FF,124),
-          (71006,704,1,4,1,8743,1,0xA103,125);
+          (71006,704,1,4,1,8743,1,0xA103,125),
+          (71005,703,1,13,0,25315,1,0xA105,125),
+          (71009,703,1,13,0,25315,1,0xA109,125),
+          (71010,706,1,13,0,25315,1,0xA110,125),
+          (71011,707,1,4,1,8743,1,0xA111,125),
+          (71012,708,1,7,0,15990,1,0xA112,125);
           INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES
-          (71002,701,7,1,0x0061,20,100,0),(71007,705,7,1,0x0062,21,101,1);
+          (71002,701,7,1,0x0061,20,100,0),(71007,705,7,1,0x0062,21,101,1),(71005,703,7,1,0x0063,1,100,0),(71010,706,7,1,0x0064,3,100,1),(71011,707,7,1,0x0065,3,100,1);
           SQL
           CONN="127.0.0.1;$port;earnedreader;earnedreader;ip_earned_read_harness"
           timeout 60 "$RUNNER_TEMP/alt-read-build/alt-progression-tests/alt_earned_authority_read_mysql" "$CONN"
-          test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 3
-          test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_authority')" = 4
-          test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM characters WHERE money=1000')" = 8
+          test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 8
+          test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_authority')" = 9
+          test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM characters WHERE money=1000')" = 13
           # Reassert the exact captured synthetic evidence after independent
           # DB changes. The SELECT-only reader cannot modify the fixture.
           ASSERT="$RUNNER_TEMP/alt-earned-evidence-predicate.sql"
@@ -274,6 +288,14 @@ jobs:
           mysql_root ip_earned_read_harness -e 'UPDATE characters SET deleteDate=NULL WHERE guid=71008'
           test "$(evidence)" = 0
           mysql_root ip_earned_read_harness -e 'UPDATE characters SET deleteDate=123 WHERE guid=71008'
+          test "$(evidence)" = 1
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_natural_authority SET revoked=1,revision=10 WHERE character_guid=71002'
+          test "$(evidence)" = 0
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_natural_authority SET revoked=0,revision=9 WHERE character_guid=71002'
+          test "$(evidence)" = 1
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_legacy_authorization SET revoked=1,revision=21 WHERE character_guid=71002'
+          test "$(evidence)" = 0
+          mysql_root ip_earned_read_harness -e 'UPDATE ip_alt_legacy_authorization SET revoked=0,revision=20 WHERE character_guid=71002'
           test "$(evidence)" = 1
           echo 'PASS exact evidence SQL reassertion against changed synthetic state; not atomic debit integration'
           echo 'PASS focused real read-only adapter; no authority writer or purchase grant'
