@@ -2062,6 +2062,107 @@ static bool GuardedAccountTransfer()
     return Predicate("EXISTS(SELECT 1 FROM characters WHERE guid=1267 AND account=2 AND money=1000)");
 }
 
+// Exercise all five actual protected deliveries, retaining each terminal
+// hold until the exact successor is admitted. Separate synthetic account
+// avoids coupling reference selection to previous test fixtures.
+static bool ProtectedAllServiceDelivery()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    namespace Protected=IndividualProgressionProtectedPurchase;
+    using R=decltype(CharacterDatabase)::PurchaseStepResult;
+    auto seed=CharacterDatabase.BeginTransaction();
+    seed->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1280,92,'AltTest1280',1,1,0,60,70000000,'',0,0),"
+        "(1281,92,'AltTest1281',1,1,0,70,100000000,'',0,0),"
+        "(1282,92,'AltTest1282',1,1,0,70,100000000,'',0,0)");
+    seed->Append("INSERT INTO character_settings(guid,source,data) VALUES"
+        "(1280,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),"
+        "(1281,'ip_paid_expansion','1 0 0 1 25000000 1799999999 0 0 '),"
+        "(1282,'ip_paid_expansion','1 0 0 1 25000000 1799999999 0 0 ')");
+    seed->Append("INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (1281,66013,1),(1282,66013,1)");
+    seed->Append("INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at)"
+        " VALUES (1281,92,13,2,'SYNTHETIC-PROTECTED-ALL',1,1800000000),"
+        "(1282,92,13,2,'SYNTHETIC-PROTECTED-REF',1,1800000000)");
+    seed->Append("INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision) VALUES (1280,1,1282,1)");
+    if (!Execute(seed)) return false;
+    auto provider=+[](uint32 g,uint32 account,F::Admission& result)
+    {
+        return Protected::AdmitRetainedSuccessor(g,account,result)==R::VerifiedCommit;
+    };
+    auto deliver=[&](P::Quote const& quote,P::Snapshot& before)
+    {
+        auto after=P::ExpectedAfter(quote,before,1800000007);
+        if (!after) return false;
+        X::Plan plan{quote,before,*after,1800000007};
+        if (!X::Valid(plan) || !Predicate(X::Fresh(plan))) return false;
+        auto lease=CharacterLoadLease::Acquire(quote.buyerGuid);
+        if (!lease) return false;
+        std::optional<X::ReferenceSelectionGuard> guard;
+        if (X::Vanilla(quote.service) || quote.service==P::Service::Travel)
+        {
+            guard=X::CaptureReferenceSelection(plan,1,0);
+            if (!guard || !Predicate(X::Fresh(plan)+X::ExactReferenceSelection(plan,&*guard)))
+                return false;
+        }
+        // An attached character cannot enter the offline payment lane.
+        if (Protected::Deliver(plan,guard?&*guard:nullptr)!=X::OfflineDelivery::Retained)
+            return false;
+        lease.reset();
+        auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        while (CharacterDatabase.DescribeCharacterWriteDiagnostics().outstanding &&
+            std::chrono::steady_clock::now()<until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        auto delivered=Protected::Deliver(plan,guard?&*guard:nullptr);
+        std::printf("protected service %u delivery result %d\n",
+            static_cast<unsigned>(quote.service),static_cast<int>(delivered));
+        if (delivered!=X::OfflineDelivery::Settled ||
+            !Predicate(X::ReservedTerminalProof(plan,X::TerminalSlot::Retained)) ||
+            MayLoadWithoutPendingPurchase(quote.buyerGuid,true) ||
+            CharacterLoadLease::Acquire(quote.buyerGuid) ||
+            CharacterDatabase.PendingCharacterHoldRelease(quote.buyerGuid)!=quote.operationId)
+            return false;
+        auto inspected=Protected::InspectRetained(quote.buyerGuid,quote.account);
+        if (!inspected.plan || inspected.state!=Protected::RecoveryState::PaidRetained ||
+            !P::SameQuote(inspected.plan->quote,quote) ||
+            !P::SameSnapshot(inspected.plan->after,*after)) return false;
+        if (Protected::Deliver(plan,guard?&*guard:nullptr)!=X::OfflineDelivery::Retained ||
+            CharacterLoadLease::AcquireSuccessor(quote.buyerGuid,quote.account+1,provider))
+            return false;
+        auto successor=CharacterLoadLease::AcquireSuccessor(quote.buyerGuid,quote.account,provider);
+        if (!successor || !Predicate(X::BuildRetainedRelease(plan,X::RetainedOutcome::Paid).proof) ||
+            !MayLoadWithoutPendingPurchase(quote.buyerGuid,true) ||
+            CharacterLoadLease::AcquireSuccessor(quote.buyerGuid,quote.account,provider))
+            return false;
+        successor.reset();
+        before=*after;
+        std::printf("protected service %u retained payment and exact successor PASS\n",
+            static_cast<unsigned>(quote.service));
+        return true;
+    };
+    P::Snapshot alt{1280,92,70000000,0,0,0,true,"0 0 0 1 0 0 0 0 "};
+    if (!deliver({9280,1280,92,9999,P::Service::NextTier,0,1,7,1282,1,1,1,1500000},alt) ||
+        !deliver({9281,1280,92,9999,P::Service::Travel,1,1,13,1282,1,2,1,500000},alt) ||
+        !deliver({9282,1280,92,9999,P::Service::Complete,1,7,7,1282,1,3,1,34500000},alt) ||
+        !X::HasSettledPurchasedVanillaFinal(1280,92) ||
+        !deliver({9283,1280,92,9999,P::Service::Tbc,7,7,0,0,0,4,1,25000000},alt))
+        return false;
+    P::Snapshot wrath{1281,92,100000000,P::StageBit(13),0,0,true,
+        "1 0 0 1 25000000 1799999999 0 0 "};
+    if (!deliver({9284,1281,92,9999,P::Service::Wrath,13,13,0,0,0,1,1,75000000},wrath))
+        return false;
+    return alt.money==8500000 && alt.rewardedMarkers==127 && alt.purchasedMarkers==127 &&
+        X::ReadSettledTravelOperation(1280,92)==9281 && wrath.money==25000000 &&
+        Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1280 AND money=8500000 AND online=0)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1281 AND money=25000000 AND online=0)"
+            " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1280 AND quest IN (66008,10259))"
+            " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1281 AND quest=66014)"
+            " AND (SELECT COUNT(*) FROM ip_alt_purchased_milestone WHERE buyer_guid=1280)=7"
+            " AND (SELECT COUNT(*) FROM ip_alt_resolution WHERE operation_id BETWEEN 9280 AND 9284 AND outcome=1)=5"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid IN (1280,1281))");
+}
+
 // Real IP schema + corrected Core fence. Synthetic offline buyers only;
 // no Player/session admission or runtime writer coverage is implied.
 static bool RetainedTerminalIntegration()
@@ -2340,6 +2441,7 @@ int main(int argc,char** argv)
     Check(ExactDetachedReferenceSelection(),"exact detached reference selection, automatic higher candidate, stale receipt and safe cancellation");
     Check(RetainedTerminalIntegration(),"real IP retained paid/cancelled terminal and exact successor admission");
     Check(GuardedAccountTransfer(),"guarded account transfer compares original owner and preserves money");
+    Check(ProtectedAllServiceDelivery(),"all five protected services retain terminal hold and admit exact successor");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();
