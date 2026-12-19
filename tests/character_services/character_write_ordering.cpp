@@ -1,5 +1,6 @@
 // Deferred C++ source tests; no native build authorized.
 #include "../../src/server/database/Database/CharacterWriteOrdering.h"
+#include "../../src/server/game/Server/ControlledRelogOffer.h"
 #include <cassert>
 #include <atomic>
 #include <thread>
@@ -7,6 +8,29 @@ using namespace Acore::CharacterWriteOrdering;
 
 int main()
 {
+    ControlledRelogOffer offer;
+    auto now=ControlledRelogOffer::Clock::time_point{};
+    auto first=offer.Stage(1,100,200,300,0,now);
+    assert(first && offer.Confirm(first,1,100,200,300,0,now));
+    assert(offer.Take(1,100,200,300,now));
+    assert(!offer.Take(1,100,200,300,now));
+    auto second=offer.Stage(1,100,200,300,1,now);
+    assert(second!=first && !offer.Confirm(first,1,100,200,300,1,now));
+    auto third=offer.Stage(1,100,200,300,1,now);
+    assert(!offer.Confirm(third,2,100,200,300,1,now));
+    auto fourth=offer.Stage(1,100,200,300,1,now);
+    assert(!offer.Confirm(fourth,1,100,200,301,1,now));
+    auto fifth=offer.Stage(1,100,200,300,1,now);
+    assert(!offer.Confirm(fifth,1,100,200,300,0,now));
+    auto sixth=offer.Stage(1,100,200,300,1,now);
+    assert(!offer.Confirm(sixth,1,100,200,300,1,now+std::chrono::seconds(30)));
+    auto seventh=offer.Stage(1,100,200,300,1,now);
+    assert(offer.Confirm(seventh,1,100,200,300,1,now));
+    assert(!offer.Take(1,100,201,300,now));
+    auto eighth=offer.Stage(1,100,200,300,1,now);
+    assert(offer.Confirm(eighth,1,100,200,300,1,now));
+    assert(!offer.Confirm(eighth,1,100,200,300,1,now));
+    assert(!offer.Take(1,100,200,300,now));
     Queue q(8,4);
     assert(!q.Admit({}) && !q.Admit({0}) && !q.Admit({1,2,3,4,5}));
     auto a = q.Admit({10});

@@ -1502,6 +1502,7 @@ void WorldSession::SetPlayer(Player* player)
             ++_altOwnerAttachmentGeneration;
         _managedReferencePreviewPending=false;
         _exclusiveReferenceChoice={};
+        ClearControlledRelogOffer();
         if (!(_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !player))
             CancelControlledRelogSave();
         _managedReferenceWriterCoverage.store(false);
@@ -1674,6 +1675,63 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
     player->m_additionalSaveTimer = 0;
     player->m_additionalSaveMask = 0;
     return true;
+}
+
+void WorldSession::ClearControlledRelogOffer()
+{
+    _controlledRelogOffer.Clear();
+    _controlledOfferReview={};
+}
+
+uint32 WorldSession::StageControlledRelogOffer(ObjectGuid npc,uint8 service,ControlledOfferReview review)
+{
+    ClearControlledRelogOffer();
+    auto* player=GetPlayer();
+    if (!player || !review || !player->IsInWorld() || IsSocketClosed() || IsKicked() ||
+        IsHeadless() || PlayerLoading() || IsLoggingOut() || HasControlledRelogSavePending() ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false))
+        return 0;
+    auto token=_controlledRelogOffer.Stage(_altOwnerAttachmentGeneration,
+        player->GetGUID().GetCounter(),GetAccountId(),npc.GetRawValue(),service,
+        std::chrono::steady_clock::now());
+    if (token) _controlledOfferReview=std::move(review);
+    return token;
+}
+
+bool WorldSession::ConfirmControlledRelogOffer(ObjectGuid npc,uint8 service,uint32 token)
+{
+    auto* player=GetPlayer();
+    if (!player || !_controlledOfferReview || HasControlledRelogSavePending() ||
+        !_controlledRelogOffer.Confirm(token,_altOwnerAttachmentGeneration,
+            player->GetGUID().GetCounter(),GetAccountId(),npc.GetRawValue(),service,
+            std::chrono::steady_clock::now()))
+    {
+        ClearControlledRelogOffer(); return false;
+    }
+    return true;
+}
+
+void WorldSession::PollControlledRelogOffer()
+{
+    if (!_controlledRelogOffer.Confirmed()) return;
+    auto* player=GetPlayer();
+    auto npc=ObjectGuid(_controlledRelogOffer.Npc());
+    auto review=std::move(_controlledOfferReview);
+    if (!IsAltProgressionOwnerCallback(player) || HasControlledRelogSavePending() ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) ||
+        !_controlledRelogOffer.Take(_altOwnerAttachmentGeneration,
+            player->GetGUID().GetCounter(),GetAccountId(),npc.GetRawValue(),std::chrono::steady_clock::now()) ||
+        !review || !player->GetNPCIfCanInteractWith(npc,UNIT_NPC_FLAG_GOSSIP))
+    {
+        ClearControlledRelogOffer();
+        if (player) player->SendSystemMessage("Passage offer expired or changed. No gold was charged.");
+        return;
+    }
+    // Consume before calling: even a thrown review cannot be replayed.
+    ClearControlledRelogOffer();
+    review(player);
 }
 
 bool WorldSession::HasControlledRelogSavePending() const
@@ -2130,6 +2188,7 @@ void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
     {
         PollManagedReferenceChoice();
         PollExclusiveReferenceChoice();
+        PollControlledRelogOffer();
         PollControlledRelogSave();
     }
 }

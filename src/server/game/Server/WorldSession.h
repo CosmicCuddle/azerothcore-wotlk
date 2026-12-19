@@ -33,6 +33,7 @@
 #include "QueryHolder.h"
 #include "CharacterLoginSubmission.h"
 #include "ManagedSessionAttachment.h"
+#include "ControlledRelogOffer.h"
 #include "Packet.h"
 #include "SharedDefines.h"
 #include "World.h"
@@ -1281,6 +1282,14 @@ public:                                                 // opcodes handlers
     // current owner and preference. Does not reserve, submit or charge.
     bool QueueManagedReferencePreview(uint8 requestedMode);
 
+#define COSMIC_CONTROLLED_RELOG_OFFER_API_VERSION 1
+    // Read-only until a separately verified payment caller is supplied.
+    // The closure retains an immutable server offer, not a Player pointer.
+    using ControlledOfferReview=std::function<void(Player*)>;
+    uint32 StageControlledRelogOffer(ObjectGuid npc,uint8 service,ControlledOfferReview review);
+    bool ConfirmControlledRelogOffer(ObjectGuid npc,uint8 service,uint32 token);
+    void ClearControlledRelogOffer();
+
 #define COSMIC_CONTROLLED_RELOG_SAVE_API_VERSION 2
     // Callbacks may retain immutable server-built purchase values only.
     // Never capture a Player pointer, gossip index or client-supplied price.
@@ -1351,6 +1360,9 @@ private:
     };
     ControlledRelogSaveRequest _controlledRelogSave;
     void PollControlledRelogSave();
+    Acore::CharacterWriteOrdering::ControlledRelogOffer _controlledRelogOffer;
+    ControlledOfferReview _controlledOfferReview;
+    void PollControlledRelogOffer();
     bool _managedReferenceBlockedReported=false;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _submittedManagedReferenceChange;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _preparedManagedReferenceChange;
