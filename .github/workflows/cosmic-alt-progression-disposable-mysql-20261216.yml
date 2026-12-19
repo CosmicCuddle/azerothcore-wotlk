@@ -217,8 +217,8 @@ jobs:
           (71003,701,'ReadPaid',1,1,0,60,1000,'',0,0),
           (71004,702,'ReadOldOwner',1,1,0,60,1000,'',0,0),
           (71005,703,'ReadRevoked',1,1,0,60,1000,'',0,0),
-          (71006,704,'ReadMissingQuest',1,1,0,60,1000,'',0,0),
-          (71007,705,'ReadLegacyRevoked',1,1,0,60,1000,'',0,0),
+          (71006,704,'ReadNoQuest',1,1,0,60,1000,'',0,0),
+          (71007,705,'ReadOldRev',1,1,0,60,1000,'',0,0),
           (71008,701,'ReadDeleted',1,1,0,60,1000,'',0,0);
           UPDATE characters SET deleteDate=123 WHERE guid=71008;
           INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES
