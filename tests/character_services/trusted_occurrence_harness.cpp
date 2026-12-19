@@ -209,6 +209,34 @@ static void Test()
         " (SELECT COUNT(*) FROM character_queststatus_rewarded)=3 AND"
         " (SELECT COUNT(*) FROM characters WHERE money=1000)=2"));
     std::puts("PASS audited scoped suspension and terminal natural revocation, forced rollback, independent legacy and historical evidence retained; synthetic only");
+
+    // A was suspended, but its pending credit must be explicitly invalidated
+    // before the old generation can close. B's shared occurrence is retained.
+    auto suspendedA=scopeA; suspendedA.state=0; suspendedA.revision=7;
+    suspendedA.changedAt=109; suspendedA.audit=suspend.audit; suspendedA.reason=suspend.reason;
+    T::GenerationSnapshot genA{101,1,90,72001,42,1,1,1,a.baseline,a.commissionAudit,std::nullopt,std::nullopt};
+    T::GenerationClosure closeA{suspendedA,genA,112,"fixture-close-a"};
+    auto cl=T::BuildGenerationClosure(closeA);
+    assert(cl && SubmitSettlement(*cl)==R::PreconditionRejected && SubmitSettlement(*cl,true)==R::Uncertain);
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trust_generation WHERE generation=101 AND state=1 AND revision=1)=1"));
+    T::AttemptInvalidation inv{suspendedA,genA,a,aid,111,creditA,"fixture-invalidate-a"};
+    auto wrongInv=inv; wrongInv.scope.revision=8;
+    auto wi=T::BuildAttemptInvalidation(wrongInv);
+    assert(wi && Submit(*wi)==R::PreconditionRejected && Submit(*wi,true)==R::Uncertain);
+    auto ip=T::BuildAttemptInvalidation(inv);
+    assert(ip && Submit(*ip)==R::VerifiedCommit && Submit(*ip)==R::PreconditionRejected);
+    assert(Predicate(ip->committedProof));
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72001 AND state=3 AND revision=3 AND credit_proof IS NOT NULL)=1"));
+    assert(SubmitSettlement(*cl,false,true)==R::Uncertain && Predicate(ip->committedProof));
+    assert(SubmitSettlement(*cl)==R::VerifiedCommit && SubmitSettlement(*cl)==R::PreconditionRejected);
+    assert(Predicate(cl->committedProof));
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trust_generation WHERE generation=101 AND state=2 AND revision=2)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72001 AND state=0 AND revision=7 AND natural_revision=2)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72002 AND state=2)=2 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=1)=2 AND"
+        " (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2 AND"
+        " (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72001)=0"));
+    std::puts("PASS exact pending attempt invalidation and terminal generation closure, unresolved refusal and rollback, shared history retained; synthetic only");
 }
 int main(int argc,char** argv)
 {

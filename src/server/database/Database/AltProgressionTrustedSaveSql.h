@@ -474,6 +474,124 @@ namespace Acore::AltProgressionTrustedSave
             " AND BINARY revoke_audit="+Binary(x.audit)+")";
         return SettlementPlan{pre,post,{advance,revoke}};
     }
+
+    struct GenerationSnapshot
+    {
+        U64 id=0,revision=0,commissionedAt=0;
+        U32 guid=0,account=0,policy=0,baselineVersion=0;
+        U8 state=0;
+        std::string baseline,commissionAudit;
+        std::optional<U64> suspendedAt;
+        std::optional<std::string> suspendAudit;
+    };
+    inline bool Valid(GenerationSnapshot const& g)
+    {
+        return g.id && g.revision && g.commissionedAt && g.guid && g.account &&
+            g.policy && g.baselineVersion && !g.baseline.empty() && g.baseline.size()<=2048 &&
+            !g.commissionAudit.empty() && g.commissionAudit.size()<=128 &&
+            ((g.state==1 && !g.suspendedAt && !g.suspendAudit) ||
+             (g.state==0 && g.suspendedAt && *g.suspendedAt>=g.commissionedAt &&
+              g.suspendAudit && !g.suspendAudit->empty() && g.suspendAudit->size()<=128));
+    }
+    inline std::string GenerationIdentity(GenerationSnapshot const& g)
+    {
+        return "generation="+Number(g.id)+" AND character_guid="+Number(g.guid)+
+            " AND account_id="+Number(g.account)+" AND scope_kind=2 AND policy_version="+Number(g.policy)+
+            " AND baseline_version="+Number(g.baselineVersion)+" AND BINARY baseline="+Binary(g.baseline)+
+            " AND BINARY commission_audit="+Binary(g.commissionAudit)+" AND commissioned_at="+Number(g.commissionedAt)+
+            (g.suspendedAt?" AND suspended_at="+Number(*g.suspendedAt)+" AND BINARY suspend_audit="+Binary(*g.suspendAudit):
+             " AND suspended_at IS NULL AND suspend_audit IS NULL");
+    }
+    inline std::string ExactOpenGeneration(GenerationSnapshot const& g)
+    {
+        return GenerationIdentity(g)+" AND state="+Number(g.state)+" AND revision="+Number(g.revision)+
+            " AND closed_at IS NULL AND close_audit IS NULL";
+    }
+    inline bool SuspendedOwner(ScopeSnapshot const& s,GenerationSnapshot const& g)
+    {
+        return Valid(s) && Valid(g) && s.kind==2 && s.state==0 && s.id==g.guid &&
+            s.account==g.account && s.naturalRevision;
+    }
+    struct AttemptInvalidation
+    {
+        ScopeSnapshot scope;
+        GenerationSnapshot generation;
+        RecipientStart start;
+        U64 attempt=0,at=0;
+        std::optional<RecipientCredit> credit;
+        std::string audit;
+    };
+    // Invalidate a single exact unresolved recipient. Never modify a
+    // shared occurrence or erase already-recorded credit or settled history.
+    // The caller must have already established audited character suspension.
+    inline std::optional<Step> BuildAttemptInvalidation(AttemptInvalidation const& x)
+    {
+        auto const& s=x.start; auto const& g=x.generation;
+        if (!SuspendedOwner(x.scope,g) || !Valid(s) || !x.attempt || x.at<s.startedAt ||
+            x.at<x.scope.changedAt || x.audit.empty() || x.audit.size()>128 ||
+            s.guid!=g.guid || s.account!=g.account || s.generation!=g.id ||
+            s.occurrence.policyVersion!=g.policy || s.baselineVersion!=g.baselineVersion ||
+            s.baseline!=g.baseline || s.commissionAudit!=g.commissionAudit ||
+            s.commissionedAt!=g.commissionedAt || s.generationRevision>g.revision)
+            return std::nullopt;
+        auto where="attempt_id="+Number(x.attempt)+" AND "+ExactRecipientStart(s);
+        std::string evidence=" AND credit_proof IS NULL AND credited_at IS NULL";
+        U64 revision=1;
+        U8 state=0;
+        if (x.credit)
+        {
+            auto const& c=*x.credit;
+            if (!BuildRecipientCredit(c) || c.attempt!=x.attempt ||
+                ExactRecipientStart(c.start)!=ExactRecipientStart(s) || x.at<c.creditedAt)
+                return std::nullopt;
+            evidence=" AND BINARY credit_proof="+Binary(c.exactCredit)+" AND credited_at="+Number(c.creditedAt);
+            revision=2; state=1;
+        }
+        auto original=where+" AND state="+Number(state)+" AND revision="+Number(revision)+
+            evidence+" AND terminal_at IS NULL AND invalidate_audit IS NULL";
+        auto gate=ScopeExists(x.scope)+" AND EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE "+
+            ExactOpenGeneration(g)+")";
+        auto pre=gate+" AND "+AttemptExists(original);
+        auto statement="UPDATE ip_alt_trusted_attempt SET state=3,revision="+Number(revision+1)+
+            ",terminal_at="+Number(x.at)+",invalidate_audit="+Binary(x.audit)+" WHERE "+original+" AND "+gate;
+        auto post=gate+" AND "+AttemptExists(where+" AND state=3 AND revision="+Number(revision+1)+
+            evidence+" AND terminal_at="+Number(x.at)+" AND BINARY invalidate_audit="+Binary(x.audit));
+        return Step{pre,statement,post};
+    }
+    struct GenerationClosure
+    {
+        ScopeSnapshot scope;
+        GenerationSnapshot generation;
+        U64 at=0;
+        std::string audit;
+    };
+    // Terminal closure, not resumption or commissioning. Every unresolved
+    // attempt must have a separate verified terminal disposition first.
+    // Increment independent natural revision atomically to stale old quotes.
+    inline std::optional<SettlementPlan> BuildGenerationClosure(GenerationClosure const& x)
+    {
+        auto const& s=x.scope; auto const& g=x.generation;
+        if (!SuspendedOwner(s,g) || s.naturalRevision==std::numeric_limits<U64>::max() ||
+            g.revision==std::numeric_limits<U64>::max() || x.at<s.changedAt || x.at<g.commissionedAt ||
+            (g.suspendedAt && x.at<*g.suspendedAt) || x.audit.empty() || x.audit.size()>128)
+            return std::nullopt;
+        auto before=ExactOpenGeneration(g);
+        auto original="EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE "+before+")";
+        auto drained="NOT EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE generation="+
+            Number(g.id)+" AND state IN (0,1))";
+        auto after=s; ++after.naturalRevision;
+        auto pre=ScopeExists(s)+" AND "+original+" AND "+drained;
+        auto advance="UPDATE ip_alt_trust_scope SET natural_revision="+Number(after.naturalRevision)+
+            " WHERE "+ExactScope(s)+" AND "+original+" AND "+drained;
+        auto close="UPDATE ip_alt_trust_generation SET state=2,revision=CASE WHEN ("+
+            ScopeExists(after)+" AND "+drained+") THEN "+Number(g.revision+1)+" ELSE 0 END,closed_at="+
+            Number(x.at)+",close_audit="+Binary(x.audit)+" WHERE "+before;
+        auto post=ScopeExists(after)+" AND "+drained+
+            " AND EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE "+GenerationIdentity(g)+
+            " AND state=2 AND revision="+Number(g.revision+1)+" AND closed_at="+Number(x.at)+
+            " AND BINARY close_audit="+Binary(x.audit)+")";
+        return SettlementPlan{pre,post,{advance,close}};
+    }
     // No live administrative hook, actual canonical proof, commissioning,
     // recovery/resumption procedure or gameplay integration here.
 }
