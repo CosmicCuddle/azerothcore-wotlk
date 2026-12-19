@@ -43,9 +43,11 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              print("mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              if "origincheck" in pins:
+                  assert pins["origincheck"] == pins["earnedcore"] == "c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4"
               if "fence" in pins:
                   assert pins["core"] == "a014873a49bb95b51999cd8bba2e153ff48d51aa"
                   assert pins["fence"] == "d3e3e115c2af833749659c7479e28fb8a7f19ccc"
@@ -102,7 +104,7 @@ jobs:
           test "$(git -C naxx rev-parse HEAD)" = "$PIN_NAXX"
           python3 naxx/docs/alt-progression-schema-review/validate_disposable_schema.py "$GITHUB_WORKSPACE/core"
       - name: Checkout pinned Individual Progression
-        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
@@ -118,14 +120,14 @@ jobs:
           path: earned
           persist-credentials: false
       - name: Checkout isolated DEV-04 Core origin candidate
-        if: steps.pins.outputs.mode == 'runtime' && steps.pins.outputs.earnedcore != ''
+        if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'origin') && steps.pins.outputs.earnedcore != ''
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.pins.outputs.earnedcore }}
           path: earnedcore
           persist-credentials: false
       - name: Checkout pinned Character Services
-        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-character-services
@@ -133,7 +135,7 @@ jobs:
           path: cs
           persist-credentials: false
       - name: Checkout pinned Playerbots
-        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-playerbots
@@ -141,7 +143,7 @@ jobs:
           path: pb
           persist-credentials: false
       - name: Verify exact revisions and install isolated runner dependencies
-        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin'
         env:
           PIN_CORE: ${{ steps.pins.outputs.core }}
           PIN_IP: ${{ steps.pins.outputs.ip }}
@@ -214,7 +216,7 @@ jobs:
             echo "PASS isolated earned policy $compiler"
           done
       - name: Independently compile and run DEV-04 Core origin policy
-        if: steps.pins.outputs.mode == 'runtime' && steps.pins.outputs.earnedcore != ''
+        if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'origin') && steps.pins.outputs.earnedcore != ''
         env:
           PIN_ORIGIN: ${{ steps.pins.outputs.earnedcore }}
         shell: bash
@@ -364,8 +366,11 @@ jobs:
           echo 'PASS prior-process recovery dispositions'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
-      - name: Isolated syntax checks of twenty-five actual runtime translation units (no worldserver build)
-        if: steps.pins.outputs.mode == 'runtime'
+      - name: Isolated runtime and exact diagnostic origin syntax checks (no worldserver build)
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'origin'
+        env:
+          TEST_MODE: ${{ steps.pins.outputs.mode }}
+          PIN_ORIGIN: ${{ steps.pins.outputs.earnedcore }}
         shell: bash
         run: |
           set -euo pipefail
@@ -431,23 +436,30 @@ jobs:
               print("SYNTAX CHECK",relative,flush=True)
               result = subprocess.run(args,cwd=e["directory"],text=True,capture_output=True,timeout=300)
               return relative,result.returncode,result.stdout,result.stderr
-          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-              results=list(pool.map(check,sources))
-          for relative,code,out,err in results:
-              print(out,err,sep="\n",end="\n")
-              print("PASS" if code==0 else "FAIL",relative,flush=True)
-          if any(code for _,code,_,_ in results):
-              raise SystemExit(1)
-          print("PASS twenty-five runtime syntax checks; no objects, links or server build",flush=True)
+          if os.environ["TEST_MODE"] == "runtime":
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                  results=list(pool.map(check,sources))
+              for relative,code,out,err in results:
+                  print(out,err,sep="\n",end="\n")
+                  print("PASS" if code==0 else "FAIL",relative,flush=True)
+              if any(code for _,code,_,_ in results):
+                  raise SystemExit(1)
+              print("PASS twenty-five runtime syntax checks; no objects, links or server build",flush=True)
 
           # Separate diagnostic-only DEV-04 candidate verification. No Git
           # merge or source branch modification. Verify the exact agreed base
           # blobs and submitted blobs before overlaying these eight files
           # in this disposable hosted checkout; refuse all overlap.
+          # This overlay is specific to the pinned reviewed DEV-04 submission.
           import shutil
           delegate = pathlib.Path(os.environ["GITHUB_WORKSPACE"],"earnedcore").resolve()
+          if not os.environ.get("PIN_ORIGIN"):
+              assert os.environ["TEST_MODE"] == "runtime"
+              raise SystemExit(0)
+          assert subprocess.check_output(["git","-C",str(delegate),"rev-parse","HEAD"],text=True).strip() == os.environ["PIN_ORIGIN"]
+          assert os.environ["PIN_ORIGIN"] == "c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4"
           overlay = [
-              ("src/server/game/Entities/Player/AltProgressionNaturalOrigin.h", None, "3b1fcbfab11b24015a4a0992ecf053e07679b316"),
+              ("src/server/game/Entities/Player/AltProgressionNaturalOrigin.h", None, "9905b1fdac17f21c9472f6ece3784fb9d94dec63"),
               ("src/server/game/Entities/Player/Player.h", "5b1aa2f0432e493ce66963a45e062aed35af9cce", "4e88a3b86c3f2697a90c50213eb28c5a7ebfefe7"),
               ("src/server/game/Entities/Player/PlayerQuest.cpp", "c2d7c4599231c33fd83a29a0fa15f134d955e0f2", "a21dcade4232140b4561cb84688e1053b6d6e35c"),
               ("src/server/game/Handlers/QuestHandler.cpp", "ed9699a93e9d6b0ca31b515ae76788911eba6196", "4c309356c97958eb92bc0dfc25a560bbe2248feb"),
@@ -455,6 +467,9 @@ jobs:
               ("src/server/game/Scripting/ScriptDefines/PlayerScript.h", "0ae0bf094cb6ccdf052c40e735d8a0fef52b97c0", "b16dbc8dec9448bdb9913e01a4ec8d23e4129ff4"),
               ("src/server/game/Scripting/ScriptMgr.h", "8d8dc1a49a1199a3f4cbbbcee02b44ed8420372e", "f7564ecfabd597db24646214d4cd8393584ba07b"),
               ("src/server/scripts/Commands/cs_quest.cpp", "8f70636651739aae571bf589f82e60809621c1d1", "df7928d99326290f03330a4663cb09a80b942df5"),
+              ("src/server/game/Entities/Player/KillRewarder.cpp", "c840379533b99ae5ff0a6c4f852e0cd5757c1123", "d18f41865e425c0e3cb6e98faae3c9dd640bc834"),
+              ("src/server/game/Entities/Unit/Unit.cpp", "2005ef0f2fac16f488a9fbf797e577e6ae1d3623", "6ce0dcede5e2af6d7b8c57979c599254ebc87997"),
+              ("src/server/scripts/Commands/cs_misc.cpp", "4c292ba7c4780b456485c99fa5385ed3d6eb5b83", "d3888b9a15814abf875f269748f353419d2f9d6e"),
           ]
           def blob(path):
               return subprocess.check_output(["git","hash-object",str(path)],text=True).strip()
@@ -477,6 +492,6 @@ jobs:
               print("ORIGIN OVERLAY PASS" if code==0 else "ORIGIN OVERLAY FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results):
               raise SystemExit(1)
-          print("PASS seven diagnostic origin overlay syntax checks; no merge or certified writer",flush=True)
+          print("PASS ten diagnostic origin overlay syntax checks; no merge or certified writer",flush=True)
           PY
 # Trigger approved isolated MySQL testing
