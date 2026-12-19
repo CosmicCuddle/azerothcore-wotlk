@@ -11620,9 +11620,10 @@ bool Player::ResolveChallengeVendorCopper(Creature const* vendor, ItemTemplate c
         bundle = uint32(bundleFloat);
         nativeTotal = uint32(totalFloat);
     }
+    uint32 const nativeBundle = bundle;
     bool quoted = false;
     if (!sScriptMgr->OnPlayerFinalVendorPrice(this, vendor, proto, offer->ExtendedCost, bundle, quoted) ||
-        (nativeTotal && !bundle) || (bundle && !quoted))
+        (!nativeBundle && bundle) || (nativeTotal && !bundle) || (bundle && !quoted))
         return false;
     uint64 const total = uint64(bundle) * count;
     if (total > MAX_MONEY_AMOUNT)
@@ -11634,6 +11635,12 @@ bool Player::ResolveChallengeVendorCopper(Creature const* vendor, ItemTemplate c
 inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot, int32 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore,
     NpcVendorPurchaseResult* receipt)
 {
+    bool const challenge = RequiresNativeNpcServicePricing();
+    uint32 const quotedItem = item;
+    uint64 const quantity = uint64(pProto->BuyCount) * count;
+    if (challenge && (!quantity || quantity > std::numeric_limits<uint32>::max() || price < 0 || !GetSession()))
+        return false;
+    uint32 expectedBalance = GetMoney();
     ItemPosCountVec vDest;
     uint16 uiDest = 0;
     InventoryResult msg = bStore ?
@@ -11645,13 +11652,8 @@ inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 c
         return false;
     }
 
-    bool const challenge = RequiresNativeNpcServicePricing();
-    uint32 const quotedItem = item;
-    uint64 const quantity = uint64(pProto->BuyCount) * count;
     if (challenge)
     {
-        if (price < 0 || !quantity || quantity > std::numeric_limits<uint32>::max() || !GetSession())
-            return false;
         ObjectGuid const vendorGuid = pVendor->GetGUID();
         auto const selectedVendor = GetSession()->GetCurrentVendor();
         WorldSession const* const session = GetSession();
@@ -11727,7 +11729,8 @@ inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 c
         // unpaid refusal. Preserve evidence for reconciliation.
         if (receipt)
             *receipt = NpcVendorPurchaseResult::Uncertain;
-        if (!stillEligible() || !refreshDestination() || GetMoney() != before - uint32(price))
+        expectedBalance = before - uint32(price);
+        if (!stillEligible() || !refreshDestination() || GetMoney() != expectedBalance)
         {
             LOG_ERROR("entities.player", "Challenge vendor state changed after debit for {}; reconciliation required", GetGUID().ToString());
             return false;
@@ -11739,6 +11742,17 @@ inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 c
     if (crItem->ExtendedCost)                            // case for new honor system
     {
         ItemExtendedCostEntry const* iece = sItemExtendedCostStore.LookupEntry(crItem->ExtendedCost);
+        uint32 const honorBefore = GetHonorPoints();
+        uint32 const arenaBefore = GetArenaPoints();
+        std::map<uint32, std::pair<uint32, uint64>> tokenCosts;
+        if (challenge)
+            for (uint8 j = 0; j < MAX_ITEM_EXTENDED_COST_REQUIREMENTS; ++j)
+                if (iece->reqitem[j])
+                {
+                    auto& record = tokenCosts[iece->reqitem[j]];
+                    record.first = GetItemCount(iece->reqitem[j], false);
+                    record.second += uint64(iece->reqitemcount[j]) * count;
+                }
         if (iece->reqhonorpoints)
             ModifyHonorPoints(- int32(iece->reqhonorpoints * count));
 
@@ -11750,12 +11764,25 @@ inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 c
             if (iece->reqitem[i])
                 DestroyItemCount(iece->reqitem[i], (iece->reqitemcount[i] * count), true);
         }
+        if (challenge)
+        {
+            bool exact = uint64(GetHonorPoints()) + uint64(iece->reqhonorpoints) * count == honorBefore &&
+                uint64(GetArenaPoints()) + uint64(iece->reqarenapoints) * count == arenaBefore;
+            for (auto const& [token, record] : tokenCosts)
+                exact = exact && uint64(GetItemCount(token, false)) + record.second == record.first;
+            if (!exact || GetMoney() != expectedBalance)
+            {
+                LOG_ERROR("entities.player", "Challenge vendor extended payment mismatch for {}; reconciliation required", GetGUID().ToString());
+                return false;
+            }
+        }
     }
 
     sScriptMgr->OnPlayerBeforeStoreOrEquipNewItem(this, vendorslot, item, count, bag, slot, pProto, pVendor, crItem, bStore);
 
     // Retain the established hook and item substitution behavior. A
     // substituted or missing item is not an exact native delivery receipt.
+    uint32 const inventoryBefore = challenge ? GetItemCount(quotedItem, false) : 0;
     Item* it = bStore ? StoreNewItem(vDest, item, true) : EquipNewItem(uiDest, item, true);
     bool const exactDelivery = it && item == quotedItem && it->GetEntry() == quotedItem;
     if (it)
@@ -11788,7 +11815,8 @@ inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 c
 
     if (challenge)
     {
-        if (!exactDelivery)
+        if (!exactDelivery || uint64(GetItemCount(quotedItem, false)) != uint64(inventoryBefore) + quantity ||
+            GetMoney() != expectedBalance)
         {
             LOG_ERROR("entities.player", "Challenge vendor exact item delivery unverified for {}; reconciliation required", GetGUID().ToString());
             return false;
@@ -11838,7 +11866,7 @@ bool Player::BuyItemFromVendorSlotInternal(ObjectGuid vendorguid, uint32 vendors
         receipt = NpcVendorPurchaseResult::CustomHandled;
         return true;
     }
-    if (challenge && (!RequiresNativeNpcServicePricing() || (expectedCopper && requestedItem != item)))
+    if (challenge != RequiresNativeNpcServicePricing() || (challenge && expectedCopper && requestedItem != item))
     {
         receipt = NpcVendorPurchaseResult::Uncertain;
         return false;
