@@ -43,7 +43,7 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "fence" in pins:
@@ -88,6 +88,14 @@ jobs:
           repository: CosmicCuddle/mod-individual-progression
           ref: ${{ steps.pins.outputs.ip }}
           path: ip
+          persist-credentials: false
+      - name: Checkout isolated DEV-04 earned policy candidate
+        if: steps.pins.outputs.mode == 'runtime' && steps.pins.outputs.earned != ''
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: ${{ steps.pins.outputs.earned }}
+          path: earned
           persist-credentials: false
       - name: Checkout pinned Character Services
         if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
@@ -154,6 +162,21 @@ jobs:
             echo "RUN $test"
             timeout 60 "$BIN/$test"
             echo "PASS $test"
+          done
+      - name: Independently compile and run DEV-04 isolated earned policy
+        if: steps.pins.outputs.mode == 'runtime' && steps.pins.outputs.earned != ''
+        env:
+          PIN_EARNED: ${{ steps.pins.outputs.earned }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C earned rev-parse HEAD)" = "$PIN_EARNED"
+          for compiler in g++ clang++-18; do
+            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic \
+              "$GITHUB_WORKSPACE/earned/tests/alt_earned_authority.cpp" -o "$RUNNER_TEMP/alt_earned_authority"
+            timeout 60 "$RUNNER_TEMP/alt_earned_authority"
+            echo "PASS isolated earned policy $compiler"
           done
       - name: Create fresh disposable MySQL and run real database tests
         if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
@@ -286,6 +309,8 @@ jobs:
           echo 'RUN alt_bound_login_snapshot_harness'
           timeout 180 "$BIN/alt_bound_login_snapshot_harness" "$CONN"
           echo 'PASS alt_bound_login_snapshot_harness'
+          timeout 180 "$BIN/alt_bound_login_snapshot_harness" "$CONN" --reconcile-disposable-fixtures
+          echo 'PASS prior-process recovery dispositions'
           echo 'PASS all five database test programs (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
       - name: Isolated syntax checks of twenty-four actual runtime translation units (no worldserver build)
