@@ -1064,6 +1064,12 @@ void ScriptMgr::OnPlayerModifyTrainerOffer(Player const* player, Creature const*
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_MODIFY_TRAINER_OFFER, script->OnPlayerModifyTrainerOffer(player, trainer, spellId, baseCost, buying, allowed, cost, verifyDirectLearning));
 }
 
+bool ScriptMgr::OnPlayerFinalTrainerPrice(Player const* player, Creature const* trainer, uint32 trainerType, uint32 spellId, int32& cost)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_FINAL_TRAINER_PRICE,
+        !script->OnPlayerFinalTrainerPrice(player, trainer, trainerType, spellId, cost));
+}
+
 void ScriptMgr::OnPlayerGetTrainerSpellState(Player const* player, uint32 trainerId, uint32 spellId, Trainer::SpellState& state)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GET_TRAINER_SPELL_STATE, script->OnPlayerGetTrainerSpellState(player, trainerId, spellId, state));
