@@ -1082,6 +1082,18 @@ bool ScriptMgr::OnPlayerFinalTaxiFares(Player const* player, Creature const* fli
         !script->OnPlayerFinalTaxiFares(player, flightmaster, legCosts, useQuotedFares));
 }
 
+bool ScriptMgr::OnPlayerCanUseRepairFunding(Player const* player, bool guildBank)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_USE_REPAIR_FUNDING,
+        !script->OnPlayerCanUseRepairFunding(player, guildBank));
+}
+
+bool ScriptMgr::OnPlayerFinalRepairPrice(Player const* player, Item const* item, bool guildBank, uint32& copper)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_FINAL_REPAIR_PRICE,
+        !script->OnPlayerFinalRepairPrice(player, item, guildBank, copper));
+}
+
 void ScriptMgr::OnPlayerGetTrainerSpellState(Player const* player, uint32 trainerId, uint32 spellId, Trainer::SpellState& state)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GET_TRAINER_SPELL_STATE, script->OnPlayerGetTrainerSpellState(player, trainerId, spellId, state));

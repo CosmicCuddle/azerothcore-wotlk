@@ -4946,6 +4946,10 @@ void Player::DurabilityPointLossForEquipSlot(EquipmentSlots slot)
 
 uint32 Player::DurabilityRepairAll(bool cost, float discountMod, bool guildBank)
 {
+    // No partial guild-funded repair, and no fallback to personal money.
+    if (cost && !sScriptMgr->OnPlayerCanUseRepairFunding(this, guildBank))
+        return 0;
+
     uint32 TotalCost = 0;
     // equipped, backpack, bags itself
     for (uint8 i = EQUIPMENT_SLOT_START; i < INVENTORY_SLOT_ITEM_END; i++)
@@ -4962,6 +4966,9 @@ uint32 Player::DurabilityRepairAll(bool cost, float discountMod, bool guildBank)
 
 uint32 Player::DurabilityRepair(uint16 pos, bool cost, float discountMod, bool guildBank)
 {
+    if (cost && !sScriptMgr->OnPlayerCanUseRepairFunding(this, guildBank))
+        return 0;
+
     Item* item = GetItemByPos(pos);
 
     uint32 TotalCost = 0;
@@ -5003,6 +5010,11 @@ uint32 Player::DurabilityRepair(uint16 pos, bool cost, float discountMod, bool g
 
             if (costs == 0)                                   //fix for ITEM_QUALITY_ARTIFACT
                 costs = 1;
+
+            // Final effective price after legitimate discounts and realm
+            // rate. Veto before debit, guild withdrawal or durability change.
+            if (!sScriptMgr->OnPlayerFinalRepairPrice(this, item, guildBank, costs))
+                return TotalCost;
 
             if (guildBank)
             {

@@ -257,6 +257,8 @@ enum PlayerHook
     PLAYERHOOK_FINAL_TRAINER_PRICE,
     PLAYERHOOK_FINAL_VENDOR_PRICE,
     PLAYERHOOK_FINAL_TAXI_FARES,
+    PLAYERHOOK_CAN_USE_REPAIR_FUNDING,
+    PLAYERHOOK_FINAL_REPAIR_PRICE,
     PLAYERHOOK_END
 };
 
@@ -1024,6 +1026,11 @@ public:
     // NPC taxi only: one effective discounted copper value per leg.
     // Opt in to frozen leg fares for both initial debit and resumed routes.
     virtual bool OnPlayerFinalTaxiFares(Player const* /*player*/, Creature const* /*flightmaster*/, std::vector<uint32>& /*legCosts*/, bool& /*useQuotedFares*/) { return true; }
+
+    // Paid durability repair only. A funding veto is checked before any
+    // guild withdrawal or item modification, including repair-all.
+    virtual bool OnPlayerCanUseRepairFunding(Player const* /*player*/, bool /*guildBank*/) { return true; }
+    virtual bool OnPlayerFinalRepairPrice(Player const* /*player*/, Item const* /*item*/, bool /*guildBank*/, uint32& /*copper*/) { return true; }
 
     /**
      * @brief This hook is called when a trainer resolves the state of one of its spells for a
