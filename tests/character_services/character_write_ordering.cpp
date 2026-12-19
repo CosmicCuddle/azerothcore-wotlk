@@ -28,6 +28,23 @@ int main()
             [&]{return level;},[]{return 1000u;},[](uint32_t){});
         assert(level==cap-1 && remaining==999);
     }
+    ControlledRelogNotice notice;
+    using Notice=ControlledRelogNotice::Outcome;
+    notice.Stage(123,5,10,20,Notice::Settled);
+    auto outcome=notice.Take(6,10,20);
+    assert(outcome && outcome->operation==123 && outcome->outcome==Notice::Settled);
+    assert(!notice.Take(6,10,20));
+    notice.Stage(124,5,10,20,Notice::Refused);
+    assert(!notice.Take(6,11,20) && !notice.Take(6,10,20));
+    notice.Stage(124,5,10,20,Notice::Refused);
+    assert(!notice.Take(7,10,20));
+    notice.Stage(124,5,10,20,Notice::Refused);
+    assert(!notice.Take(6,10,21));
+    notice.Stage(124,5,10,20,Notice::Refused);
+    auto refused=notice.Take(6,10,20);
+    assert(refused && refused->outcome==Notice::Refused);
+    notice.Stage(0,5,10,20,Notice::Settled);
+    assert(!notice.Take(6,10,20));
     ControlledRelogOffer offer;
     auto now=ControlledRelogOffer::Clock::time_point{};
     auto first=offer.Stage(1,100,200,300,0,now);

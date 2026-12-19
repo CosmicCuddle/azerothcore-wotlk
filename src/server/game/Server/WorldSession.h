@@ -1378,6 +1378,8 @@ private:
     };
     ControlledRelogSaveRequest _controlledRelogSave;
     void PollControlledRelogSave();
+    Acore::CharacterWriteOrdering::ControlledRelogNotice _controlledRelogNotice;
+    void DeliverControlledRelogNotice(Player* player);
     Acore::CharacterWriteOrdering::ControlledRelogOffer _controlledRelogOffer;
     ControlledOfferReview _controlledOfferReview;
     std::optional<Acore::CharacterWriteOrdering::ControlledRelogOffer::Confirmation> _controlledConfirmation;

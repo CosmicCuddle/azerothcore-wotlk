@@ -8,6 +8,39 @@
 
 namespace Acore::CharacterWriteOrdering
 {
+    // A transient notification only, never admission or payment authority.
+    // Deliver once to the exact next attachment of the same session.
+    class ControlledRelogNotice
+    {
+    public:
+        enum class Outcome : std::uint8_t { Refused, Settled };
+        struct Value
+        {
+            std::uint64_t operation,generation;
+            std::uint32_t guid,account;
+            Outcome outcome;
+        };
+        void Stage(std::uint64_t operation,std::uint64_t detachedGeneration,
+            std::uint32_t guid,std::uint32_t account,Outcome outcome)
+        {
+            _value.reset();
+            if (operation && detachedGeneration && guid && account &&
+                detachedGeneration<std::numeric_limits<std::uint64_t>::max()-1)
+                _value=Value{operation,detachedGeneration+1,guid,account,outcome};
+        }
+        std::optional<Value> Take(std::uint64_t generation,std::uint32_t guid,std::uint32_t account)
+        {
+            auto value=_value;
+            _value.reset(); // another character/attachment must never inherit this notice
+            if (value && value->generation==generation && value->guid==guid && value->account==account)
+                return value;
+            return std::nullopt;
+        }
+        void Clear() { _value.reset(); }
+    private:
+        std::optional<Value> _value;
+    };
+
     class ControlledRelogOffer
     {
     public:

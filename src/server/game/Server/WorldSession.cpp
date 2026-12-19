@@ -1858,6 +1858,11 @@ void WorldSession::PollControlledRelogSave()
     {
         if (auto* p=GetPlayer())
             p->SendSystemMessage("Controlled relog unavailable. No purchase was submitted.");
+        else if (_controlledRelogSave.deliver &&
+            _controlledRelogSave.generation+1==_altOwnerAttachmentGeneration &&
+            GetAccountId()==_controlledRelogSave.account)
+            _controlledRelogNotice.Stage(_controlledRelogSave.operation,_altOwnerAttachmentGeneration,
+                _controlledRelogSave.guid,_controlledRelogSave.account,W::ControlledRelogNotice::Outcome::Refused);
         CancelControlledRelogSave();
     };
     bool allowed=!IsSocketClosed() && !IsKicked() && !IsHeadless() &&
@@ -1978,7 +1983,30 @@ void WorldSession::PollControlledRelogSave()
         LOG_WARN("server.worldserver","Controlled relog operation {} character {}: durable unpaid reservation retained",operation,guid);
         KickPlayer("Controlled relog reservation requires recovery");
     }
+    else if (outcome==ControlledRelogDelivery::Settled || outcome==ControlledRelogDelivery::Refused)
+    {
+        _controlledRelogNotice.Stage(operation,_altOwnerAttachmentGeneration,guid,account,
+            outcome==ControlledRelogDelivery::Settled?W::ControlledRelogNotice::Outcome::Settled:
+                W::ControlledRelogNotice::Outcome::Refused);
+    }
     CancelControlledRelogSave();
+}
+
+void WorldSession::DeliverControlledRelogNotice(Player* player)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    if (!player || player!=GetPlayer() || player->GetSession()!=this ||
+        !player->IsInWorld() || PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed())
+    {
+        _controlledRelogNotice.Clear();
+        return;
+    }
+    auto notice=_controlledRelogNotice.Take(_altOwnerAttachmentGeneration,player->GetGUID().GetCounter(),GetAccountId());
+    if (!notice) return;
+    if (notice->outcome==W::ControlledRelogNotice::Outcome::Settled)
+        player->SendSystemMessage("Your Character Services purchase was recorded successfully. Review your updated progression with Chronomancer Vezrath.");
+    else
+        player->SendSystemMessage("Your Character Services purchase did not complete. No purchase payment was taken. Review the offer again with Chronomancer Vezrath.");
 }
 
 bool WorldSession::HasVerifiedControlledRelogSave(uint64 operationId,uint32 guid,uint32 account) const

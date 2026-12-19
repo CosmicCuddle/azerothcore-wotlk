@@ -1267,6 +1267,7 @@ void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
         sScriptMgr->OnPlayerFirstLogin(pCurrChar);
     }
 
+    DeliverControlledRelogNotice(pCurrChar);
     METRIC_EVENT("player_events", "Login", pCurrChar->GetName());
 }
 
