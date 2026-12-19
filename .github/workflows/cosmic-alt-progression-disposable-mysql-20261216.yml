@@ -43,9 +43,11 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              print("mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              if "readcheck" in pins:
+                  assert pins["readcheck"] == pins["earned"] == "1c818644ca22cbabe07dc33cd000b03ffec58390"
               if "origincheck" in pins:
                   assert pins["origincheck"] == pins["earnedcore"] == "c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4"
               if "fence" in pins:
@@ -104,7 +106,7 @@ jobs:
           test "$(git -C naxx rev-parse HEAD)" = "$PIN_NAXX"
           python3 naxx/docs/alt-progression-schema-review/validate_disposable_schema.py "$GITHUB_WORKSPACE/core"
       - name: Checkout pinned Individual Progression
-        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin' || steps.pins.outputs.mode == 'read'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
@@ -112,7 +114,7 @@ jobs:
           path: ip
           persist-credentials: false
       - name: Checkout isolated DEV-04 earned policy candidate
-        if: steps.pins.outputs.mode == 'runtime' && steps.pins.outputs.earned != ''
+        if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'read') && steps.pins.outputs.earned != ''
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
@@ -127,7 +129,7 @@ jobs:
           path: earnedcore
           persist-credentials: false
       - name: Checkout pinned Character Services
-        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin' || steps.pins.outputs.mode == 'read'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-character-services
@@ -135,7 +137,7 @@ jobs:
           path: cs
           persist-credentials: false
       - name: Checkout pinned Playerbots
-        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin' || steps.pins.outputs.mode == 'read'
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-playerbots
@@ -143,7 +145,7 @@ jobs:
           path: pb
           persist-credentials: false
       - name: Verify exact revisions and install isolated runner dependencies
-        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence' || steps.pins.outputs.mode == 'origin' || steps.pins.outputs.mode == 'read'
         env:
           PIN_CORE: ${{ steps.pins.outputs.core }}
           PIN_IP: ${{ steps.pins.outputs.ip }}
@@ -159,6 +161,84 @@ jobs:
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+      - name: Focused DEV-04 earned reader standalone and real MySQL verification
+        if: steps.pins.outputs.mode == 'read'
+        env:
+          PIN_EARNED: ${{ steps.pins.outputs.earned }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C earned rev-parse HEAD)" = "$PIN_EARNED"
+          test "$(git -C earned hash-object src/IndividualProgressionEarnedAuthorityReadSql.h)" = 6eaa25ab06dff41d44c30160aa32cbfb5f2ca272
+          test "$(git -C earned hash-object tests/alt_earned_authority_read.cpp)" = 15fcd3e2a60ad253c0b79ecbbbe4d04b18a409c9
+          for compiler in g++ clang++-18; do
+            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/earned/tests/alt_earned_authority_read.cpp" -o "$RUNNER_TEMP/alt_earned_authority_read"
+            timeout 60 "$RUNNER_TEMP/alt_earned_authority_read"
+          done
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-read-build" \
+            -DAPPS_BUILD=auth-only -DSCRIPTS=none -DMODULES=none -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
+            -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
+            -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs" \
+            -DALT_PROGRESSION_EARNED_SOURCE="$GITHUB_WORKSPACE/earned"
+          cmake --build "$RUNNER_TEMP/alt-read-build" --target alt_earned_authority_read_mysql -j8
+          sudo systemctl start mysql
+          ROOT=(sudo mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          if ! "${ROOT[@]}" -N -e 'SELECT 1' >/dev/null 2>&1; then
+            ROOT=(env MYSQL_PWD=root mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          fi
+          mysql_root() { "${ROOT[@]}" "$@"; }
+          test "$(mysql_root -N -e 'SELECT VERSION()' | cut -d. -f1-2)" = 8.0
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          port="$(mysql_root -N -e 'SELECT @@port')"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='ip_earned_read_harness'")" = 0
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM mysql.user WHERE User='earnedreader'")" = 0
+          mysql_root <<'SQL'
+          CREATE DATABASE ip_earned_read_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER 'earnedreader'@'127.0.0.1' IDENTIFIED BY 'earnedreader';
+          CREATE USER 'earnedreader'@'localhost' IDENTIFIED BY 'earnedreader';
+          GRANT SELECT ON ip_earned_read_harness.* TO 'earnedreader'@'127.0.0.1';
+          GRANT SELECT ON ip_earned_read_harness.* TO 'earnedreader'@'localhost';
+          SQL
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ip_earned_read_harness'")" = 0
+          for table in characters character_queststatus_rewarded; do
+            mysql_root ip_earned_read_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/$table.sql"
+          done
+          mysql_root ip_earned_read_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_purchase_schema_candidate.sql"
+          mysql_root ip_earned_read_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_natural_authority_schema_candidate.sql"
+          mysql_root ip_earned_read_harness <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
+          (71001,701,'ReadBuyer',1,1,0,60,1000,'',0,0),
+          (71002,701,'ReadEarned',1,1,0,60,1000,'',0,0),
+          (71003,701,'ReadPaid',1,1,0,60,1000,'',0,0),
+          (71004,702,'ReadOldOwner',1,1,0,60,1000,'',0,0),
+          (71005,703,'ReadRevoked',1,1,0,60,1000,'',0,0),
+          (71006,704,'ReadMissingQuest',1,1,0,60,1000,'',0,0),
+          (71007,705,'ReadLegacyRevoked',1,1,0,60,1000,'',0,0),
+          (71008,701,'ReadDeleted',1,1,0,60,1000,'',0,0);
+          UPDATE characters SET deleteDate=123 WHERE guid=71008;
+          INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES
+          (71002,66007,1),(71002,66013,1),
+          (71003,66001,1),(71003,66002,1),(71003,66003,1),(71003,66004,1),(71003,66005,1),(71003,66006,1),(71003,66007,1),
+          (71006,66004,1);
+          INSERT INTO ip_alt_natural_authority VALUES (71002,701,9,0),(71004,799,1,0),(71005,703,4,1),(71006,704,1,0);
+          INSERT INTO ip_alt_natural_event VALUES
+          (71002,701,1,7,0,351019,1,0x0041FF,123),
+          (71002,701,2,13,0,25315,1,0x0042FF,124),
+          (71006,704,1,4,1,8743,1,0xA103,125);
+          INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES
+          (71002,701,7,1,0x0061,20,100,0),(71007,705,7,1,0x0062,21,101,1);
+          SQL
+          CONN="127.0.0.1;$port;earnedreader;earnedreader;ip_earned_read_harness"
+          timeout 60 "$RUNNER_TEMP/alt-read-build/alt-progression-tests/alt_earned_authority_read_mysql" "$CONN"
+          test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 3
+          test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_authority')" = 4
+          test "$(mysql_root ip_earned_read_harness -N -e 'SELECT COUNT(*) FROM characters WHERE money=1000')" = 8
+          echo 'PASS focused real read-only adapter; no authority writer or purchase grant'
       - name: Configure and compile only the approved test targets (-j8)
         if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
         env:
