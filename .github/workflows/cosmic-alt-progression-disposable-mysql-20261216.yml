@@ -43,7 +43,7 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "fence" in pins:
@@ -96,6 +96,13 @@ jobs:
           repository: CosmicCuddle/mod-individual-progression
           ref: ${{ steps.pins.outputs.earned }}
           path: earned
+          persist-credentials: false
+      - name: Checkout isolated DEV-04 Core origin candidate
+        if: steps.pins.outputs.mode == 'runtime' && steps.pins.outputs.earnedcore != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pins.outputs.earnedcore }}
+          path: earnedcore
           persist-credentials: false
       - name: Checkout pinned Character Services
         if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
@@ -152,13 +159,13 @@ jobs:
             cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_policy_build -j8
             cmake --build "$RUNNER_TEMP/alt-build" --target alt_progression_db_build -j8
           fi
-      - name: Execute the eleven standalone tests
+      - name: Execute the twelve standalone tests
         if: steps.pins.outputs.mode == 'runtime'
         shell: bash
         run: |
           set -euo pipefail
           BIN="$RUNNER_TEMP/alt-build/alt-progression-tests"
-          for test in alt_character_write_ordering alt_ordered_character_transaction_dispatcher alt_character_session_leases alt_purchase_contract alt_purchase_readback alt_tariff_policy alt_travel_policy alt_reference_policy test_rep_capital_classic_grey test_rep_capital_grey_exceptions test_rep_capital_only; do
+          for test in alt_character_write_fence alt_character_write_ordering alt_ordered_character_transaction_dispatcher alt_character_session_leases alt_purchase_contract alt_purchase_readback alt_tariff_policy alt_travel_policy alt_reference_policy test_rep_capital_classic_grey test_rep_capital_grey_exceptions test_rep_capital_only; do
             echo "RUN $test"
             timeout 60 "$BIN/$test"
             echo "PASS $test"
@@ -177,6 +184,22 @@ jobs:
               "$GITHUB_WORKSPACE/earned/tests/alt_earned_authority.cpp" -o "$RUNNER_TEMP/alt_earned_authority"
             timeout 60 "$RUNNER_TEMP/alt_earned_authority"
             echo "PASS isolated earned policy $compiler"
+          done
+      - name: Independently compile and run DEV-04 Core origin policy
+        if: steps.pins.outputs.mode == 'runtime' && steps.pins.outputs.earnedcore != ''
+        env:
+          PIN_ORIGIN: ${{ steps.pins.outputs.earnedcore }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C earnedcore rev-parse HEAD)" = "$PIN_ORIGIN"
+          for compiler in g++ clang++-18; do
+            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic \
+              -I "$GITHUB_WORKSPACE/earnedcore/src/server/game/Entities/Player" \
+              "$GITHUB_WORKSPACE/earnedcore/tests/character_services/alt_natural_origin.cpp" -o "$RUNNER_TEMP/alt_natural_origin"
+            timeout 60 "$RUNNER_TEMP/alt_natural_origin"
+            echo "PASS isolated origin policy $compiler"
           done
       - name: Create fresh disposable MySQL and run real database tests
         if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'fence'
