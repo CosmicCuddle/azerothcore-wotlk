@@ -2034,6 +2034,34 @@ bool FreshEventSave()
             " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=1252 AND quest=66014)");
 }
 
+// The account-transfer statement must compare the original account.
+static bool GuardedAccountTransfer()
+{
+    auto tx=CharacterDatabase.BeginTransaction();
+    tx->Append("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+        " VALUES (1267,1,'AltTest1267',1,1,0,60,1000,'',0,0)");
+    if (!Execute(tx)) return false;
+    auto lease=CharacterLoadLease::Acquire(1267);
+    if (!lease) return false;
+    auto transfer=[&](uint32 from,uint32 to)
+    {
+        auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_ACCOUNT_GUARDED);
+        stmt->SetData(0,to);
+        stmt->SetData(1,1267u);
+        stmt->SetData(2,from);
+        stmt->BindCharacterWriteToken(lease->Token());
+        CharacterDatabase.DirectExecute(stmt);
+    };
+    transfer(2,3);
+    if (!Predicate("EXISTS(SELECT 1 FROM characters WHERE guid=1267 AND account=1 AND money=1000)"))
+        return false;
+    transfer(1,2);
+    if (!Predicate("EXISTS(SELECT 1 FROM characters WHERE guid=1267 AND account=2 AND money=1000)"))
+        return false;
+    transfer(1,3);
+    return Predicate("EXISTS(SELECT 1 FROM characters WHERE guid=1267 AND account=2 AND money=1000)");
+}
+
 // Real IP schema + corrected Core fence. Synthetic offline buyers only;
 // no Player/session admission or runtime writer coverage is implied.
 static bool RetainedTerminalIntegration()
@@ -2311,6 +2339,7 @@ int main(int argc,char** argv)
     Check(AllServiceReservedDelivery(),"shared offline reservation and settlement for all five paid services including E1");
     Check(ExactDetachedReferenceSelection(),"exact detached reference selection, automatic higher candidate, stale receipt and safe cancellation");
     Check(RetainedTerminalIntegration(),"real IP retained paid/cancelled terminal and exact successor admission");
+    Check(GuardedAccountTransfer(),"guarded account transfer compares original owner and preserves money");
     Check(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=1220 AND account=1 AND money=750000)"),
         "login fixtures leave exact original character gold");
     CharacterDatabase.Close(); MySQL::Library_End();

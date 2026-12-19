@@ -65,7 +65,7 @@ namespace Acore::CharacterWriteOrdering::Fence
 
     // ---- Statement classification --------------------------------------
     // Version of the reviewed protected-statement set (DatabaseWorkerPool.cpp).
-    inline constexpr std::uint32_t ProtectedStatementSetVersion = 2;
+    inline constexpr std::uint32_t ProtectedStatementSetVersion = 3;
     inline constexpr std::int16_t LastParameter = -1;
 
     struct ProtectedStatement

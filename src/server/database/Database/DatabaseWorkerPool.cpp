@@ -75,6 +75,7 @@ namespace
             {CHAR_REP_CHAR_SETTINGS, 0},
             {CHAR_INS_ALT_UNPAID_RECEIPT, 0},
             {CHAR_DEL_CHAR_SETTINGS, 0},
+            {CHAR_UPD_CHAR_ACCOUNT_GUARDED, 1},
         };
         return table;
     }

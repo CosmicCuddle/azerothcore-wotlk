@@ -493,6 +493,7 @@ void CharacterDatabaseConnection::DoPrepareStatements()
     PrepareStatement(CHAR_INS_LOG_MONEY, "INSERT INTO log_money (sender_acc, sender_guid, sender_name, sender_ip, receiver_acc, receiver_name, money, topic, date, type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)", CONNECTION_ASYNC);
     PrepareStatement(CHAR_INS_LOG_ENCOUNTER, "INSERT INTO log_encounter (`time`, map, difficulty, creditType, creditEntry, playersInfo) VALUES (NOW(), ?, ?, ?, ?, ?)", CONNECTION_ASYNC);
     PrepareStatement(CHAR_INS_ALT_UNPAID_RECEIPT, "INSERT INTO character_settings (guid, source, data) VALUES (?, 'ip_paid_expansion', '0 0 0 1 0 0 0 0 ')", CONNECTION_ASYNC);
+    PrepareStatement(CHAR_UPD_CHAR_ACCOUNT_GUARDED, "UPDATE characters SET account = ? WHERE guid = ? AND account = ? AND deleteDate IS NULL", CONNECTION_SYNCH);
     PrepareStatement(CHAR_DEL_CHARACTER, "DELETE FROM characters WHERE guid = ?", CONNECTION_ASYNC);
     PrepareStatement(CHAR_DEL_CHAR_ACTION, "DELETE FROM character_action WHERE guid = ?", CONNECTION_ASYNC);
     PrepareStatement(CHAR_DEL_CHAR_AURA, "DELETE FROM character_aura WHERE guid = ?", CONNECTION_ASYNC);

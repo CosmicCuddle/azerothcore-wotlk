@@ -1134,20 +1134,76 @@ public:
                 return true;
             }
 
-            if (CharacterCacheEntry const* cache = sCharacterCache->GetCharacterCacheByName(player->GetName()))
+            namespace W=Acore::CharacterWriteOrdering;
+            auto guid=player->GetGUID().GetCounter();
+            auto const* cache=sCharacterCache->GetCharacterCacheByGuid(player->GetGUID());
+            bool const experimental=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false);
+            if (!cache || !cache->AccountId || !W::MayLoadWithoutPendingPurchase(guid,experimental))
             {
-                std::string accName;
-                AccountMgr::GetName(cache->AccountId, accName);
-                handler->PSendSysMessage(LANG_CMD_CHAR_CHANGE_ACC_SUCCESS, player->GetName(), player->GetGUID().ToString(), accName, cache->AccountId, accountName, accountId);
+                handler->SendSysMessage("Character account transfer refused: owner or purchase admission unavailable.");
+                return false;
             }
+            uint32 const oldAccount=cache->AccountId;
+            if (oldAccount==accountId)
+                return true;
 
-            if (player->IsConnected())
+            std::unique_ptr<W::CharacterLoadLease> writeLease;
+            if (experimental)
             {
+                // Do not kick or move a live owner during a protected save.
+                if (player->IsConnected() || ObjectAccessor::FindConnectedPlayer(player->GetGUID()) ||
+                    sWorldSessionMgr->FindOfflineSessionForCharacterGUID(guid) ||
+                    sWorldSessionMgr->BlocksLegacyCharacterAdmission(oldAccount,guid) ||
+                    sToCloud9Sidecar->ClusterModeEnabled() || !CharacterDatabase.HasSingleAsyncConnection())
+                {
+                    handler->SendSysMessage("Character account transfer requires an offline character.");
+                    return false;
+                }
+                writeLease=W::CharacterLoadLease::Acquire(guid);
+                if (!writeLease || !W::MayLoadWithoutPendingPurchase(guid,true))
+                    return false;
+
+                // Account-bound progression history cannot be silently
+                // reassigned. Until its migration policy is approved, only
+                // a character with no such records can use this candidate.
+                auto clean=CharacterDatabase.Query(
+                    "SELECT IF(EXISTS(SELECT 1 FROM characters WHERE guid={} AND account={} AND online=0 AND deleteDate IS NULL)"
+                    " AND NOT EXISTS(SELECT 1 FROM ip_alt_operation WHERE buyer_guid={} OR reference_guid={})"
+                    " AND NOT EXISTS(SELECT 1 FROM ip_alt_reference WHERE buyer_guid={} OR reference_guid={})"
+                    " AND NOT EXISTS(SELECT 1 FROM ip_alt_legacy_authorization WHERE character_guid={})"
+                    " AND NOT EXISTS(SELECT 1 FROM ip_alt_event_observation WHERE character_guid={})"
+                    " AND NOT EXISTS(SELECT 1 FROM cosmic_character_owner_epoch WHERE guid={})"
+                    " AND NOT EXISTS(SELECT 1 FROM character_settings WHERE guid={} AND source='ip_paid_expansion'"
+                    " AND BINARY data<>BINARY '0 0 0 1 0 0 0 0 '),1,0)",
+                    guid,oldAccount,guid,guid,guid,guid,guid,guid,guid,guid);
+                if (!clean || clean->GetRowCount()!=1 || clean->Fetch()[0].IsNull() || clean->Fetch()[0].Get<uint32>()!=1)
+                {
+                    handler->SendSysMessage("Character account transfer requires progression-history review.");
+                    return false;
+                }
+            }
+            else if (player->IsConnected())
                 player->GetConnectedPlayer()->GetSession()->KickPlayer("CMD char changeaccount");
-            }
 
-            CharacterDatabase.Query("UPDATE characters SET account = {} WHERE guid = {}", accountId, player->GetGUID().GetCounter());
-            sCharacterCache->UpdateCharacterAccountId(player->GetGUID(), accountId);
+            auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_ACCOUNT_GUARDED);
+            stmt->SetData(0,accountId);
+            stmt->SetData(1,guid);
+            stmt->SetData(2,oldAccount);
+            if (writeLease)
+                stmt->BindCharacterWriteToken(writeLease->Token());
+            CharacterDatabase.DirectExecute(stmt);
+            auto verified=CharacterDatabase.Query(
+                "SELECT COUNT(*) FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL",guid,accountId);
+            if (!verified || verified->GetRowCount()!=1 || verified->Fetch()[0].IsNull() ||
+                verified->Fetch()[0].Get<uint64>()!=1)
+            {
+                handler->SendSysMessage("Character account transfer unverified; review before retrying.");
+                return false;
+            }
+            sCharacterCache->UpdateCharacterAccountId(player->GetGUID(),accountId);
+            std::string accName;
+            AccountMgr::GetName(oldAccount,accName);
+            handler->PSendSysMessage(LANG_CMD_CHAR_CHANGE_ACC_SUCCESS,player->GetName(),player->GetGUID().ToString(),accName,oldAccount,accountName,accountId);
 
         }
         else
