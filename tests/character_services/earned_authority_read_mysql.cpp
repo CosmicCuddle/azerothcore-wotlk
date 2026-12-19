@@ -57,7 +57,28 @@ static void Test()
     assert(!R::Read(query,71001,701,0)); // no approved origin version
     assert(!R::Read(query,71099,701,1)); // missing buyer sentinel
     assert(!R::Read(query,71004,702,1)); // head belongs to prior account
-    assert(!R::Read(query,71005,703,1)); // revoked natural head fails closed
+    auto revoked=R::Read(query,71005,703,1);
+    assert(revoked && revoked->size()==2 && revoked->front().natural &&
+        revoked->front().natural->revoked && revoked->front().origins.size()==1);
+    auto sources=A::ProjectEvidenceSources(revoked->front(),71005,703,1);
+    assert(sources && sources->natural && sources->natural->earnedCeiling==0 &&
+        sources->natural->earnedFinalMask==0 && sources->legacy && sources->legacy->earnedCeiling==7);
+    auto other=A::ProjectEvidenceSources(revoked->back(),71009,703,1);
+    assert(other && other->natural && other->natural->earnedCeiling==13);
+    auto withRevokedAlternative=R::Read(query,71009,703,1);
+    assert(withRevokedAlternative && withRevokedAlternative->size()==2);
+    auto reverse=R::Read(query,71010,706,1,true);
+    assert(reverse && reverse->size()==1);
+    auto reverseSources=A::ProjectEvidenceSources(reverse->front(),71010,706,1);
+    assert(reverseSources && reverseSources->natural->earnedCeiling==13 &&
+        reverseSources->legacy->earnedCeiling==0);
+    auto neither=R::Read(query,71011,707,1,true);
+    assert(neither && neither->size()==1);
+    auto neitherSources=A::ProjectEvidenceSources(neither->front(),71011,707,1);
+    assert(neitherSources && neitherSources->natural->earnedCeiling==0 &&
+        neitherSources->legacy->earnedCeiling==0);
+    assert(!R::Read(query,71012,708,1,true)); // structurally wrong revoked event
+    assert(!R::Read(query,71013,709,1,true)); // foreign revoked owner
     assert(!R::Read(query,71006,704,1)); // quest event lacks actual source reward
     auto revokedLegacy=R::Read(query,71007,705,1,true);
     assert(revokedLegacy && revokedLegacy->size()==1 && revokedLegacy->front().legacy &&
@@ -74,6 +95,18 @@ static void Test()
     };
     check(exact,true);
     check(singleExact,true);
+    check(E::Exact(71005,703,1,*revoked),true);
+    check(E::Exact(71010,706,1,*reverse,true),true);
+    check(E::Exact(71011,707,1,*neither,true),true);
+    auto revokedChange=*revoked;
+    revokedChange[0].natural->revision++;
+    check(E::Exact(71005,703,1,revokedChange),false);
+    auto bothRevoked=*all;
+    bothRevoked[1].natural->revoked=true;
+    check(E::Exact(71001,701,1,bothRevoked),false);
+    bothRevoked[1].legacy->revoked=true;
+    check(E::Exact(71001,701,1,bothRevoked),false);
+    std::puts("PASS independent revoked sources, removed markers, unrelated candidate and corrupt/foreign refusal");
     auto changed=*all;
     changed[1].natural->revision++;
     check(E::Exact(71001,701,1,changed),false);
