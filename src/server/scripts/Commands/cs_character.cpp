@@ -21,6 +21,10 @@
 #include "CommandScript.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
+#include "CharacterPurchaseAdmissionGuard.h"
+#include "Config.h"
+#include "TC9Sidecar.h"
+#include "WorldSessionMgr.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
@@ -235,11 +239,57 @@ public:
             return;
         }
 
+        namespace W=Acore::CharacterWriteOrdering;
+        bool const experimental=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false);
+        if (!W::MayLoadWithoutPendingPurchase(delInfo.lowGuid,experimental))
+        {
+            handler->SendSysMessage("Character restoration refused: purchase reconciliation required or admission unavailable.");
+            return;
+        }
+        std::unique_ptr<W::CharacterLoadLease> writeLease;
+        if (experimental)
+        {
+            auto guid=ObjectGuid::Create<HighGuid::Player>(delInfo.lowGuid);
+            if (sToCloud9Sidecar->ClusterModeEnabled() || !CharacterDatabase.HasSingleAsyncConnection() ||
+                ObjectAccessor::FindConnectedPlayer(guid) ||
+                sWorldSessionMgr->FindOfflineSessionForCharacterGUID(delInfo.lowGuid) ||
+                sWorldSessionMgr->BlocksLegacyCharacterAdmission(delInfo.accountId,delInfo.lowGuid))
+            {
+                handler->SendSysMessage("Character restoration unavailable while another owner may be active.");
+                return;
+            }
+            writeLease=W::CharacterLoadLease::Acquire(delInfo.lowGuid);
+            if (!writeLease || !W::MayLoadWithoutPendingPurchase(delInfo.lowGuid,true))
+            {
+                handler->SendSysMessage("Character restoration ownership refused.");
+                return;
+            }
+            auto deleted=CharacterDatabase.Query("SELECT COUNT(*) FROM characters WHERE guid={} AND account=0 AND deleteDate IS NOT NULL",delInfo.lowGuid);
+            if (!deleted || deleted->GetRowCount()!=1 || deleted->Fetch()[0].Get<uint64>()!=1)
+            {
+                handler->SendSysMessage("Character restoration refused: deleted owner changed.");
+                return;
+            }
+        }
         auto* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UDP_RESTORE_DELETE_INFO);
         stmt->SetData(0, delInfo.name);
         stmt->SetData(1, delInfo.accountId);
         stmt->SetData(2, delInfo.lowGuid);
-        CharacterDatabase.Execute(stmt);
+        if (writeLease)
+        {
+            stmt->BindCharacterWriteToken(writeLease->Token());
+            CharacterDatabase.DirectExecuteCharacterWrite(stmt,{writeLease->Token()});
+            // Do not publish a restored cache entry on an unverified update.
+            auto row=CharacterDatabase.Query("SELECT name,account,deleteDate FROM characters WHERE guid={}",delInfo.lowGuid);
+            if (!row || row->GetRowCount()!=1 || row->Fetch()[0].Get<std::string>()!=delInfo.name ||
+                row->Fetch()[1].Get<uint32>()!=delInfo.accountId || !row->Fetch()[2].IsNull())
+            {
+                handler->SendSysMessage("Character restoration result unverified; review the database before retrying.");
+                return;
+            }
+        }
+        else
+            CharacterDatabase.Execute(stmt);
 
         stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER_NAME_DATA);
         stmt->SetData(0, delInfo.lowGuid);
@@ -704,7 +754,8 @@ public:
 
         // Call the appropriate function to delete them (current account for deleted characters is 0)
         for (DeletedInfoList::const_iterator itr = foundList.begin(); itr != foundList.end(); ++itr)
-            Player::DeleteFromDB(itr->lowGuid, 0, false, true);
+            if (!Player::TryDeleteFromDB(itr->lowGuid,0,false,true))
+                handler->PSendSysMessage("Character {} was not submitted for deletion.",itr->lowGuid);
 
         return true;
     }
@@ -757,7 +808,11 @@ public:
         std::string accountName;
         AccountMgr::GetName(accountId, accountName);
 
-        Player::DeleteFromDB(player.GetGUID().GetCounter(), accountId, true, true);
+        if (!Player::TryDeleteFromDB(player.GetGUID().GetCounter(),accountId,true,true))
+        {
+            handler->SendSysMessage("Character deletion refused; verify offline ownership and retained purchases.");
+            return false;
+        }
         handler->PSendSysMessage(LANG_CHARACTER_DELETED, player.GetName(), player.GetGUID().ToString(), accountName, accountId);
 
         return true;

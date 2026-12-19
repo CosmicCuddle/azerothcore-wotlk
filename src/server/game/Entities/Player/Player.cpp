@@ -35,6 +35,8 @@
 #include "Channel.h"
 #include "CharacterCache.h"
 #include "CharacterDatabaseCleaner.h"
+#include "CharacterPurchaseAdmissionGuard.h"
+#include "TC9Sidecar.h"
 #include "Chat.h"
 #include "CombatLogPackets.h"
 #include "Common.h"
@@ -4119,6 +4121,33 @@ bool Player::HasActiveSpell(uint32 spell) const
  */
 void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool updateRealmChars, bool deleteFinally)
 {
+    (void)TryDeleteFromDB(lowGuid,accountId,updateRealmChars,deleteFinally);
+}
+
+bool Player::TryDeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool updateRealmChars, bool deleteFinally,
+    std::function<void()> const& beforeDelete)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    bool const experimental=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false);
+    if (!W::MayLoadWithoutPendingPurchase(lowGuid,experimental))
+    {
+        LOG_WARN("entities.player","Character deletion refused: retained purchase or unavailable admission for {}",lowGuid);
+        return false;
+    }
+    std::unique_ptr<W::CharacterLoadLease> writeLease;
+    if (experimental)
+    {
+        auto guid=ObjectGuid::Create<HighGuid::Player>(lowGuid);
+        if (sToCloud9Sidecar->ClusterModeEnabled() || !CharacterDatabase.HasSingleAsyncConnection() ||
+            ObjectAccessor::FindConnectedPlayer(guid) ||
+            sWorldSessionMgr->FindOfflineSessionForCharacterGUID(lowGuid) ||
+            (accountId && sWorldSessionMgr->BlocksLegacyCharacterAdmission(accountId,lowGuid)))
+            return false;
+        writeLease=W::CharacterLoadLease::Acquire(lowGuid);
+        if (!writeLease || !W::MayLoadWithoutPendingPurchase(lowGuid,true))
+            return false;
+    }
+
     // for not existed account avoid update realm
     if (!accountId)
         updateRealmChars = false;
@@ -4132,6 +4161,12 @@ void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool up
     // we set it to mode CHAR_DELETE_REMOVE
     if (deleteFinally || sCharacterCache->GetCharacterLevelByGuid(playerGuid) < charDelete_minLvl)
         charDelete_method = CHAR_DELETE_REMOVE;
+
+    if (charDelete_method!=CHAR_DELETE_REMOVE && charDelete_method!=CHAR_DELETE_UNLINK)
+        return false;
+    // Client success hooks and calendar removal must not run on a
+    // retained/refused character. Preserve their order before deletion.
+    if (beforeDelete) beforeDelete();
 
     if (uint32 guildId = sCharacterCache->GetCharacterGuildIdByGuid(playerGuid))
         if (Guild* guild = sGuildMgr->GetGuildById(guildId))
@@ -4443,7 +4478,10 @@ void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool up
 
                 sScriptMgr->OnPlayerDeleteFromDB(trans, lowGuid);
 
-                CharacterDatabase.CommitTransaction(trans);
+                if (writeLease)
+                    CharacterDatabase.CommitCharacterTransaction(trans,{writeLease->Token()});
+                else
+                    CharacterDatabase.CommitTransaction(trans);
                 break;
             }
         // The character gets unlinked from the account, the name gets freed up and appears as deleted ingame
@@ -4452,13 +4490,15 @@ void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool up
                 stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_DELETE_INFO);
 
                 stmt->SetData(0, lowGuid);
+                if (writeLease)
+                    stmt->BindCharacterWriteToken(writeLease->Token());
 
                 CharacterDatabase.Execute(stmt);
                 break;
             }
         default:
             LOG_ERROR("entities.player", "Player::DeleteFromDB: Unsupported delete method: {}.", charDelete_method);
-            return;
+            return false;
     }
 
     if (CharacterCacheEntry const* cache = sCharacterCache->GetCharacterCacheByGuid(playerGuid))
@@ -4471,6 +4511,7 @@ void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool up
     {
         sWorld->UpdateRealmCharCount(accountId);
     }
+    return true;
 }
 
 /**

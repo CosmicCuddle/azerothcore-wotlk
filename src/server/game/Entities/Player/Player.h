@@ -1635,6 +1635,10 @@ public:
     static void SavePositionInDB(WorldLocation const& loc, uint16 zoneId, ObjectGuid guid, CharacterDatabaseTransaction trans);
 
     static void DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool updateRealmChars, bool deleteFinally);
+    // True means the existing deletion workflow submitted its writes,
+    // not a durable database commit acknowledgement.
+    static bool TryDeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool updateRealmChars, bool deleteFinally,
+        std::function<void()> const& beforeDelete={});
     static void DeleteOldCharacters();
     static void DeleteOldCharacters(uint32 keepDays);
 
