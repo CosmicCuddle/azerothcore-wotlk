@@ -10760,6 +10760,7 @@ bool Player::QuoteNpcTaxiRoute(Creature* npc, std::vector<uint32> const& nodes, 
 void Player::CancelNpcServiceConfirmation()
 {
     m_pendingNpcTaxiConfirmation.reset();
+    m_pendingNpcRepairConfirmation.reset();
     // Invalidation during a quote hook must not publish a stale request.
     if (m_npcServiceConfirmationBusy)
         m_npcServiceConfirmationInvalidated = true;
@@ -10831,6 +10832,196 @@ bool Player::ConfirmNpcTaxiRoute(uint64 requestId)
         return false;
 
     return TryStartConfirmedNpcTaxiRoute(quote.npc, quote.nodes, quote.fares);
+}
+
+bool Player::CanConfirmNpcRepair() const
+{
+    return RequiresNativeNpcServicePricing() && GetSession() && IsInWorld() && IsAlive() &&
+        !GetSession()->IsLoggingOut() && !IsBeingTeleported() && !IsInFlight() &&
+        !m_npcServiceConfirmationInvalidated;
+}
+
+bool Player::CaptureNpcRepairItems(ObjectGuid itemGuid, std::vector<NpcRepairEntry>& items) const
+{
+    items.clear();
+    auto add = [&](uint16 pos)
+    {
+        Item const* item = GetItemByPos(pos);
+        if (!item)
+            return true;
+        uint32 const maximum = item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY);
+        uint32 const current = item->GetUInt32Value(ITEM_FIELD_DURABILITY);
+        if (current > maximum)
+            return false;
+        if (current != maximum)
+            items.push_back({pos, item->GetGUID(), current, maximum, 0});
+        return true;
+    };
+    if (itemGuid)
+    {
+        // Preserve the existing native single-item GUID lookup scope.
+        Item const* item = GetItemByGuid(itemGuid);
+        if (!item || GetItemByPos(item->GetPos()) != item || !add(item->GetPos()))
+            return false;
+    }
+    else
+    {
+        for (uint8 i = EQUIPMENT_SLOT_START; i < INVENTORY_SLOT_ITEM_END; ++i)
+            if (!add((INVENTORY_SLOT_BAG_0 << 8) | i))
+                return false;
+        for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+            for (uint8 slot = 0; slot < MAX_BAG_SIZE; ++slot)
+                if (!add((bag << 8) | slot))
+                    return false;
+    }
+    return true;
+}
+
+bool Player::NpcRepairItemsUnchanged(ObjectGuid itemGuid, std::vector<NpcRepairEntry> const& expected) const
+{
+    std::vector<NpcRepairEntry> current;
+    if (!CaptureNpcRepairItems(itemGuid, current) || current.size() != expected.size())
+        return false;
+    for (std::size_t i = 0; i < current.size(); ++i)
+        if (!current[i].SameItemState(expected[i]))
+            return false;
+    return true;
+}
+
+bool Player::BuildNpcRepairConfirmationPlan(ObjectGuid npcGuid, ObjectGuid itemGuid, uint32& copper, std::vector<NpcRepairEntry>& items)
+{
+    copper = 0;
+    items.clear();
+    if (!CanConfirmNpcRepair())
+        return false;
+    Creature* npc = GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_REPAIR);
+    if (!npc)
+        return false;
+    // The legacy hook determines the effective discount. Its existing
+    // guild flag is by value; this path always uses personal funds.
+    float discount = GetReputationPriceDiscount(npc);
+    sScriptMgr->OnPlayerBeforeDurabilityRepair(this, npcGuid, itemGuid, discount, 0);
+    if (!std::isfinite(discount) || discount < 0.0f || !CanConfirmNpcRepair() ||
+        !sScriptMgr->OnPlayerCanUseRepairFunding(this, false) ||
+        !CaptureNpcRepairItems(itemGuid, items) || items.empty())
+        return false;
+
+    uint64 total = 0;
+    for (auto& entry : items)
+    {
+        Item const* item = GetItemByPos(entry.pos);
+        if (!item || item->GetGUID() != entry.guid ||
+            item->GetUInt32Value(ITEM_FIELD_DURABILITY) != entry.durability ||
+            item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) != entry.maxDurability ||
+            !ResolveDurabilityRepairPrice(item, discount, false, entry.copper))
+            return false;
+        total += entry.copper;
+        if (total > MAX_MONEY_AMOUNT)
+            return false;
+    }
+    if (!CanConfirmNpcRepair() || !GetNPCIfCanInteractWith(npcGuid, UNIT_NPC_FLAG_REPAIR) ||
+        !NpcRepairItemsUnchanged(itemGuid, items))
+        return false;
+    copper = static_cast<uint32>(total);
+    return true;
+}
+
+bool Player::PrepareNpcRepairConfirmation(ObjectGuid npcGuid, ObjectGuid itemGuid, bool guildBank, uint64& requestId, uint32& copper)
+{
+    requestId = 0;
+    copper = 0;
+    if (m_npcServiceConfirmationBusy || m_confirmedTaxiDepartureInProgress)
+        return false;
+    CancelNpcServiceConfirmation();
+    if (guildBank)
+        return false;
+    m_npcServiceConfirmationBusy = true;
+    m_npcServiceConfirmationInvalidated = false;
+    struct ResetGuard
+    {
+        bool& value;
+        ~ResetGuard() { value = false; }
+    } guard{m_npcServiceConfirmationBusy};
+    if (!CanConfirmNpcRepair() || m_nextNpcServiceConfirmationId == std::numeric_limits<uint64>::max())
+        return false;
+    WorldSession const* const session = GetSession();
+    uint32 const map = GetMapId(), instance = GetInstanceId();
+    uint32 total = 0;
+    std::vector<NpcRepairEntry> items;
+    if (!BuildNpcRepairConfirmationPlan(npcGuid, itemGuid, total, items) ||
+        session != GetSession() || map != GetMapId() || instance != GetInstanceId())
+        return false;
+    uint64 const id = ++m_nextNpcServiceConfirmationId;
+    m_pendingNpcRepairConfirmation = PendingNpcRepairConfirmation{
+        id, npcGuid, itemGuid, map, instance, session, std::chrono::steady_clock::now() + std::chrono::seconds(30),
+        total, std::move(items)};
+    requestId = id;
+    copper = total;
+    return true;
+}
+
+bool Player::ConfirmNpcRepair(uint64 requestId)
+{
+    if (m_npcServiceConfirmationBusy || m_confirmedTaxiDepartureInProgress ||
+        !requestId || !m_pendingNpcRepairConfirmation || m_pendingNpcRepairConfirmation->id != requestId)
+        return false;
+    PendingNpcRepairConfirmation quote = std::move(*m_pendingNpcRepairConfirmation);
+    m_pendingNpcRepairConfirmation.reset();
+    m_npcServiceConfirmationBusy = true;
+    m_npcServiceConfirmationInvalidated = false;
+    struct ResetGuard
+    {
+        bool& value;
+        ~ResetGuard() { value = false; }
+    } guard{m_npcServiceConfirmationBusy};
+
+    auto const eligible = [&]()
+    {
+        return CanConfirmNpcRepair() && quote.session == GetSession() &&
+            quote.map == GetMapId() && quote.instance == GetInstanceId() &&
+            std::chrono::steady_clock::now() < quote.expires &&
+            GetNPCIfCanInteractWith(quote.npc, UNIT_NPC_FLAG_REPAIR);
+    };
+    auto const stillQuoted = [&]()
+    {
+        uint32 currentTotal = 0;
+        std::vector<NpcRepairEntry> current;
+        return eligible() && BuildNpcRepairConfirmationPlan(quote.npc, quote.item, currentTotal, current) &&
+            currentTotal == quote.copper && current == quote.items && eligible();
+    };
+    // Check the whole plan, not merely the total: equal-priced replacement
+    // equipment or newly damaged items require a fresh confirmation.
+    if (!stillQuoted() || !TryDebitExactNpcServiceMoney(quote.copper, stillQuoted))
+        return false;
+    if (!eligible() || !NpcRepairItemsUnchanged(quote.item, quote.items))
+    {
+        LOG_ERROR("entities.player", "Confirmed NPC repair changed after debit for {}; reconciliation required", GetGUID().ToString());
+        return false;
+    }
+
+    // Restore only the paid-for identities, using the existing noncharging
+    // restoration path. A callback may still mutate a later item; never
+    // repair a replacement that happens to occupy the same slot.
+    for (auto const& entry : quote.items)
+    {
+        Item const* item = GetItemByPos(entry.pos);
+        if (!item || item->GetGUID() != entry.guid ||
+            item->GetUInt32Value(ITEM_FIELD_DURABILITY) != entry.durability ||
+            item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) != entry.maxDurability)
+        {
+            LOG_ERROR("entities.player", "Confirmed NPC repair item changed during restoration for {}; reconciliation required", GetGUID().ToString());
+            return false;
+        }
+        DurabilityRepair(entry.pos, false, 1.0f, false);
+        item = GetItemByPos(entry.pos);
+        if (!item || item->GetGUID() != entry.guid ||
+            item->GetUInt32Value(ITEM_FIELD_DURABILITY) != entry.maxDurability)
+        {
+            LOG_ERROR("entities.player", "Confirmed NPC repair restoration mismatch for {}; reconciliation required", GetGUID().ToString());
+            return false;
+        }
+    }
+    return true;
 }
 
 bool Player::TryStartConfirmedNpcTaxiRoute(ObjectGuid npcGuid, std::vector<uint32> const& nodes, std::vector<uint32> const& expectedFares)

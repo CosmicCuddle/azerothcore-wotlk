@@ -767,6 +767,14 @@ void WorldSession::HandleRepairItemOpcode(WorldPacket& recvData)
 
     recvData >> npcGUID >> itemGUID >> guildBank;
 
+    // Active pricing requires an explicit server-owned confirmation.
+    // The player-facing adapter is deliberately not wired in this draft.
+    if (GetPlayer()->RequiresNativeNpcServicePricing())
+    {
+        GetPlayer()->CancelNpcServiceConfirmation();
+        return;
+    }
+
     Creature* unit = GetPlayer()->GetNPCIfCanInteractWith(npcGUID, UNIT_NPC_FLAG_REPAIR);
     if (!unit)
     {

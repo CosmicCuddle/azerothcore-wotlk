@@ -1169,6 +1169,8 @@ public:
     // total; confirmation must not accept client-supplied fares or routes.
     bool PrepareNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> const& nodes, uint64& requestId, uint32& copper);
     bool ConfirmNpcTaxiRoute(uint64 requestId);
+    bool PrepareNpcRepairConfirmation(ObjectGuid npcGuid, ObjectGuid itemGuid, bool guildBank, uint64& requestId, uint32& copper);
+    bool ConfirmNpcRepair(uint64 requestId);
     void CancelNpcServiceConfirmation();
     bool ResolveNpcTaxiFares(Creature const* npc, float discount, std::vector<uint32>& fares, bool& quoted) const;
     void CleanupAfterTaxiFlight();
@@ -3167,7 +3169,41 @@ private:
         std::vector<uint32> nodes;
         std::vector<uint32> fares;
     };
+    struct NpcRepairEntry
+    {
+        uint16 pos;
+        ObjectGuid guid;
+        uint32 durability;
+        uint32 maxDurability;
+        uint32 copper;
+        bool SameItemState(NpcRepairEntry const& rhs) const
+        {
+            return pos == rhs.pos && guid == rhs.guid &&
+                durability == rhs.durability && maxDurability == rhs.maxDurability;
+        }
+        bool operator==(NpcRepairEntry const& rhs) const
+        {
+            return SameItemState(rhs) && copper == rhs.copper;
+        }
+    };
+    struct PendingNpcRepairConfirmation
+    {
+        uint64 id;
+        ObjectGuid npc;
+        ObjectGuid item;
+        uint32 map;
+        uint32 instance;
+        WorldSession const* session;
+        std::chrono::steady_clock::time_point expires;
+        uint32 copper;
+        std::vector<NpcRepairEntry> items;
+    };
     Optional<PendingNpcTaxiConfirmation> m_pendingNpcTaxiConfirmation;
+    Optional<PendingNpcRepairConfirmation> m_pendingNpcRepairConfirmation;
+    bool CanConfirmNpcRepair() const;
+    bool CaptureNpcRepairItems(ObjectGuid itemGuid, std::vector<NpcRepairEntry>& items) const;
+    bool NpcRepairItemsUnchanged(ObjectGuid itemGuid, std::vector<NpcRepairEntry> const& expected) const;
+    bool BuildNpcRepairConfirmationPlan(ObjectGuid npcGuid, ObjectGuid itemGuid, uint32& copper, std::vector<NpcRepairEntry>& items);
     uint64 m_nextNpcServiceConfirmationId = 0;
     bool m_npcServiceConfirmationBusy = false;
     bool m_npcServiceConfirmationInvalidated = false;
