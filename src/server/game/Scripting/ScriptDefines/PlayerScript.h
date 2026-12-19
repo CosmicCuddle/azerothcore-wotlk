@@ -250,6 +250,7 @@ enum PlayerHook
     PLAYERHOOK_ON_CALCULATE_ADDITIONAL_FERAL_WEAPON_AP,
     PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD,
     PLAYERHOOK_ON_FINAL_XP,
+    PLAYERHOOK_AFTER_XP_MODIFIER,
     PLAYERHOOK_END
 };
 
@@ -331,6 +332,11 @@ public:
     // Final rule stage, after ordinary XP hooks. A zero amount cannot be restored.
     virtual void OnPlayerFinalXP(Player* /*player*/, uint32 /*baseAmount*/, uint32& /*amount*/,
         Unit* /*victim*/, uint8 /*xpSource*/) { }
+
+    // Inspect an ordinary modifier's contribution without executing it twice.
+    // Default leaves all existing module ordering and rates untouched.
+    virtual void OnPlayerAfterXPModifier(Player* /*player*/, std::string const& /*modifier*/,
+        uint32 /*before*/, uint32& /*amount*/) { }
 
     // Called when a player's reputation changes (before it is actually changed)
     virtual bool OnPlayerReputationChange(Player* /*player*/, uint32 /*factionID*/, int32& /*standing*/, bool /*incremental*/) { return true; }
