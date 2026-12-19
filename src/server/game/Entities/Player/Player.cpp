@@ -5048,6 +5048,76 @@ uint32 Player::DurabilityRepairAll(bool cost, float discountMod, bool guildBank)
     if (cost && !sScriptMgr->OnPlayerCanUseRepairFunding(this, guildBank))
         return 0;
 
+    if (cost && RequiresNativeNpcServicePricing())
+    {
+        // Plan the entire operation before changing money or durability.
+        // No guild-funded conversion, and no weapons-first partial repair.
+        if (guildBank)
+            return 0;
+        struct RepairEntry
+        {
+            uint16 pos;
+            ObjectGuid guid;
+            uint32 durability;
+            uint32 maxDurability;
+        };
+        std::vector<RepairEntry> plan;
+        uint64 total = 0;
+        auto add = [&](uint16 pos)
+        {
+            Item const* item = GetItemByPos(pos);
+            if (!item)
+                return true;
+            uint32 const maximum = item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY);
+            uint32 const current = item->GetUInt32Value(ITEM_FIELD_DURABILITY);
+            if (!maximum || current == maximum)
+                return true;
+            uint32 price = 0;
+            if (!ResolveDurabilityRepairPrice(item, discountMod, false, price))
+                return false;
+            total += price;
+            if (total > MAX_MONEY_AMOUNT)
+                return false;
+            plan.push_back({pos, item->GetGUID(), current, maximum});
+            return true;
+        };
+        for (uint8 i = EQUIPMENT_SLOT_START; i < INVENTORY_SLOT_ITEM_END; ++i)
+            if (!add((INVENTORY_SLOT_BAG_0 << 8) | i))
+                return 0;
+        for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+            for (uint8 slot = 0; slot < MAX_BAG_SIZE; ++slot)
+                if (!add((bag << 8) | slot))
+                    return 0;
+
+        uint32 const price = static_cast<uint32>(total);
+        if (plan.empty() || !HasEnoughMoney(price))
+            return 0;
+        // Recheck the identity and durability of every planned item before
+        // debit. Quote hooks are expected not to mutate inventory.
+        for (auto const& entry : plan)
+        {
+            auto const* item = GetItemByPos(entry.pos);
+            if (!item || item->GetGUID() != entry.guid ||
+                item->GetUInt32Value(ITEM_FIELD_DURABILITY) != entry.durability ||
+                item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) != entry.maxDurability)
+                return 0;
+        }
+
+        uint32 const before = GetMoney();
+        if (!ModifyMoney(-static_cast<int32>(price)) || GetMoney() != before - price)
+        {
+            // Money scripts must preserve the authoritative debit. Refuse
+            // durability changes if the debit differs, and report for review.
+            LOG_ERROR("entities.player", "Challenge repair-all debit mismatch for {}", GetGUID().ToString());
+            return 0;
+        }
+        // Already paid once: the noncharging native restoration path
+        // reapplies equipped item mods and marks each item changed.
+        for (auto const& entry : plan)
+            DurabilityRepair(entry.pos, false, discountMod, false);
+        return price;
+    }
+
     uint32 TotalCost = 0;
     // equipped, backpack, bags itself
     for (uint8 i = EQUIPMENT_SLOT_START; i < INVENTORY_SLOT_ITEM_END; i++)
