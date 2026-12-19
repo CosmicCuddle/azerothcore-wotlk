@@ -13,6 +13,7 @@
 #include "ManagedCharacterCoordinator.h"
 #include "IndividualProgressionManagedPurchaseSql.h"
 #include "IndividualProgressionExclusiveExpansionSql.h"
+#include "IndividualProgressionProtectedPurchaseSql.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 #include <chrono>
 #include <thread>
@@ -2071,20 +2072,35 @@ static bool RetainedTerminalIntegration()
         if (!after) return false;
         X::Plan p{q,before,*after,1800000006};
         auto initial=CharacterDatabase.AdmitCharacterLoad(guid);
-        if (!initial.Allowed() || CharacterDatabase.ReleaseCharacterLoad(initial.token)!=F::ReleaseResult::Released ||
-            CharacterDatabase.BeginCharacterPurchaseProtection(guid,op)!=F::BeginResult::Protected) return false;
-        auto dispatch=[&](X::OfflineStepSql const& step,F::Step kind)
-        {
-            return attempt([&]{return CharacterDatabase.TryAuthorizedPurchaseStepOnce(step.guid,step.operation,kind,
-                step.precondition,step.transaction,step.proof);});
-        };
-        if (dispatch(X::BuildOfflineHold(p),F::Step::Hold)!=R::VerifiedCommit ||
-            MayLoadWithoutPendingPurchase(guid,true)) return false;
+        namespace Protected=IndividualProgressionProtectedPurchase;
+        if (!initial.Allowed() || Protected::Deliver(p)!=X::OfflineDelivery::Retained ||
+            CharacterDatabase.ReleaseCharacterLoad(initial.token)!=F::ReleaseResult::Released) return false;
         auto terminal=paid?X::BuildOfflineDebit(p,nullptr,X::TerminalSlot::Retained):
             X::BuildOfflineCancel(p,X::TerminalSlot::Retained);
-        if (dispatch(terminal,paid?F::Step::SettleDebit:F::Step::Cancel)!=R::VerifiedCommit ||
-            !Predicate(terminal.proof) || MayLoadWithoutPendingPurchase(guid,true) ||
-            CharacterDatabase.EndCharacterPurchaseProtection(guid,op)!=F::EndResult::Ended ||
+        if (paid)
+        {
+            // Synthetic test only: allow earlier fixture publication to drain
+            // before entering the actual no-retry protected dispatcher.
+            auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            while (CharacterDatabase.DescribeCharacterWriteDiagnostics().outstanding &&
+                std::chrono::steady_clock::now()<until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (Protected::Deliver(p)!=X::OfflineDelivery::Settled) return false;
+        }
+        else
+        {
+            if (CharacterDatabase.BeginCharacterPurchaseProtection(guid,op)!=F::BeginResult::Protected) return false;
+            auto dispatch=[&](X::OfflineStepSql const& step,F::Step kind)
+            {
+                return attempt([&]{return CharacterDatabase.TryAuthorizedPurchaseStepOnce(step.guid,step.operation,kind,
+                    step.precondition,step.transaction,step.proof);});
+            };
+            if (dispatch(X::BuildOfflineHold(p),F::Step::Hold)!=R::VerifiedCommit ||
+                MayLoadWithoutPendingPurchase(guid,true) ||
+                dispatch(terminal,F::Step::Cancel)!=R::VerifiedCommit ||
+                CharacterDatabase.EndCharacterPurchaseProtection(guid,op)!=F::EndResult::Ended) return false;
+        }
+        if (!Predicate(terminal.proof) || MayLoadWithoutPendingPurchase(guid,true) ||
             CharacterDatabase.PendingCharacterHoldRelease(guid)!=op) return false;
         auto release=X::BuildRetainedRelease(p,paid?X::RetainedOutcome::Paid:X::RetainedOutcome::Cancelled);
         auto wrong=X::BuildRetainedRelease(p,paid?X::RetainedOutcome::Cancelled:X::RetainedOutcome::Paid);
@@ -2098,11 +2114,13 @@ static bool RetainedTerminalIntegration()
             submitRelease(release,op+100)!=R::NotAuthorized || admission.Allowed() ||
             submitRelease(wrong,op)!=R::PreconditionRejected || admission.Allowed() ||
             !Predicate(terminal.proof) || MayLoadWithoutPendingPurchase(guid,false)) return false;
-        if (submitRelease(release,op)!=R::VerifiedCommit || !admission.Allowed() ||
+        if (Protected::AdmitRetainedSuccessor(guid,2,admission)!=R::PreconditionRejected || admission.Allowed() ||
+            attempt([&]{return Protected::AdmitRetainedSuccessor(guid,1,admission);})!=R::VerifiedCommit || !admission.Allowed() ||
             admission.result!=F::AdmitResult::SuccessorAdmitted || !Predicate(release.proof) ||
             CharacterDatabase.PendingCharacterHoldRelease(guid) ||
             !MayLoadWithoutPendingPurchase(guid,true) ||
-            CharacterDatabase.ReleaseCharacterLoad(admission.token)!=F::ReleaseResult::Released) return false;
+            CharacterDatabase.ReleaseCharacterLoad(admission.token)!=F::ReleaseResult::Released ||
+            Protected::AdmitRetainedSuccessor(guid,1,admission)!=R::NotAuthorized || admission.Allowed()) return false;
         std::printf("retained terminal %s exact successor release PASS\n",paid?"paid":"cancelled");
     }
     return true;
