@@ -17,19 +17,40 @@
 
 #include "GroupReference.h"
 #include "Group.h"
+#include "GroupReferenceSnapshot.h"
+#include "Player.h"
+
+namespace
+{
+    GroupReferenceSnapshot& ConnectedMembership()
+    {
+        // One process-lifetime index, including late reference destruction.
+        // Never dereferences a retained native reference or group identity.
+        static auto* const index = new GroupReferenceSnapshot;
+        return *index;
+    }
+}
 
 void GroupReference::targetObjectBuildLink()
 {
     // called from link()
     getTarget()->LinkMember(this);
+    ConnectedMembership().Publish(this, getTarget(), GetSource()->GetGUID().GetRawValue());
 }
 
 void GroupReference::targetObjectDestroyLink()
 {
-    // called from unlink()
+    // called from unlink(), including already-unlinked references
+    ConnectedMembership().Withdraw(this);
 }
 
 void GroupReference::sourceObjectDestroyLink()
 {
-    // called from invalidate()
+    // called from invalidate() while the target identity is still valid
+    ConnectedMembership().Withdraw(this);
+}
+
+std::optional<std::vector<std::uint64_t>> GroupReference::SnapshotConnectedMemberGuids() const
+{
+    return ConnectedMembership().Capture(this);
 }

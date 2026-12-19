@@ -19,6 +19,9 @@
 #define _GROUPREFERENCE_H
 
 #include "LinkedReference/Reference.h"
+#include <cstdint>
+#include <optional>
+#include <vector>
 
 class Group;
 class Player;
@@ -37,5 +40,8 @@ public:
     [[nodiscard]] GroupReference const* next() const { return (GroupReference const*)Reference<Group, Player>::next(); }
     [[nodiscard]] uint8 getSubGroup() const { return iSubGroup; }
     void setSubGroup(uint8 pSubGroup) { iSubGroup = pSubGroup; }
+
+    // Copies connected member identities without walking native references.
+    [[nodiscard]] std::optional<std::vector<std::uint64_t>> SnapshotConnectedMemberGuids() const;
 };
 #endif
