@@ -1,6 +1,8 @@
 // CosmicCuddle: typed origin observations; these are NOT earned authority.
 #pragma once
 #include <cstdint>
+#include <optional>
+#include <string>
 
 #define COSMIC_ALT_NATURAL_ORIGIN_API_VERSION 1
 
@@ -78,4 +80,109 @@ namespace Acore::AltProgressionNaturalOrigin
     // A path observation has no durable objective/encounter provenance.
     // No caller can promote it to earned authority, even after restart.
     constexpr bool MayCertify(Observation const&) { return false; }
+
+    // Forward-only candidate transport. These types describe the shape of
+    // proof from a future trusted producer/persistence boundary. A valid
+    // shape is NOT proof that the supplied facts occurred. No caller,
+    // allocator, commissioning or authority writer is installed here.
+    struct DurableId
+    {
+        std::uint64_t allocationDomain=0,sequence=0;
+        constexpr bool Valid() const { return allocationDomain && sequence; }
+        constexpr bool operator==(DurableId const& other) const
+        { return allocationDomain==other.allocationDomain && sequence==other.sequence; }
+    };
+    enum class TrustStatus : std::uint8_t { Unknown, Active, Suspended, Revoked };
+    struct TrustBinding
+    {
+        std::uint32_t guid=0,account=0,policyVersion=0;
+        std::uint64_t generation=0,preparationEpoch=0;
+        TrustStatus status=TrustStatus::Unknown;
+        bool verifiedBaseline=false;
+    };
+    struct AttemptBinding
+    {
+        std::uint32_t guid=0,account=0,policyVersion=0;
+        std::uint64_t generation=0;
+        DurableId attempt;
+        Kind kind=Kind::Quest;
+        std::uint8_t stage=0;
+        std::uint32_t milestoneId=0,canonicalRoute=0;
+        bool freshAfterCommission=false;
+    };
+    struct CompletionBinding
+    {
+        Observation credit;
+        DurableId attempt,completion;
+        std::uint32_t canonicalRoute=0;
+        std::uint64_t generation=0,preparationEpoch=0;
+        bool canonicalCompletionVerified=false,sourceCreditVerified=false,interventionClear=false;
+    };
+    constexpr std::uint8_t MilestoneStage(Kind kind,std::uint32_t id)
+    {
+        if (kind==Kind::Quest)
+        {
+            switch (id)
+            {
+                case 8743: case 108743: return 4;
+                case 108744: return 5;
+                case 10259: return 8;
+                default: return 0;
+            }
+        }
+        if (kind!=Kind::Encounter) return 0;
+        switch (id)
+        {
+            case 11502: return 1;
+            case 301000: return 2;
+            case 11583: return 3;
+            case 15727: return 6;
+            case 351019: return 7;
+            case 15690: return 9;
+            case 19622: return 10;
+            case 22917: return 12;
+            case 25315: return 13;
+            case 15990: return 14;
+            case 33288: return 15;
+            case 34564: return 16;
+            case 36597: return 17;
+            case 39863: return 18;
+            default: return 0;
+        }
+    }
+    // Fixed-width, big-endian, versioned event key. The allocation domain
+    // and sequence MUST come from a durable, non-reusing allocator, not a
+    // creature GUID, instance ID, clock or hash. Schema kind: boss=0, quest=1.
+    // Same completion can be shared by recipients, but not different events.
+    inline std::optional<std::string> EncodeEventKey(DurableId id,Kind kind,
+        std::uint8_t stage,std::uint32_t eventId)
+    {
+        if (!id.Valid() || !stage || MilestoneStage(kind,eventId)!=stage) return std::nullopt;
+        std::string key="IPN1";
+        auto append=[&](std::uint64_t value,unsigned bytes)
+        {
+            for (unsigned i=bytes;i>0;--i)
+                key.push_back(static_cast<char>((value>>(8*(i-1)))&0xffu));
+        };
+        append(id.allocationDomain,8); append(id.sequence,8);
+        append(kind==Kind::Encounter?0u:1u,1); append(stage,1); append(eventId,4);
+        return key;
+    }
+    inline bool PendingShapeMatches(TrustBinding const& trust,AttemptBinding const& attempt,
+        CompletionBinding const& complete,std::uint32_t approvedPolicyVersion)
+    {
+        auto const& o=complete.credit;
+        return approvedPolicyVersion && trust.status==TrustStatus::Active && trust.verifiedBaseline &&
+            trust.guid && trust.account && trust.generation && trust.preparationEpoch &&
+            trust.policyVersion==approvedPolicyVersion && attempt.policyVersion==approvedPolicyVersion &&
+            attempt.guid==trust.guid && attempt.account==trust.account &&
+            o.guid==trust.guid && o.account==trust.account &&
+            attempt.generation==trust.generation && complete.generation==trust.generation &&
+            complete.preparationEpoch==trust.preparationEpoch && attempt.freshAfterCommission &&
+            attempt.attempt.Valid() && attempt.attempt==complete.attempt && complete.completion.Valid() &&
+            attempt.canonicalRoute && attempt.canonicalRoute==complete.canonicalRoute &&
+            attempt.kind==o.kind && attempt.milestoneId==o.milestoneId && attempt.stage &&
+            MilestoneStage(o.kind,o.milestoneId)==attempt.stage && IsOrdinaryPathCandidate(o) &&
+            complete.canonicalCompletionVerified && complete.sourceCreditVerified && complete.interventionClear;
+    }
 }
