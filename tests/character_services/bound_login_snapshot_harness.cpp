@@ -2104,7 +2104,18 @@ static bool ProtectedAllServiceDelivery()
         {
             guard=X::CaptureReferenceSelection(plan,1,0);
             if (!guard || !Predicate(X::Fresh(plan)+X::ExactReferenceSelection(plan,&*guard)))
+            {
+                std::printf("protected service %u exact reference guard rejected (ceiling %u)\n",
+                    static_cast<unsigned>(quote.service),static_cast<unsigned>(quote.ceiling));
                 return false;
+            }
+            if (quote.service==P::Service::Travel)
+            {
+                auto overstated=plan;
+                overstated.quote.ceiling=13;
+                if (X::CaptureReferenceSelection(overstated,1,0))
+                    return false; // unpaid Wrath cannot raise the reference ceiling
+            }
         }
         // An attached character cannot enter the offline payment lane.
         if (Protected::Deliver(plan,guard?&*guard:nullptr)!=X::OfflineDelivery::Retained)
@@ -2143,7 +2154,8 @@ static bool ProtectedAllServiceDelivery()
     };
     P::Snapshot alt{1280,92,70000000,0,0,0,true,"0 0 0 1 0 0 0 0 "};
     if (!deliver({9280,1280,92,9999,P::Service::NextTier,0,1,7,1282,1,1,1,1500000},alt) ||
-        !deliver({9281,1280,92,9999,P::Service::Travel,1,1,13,1282,1,2,1,500000},alt) ||
+        // Stage 13 without Wrath entitlement has effective account ceiling 12.
+        !deliver({9281,1280,92,9999,P::Service::Travel,1,1,12,1282,1,2,1,500000},alt) ||
         !deliver({9282,1280,92,9999,P::Service::Complete,1,7,7,1282,1,3,1,34500000},alt) ||
         !X::HasSettledPurchasedVanillaFinal(1280,92) ||
         !deliver({9283,1280,92,9999,P::Service::Tbc,7,7,0,0,0,4,1,25000000},alt))
