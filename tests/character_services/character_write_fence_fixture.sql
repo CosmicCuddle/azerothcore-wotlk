@@ -1,9 +1,21 @@
 -- CSA-CLA-001. DISPOSABLE ip_paid_harness ONLY. Never execute on production,
 -- on an owner backup or through the updater. Requires the Core characters
--- schema. Separate from the existing purchase fixtures (own table and GUIDs).
+-- schema and NO IP schema: ip_alt_active_operation below is a minimal
+-- stand-in for IP's durable active-operation (hold) row, with only the
+-- columns the Core admission guard reads. CREATE fails loudly if the real
+-- IP table is present; DEV-01 maps the steps to the real IP schema.
+CREATE TABLE ip_alt_active_operation (
+    buyer_guid INT UNSIGNED NOT NULL PRIMARY KEY,
+    operation_id BIGINT UNSIGNED NOT NULL UNIQUE
+) ENGINE=InnoDB;
 CREATE TABLE harness_fence_reservation (
     operation_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
     buyer_guid INT UNSIGNED NOT NULL
+) ENGINE=InnoDB;
+CREATE TABLE harness_fence_receipt (
+    operation_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    buyer_guid INT UNSIGNED NOT NULL,
+    price INT UNSIGNED NOT NULL
 ) ENGINE=InnoDB;
 INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId) VALUES
 (2201,22,'FnLegacy',1,1,0,60,1000,'',0),
@@ -11,4 +23,7 @@ INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,
 (2203,22,'FnSettle',1,1,0,60,1000,'',0),
 (2204,22,'FnBusy',1,1,0,60,1000,'',0),
 (2205,22,'FnUncertain',1,1,0,60,1000,'',0),
-(2206,22,'FnMixed',1,1,0,60,1000,'',0);
+(2206,22,'FnMixed',1,1,0,60,1000,'',0),
+(2207,22,'FnTaint',1,1,0,60,1000,'',0),
+(2208,22,'FnRawDebit',1,1,0,60,1000,'',0),
+(2209,22,'FnRefused',1,1,0,60,1000,'',0);

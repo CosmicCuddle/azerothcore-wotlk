@@ -47,10 +47,31 @@ namespace
         return r ? r->Fetch()[0].Get<uint32>() : 0xFFFFFFFFu;
     }
 
+    uint8 Level(uint32 guid)
+    {
+        auto r = CharacterDatabase.Query("SELECT level FROM characters WHERE guid={}", guid);
+        return r ? r->Fetch()[0].Get<uint8>() : 0;
+    }
+
+    bool Exists(std::string const& sql)
+    {
+        auto r = CharacterDatabase.Query(sql);
+        return r && r->Fetch()[0].Get<uint64>() != 0;
+    }
+
+    bool HoldExists(uint32 guid)
+    {
+        return Exists(Acore::StringFormat("SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid={}", guid));
+    }
+
     bool ReservationExists(uint64 op)
     {
-        auto r = CharacterDatabase.Query("SELECT COUNT(*) FROM harness_fence_reservation WHERE operation_id={}", op);
-        return r && r->Fetch()[0].Get<uint64>() == 1;
+        return Exists(Acore::StringFormat("SELECT COUNT(*) FROM harness_fence_reservation WHERE operation_id={}", op));
+    }
+
+    bool MayLoad(uint32 guid)
+    {
+        return Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid, true);
     }
 
     // Wait for every earlier async publication (single worker, FIFO).
@@ -83,117 +104,181 @@ namespace
         return tx;
     }
 
-    R Reserve(uint32 guid, uint64 op, uint32 expectedMoney, char const* proof = nullptr)
+    // A logged-in buyer's login and the controlled relog detach.
+    F::Token LoginLogout(uint32 guid)
     {
-        auto pre = Acore::StringFormat("NOT EXISTS (SELECT 1 FROM harness_fence_reservation WHERE operation_id={})"
-            " AND (SELECT money FROM characters WHERE guid={})={}", op, guid, expectedMoney);
-        auto committed = proof ? std::string(proof) :
-            Acore::StringFormat("EXISTS (SELECT 1 FROM harness_fence_reservation WHERE operation_id={} AND buyer_guid={})", op, guid);
-        return CharacterDatabase.TryAuthorizedPurchaseStepOnce(guid, op, Step::Reserve, pre,
+        auto a = CharacterDatabase.AdmitCharacterLoad(guid);
+        bool released = a.Allowed() && CharacterDatabase.ReleaseCharacterLoad(a.token) == F::ReleaseResult::Released;
+        if (!released)
+            Check(false, "login/logout cycle admitted and released");
+        return a.token;
+    }
+
+    F::StepAuthorization lastRefusal = F::StepAuthorization::Authorized;
+
+    R StepOnce(uint32 guid, uint64 op, Step step, std::string const& pre, CharacterDatabaseTransaction tx,
+        std::string const& proof)
+    {
+        return CharacterDatabase.TryAuthorizedPurchaseStepOnce(guid, op, step, pre, tx, proof, &lastRefusal);
+    }
+
+    // Trusted-caller-contract shaped steps (exact buyer and operation id).
+    R Hold(uint32 guid, uint64 op, uint32 expectedMoney)
+    {
+        return StepOnce(guid, op, Step::Hold,
+            Acore::StringFormat("NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={} OR operation_id={})"
+                " AND (SELECT money FROM characters WHERE guid={})={}", guid, op, guid, expectedMoney),
+            Raw({Acore::StringFormat("INSERT INTO ip_alt_active_operation(buyer_guid,operation_id) VALUES ({},{})", guid, op)}),
+            Acore::StringFormat("EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={} AND operation_id={})", guid, op));
+    }
+
+    R Reserve(uint32 guid, uint64 op, char const* proof = nullptr)
+    {
+        return StepOnce(guid, op, Step::Reserve,
+            Acore::StringFormat("EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={} AND operation_id={})"
+                " AND NOT EXISTS (SELECT 1 FROM harness_fence_reservation WHERE operation_id={})", guid, op, op),
             Raw({Acore::StringFormat("INSERT INTO harness_fence_reservation(operation_id,buyer_guid) VALUES ({},{})", op, guid)}),
-            committed);
+            proof ? std::string(proof) :
+                Acore::StringFormat("EXISTS (SELECT 1 FROM harness_fence_reservation WHERE operation_id={} AND buyer_guid={})", op, guid));
     }
 
     R Settle(uint32 guid, uint64 op, uint32 before, uint32 price)
     {
-        auto pre = Acore::StringFormat("EXISTS (SELECT 1 FROM harness_fence_reservation WHERE operation_id={} AND buyer_guid={})"
-            " AND (SELECT money FROM characters WHERE guid={})={}", op, guid, guid, before);
-        auto proof = Acore::StringFormat("NOT EXISTS (SELECT 1 FROM harness_fence_reservation WHERE operation_id={})"
-            " AND (SELECT money FROM characters WHERE guid={})={}", op, guid, before - price);
-        return CharacterDatabase.TryAuthorizedPurchaseStepOnce(guid, op, Step::SettleDebit, pre,
+        return StepOnce(guid, op, Step::SettleDebit,
+            Acore::StringFormat("EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={} AND operation_id={})"
+                " AND NOT EXISTS (SELECT 1 FROM harness_fence_receipt WHERE operation_id={})"
+                " AND (SELECT money FROM characters WHERE guid={})={}", guid, op, op, guid, before),
             Raw({Acore::StringFormat("UPDATE characters SET money=money-{} WHERE guid={} AND money={}", price, guid, before),
-                 Acore::StringFormat("DELETE FROM harness_fence_reservation WHERE operation_id={}", op)}),
-            proof);
+                 Acore::StringFormat("INSERT INTO harness_fence_receipt(operation_id,buyer_guid,price) VALUES ({},{},{})", op, guid, price),
+                 Acore::StringFormat("DELETE FROM harness_fence_reservation WHERE operation_id={}", op),
+                 Acore::StringFormat("DELETE FROM ip_alt_active_operation WHERE buyer_guid={} AND operation_id={}", guid, op)}),
+            Acore::StringFormat("EXISTS (SELECT 1 FROM harness_fence_receipt WHERE operation_id={} AND buyer_guid={} AND price={})"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE operation_id={})"
+                " AND (SELECT money FROM characters WHERE guid={})={}", op, guid, price, op, guid, before - price));
     }
 
     R Cancel(uint32 guid, uint64 op)
     {
-        auto pre = Acore::StringFormat("EXISTS (SELECT 1 FROM harness_fence_reservation WHERE operation_id={} AND buyer_guid={})", op, guid);
-        auto proof = Acore::StringFormat("NOT EXISTS (SELECT 1 FROM harness_fence_reservation WHERE operation_id={})", op);
-        return CharacterDatabase.TryAuthorizedPurchaseStepOnce(guid, op, Step::Cancel, pre,
-            Raw({Acore::StringFormat("DELETE FROM harness_fence_reservation WHERE operation_id={}", op)}), proof);
+        return StepOnce(guid, op, Step::Cancel,
+            Acore::StringFormat("EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={} AND operation_id={})", guid, op),
+            Raw({Acore::StringFormat("DELETE FROM harness_fence_reservation WHERE operation_id={}", op),
+                 Acore::StringFormat("DELETE FROM ip_alt_active_operation WHERE buyer_guid={} AND operation_id={}", guid, op)}),
+            Acore::StringFormat("NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE operation_id={})"
+                " AND NOT EXISTS (SELECT 1 FROM harness_fence_receipt WHERE operation_id={})", op, op));
+    }
+
+    uint8 legacyLevel = 60;
+    // An unrelated raw gameplay write: it must be published, never lost.
+    void RawGameplayWrite(char const* via)
+    {
+        ++legacyLevel;
+        auto sql = Acore::StringFormat("UPDATE characters SET level={} WHERE guid=2201", legacyLevel);
+        if (std::string(via) == "AsyncQuery")
+            CharacterDatabase.AsyncQuery(sql).WithCallback([](QueryResult) {});
+        else if (std::string(via) == "DirectExecute")
+            CharacterDatabase.DirectExecute(sql);
+        else
+            CharacterDatabase.Execute(sql);
+        Drain();
     }
 
     void LegacyUnmanaged()
     {
         Check(Commit(SetMoney(2201, 1500)) && Money(2201) == 1500, "unmanaged character: ordinary money save unchanged");
-        CharacterDatabase.Execute("UPDATE characters SET level=61 WHERE guid=2201");
-        Drain();
-        auto r = CharacterDatabase.Query("SELECT level FROM characters WHERE guid=2201");
-        Check(r && r->Fetch()[0].Get<uint8>() == 61, "unmanaged: raw write published when no purchase is unresolved");
-        Check(Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(2201, false), "unmanaged: admission unaffected");
+        RawGameplayWrite("Execute");
+        Check(Level(2201) == legacyLevel, "unmanaged: raw write published");
+        Check(MayLoad(2201), "unmanaged: admission unaffected");
     }
 
     void StalePreparedWrite()
     {
-        auto oldToken = CharacterDatabase.AcquireCharacterWriteToken(2202);
-        Check(oldToken.result == F::AcquireResult::Unmanaged, "stale: producer token acquired before protection");
-        auto stale = SetMoney(2202, 1);                        // prepared, not yet submitted
-        Check(CharacterDatabase.BeginCharacterPurchaseProtection(2202, 7202) == F::BeginResult::Protected,
+        uint32 const g = 2202;
+        auto login = CharacterDatabase.AdmitCharacterLoad(g);
+        Check(login.result == F::AdmitResult::Admitted, "stale: login admitted with a fresh token");
+        Check(CharacterDatabase.AdmitCharacterLoad(g).result == F::AdmitResult::AlreadyAttached,
+            "stale: second concurrent admission refused (no reacquisition)");
+        Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, 7202) == F::BeginResult::Attached,
+            "stale: protection refused while the character is attached");
+        auto stale = SetMoney(g, 1);                           // prepared, not yet submitted
+        Check(CharacterDatabase.ReleaseCharacterLoad(login.token) == F::ReleaseResult::Released, "stale: detached");
+        Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, 7202) == F::BeginResult::Protected,
             "stale: protection begun");
-        Check(!Commit(std::move(stale), {oldToken.token}), "stale: prepared write published after Begin reports false");
-        CharacterDatabase.CommitTransaction(SetMoney(2202, 2));  // void legacy API
+        Check(!Commit(std::move(stale), {login.token}), "stale: prepared write published after Begin reports false");
+        CharacterDatabase.CommitTransaction(SetMoney(g, 2));   // void legacy API
         CharacterDatabase.DirectExecute([] {
             auto* s = CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
             s->SetData(0, 3u); s->SetData(1, uint64(2202)); return s; }());
+        auto* q = CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
+        q->SetData(0, 4u); q->SetData(1, uint64(g));
+        Check(!CharacterDatabase.Query(q), "stale: protected statement through Query refused (null result)");
         Drain();
-        Check(Money(2202) == 1000, "stale: async, void and direct stale writes did not overwrite money");
-        Check(CharacterDatabase.BlocksCharacterAdmission(2202) &&
-            !Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(2202, false),
+        Check(Money(g) == 1000, "stale: async, void, direct and query stale writes did not overwrite money");
+        Check(CharacterDatabase.BlocksCharacterAdmission(g) && !MayLoad(g),
             "stale: refused character write quarantines and blocks admission");
     }
 
     void SettleLifecycle()
     {
         uint32 const g = 2203; uint64 const op = 7203;
-        auto preBegin = CharacterDatabase.AcquireCharacterWriteToken(g).token;
-        Check(Reserve(g, op, 1000) == R::NotAuthorized, "settle: no step without protection");
+        Check(Hold(g, op, 1000) == R::NotAuthorized && lastRefusal == F::StepAuthorization::NotProtected,
+            "settle: no step without protection");
+        Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, op) == F::BeginResult::NotAdmitted,
+            "settle: Begin refused without a released admission");
+        auto preBegin = LoginLogout(g);
         Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, op) == F::BeginResult::Protected, "settle: begun");
-        Check(Settle(g, op, 1000, 100) == R::NotAuthorized, "settle: debit before reservation not authorised");
-        Check(Reserve(g, op + 1, 1000) == R::NotAuthorized, "settle: other operation id not authorised");
-        Check(Reserve(g, op, 1000) == R::VerifiedCommit && ReservationExists(op), "settle: reservation verified");
-        CharacterDatabase.Execute("UPDATE characters SET money=5 WHERE guid=2203");
-        CharacterDatabase.DirectExecute("UPDATE characters SET money=6 WHERE guid=2203");
-        Check(CharacterDatabase.TryExclusiveIdleTransactionOnce("1=1", Raw({"UPDATE characters SET money=7 WHERE guid=2203"}), "1=1") ==
-            DatabaseWorkerPool<CharacterDatabaseConnection>::ExclusiveIdleResult::Busy,
-            "settle: legacy exclusive raw path refused while unresolved");
-        Drain();
-        Check(Money(g) == 1000, "settle: raw writes refused while purchase unresolved");
-        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::ReservationUnresolved,
-            "settle: cannot end with committed reservation");
-        Check(Settle(g, op, 1000, 100) == R::VerifiedCommit && Money(g) == 900 && !ReservationExists(op),
-            "settle: exact debit verified once");
-        Check(Settle(g, op, 900, 100) == R::NotAuthorized && Money(g) == 900, "settle: repeated debit not authorised");
-        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::AwaitingSuccessor, "settle: ended");
-        Check(!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(g, false),
-            "settle: legacy load refused until successor takes a token");
-        auto successor = CharacterDatabase.AcquireCharacterWriteToken(g);
-        Check(successor.result == F::AcquireResult::SuccessorAdmitted &&
-            Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(g, false), "settle: successor admitted");
+        Check(!MayLoad(g), "settle: admission blocked while protected");
+        Check(Settle(g, op, 1000, 100) == R::NotAuthorized && lastRefusal == F::StepAuthorization::OutOfSequence,
+            "settle: debit before verified hold not authorised");
+        Check(Hold(g, op + 1, 1000) == R::NotAuthorized && lastRefusal == F::StepAuthorization::WrongOperation,
+            "settle: other operation id not authorised");
+        Check(Hold(g, op, 1000) == R::VerifiedCommit && HoldExists(g), "settle: durable hold verified");
+        Check(Reserve(g, op) == R::VerifiedCommit && ReservationExists(op), "settle: reservation verified");
+        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::HoldUnresolved,
+            "settle: cannot end with an unresolved hold");
+        Check(Settle(g, op, 1000, 100) == R::VerifiedCommit && Money(g) == 900 && !HoldExists(g) && !ReservationExists(op),
+            "settle: debit, receipt and hold removal verified atomically once");
+        Check(Settle(g, op, 900, 100) == R::NotAuthorized && lastRefusal == F::StepAuthorization::Terminal && Money(g) == 900,
+            "settle: repeated debit not authorised");
+        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::Ended, "settle: ended");
+        Check(MayLoad(g), "settle: guard admits the successor (no hold row, not protected)");
+        auto successor = CharacterDatabase.AdmitCharacterLoad(g);
+        Check(successor.result == F::AdmitResult::SuccessorAdmitted && successor.token.epoch > preBegin.epoch,
+            "settle: successor admitted with a new epoch");
         Check(Commit(SetMoney(g, 950), {successor.token}) && Money(g) == 950, "settle: successor save with fresh token applied");
         Check(!Commit(SetMoney(g, 1000), {preBegin}) && Money(g) == 950,
             "settle: old producer publishing after successor admission refused");
+        Check(!MayLoad(g), "settle: refused stale write quarantines the successor's character");
     }
 
     void Contention()
     {
         uint32 const g = 2204; uint64 const op = 7204;
+        LoginLogout(g);
         Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, op) == F::BeginResult::Protected, "busy: begun");
         bool slept = false;
         auto slow = CharacterDatabase.AsyncQuery("SELECT SLEEP(1)").WithCallback([&slept](QueryResult) { slept = true; });
-        Check(Reserve(g, op, 1000) == R::Busy, "busy: step refused while earlier work outstanding");
+        Check(Hold(g, op, 1000) == R::Busy, "busy: step refused while earlier work outstanding");
         while (!slow.InvokeIfReady())
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         Check(slept, "busy: earlier work completed normally");
         Drain();
-        Check(Reserve(g, op, 1000) == R::VerifiedCommit, "busy: step proceeds once earlier work finished");
-        Check(Cancel(g, op) == R::VerifiedCommit && !ReservationExists(op) && Money(g) == 1000, "busy: verified cancel, no debit");
-        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::AwaitingSuccessor, "busy: ended after cancel");
+        Check(Hold(g, op, 1000) == R::VerifiedCommit, "busy: step proceeds once earlier work finished");
+        Check(Cancel(g, op) == R::VerifiedCommit && !HoldExists(g) && Money(g) == 1000, "busy: verified cancel, no debit");
+        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::Ended, "busy: ended after cancel");
+        auto login1 = CharacterDatabase.AdmitCharacterLoad(g);
+        Check(login1.result == F::AdmitResult::SuccessorAdmitted, "relog: successor login 1");
+        Check(CharacterDatabase.ReleaseCharacterLoad(login1.token) == F::ReleaseResult::Released, "relog: logout 1");
+        auto login2 = CharacterDatabase.AdmitCharacterLoad(g);
+        Check(login2.result == F::AdmitResult::Admitted && login2.token.epoch > login1.token.epoch, "relog: login 2");
+        Check(Commit(SetMoney(g, 1100), {login2.token}) && Money(g) == 1100, "relog: current login's save applied");
+        Check(!Commit(SetMoney(g, 1000), {login1.token}) && Money(g) == 1100,
+            "relog: token from the earlier login refused after logout/relog");
     }
 
     void MixedAndAdditive()
     {
         uint32 const g = 2206;
+        LoginLogout(g);
         Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, 7206) == F::BeginResult::Protected, "mixed: begun");
         auto tx = SetMoney(2201, 1);
         auto* s = CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
@@ -206,22 +291,84 @@ namespace
         CharacterDatabase.Execute(add);
         Drain();
         Check(Money(g) == 1000, "mixed: additive money has no exemption while protected");
+        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, 7206) == F::EndResult::EndedQuarantined,
+            "mixed: ends without a hold, stays quarantined");
     }
 
+    // DEV-01 correction (2): raw SQL is published (not lost) and fails the
+    // purchase closed instead. Plainly read-only text has no effect.
+    void RawTaintBeforeDebit()
+    {
+        uint32 const g = 2207; uint64 const op = 7207;
+        LoginLogout(g);
+        Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, op) == F::BeginResult::Protected, "taint: begun");
+        (void)CharacterDatabase.Query("SELECT COUNT(*) FROM characters");
+        CharacterDatabase.AsyncQuery("/* read */ SELECT 1").WithCallback([](QueryResult) {});
+        Drain();
+        Check(Hold(g, op, 1000) == R::VerifiedCommit, "taint: read-only raw queries do not taint");
+        RawGameplayWrite("Execute");
+        Check(Level(2201) == legacyLevel, "taint: unrelated raw write published, not lost");
+        Check(Settle(g, op, 1000, 100) == R::NotAuthorized && lastRefusal == F::StepAuthorization::Tainted &&
+            Money(g) == 1000, "taint: no debit after a raw write in the purchase window");
+        Check(Cancel(g, op) == R::VerifiedCommit && !HoldExists(g), "taint: cancel releases the hold");
+        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::Ended && MayLoad(g),
+            "taint: ended, nothing moved, admission open");
+    }
+
+    void RawAfterDebit()
+    {
+        uint32 const g = 2208; uint64 const op = 7208;
+        LoginLogout(g);
+        Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, op) == F::BeginResult::Protected, "raw-after-debit: begun");
+        Check(Hold(g, op, 1000) == R::VerifiedCommit && Settle(g, op, 1000, 100) == R::VerifiedCommit && Money(g) == 900,
+            "raw-after-debit: settled");
+        RawGameplayWrite("AsyncQuery");
+        Check(Level(2201) == legacyLevel, "raw-after-debit: raw write through AsyncQuery published");
+        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::EndedQuarantined && !MayLoad(g),
+            "raw-after-debit: buyer quarantined for reconciliation");
+    }
+
+    // DEV-01 correction (1), against the database.
+    void ReserveThenRefusedKeyedWrite()
+    {
+        uint32 const g = 2209; uint64 const op = 7209;
+        auto stale = LoginLogout(g);
+        Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, op) == F::BeginResult::Protected, "refused: begun");
+        Check(Hold(g, op, 1000) == R::VerifiedCommit && Reserve(g, op) == R::VerifiedCommit, "refused: hold and reservation");
+        Check(!Commit(SetMoney(g, 5), {stale}) && Money(g) == 1000, "refused: stale keyed write refused");
+        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::HoldUnresolved,
+            "refused: protection not released by the quarantine reason");
+        Check(CharacterDatabase.TryExclusiveIdleTransactionOnce("1=1", Raw({"UPDATE characters SET level=99 WHERE guid=2201"}), "1=1") ==
+            DatabaseWorkerPool<CharacterDatabaseConnection>::ExclusiveIdleResult::Busy && Level(2201) == legacyLevel,
+            "refused: legacy exclusive raw path still deferred");
+        auto before = CharacterDatabase.DescribeCharacterWriteDiagnostics().fence.rawWritesWhileUnresolved;
+        RawGameplayWrite("DirectExecute");
+        Check(Level(2201) == legacyLevel &&
+            CharacterDatabase.DescribeCharacterWriteDiagnostics().fence.rawWritesWhileUnresolved == before + 1,
+            "refused: later raw write still recorded against the unresolved purchase");
+        Check(Settle(g, op, 1000, 100) == R::NotAuthorized && Money(g) == 1000, "refused: no debit");
+        Check(Cancel(g, op) == R::VerifiedCommit && !HoldExists(g) && !ReservationExists(op), "refused: cancel only");
+        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::EndedQuarantined && !MayLoad(g),
+            "refused: ended, still quarantined");
+    }
+
+    // DEV-01 correction (4): the verified hold makes an uncertain later
+    // step durable; the restart run checks it in a new process.
     void Uncertain()
     {
         uint32 const g = 2205; uint64 const op = 7205;
+        LoginLogout(g);
         Check(CharacterDatabase.BeginCharacterPurchaseProtection(g, op) == F::BeginResult::Protected, "uncertain: begun");
+        Check(Hold(g, op, 1000) == R::VerifiedCommit, "uncertain: durable hold verified first");
         // Simulated unverifiable readback: the effect commits, proof cannot.
-        Check(Reserve(g, op, 1000, "0=1") == R::Uncertain && ReservationExists(op), "uncertain: unverified reservation");
-        Check(Cancel(g, op) == R::NotAuthorized && ReservationExists(op), "uncertain: no blind cancel or retry");
-        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::Quarantined, "uncertain: cannot end");
-        Check(CharacterDatabase.AcquireCharacterWriteToken(g).result == F::AcquireResult::Quarantined &&
-            CharacterDatabase.BlocksCharacterAdmission(g), "uncertain: successor refused");
-        CharacterDatabase.Execute("UPDATE characters SET level=62 WHERE guid=2201");
-        Drain();
-        auto r = CharacterDatabase.Query("SELECT level FROM characters WHERE guid=2201");
-        Check(r && r->Fetch()[0].Get<uint8>() == 61, "uncertain: raw writes refused while DB outcome unknown");
+        Check(Reserve(g, op, "0=1") == R::Uncertain && ReservationExists(op), "uncertain: unverified reservation");
+        Check(Cancel(g, op) == R::NotAuthorized && lastRefusal == F::StepAuthorization::Uncertain && HoldExists(g),
+            "uncertain: no blind cancel or retry");
+        Check(CharacterDatabase.EndCharacterPurchaseProtection(g, op) == F::EndResult::UncertainOutcome, "uncertain: cannot end");
+        Check(CharacterDatabase.AdmitCharacterLoad(g).result == F::AdmitResult::Quarantined && !MayLoad(g),
+            "uncertain: successor refused");
+        RawGameplayWrite("Execute");
+        Check(Level(2201) == legacyLevel, "uncertain: unrelated raw writes still published");
     }
 }
 
@@ -244,10 +391,17 @@ int main(int argc, char** argv)
         SettleLifecycle();
         Contention();
         MixedAndAdditive();
+        RawTaintBeforeDebit();
+        RawAfterDebit();
+        ReserveThenRefusedKeyedWrite();
         Uncertain();
         auto d = CharacterDatabase.DescribeCharacterWriteDiagnostics();
-        Check(d.fence.quarantined == 4 && d.fence.refusedKeyedWrites == 6 && d.fence.refusedRawWrites == 3 &&
-            d.fence.uncertainSteps == 1 && !d.externalWritersProven, "diagnostics report refusals and quarantine");
+        std::printf("diagnostics: quarantined=%zu refusedKeyed=%llu rawUnresolved=%llu rawUncovered=%llu uncertain=%llu\n",
+            d.fence.quarantined, (unsigned long long)d.fence.refusedKeyedWrites,
+            (unsigned long long)d.fence.rawWritesWhileUnresolved, (unsigned long long)d.fence.rawWritesUncovered,
+            (unsigned long long)d.fence.uncertainSteps);
+        Check(d.fence.quarantined == 7 && d.fence.refusedKeyedWrites == 9 && d.fence.uncertainSteps == 1 &&
+            d.fence.rawWritesWhileUnresolved == 4 && !d.externalWritersProven, "diagnostics report refusals and quarantine");
         // Shutdown with unresolved state: logged, nothing settled or cleared.
     }
     else
@@ -255,9 +409,13 @@ int main(int argc, char** argv)
         auto d = CharacterDatabase.DescribeCharacterWriteDiagnostics();
         Check(!d.fence.protectedGuids && !d.fence.quarantined && !d.fence.awaitingSuccessor,
             "restart: process-local fence starts empty");
-        Check(ReservationExists(7205) && Money(2205) == 1000,
-            "restart: uncertain reservation retained durably, no automatic charge or refund");
-        Check(Money(2203) == 950 && Money(2202) == 1000, "restart: settled and refused states unchanged");
+        Check(HoldExists(2205) && ReservationExists(7205) && Money(2205) == 1000,
+            "restart: hold before the uncertain step retained durably, no automatic charge or refund");
+        Check(!MayLoad(2205), "restart: durable hold blocks admission although the fence is empty");
+        Check(!HoldExists(2203) && !HoldExists(2204) && !HoldExists(2207) && !HoldExists(2208) && !HoldExists(2209),
+            "restart: verified settle/cancel left no hold rows");
+        Check(Money(2203) == 950 && Money(2202) == 1000 && Money(2208) == 900 && Money(2207) == 1000 && Money(2209) == 1000,
+            "restart: settled, cancelled and refused states unchanged");
     }
     CharacterDatabase.Close();
     MySQL::Library_End();
