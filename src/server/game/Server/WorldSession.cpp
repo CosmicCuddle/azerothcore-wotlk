@@ -1846,6 +1846,8 @@ bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRe
     _controlledRelogSave.guid=player->GetGUID().GetCounter();
     _controlledRelogSave.account=GetAccountId();
     _controlledRelogSave.revalidate=std::move(revalidate);
+    if (deliver)
+        _controlledRelogSave.confirmation=_controlledConfirmation;
     _controlledRelogSave.deliver=std::move(deliver);
     _controlledQuoteIdentity.reset();
     return true;
@@ -1895,7 +1897,31 @@ void WorldSession::PollControlledRelogSave()
             sWorldSessionMgr->FindOfflineSession(request.account) ||
             sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid) ||
             !W::MayLoadWithoutPendingPurchase(request.guid,true) ||
-            !request.revalidate || !request.revalidate(player,request.operation))
+            !request.revalidate)
+        {
+            refuse(); return;
+        }
+        // The consumed paid offer is still bound to the exact NPC and
+        // original expiry until logout begins. Non-payment save requests
+        // retain their existing behavior and do not require an NPC offer.
+        auto confirmedHere=[&]()
+        {
+            return !request.deliver || (request.confirmation &&
+                request.confirmation->MatchesBeforeDetach(_altOwnerAttachmentGeneration,
+                    player->GetGUID().GetCounter(),GetAccountId(),request.confirmation->npc,
+                    std::chrono::steady_clock::now()) &&
+                player->GetNPCIfCanInteractWith(ObjectGuid(request.confirmation->npc),UNIT_NPC_FLAG_GOSSIP));
+        };
+        bool valid=false;
+        try
+        {
+            valid=confirmedHere() && request.revalidate(player,request.operation) && confirmedHere();
+        }
+        catch (...)
+        {
+            LOG_ERROR("server.worldserver","Controlled relog pre-detach validation failed for operation {}",request.operation);
+        }
+        if (!valid)
         {
             refuse(); return;
         }

@@ -1371,6 +1371,7 @@ private:
         uint32 guid=0,account=0;
         ControlledRelogRevalidate revalidate;
         ControlledRelogDeliver deliver;
+        std::optional<Acore::CharacterWriteOrdering::ControlledRelogOffer::Confirmation> confirmation;
         bool removedFromMap=false;
         std::optional<TransactionFuture> finalSave;
         std::optional<TransactionFuture> offlineSave;

@@ -73,13 +73,21 @@ namespace Acore::CharacterWriteOrdering
             std::uint64_t generation,npc;
             std::uint32_t guid,account,sequence;
             std::uint8_t service;
+            Clock::time_point expires;
+
+            bool MatchesBeforeDetach(std::uint64_t currentGeneration,std::uint32_t currentGuid,
+                std::uint32_t currentAccount,std::uint64_t currentNpc,Clock::time_point now) const
+            {
+                return sequence && npc && generation==currentGeneration && guid==currentGuid &&
+                    account==currentAccount && npc==currentNpc && now<expires;
+            }
         };
         std::optional<Confirmation> TakeConfirmed(std::uint64_t generation,std::uint32_t guid,
             std::uint32_t account,std::uint64_t npc,Clock::time_point now)
         {
             std::optional<Confirmation> result;
             if (_confirmed && Matches(generation,guid,account,npc,now))
-                result=Confirmation{_generation,_npc,_guid,_account,_token,_service};
+                result=Confirmation{_generation,_npc,_guid,_account,_token,_service,_expires};
             Clear();
             return result;
         }

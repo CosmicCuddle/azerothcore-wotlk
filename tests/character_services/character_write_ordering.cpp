@@ -64,6 +64,12 @@ int main()
     auto confirmed=offer.TakeConfirmed(1,100,200,300,now);
     assert(confirmed && confirmed->sequence==first && confirmed->generation==1 &&
         confirmed->guid==100 && confirmed->account==200 && confirmed->npc==300 && confirmed->service==0);
+    assert(confirmed->MatchesBeforeDetach(1,100,200,300,now+std::chrono::seconds(29)));
+    assert(!confirmed->MatchesBeforeDetach(1,100,200,300,now+std::chrono::seconds(30)));
+    assert(!confirmed->MatchesBeforeDetach(2,100,200,300,now));
+    assert(!confirmed->MatchesBeforeDetach(1,101,200,300,now));
+    assert(!confirmed->MatchesBeforeDetach(1,100,201,300,now));
+    assert(!confirmed->MatchesBeforeDetach(1,100,200,301,now));
     assert(!offer.TakeConfirmed(1,100,200,300,now));
     auto second=offer.Stage(1,100,200,300,1,now);
     assert(second!=first && !offer.Confirm(first,1,100,200,300,1,now));
