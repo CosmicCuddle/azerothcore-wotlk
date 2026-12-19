@@ -412,7 +412,11 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
     // after the socket closes. Do not process packets or other callbacks.
     if (fromWorldManager && updater.ProcessUnsafe() && !GetPlayer() &&
         _controlledRelogSave.phase==ControlledRelogPhase::Quarantined)
+    {
+        if (m_Socket && !m_Socket->IsOpen())
+            m_Socket = nullptr;
         return true;
+    }
     if (fromWorldManager && updater.ProcessUnsafe() && !GetPlayer() &&
         IsSocketClosed() && _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave)
     {
@@ -625,6 +629,17 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
     }
 
     ProcessQueryCallbacksInternal(fromWorldManager && updater.ProcessUnsafe());
+
+    // Delivery may have entered quarantine and closed the socket in THIS
+    // update. Do not reach session hooks or the ordinary no-socket removal
+    // path: the manager must retain the exact account guard until recovery.
+    if (fromWorldManager && updater.ProcessUnsafe() && !GetPlayer() &&
+        _controlledRelogSave.phase==ControlledRelogPhase::Quarantined)
+    {
+        if (m_Socket && !m_Socket->IsOpen())
+            m_Socket = nullptr;
+        return true;
+    }
 
     //check if we are safe to proceed with logout
     //logout procedure should happen only in World::UpdateSessions() method!!!
