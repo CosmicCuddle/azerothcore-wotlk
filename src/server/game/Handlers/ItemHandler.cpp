@@ -941,10 +941,19 @@ void WorldSession::SendListInventory(ObjectGuid vendorGuid, uint32 vendorEntry)
                 }
 
                 // reputation discount
-                uint32 price = item->IsGoldRequired(itemTemplate) ? uint32(std::floor(itemTemplate->BuyPrice * discountMod)) : 0;
-                bool useBundlePrice = false;
-                if (!sScriptMgr->OnPlayerFinalVendorPrice(_player, vendor, itemTemplate, item->ExtendedCost, price, useBundlePrice))
-                    continue;
+                uint32 price = 0;
+                if (_player->RequiresNativeNpcServicePricing())
+                {
+                    if (!_player->ResolveChallengeVendorCopper(vendor, itemTemplate, item, 1, discountMod, price))
+                        continue;
+                }
+                else
+                {
+                    price = item->IsGoldRequired(itemTemplate) ? uint32(std::floor(itemTemplate->BuyPrice * discountMod)) : 0;
+                    bool useBundlePrice = false;
+                    if (!sScriptMgr->OnPlayerFinalVendorPrice(_player, vendor, itemTemplate, item->ExtendedCost, price, useBundlePrice))
+                        continue;
+                }
 
                 data << uint32(slot + 1);       // client expects counting to start at 1
                 data << uint32(item->item);

@@ -11598,7 +11598,41 @@ void Player::InitDisplayIds()
     }
 }
 
-inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot, int32 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore)
+bool Player::ResolveChallengeVendorCopper(Creature const* vendor, ItemTemplate const* proto, VendorItem const* offer,
+    uint8 count, float discount, uint32& copper) const
+{
+    copper = 0;
+    if (!RequiresNativeNpcServicePricing() || !vendor || !proto || !offer || !count ||
+        offer->item != proto->ItemId || !std::isfinite(discount) || discount < 0.0f)
+        return false;
+    uint32 bundle = 0;
+    uint32 nativeTotal = 0;
+    if (offer->IsGoldRequired(proto) && proto->BuyPrice)
+    {
+        uint64 const raw = uint64(proto->BuyPrice) * count;
+        if (raw > MAX_MONEY_AMOUNT)
+            return false;
+        float const bundleFloat = std::floor(proto->BuyPrice * discount);
+        float const totalFloat = std::floor(uint32(raw) * discount);
+        if (!std::isfinite(bundleFloat) || !std::isfinite(totalFloat) ||
+            double(bundleFloat) > MAX_MONEY_AMOUNT || double(totalFloat) > MAX_MONEY_AMOUNT)
+            return false;
+        bundle = uint32(bundleFloat);
+        nativeTotal = uint32(totalFloat);
+    }
+    bool quoted = false;
+    if (!sScriptMgr->OnPlayerFinalVendorPrice(this, vendor, proto, offer->ExtendedCost, bundle, quoted) ||
+        (nativeTotal && !bundle) || (bundle && !quoted))
+        return false;
+    uint64 const total = uint64(bundle) * count;
+    if (total > MAX_MONEY_AMOUNT)
+        return false;
+    copper = uint32(total);
+    return true;
+}
+
+inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot, int32 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore,
+    NpcVendorPurchaseResult* receipt)
 {
     ItemPosCountVec vDest;
     uint16 uiDest = 0;
@@ -11611,7 +11645,96 @@ inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 c
         return false;
     }
 
-    ModifyMoney(-price);
+    bool const challenge = RequiresNativeNpcServicePricing();
+    uint32 const quotedItem = item;
+    uint64 const quantity = uint64(pProto->BuyCount) * count;
+    if (challenge)
+    {
+        if (price < 0 || !quantity || quantity > std::numeric_limits<uint32>::max() || !GetSession())
+            return false;
+        ObjectGuid const vendorGuid = pVendor->GetGUID();
+        auto const selectedVendor = GetSession()->GetCurrentVendor();
+        WorldSession const* const session = GetSession();
+        uint32 const extended = crItem->ExtendedCost;
+        int32 const maxcount = crItem->maxcount;
+        uint32 const entry = pVendor->GetEntry();
+
+        auto const stillEligible = [&]()
+        {
+            if (!RequiresNativeNpcServicePricing() || GetSession() != session || !IsInWorld() ||
+                !IsAlive() || IsBeingTeleported() || session->IsLoggingOut() ||
+                session->GetCurrentVendor() != selectedVendor ||
+                GetNPCIfCanInteractWith(vendorGuid, UNIT_NPC_FLAG_VENDOR) != pVendor ||
+                pVendor->GetEntry() != entry || sObjectMgr->GetItemTemplate(item) != pProto ||
+                uint64(pProto->BuyCount) * count != quantity)
+                return false;
+            auto const* list = selectedVendor ? sObjectMgr->GetNpcVendorItemList(selectedVendor) : pVendor->GetVendorItems();
+            auto const* offer = list ? list->GetItem(vendorslot) : nullptr;
+            if (!offer || offer != crItem || offer->item != item || offer->ExtendedCost != extended ||
+                offer->maxcount != maxcount || (maxcount && pVendor->GetVendorItemCurrentCount(offer) < quantity))
+                return false;
+            if (!(pProto->AllowableClass & getClassMask()) && pProto->Bonding == BIND_WHEN_PICKED_UP && !IsGameMaster())
+                return false;
+            if (!IsGameMaster() && ((pProto->HasFlag2(ITEM_FLAG2_FACTION_HORDE) && GetTeamId(true) == TEAM_ALLIANCE) ||
+                (pProto->HasFlag2(ITEM_FLAG2_FACTION_ALLIANCE) && GetTeamId(true) == TEAM_HORDE)))
+                return false;
+            if (pProto->RequiredReputationFaction && uint32(GetReputationRank(pProto->RequiredReputationFaction)) < pProto->RequiredReputationRank)
+                return false;
+            if (!sConditionMgr->IsObjectMeetToConditions(this, pVendor,
+                sConditionMgr->GetConditionsForNpcVendorEvent(entry, item)))
+                return false;
+            if (extended)
+            {
+                auto const* cost = sItemExtendedCostStore.LookupEntry(extended);
+                if (!cost || uint64(cost->reqhonorpoints) * count > GetHonorPoints() ||
+                    uint64(cost->reqarenapoints) * count > GetArenaPoints() ||
+                    uint64(cost->reqhonorpoints) * count > std::numeric_limits<int32>::max() ||
+                    uint64(cost->reqarenapoints) * count > std::numeric_limits<int32>::max() ||
+                    GetMaxPersonalArenaRatingRequirement(cost->reqarenaslot) < cost->reqpersonalarenarating)
+                    return false;
+                std::map<uint32, uint64> tokens;
+                for (uint8 j = 0; j < MAX_ITEM_EXTENDED_COST_REQUIREMENTS; ++j)
+                    if (cost->reqitem[j])
+                        tokens[cost->reqitem[j]] += uint64(cost->reqitemcount[j]) * count;
+                for (auto const& [token, required] : tokens)
+                    if (required > std::numeric_limits<uint32>::max() || !HasItemCount(token, uint32(required)))
+                        return false;
+            }
+            return true;
+        };
+        auto const refreshDestination = [&]()
+        {
+            vDest.clear();
+            uiDest = 0;
+            return (bStore ? CanStoreNewItem(bag, slot, vDest, item, uint32(quantity)) :
+                CanEquipNewItem(slot, uiDest, item, false)) == EQUIP_ERR_OK;
+        };
+        auto const stillQuoted = [&]()
+        {
+            uint32 copper = 0;
+            return stillEligible() && ResolveChallengeVendorCopper(pVendor, pProto, crItem, count,
+                GetReputationPriceDiscount(pVendor), copper) && copper == uint32(price) &&
+                stillEligible() && refreshDestination();
+        };
+        uint32 const before = GetMoney();
+        if (!TryDebitExactNpcServiceMoney(uint32(price), stillQuoted))
+        {
+            if (receipt && GetMoney() != before)
+                *receipt = NpcVendorPurchaseResult::Uncertain;
+            return false;
+        }
+        // After successful coinage mutation no later refusal is a clean
+        // unpaid refusal. Preserve evidence for reconciliation.
+        if (receipt)
+            *receipt = NpcVendorPurchaseResult::Uncertain;
+        if (!stillEligible() || !refreshDestination() || GetMoney() != before - uint32(price))
+        {
+            LOG_ERROR("entities.player", "Challenge vendor state changed after debit for {}; reconciliation required", GetGUID().ToString());
+            return false;
+        }
+    }
+    else
+        ModifyMoney(-price);
 
     if (crItem->ExtendedCost)                            // case for new honor system
     {
@@ -11631,7 +11754,10 @@ inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 c
 
     sScriptMgr->OnPlayerBeforeStoreOrEquipNewItem(this, vendorslot, item, count, bag, slot, pProto, pVendor, crItem, bStore);
 
+    // Retain the established hook and item substitution behavior. A
+    // substituted or missing item is not an exact native delivery receipt.
     Item* it = bStore ? StoreNewItem(vDest, item, true) : EquipNewItem(uiDest, item, true);
+    bool const exactDelivery = it && item == quotedItem && it->GetEntry() == quotedItem;
     if (it)
     {
         uint32 new_count = pVendor->UpdateVendorItemCurrentCount(crItem, pProto->BuyCount * count);
@@ -11660,17 +11786,63 @@ inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 c
 
     sScriptMgr->OnPlayerAfterStoreOrEquipNewItem(this, vendorslot, it, count, bag, slot, pProto, pVendor, crItem, bStore);
 
+    if (challenge)
+    {
+        if (!exactDelivery)
+        {
+            LOG_ERROR("entities.player", "Challenge vendor exact item delivery unverified for {}; reconciliation required", GetGUID().ToString());
+            return false;
+        }
+        if (receipt)
+            *receipt = NpcVendorPurchaseResult::Delivered;
+    }
     return true;
 }
 
 // Return true is the bought item has a max count to force refresh of window by caller
 bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot)
 {
+    NpcVendorPurchaseResult receipt = NpcVendorPurchaseResult::Refused;
+    return BuyItemFromVendorSlotInternal(vendorguid, vendorslot, item, count, bag, slot, nullptr, receipt);
+}
+
+Player::NpcVendorPurchaseResult Player::TryBuyQuotedVendorItem(ObjectGuid vendorguid, uint32 vendorslot, uint32 item,
+    uint8 count, uint8 bag, uint8 slot, uint32 expectedCopper)
+{
+    NpcVendorPurchaseResult receipt = NpcVendorPurchaseResult::Refused;
+    if (RequiresNativeNpcServicePricing() && count)
+        BuyItemFromVendorSlotInternal(vendorguid, vendorslot, item, count, bag, slot, &expectedCopper, receipt);
+    return receipt;
+}
+
+bool Player::BuyItemFromVendorSlotInternal(ObjectGuid vendorguid, uint32 vendorslot, uint32 item, uint8 count,
+    uint8 bag, uint8 slot, uint32 const* expectedCopper, NpcVendorPurchaseResult& receipt)
+{
+    if (m_confirmedVendorPurchaseInProgress)
+        return false;
+    bool const challenge = RequiresNativeNpcServicePricing();
+    if (challenge)
+        m_confirmedVendorPurchaseInProgress = true;
+    struct ResetGuard
+    {
+        bool& value;
+        ~ResetGuard() { value = false; }
+    } guard{m_confirmedVendorPurchaseInProgress};
+    uint32 const requestedItem = item;
     sScriptMgr->OnPlayerBeforeBuyItemFromVendor(this, vendorguid, vendorslot, item, count, bag, slot);
 
-    // this check can be used from the hook to implement a custom vendor process
+    // Preserve the existing custom vendor interception contract; no
+    // claim of a native exact purchase if a script handled it instead.
     if (item == 0)
+    {
+        receipt = NpcVendorPurchaseResult::CustomHandled;
         return true;
+    }
+    if (challenge && (!RequiresNativeNpcServicePricing() || (expectedCopper && requestedItem != item)))
+    {
+        receipt = NpcVendorPurchaseResult::Uncertain;
+        return false;
+    }
 
     // cheating attempt
     if (count < 1) count = 1;
@@ -11737,6 +11909,9 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
         return false;
     }
 
+    if (challenge && (!pProto->BuyCount || uint64(pProto->BuyCount) * count > std::numeric_limits<uint32>::max()))
+        return false;
+
     // check current item amount if it limited
     if (crItem->maxcount != 0)
     {
@@ -11796,7 +11971,21 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
     }
 
     uint32 price = 0;
-    if (crItem->IsGoldRequired(pProto) && pProto->BuyPrice > 0) //Assume price cannot be negative (do not know why it is int32)
+    if (challenge)
+    {
+        if (!ResolveChallengeVendorCopper(creature, pProto, crItem, count, GetReputationPriceDiscount(creature), price) ||
+            (expectedCopper && *expectedCopper != price))
+        {
+            SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item, 0);
+            return false;
+        }
+        if (!HasEnoughMoney(price))
+        {
+            SendBuyError(BUY_ERR_NOT_ENOUGHT_MONEY, creature, item, 0);
+            return false;
+        }
+    }
+    else if (crItem->IsGoldRequired(pProto) && pProto->BuyPrice > 0) //Assume price cannot be negative (do not know why it is int32)
     {
         uint8 const requestedCount = count;
         uint32 maxCount = MAX_MONEY_AMOUNT / pProto->BuyPrice;
@@ -11845,7 +12034,7 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
 
     if ((bag == NULL_BAG && slot == NULL_SLOT) || IsInventoryPos(bag, slot))
     {
-        if (!_StoreOrEquipNewItem(vendorslot, item, count, bag, slot, price, pProto, creature, crItem, true))
+        if (!_StoreOrEquipNewItem(vendorslot, item, count, bag, slot, price, pProto, creature, crItem, true, &receipt))
             return false;
     }
     else if (IsEquipmentPos(bag, slot))
@@ -11855,7 +12044,7 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
             SendEquipError(EQUIP_ERR_ITEM_CANT_BE_EQUIPPED, nullptr, nullptr);
             return false;
         }
-        if (!_StoreOrEquipNewItem(vendorslot, item, count, bag, slot, price, pProto, creature, crItem, false))
+        if (!_StoreOrEquipNewItem(vendorslot, item, count, bag, slot, price, pProto, creature, crItem, false, &receipt))
             return false;
     }
     else

@@ -1403,8 +1403,14 @@ public:
         return mainItem && mainItem->GetTemplate()->InventoryType == INVTYPE_2HWEAPON && !CanTitanGrip();
     }
     void SendNewItem(Item* item, uint32 count, bool received, bool created, bool broadcast = false, bool sendChatMessage = true);
+    enum class NpcVendorPurchaseResult { Refused, Delivered, CustomHandled, Uncertain };
+    bool ResolveChallengeVendorCopper(Creature const* vendor, ItemTemplate const* proto, VendorItem const* offer,
+        uint8 count, float discount, uint32& copper) const;
     bool BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot);
-    bool _StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot, int32 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore);
+    NpcVendorPurchaseResult TryBuyQuotedVendorItem(ObjectGuid vendorguid, uint32 vendorslot, uint32 item,
+        uint8 count, uint8 bag, uint8 slot, uint32 expectedCopper);
+    bool _StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot, int32 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore,
+        NpcVendorPurchaseResult* receipt = nullptr);
 
     [[nodiscard]] float GetReputationPriceDiscount(Creature const* creature) const;
     [[nodiscard]] float GetReputationPriceDiscount(FactionTemplateEntry const* factionTemplate) const;
@@ -3159,6 +3165,9 @@ private:
     bool m_nativeNpcServicePricingRequired = false;
     bool m_confirmedTaxiDepartureInProgress = false;
     bool m_confirmedTrainerPurchaseInProgress = false;
+    bool m_confirmedVendorPurchaseInProgress = false;
+    bool BuyItemFromVendorSlotInternal(ObjectGuid vendorguid, uint32 vendorslot, uint32 item, uint8 count,
+        uint8 bag, uint8 slot, uint32 const* expectedCopper, NpcVendorPurchaseResult& receipt);
     // In-memory only, owned by this Player/session; never restored on login.
     struct PendingNpcTaxiConfirmation
     {
