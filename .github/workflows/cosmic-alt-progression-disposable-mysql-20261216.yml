@@ -43,9 +43,9 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              print("mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "fence" in pins:
                   assert pins["core"] == "a014873a49bb95b51999cd8bba2e153ff48d51aa"
                   assert pins["fence"] == "d3e3e115c2af833749659c7479e28fb8a7f19ccc"
@@ -55,7 +55,27 @@ jobs:
                   print(f"{key}={sha}", file=out)
                   print(f"Validated {key}: {sha}")
           PY
+      - name: Checkout exact authorized natural schema candidate
+        if: steps.pins.outputs.mode == 'natural'
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: ${{ steps.pins.outputs.natural }}
+          path: natural
+          persist-credentials: false
+      - name: Validate natural schema only on fresh disposable hosted MySQL
+        if: steps.pins.outputs.mode == 'natural'
+        env:
+          PIN_NATURAL: ${{ steps.pins.outputs.natural }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C natural rev-parse HEAD)" = "$PIN_NATURAL"
+          sudo systemctl start mysql
+          python3 natural/tests/db_harness/validate_natural_authority_schema.py
       - name: Checkout pinned Core
+        if: steps.pins.outputs.mode != 'natural'
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.pins.outputs.core }}
