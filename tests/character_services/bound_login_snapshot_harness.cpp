@@ -2079,6 +2079,12 @@ static bool RetainedTerminalIntegration()
         if (!holderLease || CharacterLoadLease::Acquire(guid) ||
             Protected::Deliver(p)!=X::OfflineDelivery::Retained) return false;
         auto firstEpoch=holderLease->Token().epoch;
+        auto staleWrite=CharacterDatabase.BeginTransaction();
+        auto* staleMoney=CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
+        staleMoney->SetData(0,1u);
+        staleMoney->SetData(1,guid);
+        staleMoney->BindCharacterWriteToken(holderLease->Token());
+        staleWrite->Append(staleMoney);
         auto playerLease=std::move(holderLease);
         if (holderLease || !playerLease || playerLease->Token().epoch!=firstEpoch ||
             CharacterLoadLease::Acquire(guid)) return false;
@@ -2130,10 +2136,31 @@ static bool RetainedTerminalIntegration()
             attempt([&]{return Protected::AdmitRetainedSuccessor(guid,1,admission);})!=R::VerifiedCommit || !admission.Allowed() ||
             admission.result!=F::AdmitResult::SuccessorAdmitted || !Predicate(release.proof) ||
             CharacterDatabase.PendingCharacterHoldRelease(guid) ||
-            !MayLoadWithoutPendingPurchase(guid,true) ||
+            !MayLoadWithoutPendingPurchase(guid,true)) return false;
+        // A normal prepared gold save carries the producer's exact epoch
+        // through the existing commit API, without any caller-supplied token.
+        auto const balance=(paid?after->money:before.money)+1000;
+        auto* fresh=CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
+        fresh->SetData(0,balance);
+        fresh->SetData(1,guid);
+        fresh->BindCharacterWriteToken(admission.token);
+        auto current=CharacterDatabase.BeginTransaction();
+        current->Append(fresh);
+        if (!Execute(current) || !Predicate(StringFormat(
+            "EXISTS (SELECT 1 FROM characters WHERE guid={} AND money={})",guid,balance))) return false;
+        // A mixed batch must refuse the old prepared statement even if
+        // a fresh statement and an explicit current token accompany it.
+        auto* mixed=CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
+        mixed->SetData(0,balance+1);
+        mixed->SetData(1,guid);
+        mixed->BindCharacterWriteToken(admission.token);
+        staleWrite->Append(mixed);
+        if (CharacterDatabase.AsyncCommitCharacterTransaction(staleWrite,{admission.token}).m_future.get() ||
+            !Predicate(StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND money={})",guid,balance)) ||
+            !CharacterDatabase.BlocksCharacterAdmission(guid) ||
             CharacterDatabase.ReleaseCharacterLoad(admission.token)!=F::ReleaseResult::Released ||
             Protected::AdmitRetainedSuccessor(guid,1,admission)!=R::NotAuthorized || admission.Allowed()) return false;
-        std::printf("retained terminal %s exact successor release PASS\n",paid?"paid":"cancelled");
+        std::printf("retained terminal %s exact successor release and statement token PASS\n",paid?"paid":"cancelled");
     }
     return true;
 }
