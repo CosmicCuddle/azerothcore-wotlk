@@ -2576,6 +2576,7 @@ static bool BoundEarnedDebitAssertions()
     idle();
     if (Predicate(X::BuildOfflineHold(current,nullptr,&*oldEvidence).precondition))
         return false;
+    current.quote.operationId=9313; // distinct synthetic fresh confirmation
     auto currentEvidence=bind(current);
     auto currentRows=A::ReadSql::Read([](std::string const& sql){return CharacterDatabase.Query(sql);},
         1303,1303,1,true);
