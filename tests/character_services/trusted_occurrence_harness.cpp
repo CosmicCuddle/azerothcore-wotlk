@@ -194,7 +194,7 @@ static void Test()
     // Revoke B's one natural head without changing its scope state, legacy
     // authorization, source rewards, settled attempts, or either balance.
     T::NaturalRevocation rev{scopeB,102,3,110,std::string("\0revoke\xFF",8)};
-    auto staleRev=rev; staleRev.character.naturalRevision=2;
+    auto staleRev=rev; staleRev.character.naturalRevision=4; // valid shape, wrong captured DB revision
     auto sr=T::BuildNaturalRevocation(staleRev);
     assert(sr && SubmitSettlement(*sr)==R::PreconditionRejected && SubmitSettlement(*sr,true)==R::Uncertain);
     auto rp=T::BuildNaturalRevocation(rev);
