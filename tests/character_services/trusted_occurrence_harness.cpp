@@ -636,6 +636,35 @@ static void Test(bool failFinalization=false,bool failPrepare=false,bool earlier
     assert(ip && Submit(*ip)==R::VerifiedCommit && Submit(*ip)==R::PreconditionRejected);
     assert(Predicate(ip->committedProof));
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72001 AND state=3 AND revision=3 AND credit_proof IS NOT NULL)=1"));
+    // Disposable synthetic orphan intent, not a recovery/clearance API.
+    // No unresolved attempt remains but the original allocation outcome
+    // is still uncertain, so closure must not conceal its evidence.
+    T::Step orphanAllocation{
+        "NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE BINARY request_key='fixture-close-pending')",
+        "INSERT INTO ip_alt_allocation_intent(allocation_domain,request_key,canonical_start,character_guid,account_id,preparation_epoch,intent_payload,state)"
+        " VALUES (91,'fixture-close-pending','fixture-close-start',72001,42,987,'fixture-only',0)",
+        "EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE BINARY request_key='fixture-close-pending' AND state=0)"};
+    assert(Submit(orphanAllocation)==R::VerifiedCommit);
+    assert(!Predicate(T::NoPendingTrustIntents(72001,42)) && !Predicate(T::NoPendingTrustIntents(72002,42)));
+    assert(SubmitSettlement(*cl)==R::PreconditionRejected && SubmitSettlement(*cl,true)==R::Uncertain);
+    assert(Predicate(orphanAllocation.committedProof) && Predicate(ip->committedProof) &&
+        Predicate(T::ScopeExists(suspendedA)) && Predicate("EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE generation=101 AND state=1 AND revision=1)"));
+    // Remove only this synthetic test injection, never a runtime intent.
+    assert(Submit({orphanAllocation.committedProof,
+        "DELETE FROM ip_alt_allocation_intent WHERE BINARY request_key='fixture-close-pending' AND state=0",
+        orphanAllocation.precondition})==R::VerifiedCommit);
+    // Settlement uncertainty also survives attempt invalidation.
+    T::Step orphanSettlement{
+        "NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE allocation_domain=91 AND attempt_id=999991)",
+        "INSERT INTO ip_alt_settlement_intent(allocation_domain,attempt_id,occurrence_sequence,character_guid,account_id,preparation_epoch,request_key,canonical_start,intent_payload,state)"
+        " VALUES (91,999991,999991,72001,42,987,'fixture-close-settlement','fixture-close-start','fixture-only',0)",
+        "EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE allocation_domain=91 AND attempt_id=999991 AND state=0)"};
+    assert(Submit(orphanSettlement)==R::VerifiedCommit);
+    assert(SubmitSettlement(*cl)==R::PreconditionRejected && SubmitSettlement(*cl,true)==R::Uncertain);
+    assert(Predicate(orphanSettlement.committedProof) && Predicate(T::ScopeExists(suspendedA)));
+    assert(Submit({orphanSettlement.committedProof,
+        "DELETE FROM ip_alt_settlement_intent WHERE allocation_domain=91 AND attempt_id=999991 AND state=0",
+        orphanSettlement.precondition})==R::VerifiedCommit);
     assert(SubmitSettlement(*cl,false,true)==R::Uncertain && Predicate(ip->committedProof));
     assert(SubmitSettlement(*cl)==R::VerifiedCommit && SubmitSettlement(*cl)==R::PreconditionRejected);
     assert(Predicate(cl->committedProof));
@@ -690,6 +719,28 @@ static void Test(bool failFinalization=false,bool failPrepare=false,bool earlier
         "DELETE FROM character_queststatus WHERE guid=72001 AND quest=8743 AND mobcount1=1",
         objective.precondition};
     assert(Submit(cleanup)==R::VerifiedCommit);
+    // A retained intent on a different GUID of the affected account must
+    // also refuse fresh commissioning, even after the old generation closed.
+    T::Step transferredIntent{
+        "NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE BINARY request_key='fixture-commission-transfer')",
+        "INSERT INTO ip_alt_allocation_intent(allocation_domain,request_key,canonical_start,character_guid,account_id,preparation_epoch,intent_payload,state)"
+        " VALUES (91,'fixture-commission-transfer','fixture-commission-start',72002,43,987,'fixture-only',0)",
+        "EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE BINARY request_key='fixture-commission-transfer' AND state=0)"};
+    assert(Submit(transferredIntent)==R::VerifiedCommit);
+    assert(!Predicate(T::NoPendingTrustIntents(72001,42)) &&
+        Predicate(T::NoPendingTrustIntents(72004,44)));
+    assert(SubmitSettlement(*cp)==R::PreconditionRejected && SubmitSettlement(*cp,true)==R::Uncertain);
+    assert(Predicate(transferredIntent.committedProof) && Predicate(cl->committedProof));
+    assert(Submit({transferredIntent.committedProof,
+        "DELETE FROM ip_alt_allocation_intent WHERE BINARY request_key='fixture-commission-transfer' AND state=0",
+        transferredIntent.precondition})==R::VerifiedCommit);
+    assert(Submit(orphanSettlement)==R::VerifiedCommit);
+    assert(SubmitSettlement(*cp)==R::PreconditionRejected && SubmitSettlement(*cp,true)==R::Uncertain);
+    assert(Predicate(orphanSettlement.committedProof) && Predicate(cl->committedProof));
+    assert(Submit({orphanSettlement.committedProof,
+        "DELETE FROM ip_alt_settlement_intent WHERE allocation_domain=91 AND attempt_id=999991 AND state=0",
+        orphanSettlement.precondition})==R::VerifiedCommit);
+    std::puts("PASS retained allocation/settlement intent blocks generation closure and fresh commission; original/current account, rollback and independent account");
     assert(SubmitSettlement(*cp,false,true)==R::Uncertain && Predicate(cl->committedProof));
     auto outcome=SubmitSettlement(*cp);
     if (outcome!=R::VerifiedCommit)

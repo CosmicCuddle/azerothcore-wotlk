@@ -1300,6 +1300,19 @@ namespace Acore::AltProgressionTrustedSave
         return GenerationIdentity(g)+" AND state="+Number(g.state)+" AND revision="+Number(g.revision)+
             " AND closed_at IS NULL AND close_audit IS NULL";
     }
+    // Unresolved writes are a durable obstacle to closing or replacing a
+    // trust generation, even if the associated attempt is missing/terminal.
+    // Include both the historical account and the affected GUID's current
+    // account; unknown/failed reads must never authorize lifecycle changes.
+    inline std::string NoPendingTrustIntents(U32 guid,U32 account)
+    {
+        if (!guid || !account) return "0";
+        auto affected="state=0 AND (character_guid="+Number(guid)+" OR account_id="+Number(account)+
+            " OR character_guid IN (SELECT guid FROM characters WHERE account="+Number(account)+"))";
+        return "NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE "+affected+
+            ") AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE "+affected+")";
+    }
+
     inline bool SuspendedOwner(ScopeSnapshot const& s,GenerationSnapshot const& g)
     {
         return Valid(s) && Valid(g) && s.kind==2 && s.state==0 && s.id==g.guid &&
@@ -1371,7 +1384,7 @@ namespace Acore::AltProgressionTrustedSave
         auto before=ExactOpenGeneration(g);
         auto original="EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE "+before+")";
         auto drained="NOT EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE generation="+
-            Number(g.id)+" AND state IN (0,1))";
+            Number(g.id)+" AND state IN (0,1)) AND "+NoPendingTrustIntents(g.guid,g.account);
         auto after=s; ++after.naturalRevision;
         auto pre=ScopeExists(s)+" AND "+original+" AND "+drained;
         auto advance="UPDATE ip_alt_trust_scope SET natural_revision="+Number(after.naturalRevision)+
