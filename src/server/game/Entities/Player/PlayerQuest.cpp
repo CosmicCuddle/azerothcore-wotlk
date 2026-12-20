@@ -679,6 +679,12 @@ void Player::IncompleteQuest(uint32 quest_id)
 
 void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, bool announce, bool isLFGReward)
 {
+    RewardQuestWithOrigin(quest, reward, questGiver, announce, isLFGReward, Acore::AltProgressionNaturalOrigin::Path::Unknown);
+}
+
+void Player::RewardQuestWithOrigin(Quest const* quest, uint32 reward, Object* questGiver, bool announce, bool isLFGReward,
+    Acore::AltProgressionNaturalOrigin::Path origin)
+{
     // Direct server-side reward callers may skip CanRewardQuest entirely.
     // Veto before any quest, inventory, money or teleport state changes.
     if (!sScriptMgr->OnPlayerCanRewardQuest(this, quest, announce))
@@ -689,6 +695,17 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
     SetMustDelayTeleport(true);
 
     uint32 quest_id = quest->GetQuestId();
+    namespace N=Acore::AltProgressionNaturalOrigin;
+    N::Observation observation;
+    bool const observe=N::IsQuestMilestone(quest_id);
+    if (observe)
+    {
+        observation={origin,N::Kind::Quest,GetGUID().GetCounter(),
+            GetSession()?GetSession()->GetAccountId():0,quest_id,
+            questGiver?questGiver->GetGUID().GetRawValue():0,GetMapId(),GetInstanceId(),
+            GetSession() && !GetSession()->IsHeadless() && GetSession()->GetSecurity()==SEC_PLAYER && !IsGameMaster(),false};
+        observation.sourceEntry=questGiver?questGiver->GetEntry():0;
+    }
 
     for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
     {
@@ -924,6 +941,11 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
     UpdateAreaDependentAuras(GetAreaId());
 
     sScriptMgr->OnPlayerCompleteQuest(this, quest);
+    if (observe)
+    {
+        observation.recipientEligible=GetQuestRewardStatus(quest_id);
+        sScriptMgr->OnPlayerAltNaturalOriginObservation(this, observation);
+    }
 }
 
 void Player::SetRewardedQuest(uint32 quest_id)
@@ -2076,6 +2098,12 @@ void Player::KilledMonsterCredit(uint32 entry, ObjectGuid guid)
                         if (curkillcount < reqkillcount)
                         {
                             q_status.CreatureOrGOCount[j] = curkillcount + addkillcount;
+                            // Raw actual counter increment for the bounded
+                            // reviewed quest route; no behavior/authority change.
+                            if (questid==108744 && guid)
+                                Acore::AltProgressionNaturalOrigin::QuestCreditScope::Record(
+                                    this,guid.GetRawValue(),questid,entry,real_entry,j,
+                                    curkillcount,q_status.CreatureOrGOCount[j],reqkillcount);
 
                             m_QuestStatusSave[questid] = true;
 

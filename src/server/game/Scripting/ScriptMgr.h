@@ -21,6 +21,7 @@
 // Optional module API: an XP award cap may only reduce the existing maximum.
 #define COSMIC_PLAYER_XP_AWARD_CAP_API_VERSION 1
 
+#include "AltProgressionNaturalOrigin.h"
 #include "AchievementMgr.h"
 #include "ArenaTeam.h"
 #include "AuctionHouseMgr.h"
@@ -410,6 +411,7 @@ public: /* PlayerScript */
     void OnPlayerFirstLogin(Player* player);
     void OnPlayerSetMaxLevel(Player* player, uint32& maxPlayerLevel);
     void OnPlayerCompleteQuest(Player* player, Quest const* quest);
+    void OnPlayerAltNaturalOriginObservation(Player* player, Acore::AltProgressionNaturalOrigin::Observation const& observation);
     void OnPlayerBattlegroundDesertion(Player* player, BattlegroundDesertionType const desertionType);
     bool OnPlayerCanJoinInBattlegroundQueue(Player* player, ObjectGuid BattlemasterGuid, BattlegroundTypeId BGTypeID, uint8 joinAsGroup, GroupJoinBattlegroundResult& err);
     bool OnPlayerShouldBeRewardedWithMoneyInsteadOfExp(Player* player);

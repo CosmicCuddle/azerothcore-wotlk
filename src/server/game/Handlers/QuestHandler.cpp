@@ -163,7 +163,66 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& recvData)
 
         if (_player->CanAddQuest(quest, true))
         {
+            namespace N=Acore::AltProgressionNaturalOrigin;
+            N::Observation accepted;
+            // NPC/gameobject manual accept only, after the native checks.
+            // Other accept paths remain unchanged and unqualified.
+            bool const observe=N::IsQuestMilestone(questId) &&
+                (object->IsCreature() || object->IsGameObject()) &&
+                !IsHeadless() && GetSecurity()==SEC_PLAYER && !_player->IsGameMaster();
+            if (observe)
+            {
+                static_assert(QUEST_ITEM_OBJECTIVES_COUNT==6 && QUEST_OBJECTIVES_COUNT==4);
+                accepted={N::Path::ClientQuestAccept,N::Kind::Quest,_player->GetGUID().GetCounter(),
+                    GetAccountId(),questId,object->GetGUID().GetRawValue(),
+                    _player->GetMapId(),_player->GetInstanceId(),true,false,{}};
+                accepted.sourceEntry=object->GetEntry();
+                auto& facts=accepted.questAccept.emplace();
+                facts.priorStatusAbsent=_player->GetQuestStatus(questId)==QUEST_STATUS_NONE;
+                facts.priorLogAbsent=_player->FindQuestSlot(questId)>=MAX_QUEST_LOG_SIZE;
+                facts.priorRewardAbsent=!_player->GetQuestRewardStatus(questId);
+                facts.priorObjectiveRowAbsent=_player->getQuestStatusMap().count(questId)==0;
+                for (std::size_t i=0;i<facts.requiredItemIds.size();++i)
+                {
+                    facts.requiredItemIds[i]=quest->RequiredItemId[i];
+                    facts.requiredItemCounts[i]=quest->RequiredItemCount[i];
+                    if (facts.requiredItemIds[i])
+                        facts.itemsOwnedBefore[i]=_player->GetItemCount(facts.requiredItemIds[i],true);
+                }
+                for (std::size_t i=0;i<facts.requiredNpcOrGo.size();++i)
+                {
+                    facts.requiredNpcOrGo[i]=quest->RequiredNpcOrGo[i];
+                    facts.requiredNpcOrGoCounts[i]=quest->RequiredNpcOrGoCount[i];
+                }
+                facts.reputationObjective=quest->GetRepObjectiveFaction() || quest->GetRepObjectiveFaction2();
+                facts.moneyObjective=quest->GetRewOrReqMoney(_player->GetLevel())<0;
+                facts.sourceSpell=quest->GetSrcSpell()!=0;
+            }
             _player->AddQuestAndCheckCompletion(quest, object);
+            if (observe)
+            {
+                auto& facts=*accepted.questAccept;
+                auto const& statuses=_player->getQuestStatusMap();
+                auto const it=statuses.find(questId);
+                facts.objectiveRowAfter=it!=statuses.end();
+                facts.activeIncompleteAfter=_player->FindQuestSlot(questId)<MAX_QUEST_LOG_SIZE &&
+                    _player->GetQuestStatus(questId)==QUEST_STATUS_INCOMPLETE;
+                if (facts.objectiveRowAfter)
+                {
+                    auto const& state=it->second;
+                    facts.exploredAfter=state.Explored;
+                    facts.playerCreditAfter=state.PlayerCount;
+                    for (std::size_t i=0;i<facts.itemCreditAfter.size();++i)
+                        facts.itemCreditAfter[i]=state.ItemCount[i];
+                    for (std::size_t i=0;i<facts.npcOrGoCreditAfter.size();++i)
+                        facts.npcOrGoCreditAfter[i]=state.CreatureOrGOCount[i];
+                }
+                // Report only actual acceptance facts; never equate zero
+                // counters or ordinary acceptance with trusted provenance.
+                // This path is not an ordinary completion candidate.
+                if (facts.objectiveRowAfter && facts.activeIncompleteAfter)
+                    sScriptMgr->OnPlayerAltNaturalOriginObservation(_player,accepted);
+            }
 
             if (quest->HasFlag(QUEST_FLAGS_PARTY_ACCEPT))
             {
@@ -281,7 +340,8 @@ void WorldSession::HandleQuestgiverChooseRewardOpcode(WorldPacket& recvData)
         }
         if (_player->CanRewardQuest(quest, reward, true))
         {
-            _player->RewardQuest(quest, reward, object);
+            _player->RewardQuestWithOrigin(quest, reward, object, true, false,
+                Acore::AltProgressionNaturalOrigin::Path::ClientQuestTurnIn);
 
             // Special dialog status update (client does not query this)
             if (!quest->GetQuestMethod())
