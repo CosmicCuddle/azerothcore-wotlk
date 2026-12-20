@@ -226,6 +226,7 @@ void WorldSession::HandleMoveWorldportAck()
         }
 
         // battleground state prepare, stop flight
+        GetPlayer()->RecordPrepaidTaxiInterruption("battleground_transfer");
         GetPlayer()->GetMotionMaster()->MovementExpired();
         GetPlayer()->CleanupAfterTaxiFlight();
     }

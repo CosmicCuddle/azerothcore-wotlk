@@ -1181,6 +1181,8 @@ public:
     bool HandleNpcServiceGossipSelection(ObjectGuid npcGuid, uint32 menuId, uint32 optionId, bool hasExtraData);
     bool ResolveNpcTaxiFares(Creature const* npc, float discount, std::vector<uint32>& fares, bool& quoted) const;
     void CleanupAfterTaxiFlight();
+    // Observational only: never authorizes a refund or durable settlement.
+    void RecordPrepaidTaxiInterruption(char const* observation);
     void ContinueTaxiFlight();
     void SendTaxiNodeStatusMultiple();
     // mount_id can be used in scripting calls

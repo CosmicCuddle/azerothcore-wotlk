@@ -936,6 +936,7 @@ void MotionMaster::MoveTaxiFlight(uint32 path, uint32 pathnode)
             {
                 LOG_ERROR("movement.motionmaster", "{} failed to build taxi path (Path {} node {}), clearing taxi destinations",
                     _owner->GetName(), path, pathnode);
+                player->RecordPrepaidTaxiInterruption("movement_path_build_failed");
                 player->m_taxi.ClearTaxiDestinations();
                 player->Dismount();
                 delete mgen;

@@ -673,6 +673,10 @@ void FlightPathMovementGenerator::DoInitialize(Player* player)
 
 void FlightPathMovementGenerator::DoFinalize(Player* player)
 {
+    // Finalize also runs during normal arrival and object teardown. Only
+    // report early finalization with remaining legs; do not infer cause.
+    if (i_path.empty() || i_currentNode < i_path.size() - 1)
+        player->RecordPrepaidTaxiInterruption("movement_finalized_before_end");
     // remove flag to prevent send object build movement packets for flight state and crash (movement generator already not at top of stack)
     player->ClearUnitState(UNIT_STATE_IN_FLIGHT);
 

@@ -254,7 +254,8 @@ void WorldSession::HandleMoveSplineDoneOpcode(WorldPacket& recvData)
                     TaxiPathNodeEntry const* node = flight->GetPath()[flight->GetCurrentNode()];
                     flight->SkipCurrentNode();
 
-                    GetPlayer()->TeleportTo(curDestNode->map_id, node->x, node->y, node->z, GetPlayer()->GetOrientation(), TELE_TO_NOT_LEAVE_TAXI);
+                    if (!GetPlayer()->TeleportTo(curDestNode->map_id, node->x, node->y, node->z, GetPlayer()->GetOrientation(), TELE_TO_NOT_LEAVE_TAXI))
+                        GetPlayer()->RecordPrepaidTaxiInterruption("cross_map_transfer_refused");
                 }
             }
 

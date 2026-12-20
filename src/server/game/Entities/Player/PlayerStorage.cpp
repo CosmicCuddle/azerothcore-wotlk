@@ -5351,6 +5351,11 @@ bool Player::LoadFromDB(ObjectGuid playerGuid, CharacterDatabaseQueryHolder cons
         instanceId = 0;
         if (!m_taxi.LoadTaxiDestinationsFromString(taxi_nodes, GetTeamId(true)))
         {
+            // Malformed persisted data is not proof of any paid amount.
+            // Keep only a bounded observation; do not log arbitrary raw SQL data.
+            if (taxi_nodes.rfind("naxx-fare-v2-paid", 0) == 0)
+                LOG_WARN("movement.flightpath", "Cost of Living prepaid flight review: character={} observation=invalid_saved_route bytes={}; payment and cause unverified; no automatic refund",
+                    GetGUID().ToString(), taxi_nodes.size());
             // xinef: could no load valid data for taxi, relocate to homebind and clear
             m_taxi.ClearTaxiDestinations();
             RelocateToHomebind();

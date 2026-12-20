@@ -1464,6 +1464,7 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
     // xinef: do this here in case teleport failed in above checks
     if (!(options & TELE_TO_NOT_LEAVE_TAXI) && IsInFlight())
     {
+        RecordPrepaidTaxiInterruption("teleport_without_taxi_continuation");
         GetMotionMaster()->MovementExpired();
         CleanupAfterTaxiFlight();
     }
@@ -11297,6 +11298,8 @@ bool Player::TryStartConfirmedNpcTaxiRoute(PendingNpcTaxiConfirmation const& quo
         return false;
     }
 
+    LOG_INFO("movement.flightpath", "Cost of Living prepaid departure: character={} quote={} source={} destination={} paid_copper={} route={}; in-memory receipt only",
+        GetGUID().ToString(), quote.id, nodes.front(), nodes.back(), total, m_taxi.SaveTaxiDestinationsToString());
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_FLIGHT_PATHS_TAKEN, 1);
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GOLD_SPENT_FOR_TRAVELLING, total);
     GetSession()->SendActivateTaxiReply(ERR_TAXIOK);
@@ -11540,8 +11543,31 @@ bool Player::ActivateTaxiPathTo(uint32 taxi_path_id, uint32 spellid /*= 1*/)
     return ActivateTaxiPathTo(nodes, nullptr, spellid);
 }
 
+void Player::RecordPrepaidTaxiInterruption(char const* observation)
+{
+    // A paid route may have been loaded after reconnect. The in-flight
+    // startup guard excludes paths still eligible for startup reversal.
+    // Remaining fares are evidence, NOT an independently owed refund.
+    if (!m_taxi.HasPrepaidFares() || m_confirmedTaxiDepartureInProgress ||
+        m_taxi.GetPath().size() < 2)
+        return;
+    std::ostringstream route;
+    std::ostringstream fares;
+    uint64 remainingCopper = 0;
+    for (uint32 node : m_taxi.GetPath())
+        route << node << ' ';
+    for (uint32 fare : m_taxi.GetQuotedFares())
+    {
+        fares << fare << ' ';
+        remainingCopper += fare;
+    }
+    LOG_WARN("movement.flightpath", "Cost of Living prepaid flight review: character={} observation={} map={} nodes=[{}] quoted_remaining_fares=[{}] remaining_copper={} balance={}; cause and durable outcome unverified; no automatic refund",
+        GetGUID().ToString(), observation, GetMapId(), route.str(), fares.str(), remainingCopper, GetMoney());
+}
+
 void Player::CleanupAfterTaxiFlight()
 {
+    RecordPrepaidTaxiInterruption("cleanup_with_remaining_route");
     // For spells that trigger flying paths remove them at arrival
     if (m_flightSpellActivated)
     {
@@ -11563,9 +11589,20 @@ void Player::ContinueTaxiFlight()
 
     uint32 mountDisplayId = sObjectMgr->GetTaxiMountDisplayId(sourceNode, GetTeamId(true), true);
     if (!mountDisplayId)
+    {
+        RecordPrepaidTaxiInterruption("resume_missing_mount");
         return;
+    }
 
     uint32 path = m_taxi.GetCurrentTaxiPath();
+    if (m_taxi.HasPrepaidFares() &&
+        (!path || path >= sTaxiPathNodesByPath.size() || sTaxiPathNodesByPath[path].size() < 2 ||
+         std::any_of(sTaxiPathNodesByPath[path].begin(), sTaxiPathNodesByPath[path].end(),
+            [](TaxiPathNodeEntry const* node) { return !node; })))
+    {
+        RecordPrepaidTaxiInterruption("resume_invalid_path");
+        return; // Preserve the remaining route for review, never invent a refund.
+    }
 
     // search appropriate start path node
     uint32 startNode = 0;
@@ -11611,6 +11648,7 @@ void Player::ContinueTaxiFlight()
     // xinef: no proper node was found
     if (startNode == 0)
     {
+        RecordPrepaidTaxiInterruption("resume_no_matching_segment");
         m_taxi.ClearTaxiDestinations();
         return;
     }
@@ -11628,6 +11666,9 @@ void Player::ContinueTaxiFlight()
     SetCanTeleport(true);
 
     GetSession()->SendDoFlight(mountDisplayId, path, startNode);
+    if (m_taxi.HasPrepaidFares() && (!IsInFlight() ||
+        GetMotionMaster()->GetCurrentMovementGeneratorType() != FLIGHT_MOTION_TYPE || movespline->Finalized()))
+        RecordPrepaidTaxiInterruption("resume_movement_not_started");
 }
 
 void Player::SendTaxiNodeStatusMultiple()
