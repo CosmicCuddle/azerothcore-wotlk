@@ -1,5 +1,6 @@
 // CosmicCuddle: synthetic occurrence allocation/completion, no gameplay.
 #include "AltProgressionTrustedSaveSql.h"
+#include "IndividualProgressionForwardCommissionSql.h"
 #include "DatabaseEnv.h"
 #include "QueryResult.h"
 #include "Field.h"
@@ -237,6 +238,46 @@ static void Test()
         " (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2 AND"
         " (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72001)=0"));
     std::puts("PASS exact pending attempt invalidation and terminal generation closure, unresolved refusal and rollback, shared history retained; synthetic only");
+
+    // Commission an exact clean baseline, while keeping the character
+    // scope suspended. The old generation and invalidated credit remain.
+    namespace C=IndividualProgressionForwardCommission;
+    auto closedA=suspendedA; closedA.naturalRevision=2;
+    T::ScopeSnapshot realm{0,1,1,0,4,0,89,91,"fixture-domain","synthetic"};
+    T::ScopeSnapshot acct{1,1,42,42,5,0,89,std::nullopt,"fixture-account","synthetic"};
+    C::Baseline baseline{72001,42,1000,1,1,60,{},"0 0 0 1 0 0 0 0 "};
+    C::Commission commission{realm,acct,closedA,baseline,113,"fixture-new-start"};
+    auto malformed=commission; malformed.baseline.receipt="0 0 0 1 0 0 0 0";
+    assert(!C::BuildCommission(malformed));
+    auto staleCommission=commission; staleCommission.baseline.money=1001;
+    auto scp=C::BuildCommission(staleCommission);
+    assert(scp && SubmitSettlement(*scp)==R::PreconditionRejected && SubmitSettlement(*scp,true)==R::Uncertain);
+    auto wrongRewards=commission; wrongRewards.baseline.rewards[0]=2;
+    auto wrp=C::BuildCommission(wrongRewards);
+    assert(wrp && SubmitSettlement(*wrp)==R::PreconditionRejected);
+    auto cp=C::BuildCommission(commission);
+    assert(cp);
+    // Refuse a pre-existing tracked active objective row without clearing it.
+    T::Step objective{"NOT EXISTS (SELECT 1 FROM character_queststatus WHERE guid=72001 AND quest=8743)",
+        "INSERT INTO character_queststatus(guid,quest,status,mobcount1) VALUES (72001,8743,3,1)",
+        "EXISTS (SELECT 1 FROM character_queststatus WHERE guid=72001 AND quest=8743 AND mobcount1=1)"};
+    assert(Submit(objective)==R::VerifiedCommit);
+    assert(SubmitSettlement(*cp)==R::PreconditionRejected && Predicate(objective.committedProof));
+    // Fixture cleanup only, never part of commissioning.
+    T::Step cleanup{objective.committedProof,
+        "DELETE FROM character_queststatus WHERE guid=72001 AND quest=8743 AND mobcount1=1",
+        objective.precondition};
+    assert(Submit(cleanup)==R::VerifiedCommit);
+    assert(SubmitSettlement(*cp,false,true)==R::Uncertain && Predicate(cl->committedProof));
+    assert(SubmitSettlement(*cp)==R::VerifiedCommit && SubmitSettlement(*cp)==R::PreconditionRejected);
+    assert(Predicate(cp->committedProof));
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trust_generation WHERE character_guid=72001 AND state=1 AND baseline_version=1)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trust_generation WHERE generation=101 AND state=2)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72001 AND state=0 AND revision=7 AND natural_revision=3)=1 AND"
+        " (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72001)=0 AND"
+        " (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2 AND"
+        " (SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0)=1"));
+    std::puts("PASS exact clean-start commissioning, stale/active objective refusal, rollback and replay refusal, scope remains suspended; synthetic only");
 }
 int main(int argc,char** argv)
 {
