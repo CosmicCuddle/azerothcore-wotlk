@@ -1408,10 +1408,13 @@ int main(int argc,char** argv)
         else
         {
             assert(view.state==T::StartupRecoveryState::SuspendedDrained && !view.pendingSettlementIntents);
-            // Empty Query and failed Query are indistinguishable here;
-            // only startup's scalar count is verified, not an empty list.
+            // Singleton anchor distinguishes a verified empty inventory
+            // from a failed or unavailable query in the same read.
             auto inventory=T::InspectPendingSettlements([](std::string const& sql){return CharacterDatabase.Query(sql);});
-            assert(!inventory.available && inventory.rows.empty());
+            assert(inventory.available && !inventory.exceedsLimit && inventory.rows.empty());
+            auto failed=T::InspectPendingSettlements([](std::string const&){return QueryResult{};});
+            assert(!failed.available && !failed.exceedsLimit && failed.rows.empty());
+            std::puts("PASS verified empty recovery inventory distinguished from unavailable query; no activation");
             std::puts("PASS fresh process durable suspended recovery inventory; no reconstructed owner or automatic activation");
         }
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
