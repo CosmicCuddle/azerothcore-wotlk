@@ -3,6 +3,7 @@
 #include "IndividualProgressionForwardCommissionSql.h"
 #include "IndividualProgressionForwardReadSql.h"
 #include "IndividualProgressionForwardAssertionSql.h"
+#include "IndividualProgressionProtectedPurchaseSql.h"
 #include "DatabaseEnv.h"
 #include "QueryResult.h"
 #include "Field.h"
@@ -383,6 +384,93 @@ static void Test()
     assert(exactFresh && Predicate(*exactFresh) && !Predicate(*exactAfter));
     std::puts("PASS exact clean-start commissioning, stale/active objective refusal, rollback and replay refusal, scope remains suspended; synthetic only");
 }
+
+static void TestForwardPayment()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    namespace E=IndividualProgressionEarnedAuthority::EvidencePredicate;
+    namespace S=IndividualProgressionEarnedAuthority::Forward::Sql;
+    namespace Protected=IndividualProgressionProtectedPurchase;
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    using PR=decltype(CharacterDatabase)::PurchaseStepResult;
+    auto plan=[](uint32 g)
+    {
+        uint32 account=g;
+        P::Quote q{uint64(g)+100000,g,account,9999,P::Service::Tbc,7,7,0,0,0,1,1,25000000};
+        P::Snapshot before{g,account,40000000,P::StageBit(7),0,0,true,"0 0 0 1 0 0 0 0 "};
+        auto after=P::ExpectedAfter(q,before,1800000010);
+        assert(after);
+        return X::Plan{q,before,*after,1800000010};
+    };
+    auto bind=[](X::Plan const& p)
+    {
+        auto const& q=p.quote;
+        auto snap=S::Read([](std::string const& sql){return CharacterDatabase.Query(sql);},
+            q.buyerGuid,q.account,1,1);
+        return snap?E::BindForward(q.operationId,q.buyerGuid,q.account,1,1,*snap,true):
+            std::optional<E::BoundAssertion>{};
+    };
+    auto changeScope=[](uint32 guid)
+    {
+        // Synthetic change of a captured gate only; independent legacy
+        // eligibility remains exactly the same. No authority is granted.
+        auto id=std::to_string(guid);
+        T::Step change{
+            "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id="+id+" AND revision=1)",
+            "UPDATE ip_alt_trust_scope SET revision=2 WHERE scope_kind=2 AND scope_id="+id+" AND revision=1",
+            "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id="+id+" AND revision=2)"};
+        assert(Submit(change)==R::VerifiedCommit);
+    };
+
+    auto staleHold=plan(72101);
+    auto evidence1=bind(staleHold);
+    assert(evidence1 && Predicate(X::BuildOfflineHold(staleHold,nullptr,&*evidence1).precondition));
+    changeScope(72101);
+    auto hold=X::BuildOfflineHold(staleHold,nullptr,&*evidence1);
+    assert(X::SubmitExclusiveOfflineStep(hold)==R::PreconditionRejected);
+    // Deliberately bypass only the outer guard in this disposable test.
+    assert(CharacterDatabase.TryExclusiveIdleTransactionOnce("1",hold.transaction,hold.proof)==R::Uncertain);
+    assert(Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_operation WHERE operation_id=172101)"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_managed_assertion WHERE operation_id=172101)"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=72101)"
+        " AND EXISTS (SELECT 1 FROM characters WHERE guid=72101 AND money=40000000)"));
+
+    auto staleDebit=plan(72102);
+    auto evidence2=bind(staleDebit);
+    assert(evidence2 && X::ExactEarnedEvidence(staleDebit,&*evidence1)==" AND 0");
+    assert(X::SubmitExclusiveOfflineStep(X::BuildOfflineHold(staleDebit,nullptr,&*evidence2))==R::VerifiedCommit);
+    changeScope(72102);
+    auto debit=X::BuildOfflineDebit(staleDebit,nullptr,X::TerminalSlot::Released,&*evidence2);
+    assert(X::SubmitExclusiveOfflineStep(debit)==R::PreconditionRejected);
+    assert(CharacterDatabase.TryExclusiveIdleTransactionOnce("1",debit.transaction,debit.proof)==R::Uncertain);
+    assert(Predicate(X::ReservedBefore(staleDebit)) &&
+        Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=72102 AND money=40000000)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_resolution WHERE operation_id=172102)"));
+    assert(X::SubmitExclusiveOfflineStep(X::BuildOfflineCancel(staleDebit))==R::VerifiedCommit &&
+        Predicate(X::CancelledBeforeDebit(staleDebit)));
+
+    auto current=plan(72103);
+    auto evidence3=bind(current);
+    assert(evidence3);
+    auto owner=CharacterDatabase.AdmitCharacterLoad(72103);
+    assert(owner.Allowed() && CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
+    auto delivered=Protected::Deliver(current,nullptr,&*evidence3);
+    if (delivered!=X::OfflineDelivery::Settled)
+        std::fprintf(stderr,"Forward payment delivery=%d fresh=%d retained=%d\n",
+            static_cast<int>(delivered),Predicate(X::Fresh(current)),Predicate(X::ReservedTerminalProof(current,X::TerminalSlot::Retained)));
+    assert(delivered==X::OfflineDelivery::Settled &&
+        Predicate(X::ReservedTerminalProof(current,X::TerminalSlot::Retained)));
+    F::Admission successor{F::AdmitResult::Invalid,{}};
+    assert(Protected::AdmitRetainedSuccessor(72103,72103,successor)==PR::VerifiedCommit && successor.Allowed());
+    assert(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=72103 AND money=15000000)"
+        " AND EXISTS (SELECT 1 FROM ip_alt_legacy_authorization WHERE character_guid=72103 AND revision=1 AND revoked=0)"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=72103)"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid IN (72101,72102,72103))"));
+    assert(CharacterDatabase.ReleaseCharacterLoad(successor.token)==F::ReleaseResult::Released);
+    std::puts("PASS forward evidence real phase59/60 stale rollback, unpaid cancellation, protected legacy TBC debit once and successor release; synthetic only");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
@@ -392,5 +480,6 @@ int main(int argc,char** argv)
     CharacterDatabase.SetConnectionInfo(argv[1],1,1);
     if (CharacterDatabase.Open()) {MySQL::Library_End(); return 2;}
     Test();
+    TestForwardPayment();
     CharacterDatabase.Close(); MySQL::Library_End(); return 0;
 }
