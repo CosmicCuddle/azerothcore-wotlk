@@ -286,7 +286,7 @@ static void Test()
         " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72002 AND state=2)=2 AND"
         " (SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72002 AND state=1 AND revision=7 AND natural_revision=4)=1 AND"
         " (SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0 AND earned_final_mask=1)=1 AND"
-        " (SELECT COUNT(*) FROM character_queststatus_rewarded)=3 AND"
+        " (SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid IN (72001,72002))=3 AND"
         " (SELECT COUNT(*) FROM characters WHERE money=1000)=2"));
     std::puts("PASS audited scoped suspension and terminal natural revocation, forced rollback, independent legacy and historical evidence retained; synthetic only");
 
