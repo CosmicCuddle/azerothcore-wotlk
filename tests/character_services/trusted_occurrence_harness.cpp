@@ -206,6 +206,29 @@ static void Test()
     auto exactBefore=A::Build(72001,42,1,1,*before);
     assert(exactBefore && Predicate(*exactBefore));
     assert(!A::Build(72001,43,1,1,*before));
+    namespace E=IndividualProgressionEarnedAuthority::EvidencePredicate;
+    constexpr uint64 operation=921001;
+    auto bound=E::BindForward(operation,72001,42,1,1,*before,false);
+    assert(bound && Predicate("1"+bound->For(operation,72001,42,false)));
+    assert(!Predicate("1"+bound->For(operation+1,72001,42,false)));
+    assert(!Predicate("1"+bound->For(operation,72002,42,false)));
+    assert(!Predicate("1"+bound->For(operation,72001,43,false)));
+    assert(!Predicate("1"+bound->For(operation,72001,42,true)));
+    assert(!E::BindForward(0,72001,42,1,1,*before,false));
+    assert(!E::BindForward(operation,72001,43,1,1,*before,false));
+    auto expansionBound=E::BindForward(operation,72001,42,1,1,*before,true);
+    assert(expansionBound && Predicate("1"+expansionBound->For(operation,72001,42,true)) &&
+        !Predicate("1"+expansionBound->For(operation,72001,42,false)));
+    // Synthetic unrelated CHECK target: zero rows on exact match; forced
+    // stale inner check attempts an invalid guid and must abort. No
+    // observation, payment, or earned authority is created.
+    auto boundPredicate="1"+bound->For(operation,72001,42,false);
+    T::Step boundCheck{boundPredicate,
+        "INSERT INTO ip_alt_event_observation(character_guid,account_id,stage,event_kind,event_id,observed_at)"
+        " SELECT 0,42,7,0,351019,100 WHERE NOT ("+boundPredicate+")",
+        "(SELECT COUNT(*) FROM ip_alt_event_observation)=0"};
+    assert(Submit(boundCheck)==R::VerifiedCommit);
+
     auto changedBytes=*before;
     auto creditRow=std::find_if(changedBytes.rows.begin(),changedBytes.rows.end(),[](auto const& row)
     {return row[0] && *row[0]=="5" && row[20] && !row[20]->empty();});
@@ -227,6 +250,9 @@ static void Test()
     assert(sp && Submit(*sp)==R::VerifiedCommit && Submit(*sp)==R::PreconditionRejected);
     assert(!Predicate(T::RecipientGate(a)) && Predicate(T::RecipientGate(b)));
     assert(!Predicate(*exactBefore));
+    assert(!Predicate(boundPredicate) && Submit(boundCheck)==R::PreconditionRejected);
+    assert(Submit(boundCheck,true)==R::Uncertain && Predicate(boundCheck.committedProof));
+    std::puts("PASS exact forward evidence operation/buyer/account/scope binding and forced inner stale CHECK refusal; synthetic only");
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72001 AND state=1)=1"));
     assert(SubmitSettlement(*sa)==R::PreconditionRejected);
 
