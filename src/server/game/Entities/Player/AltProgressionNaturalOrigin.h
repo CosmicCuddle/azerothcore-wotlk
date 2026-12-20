@@ -78,11 +78,47 @@ namespace Acore::AltProgressionNaturalOrigin
         bool Valid() const
         { return eyeGuid && bodyGuid && eyeGuid!=bodyGuid && eyeSpawn && bodySpawn && map==531 && instance; }
     };
+    // Source-matched candidate spawn identity. IP aq_war.sql blob
+    // 3ad52544d82b384c150712c11b4917da7a813232, @CGUID=650000,
+    // @IPPPHASE=65536, rows +123/+128/+133. Compare persisted spawn
+    // placement, NOT the creature's moving combat position. Never treat
+    // this as proof of intervention exclusion or installed SQL integrity.
+    struct NokhorSpawnFacts
+    {
+        std::uint64_t spawn=0;
+        std::uint32_t entry=0,originalEntry=0,dataEntry=0,map=0,phase=0,spawnMask=0;
+        float x=0,y=0,z=0,orientation=0;
+        bool dbData=false,summoned=false;
+        bool operator==(NokhorSpawnFacts const& o) const
+        {
+            return spawn==o.spawn && entry==o.entry && originalEntry==o.originalEntry &&
+                dataEntry==o.dataEntry && map==o.map && phase==o.phase && spawnMask==o.spawnMask &&
+                x==o.x && y==o.y && z==o.z && orientation==o.orientation &&
+                dbData==o.dbData && summoned==o.summoned;
+        }
+    };
+    inline bool IsReviewedNokhorSpawn(NokhorSpawnFacts const& s)
+    {
+        if (s.entry!=15818 || s.originalEntry!=15818 || s.dataEntry!=15818 ||
+            s.map!=1 || s.phase!=65536 || s.spawnMask!=1 || !s.dbData || s.summoned)
+            return false;
+        struct Placement {std::uint64_t spawn; float x,y,z,o;};
+        constexpr std::array<Placement,3> placements{{
+            {650123,-7644.985840f,1422.093628f,3.326948f,5.378395f},
+            {650128,-7830.405273f,851.316223f,-4.844313f,4.929938f},
+            {650133,-6322.091797f,738.599060f,8.332182f,2.500710f}
+        }};
+        auto near=[](float a,float b){return a>=b-0.001f && a<=b+0.001f;};
+        for (auto const& p:placements)
+            if (s.spawn==p.spawn && near(s.x,p.x) && near(s.y,p.y) &&
+                near(s.z,p.z) && near(s.orientation,p.o)) return true;
+        return false;
+    }
     // Same-attachment ordered raw route facts. Not a durable attempt,
     // canonical spawn, commissioned baseline or intervention certificate.
     struct NokhorTrailFacts
     {
-        std::uint64_t epoch=0,acceptGiver=0,creditedVictim=0;
+        std::uint64_t epoch=0,acceptGiver=0,creditedVictim=0,creditedSpawn=0;
     };
     struct Observation
     {
@@ -97,6 +133,7 @@ namespace Acore::AltProgressionNaturalOrigin
         std::optional<QuestKillFacts> questKill{};
         std::optional<CthunStart> cthunStart{};
         std::optional<NokhorTrailFacts> nokhorTrail{};
+        std::optional<NokhorSpawnFacts> nokhorSpawn{};
     };
     constexpr bool IsQuestMilestone(std::uint32_t id)
     {
@@ -242,16 +279,18 @@ namespace Acore::AltProgressionNaturalOrigin
                 o.guid!=guid || o.account!=account || o.path!=Path::RewardedQuestKillCredit ||
                 o.kind!=Kind::Quest || o.milestoneId!=108744 || o.sourceEntry!=15818 ||
                 !o.sourceGuid || o.map!=1 || o.instance || !o.normalRecipient || !o.recipientEligible ||
+                !o.nokhorSpawn || !IsReviewedNokhorSpawn(*o.nokhorSpawn) ||
                 !o.questKill || !IsNokhorCredit(o.milestoneId,o.sourceEntry,o.questKill->creatureEntry,
                     o.questKill->objectiveIndex,o.questKill->previousCount,o.questKill->currentCount,o.questKill->requiredCount))
             {Reset();return false;}
             facts.creditedVictim=o.sourceGuid;
+            facts.creditedSpawn=o.nokhorSpawn->spawn;
             return true;
         }
         std::optional<NokhorTrailFacts> Take(Observation const& o,std::uint64_t epoch)
         {
             auto const saved=facts;
-            bool const valid=saved.epoch && saved.creditedVictim && saved.epoch==epoch &&
+            bool const valid=saved.epoch && saved.creditedVictim && saved.creditedSpawn && saved.epoch==epoch &&
                 o.guid==guid && o.account==account && o.path==Path::ClientQuestBeforeSave &&
                 o.kind==Kind::Quest && o.milestoneId==108744 && o.sourceEntry==15693 &&
                 o.sourceGuid==saved.acceptGiver && o.map==1 && !o.instance &&

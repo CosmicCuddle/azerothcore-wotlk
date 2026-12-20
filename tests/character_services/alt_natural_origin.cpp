@@ -155,7 +155,27 @@ int main()
     auto turn=accept;
     turn.path=Path::ClientQuestBeforeSave; turn.recipientEligible=true; turn.questAccept.reset();
     credit.map=1;credit.instance=0;credit.sourceGuid=555;
+    NokhorSpawnFacts spawn{650123,15818,15818,15818,1,65536,1,
+        -7644.985840f,1422.093628f,3.326948f,5.378395f,true,false};
+    assert(IsReviewedNokhorSpawn(spawn));
+    auto otherSpawn=spawn; otherSpawn.spawn=650128;
+    assert(!IsReviewedNokhorSpawn(otherSpawn)); // mismatched placement
+    otherSpawn.x=-7830.405273f;otherSpawn.y=851.316223f;otherSpawn.z=-4.844313f;otherSpawn.orientation=4.929938f;
+    assert(IsReviewedNokhorSpawn(otherSpawn));
+    otherSpawn.spawn=650133;otherSpawn.x=-6322.091797f;otherSpawn.y=738.599060f;
+    otherSpawn.z=8.332182f;otherSpawn.orientation=2.500710f;
+    assert(IsReviewedNokhorSpawn(otherSpawn));
+    auto invalidSpawn=spawn;invalidSpawn.spawn=123;assert(!IsReviewedNokhorSpawn(invalidSpawn));
+    invalidSpawn=spawn;invalidSpawn.summoned=true;assert(!IsReviewedNokhorSpawn(invalidSpawn));
+    invalidSpawn=spawn;invalidSpawn.dbData=false;assert(!IsReviewedNokhorSpawn(invalidSpawn));
+    invalidSpawn=spawn;invalidSpawn.originalEntry=1;assert(!IsReviewedNokhorSpawn(invalidSpawn));
+    invalidSpawn=spawn;invalidSpawn.phase=1;assert(!IsReviewedNokhorSpawn(invalidSpawn));
+    invalidSpawn=spawn;invalidSpawn.x+=1;assert(!IsReviewedNokhorSpawn(invalidSpawn));
     NokhorTrail trail;
+    assert(trail.Accept(accept,7) && !trail.Credit(credit,7)); // no source match
+    credit.nokhorSpawn=invalidSpawn;
+    assert(trail.Accept(accept,7) && !trail.Credit(credit,7));
+    credit.nokhorSpawn=spawn;
     assert(!trail.Take(turn,7));
     assert(trail.Accept(accept,7));
     assert(!trail.Take(turn,7)); // no actual kill observation
@@ -163,7 +183,7 @@ int main()
     assert(!trail.Take(turn,8)); // successor attachment
     assert(trail.Accept(accept,7) && trail.Credit(credit,7));
     auto observed=trail.Take(turn,7);
-    assert(observed && observed->epoch==7 && observed->acceptGiver==123 && observed->creditedVictim==555);
+    assert(observed && observed->epoch==7 && observed->acceptGiver==123 && observed->creditedVictim==555 && observed->creditedSpawn==650123);
     turn.nokhorTrail=observed;
     assert(!MayCertify(turn) && !IsOrdinaryPathCandidate(turn) && !trail.Take(turn,7));
     assert(trail.Accept(accept,7));
