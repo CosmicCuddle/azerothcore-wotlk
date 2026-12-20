@@ -162,8 +162,9 @@ static void Test()
         {noCredit,thirdId,D::NotCredited,0,0,{}}}};
     auto unknown=noncredit; unknown.recipients[2].disposition=D::Unknown;
     assert(!T::BuildCompletedNoncreditDisposition(unknown));
-    auto duplicate=noncredit; duplicate.recipients.push_back(duplicate.recipients.back());
-    assert(!T::BuildCompletedNoncreditDisposition(duplicate));
+    auto duplicateTerminalRecipient=noncredit;
+    duplicateTerminalRecipient.recipients.push_back(duplicateTerminalRecipient.recipients.back());
+    assert(!T::BuildCompletedNoncreditDisposition(duplicateTerminalRecipient));
     auto omitted=noncredit; omitted.recipients.erase(omitted.recipients.begin());
     auto incomplete=T::BuildCompletedNoncreditDisposition(omitted);
     assert(incomplete && SubmitSettlement(*incomplete)==R::PreconditionRejected &&
