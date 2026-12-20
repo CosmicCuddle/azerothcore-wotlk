@@ -1,0 +1,88 @@
+#include "../../src/server/game/Entities/Player/AltProgressionNokhorCommissionGate.h"
+#include <cassert>
+#include <iostream>
+using namespace IndividualProgressionForwardBaseline;
+
+// Exact independent fixture encoder following the pinned commissioning
+// byte layout; the production candidate writer is tested by DEV-01.
+static std::string Fixture(Baseline const& b)
+{
+    std::string out="IPB1";
+    auto put=[&](U32 n,unsigned count)
+    { for (;count;--count) out.push_back(static_cast<char>((n>>(8*(count-1)))&255u)); };
+    put(b.guid,4); put(b.account,4); put(b.money,4);
+    put(b.race,1); put(b.playerClass,1); put(b.level,1);
+    for (auto state:b.rewards) put(state,1);
+    put(static_cast<U32>(b.receipt.size()),2); out+=b.receipt; put(0,1);
+    return out;
+}
+int main()
+{
+    Baseline b;
+    b.guid=0x01020304; b.account=0x10203040; b.money=0xffffffff;
+    b.race=1; b.playerClass=8; b.level=60;
+    b.rewards[0]=2; b.rewards[6]=2; b.rewards[18]=1;
+    b.receipt="1 0 1 1 12345 123 0 0 ";
+    auto bytes=Fixture(b);
+    auto decoded=Decode(bytes,1,b.guid,b.account);
+    assert(decoded && decoded->guid==b.guid && decoded->account==b.account && decoded->money==b.money);
+    assert(decoded->race==1 && decoded->playerClass==8 && decoded->level==60);
+    assert(decoded->rewards==b.rewards && decoded->receipt==b.receipt);
+    assert(Fixture(*decoded)==bytes);
+    assert(!NoPriorTrackedReward(*decoded,8743));
+    assert(NoPriorTrackedReward(*decoded,108743));
+    assert(NoPriorTrackedReward(*decoded,108744));
+    assert(!NoPriorTrackedReward(*decoded,66007) && !NoPriorTrackedReward(*decoded,999999));
+    assert(!Decode(bytes,2,b.guid,b.account));
+    assert(!Decode(bytes,1,b.guid+1,b.account));
+    assert(!Decode(bytes,1,b.guid,b.account+1));
+    for (std::size_t size=0;size<bytes.size();++size)
+        assert(!Decode(std::string_view(bytes).substr(0,size),1,b.guid,b.account));
+    auto bad=bytes; bad.push_back(0); assert(!Decode(bad,1,b.guid,b.account));
+    bad=bytes; bad[3]='2'; assert(!Decode(bad,1,b.guid,b.account));
+    bad=bytes; bad.back()=1; assert(!Decode(bad,1,b.guid,b.account));
+    bad=bytes; bad[19]=3; assert(!Decode(bad,1,b.guid,b.account));
+    bad=bytes; bad[16]=0; assert(!Decode(bad,1,b.guid,b.account));
+    bad=bytes; bad[41]=1; assert(!Decode(bad,1,b.guid,b.account));
+    for (auto receipt:{"", "0 0 0 1 0 0 0 0", "0 0 0 2 0 0 0 0 ", "1 0 0 1 0 0 0 0 ", "00 0 0 1 0 0 0 0 "})
+    {
+        auto wrong=b; wrong.receipt=receipt;
+        assert(!Decode(Fixture(wrong),1,b.guid,b.account));
+    }
+    auto changed=b; changed.rewards[20]=2;
+    decoded=Decode(Fixture(changed),1,b.guid,b.account);
+    assert(decoded && !NoPriorTrackedReward(*decoded,108744));
+    namespace N=IndividualProgressionNokhorRouteRead;
+    namespace G=Acore::AltProgressionNokhorCommission;
+    N::PreAccept original;
+    original.domain=91; original.realmRevision=4; original.accountRevision=5;
+    original.characterRevision=8; original.generationRevision=1;
+    original.commissionedAt=90; original.epoch=987; original.policy=1;
+    original.baselineVersion=1; original.baseline=bytes; original.commissionAudit="fixture";
+    original.route.guid=b.guid; original.route.account=b.account; original.route.generation=103;
+    original.route.quests[0].reward=2;
+    original.route.quests[3].reward=2;
+    original.route.quests[4].reward=2;
+    original.route.quests[5].reward=2;
+    assert(G::ValidPreAccept(original,b.guid,b.account,987));
+    assert(!G::ValidPreAccept(original,b.guid+1,b.account,987));
+    assert(!G::ValidPreAccept(original,b.guid,b.account+1,987));
+    assert(!G::ValidPreAccept(original,b.guid,b.account,988));
+    for (unsigned reward:{1u,2u})
+    {
+        auto copy=b; copy.rewards[20]=static_cast<U8>(reward);
+        auto old=original; old.baseline=Fixture(copy);
+        assert(!G::ValidPreAccept(old,b.guid,b.account,987));
+    }
+    auto wrong=original; wrong.baseline=std::string("\0base\xFF",6);
+    assert(!G::ValidPreAccept(wrong,b.guid,b.account,987));
+    wrong=original; wrong.policy=2;
+    assert(!G::ValidPreAccept(wrong,b.guid,b.account,987));
+    wrong=original; wrong.baselineVersion=2;
+    assert(!G::ValidPreAccept(wrong,b.guid,b.account,987));
+    wrong=original; wrong.route.quests[2].objective.emplace();
+    assert(!G::ValidPreAccept(wrong,b.guid,b.account,987));
+    wrong=original; wrong.route.quests[5].reward=0;
+    assert(!G::ValidPreAccept(wrong,b.guid,b.account,987));
+    std::cout << "PASS native Nokhor commission gate: strict IPB1, owner/epoch, ready route, prior reward refusal; no authority\n";
+}

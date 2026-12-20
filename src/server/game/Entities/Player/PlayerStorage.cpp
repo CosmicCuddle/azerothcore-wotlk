@@ -29,6 +29,7 @@
 #include "DatabaseEnv.h"
 #ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
 #include "AltProgressionRewardSettlement.h"
+#include "AltProgressionNokhorCommissionGate.h"
 #endif
 #include "DisableMgr.h"
 #include "GameEventMgr.h"
@@ -7827,10 +7828,15 @@ std::optional<IndividualProgressionNokhorRouteRead::PreAccept> Player::CaptureAl
         GetSession()->IsSocketClosed() || GetSession()->IsKicked() ||
         IsBeingTeleportedNear() || IsBeingTeleportedFar() || !AltNokhorPrerequisitesPresent())
         return std::nullopt;
-    // Experimental read only, before AddQuest can mutate the objective.
-    // No commissioning, authorization or database write here.
-    return N::CapturePreAccept([](std::string const& sql){return CharacterDatabase.Query(sql);},
+    // Read the original inputs before AddQuest can mutate the objective.
+    // Invalid/previously rewarded commission evidence cannot enter the native
+    // attempt path. Ordinary quest acceptance is unchanged.
+    auto original=N::CapturePreAccept([](std::string const& sql){return CharacterDatabase.Query(sql);},
         owner.guid,owner.account,owner.epoch);
+    if (!original || !Acore::AltProgressionNokhorCommission::ValidPreAccept(
+        *original,owner.guid,owner.account,owner.epoch))
+        return std::nullopt;
+    return original;
 }
 
 void Player::InvalidateAltNokhorRoute(uint32 quest)
@@ -7849,8 +7855,8 @@ void Player::ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observat
         observation.guid==owner.guid && observation.account==owner.account &&
         AltNokhorPrerequisitesPresent() && _altNokhorTrail.Accept(observation,owner.epoch))
     {
-        if (original && original->epoch==owner.epoch && original->route.guid==owner.guid &&
-            original->route.account==owner.account)
+        if (original && Acore::AltProgressionNokhorCommission::ValidPreAccept(
+            *original,owner.guid,owner.account,owner.epoch))
             _altNokhorPreAccept=std::move(original);
     }
 }
