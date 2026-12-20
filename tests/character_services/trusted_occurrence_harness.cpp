@@ -1247,6 +1247,14 @@ static void TestNokhorRouteRead(bool retainPending=false)
     auto guarded=T::BuildQuestAllocation(pendingRequest,&*route,true);
     assert(pending && guarded && !Predicate(guarded->precondition));
     assert(SubmitSettlement(*guarded,true,false)==R::Uncertain && !Lookup(pendingRequest.occurrence));
+    // The raw allocation fixture deliberately started with natural_revision=0.
+    // The forward read contract requires a positive revision for any
+    // commissioned generation. Correct only this disposable consumer fixture.
+    T::Step commissionRevision{
+        "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72003 AND natural_revision=0)",
+        "UPDATE ip_alt_trust_scope SET natural_revision=1 WHERE scope_kind=2 AND scope_id=72003 AND natural_revision=0",
+        "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72003 AND natural_revision=1)"};
+    assert(Submit(commissionRevision)==R::VerifiedCommit);
     namespace S=IndividualProgressionEarnedAuthority::Forward::Sql;
     auto originalSnapshot=S::Read(query,72003,43,1,1);
     assert(originalSnapshot);
