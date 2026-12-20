@@ -19,6 +19,10 @@
 #include "BattlegroundAV.h"
 #include "Chat.h"
 #include "GameObjectAI.h"
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+#include "Creature.h"
+#include "GameTime.h"
+#endif
 #include "Group.h"
 #include "Language.h"
 #include "Log.h"
@@ -199,11 +203,35 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& recvData)
                 facts.sourceSpell=quest->GetSrcSpell()!=0;
             }
 #ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
-            std::optional<IndividualProgressionNokhorRouteRead::PreAccept> originalNokhor;
+            namespace NR=IndividualProgressionNokhorRouteRead;
+            auto captureGiver=[](Object* source)->std::optional<NR::GiverBinding>
+            {
+                auto* creature=source?source->ToCreature():nullptr;
+                auto const* data=creature?creature->GetCreatureData():nullptr;
+                if (!data || !creature->GetSpawnId() || data->spawnId!=creature->GetSpawnId() ||
+                    data->mapid!=creature->GetMapId() || creature->GetInstanceId()) return std::nullopt;
+                NR::GiverBinding g{creature->GetGUID().GetRawValue(),creature->GetSpawnId(),
+                    creature->GetEntry(),creature->GetOriginalEntry(),data->id,creature->GetMapId(),
+                    creature->GetZoneId(),data->phaseMask,data->spawnMask,data->dbData,creature->IsSummon()};
+                return NR::ValidGiver(g)?std::optional<NR::GiverBinding>{g}:std::nullopt;
+            };
+            std::optional<NR::PreAccept> originalNokhor;
             if (observe && questId==108744 && accepted.sourceEntry==15693 &&
                 accepted.questAccept->priorStatusAbsent && accepted.questAccept->priorLogAbsent &&
                 accepted.questAccept->priorRewardAbsent && accepted.questAccept->priorObjectiveRowAbsent)
-                originalNokhor=_player->CaptureAltNokhorPreAccept();
+            {
+                auto giver=captureGiver(object);
+                auto at=GameTime::GetGameTime().count();
+                if (giver && at>0)
+                {
+                    originalNokhor=_player->CaptureAltNokhorPreAccept();
+                    if (originalNokhor)
+                    {
+                        originalNokhor->giver=std::move(giver);
+                        originalNokhor->acceptedAt=static_cast<NR::U64>(at);
+                    }
+                }
+            }
 #endif
             _player->AddQuestAndCheckCompletion(quest, object);
             if (observe)
@@ -231,7 +259,14 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& recvData)
                 {
 #ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
                     if (questId==108744)
+                    {
+                        // Resolve the original giver again; do not dereference
+                        // a possibly despawned object after native callbacks.
+                        auto giver=captureGiver(ObjectAccessor::GetObjectByTypeMask(*_player,guid,TYPEMASK_UNIT));
+                        if (!giver || !originalNokhor || !originalNokhor->giver ||
+                            !(*giver==*originalNokhor->giver)) originalNokhor.reset();
                         _player->ObserveAltNokhorAccept(accepted,std::move(originalNokhor));
+                    }
 #endif
                     sScriptMgr->OnPlayerAltNaturalOriginObservation(_player,accepted);
                 }

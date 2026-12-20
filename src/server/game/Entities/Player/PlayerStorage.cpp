@@ -7817,6 +7817,7 @@ void Player::ResetAltNokhorTrail()
 {
     _altNokhorTrail.Reset();
     _altNokhorPreAccept.reset();
+    _altNokhorCandidate.reset();
 }
 
 std::optional<IndividualProgressionNokhorRouteRead::PreAccept> Player::CaptureAltNokhorPreAccept() const
@@ -7863,10 +7864,19 @@ void Player::ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observat
         observation.guid==owner.guid && observation.account==owner.account &&
         AltNokhorPrerequisitesPresent() && _altNokhorTrail.Accept(observation,owner.epoch))
     {
-        if (original && Acore::AltProgressionNokhorCommission::ValidPreAccept(
-            *original,owner.guid,owner.account,owner.epoch) &&
-            Acore::AltProgressionTrustedSave::MatchesNokhorPreAcceptCursor(*original))
-            _altNokhorPreAccept=std::move(original);
+        if (original)
+        {
+            auto candidate=Acore::AltProgressionNokhorCommission::PrepareCandidate(
+                *original,observation,owner.guid,owner.account,owner.epoch);
+            if (candidate)
+            {
+                _altNokhorCandidate=std::move(candidate);
+                _altNokhorPreAccept=std::move(original);
+            }
+        }
+        // No call to TryAllocateTrustedQuestOnce until positive provenance
+        // and intervention exclusion are established. Ordinary gameplay
+        // remains independent of this candidate.
     }
 }
 

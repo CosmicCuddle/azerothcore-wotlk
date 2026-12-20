@@ -84,5 +84,41 @@ int main()
     assert(!G::ValidPreAccept(wrong,b.guid,b.account,987));
     wrong=original; wrong.route.quests[5].reward=0;
     assert(!G::ValidPreAccept(wrong,b.guid,b.account,987));
+    namespace T=Acore::AltProgressionTrustedSave;
+    namespace O=Acore::AltProgressionNaturalOrigin;
+    original.retryCursor=T::NokhorRetryCursor{91,103,0,0,0,b.guid,b.account};
+    original.giver=N::GiverBinding{123,456,15693,15693,15693,1,1377,1,1,true,false};
+    original.acceptedAt=100;
+    O::Observation accepted{O::Path::ClientQuestAccept,O::Kind::Quest,b.guid,b.account,108744,123,1,0,true,false};
+    accepted.sourceEntry=15693; accepted.questAccept.emplace();
+    auto& f=*accepted.questAccept;
+    f.priorStatusAbsent=f.priorLogAbsent=f.priorRewardAbsent=f.priorObjectiveRowAbsent=true;
+    f.activeIncompleteAfter=f.objectiveRowAfter=true;
+    f.requiredNpcOrGo[0]=15818; f.requiredNpcOrGoCounts[0]=1;
+    auto request=G::PrepareCandidate(original,accepted,b.guid,b.account,987);
+    assert(request && request->sequence==0 && request->occurrence.requestKey=="IPNQ1:91:103:0" &&
+        request->occurrence.startedAt==100 && request->startedAt==100 && request->generation==103 &&
+        request->baseline==bytes && request->commissionAudit=="fixture" && request->epoch==987 &&
+        request->freshStart==N::Encode(original.route) && request->nokhorGiver &&
+        request->nokhorGiver->spawn==456 && request->occurrence.canonicalStart.find(":IPNG1:123:456:")!=std::string::npos);
+    assert(T::BuildDurableNokhorAllocation(*request,original.route,&*original.retryCursor));
+    auto forged=*request; forged.nokhorGiver->spawn++;
+    assert(!T::BuildQuestAllocation(forged,&original.route,false,&*original.retryCursor));
+    auto different=original; different.giver->spawn++;
+    auto other=G::PrepareCandidate(different,accepted,b.guid,b.account,987);
+    assert(other && other->occurrence.requestKey==request->occurrence.requestKey &&
+        other->occurrence.canonicalStart!=request->occurrence.canonicalStart);
+    auto refuse=[&](N::PreAccept const& x,O::Observation const& a)
+    { assert(!G::PrepareCandidate(x,a,b.guid,b.account,987)); };
+    different=original; different.giver.reset(); refuse(different,accepted);
+    different=original; different.giver->summoned=true; refuse(different,accepted);
+    different=original; different.giver->runtimeGuid++; refuse(different,accepted);
+    different=original; different.giver->zone=1; refuse(different,accepted);
+    different=original; different.retryCursor.reset(); refuse(different,accepted);
+    different=original; different.acceptedAt=89; refuse(different,accepted);
+    auto badAccept=accepted; badAccept.questAccept->npcOrGoCreditAfter[0]=1; refuse(original,badAccept);
+    badAccept=accepted; badAccept.path=O::Path::ClientQuestTurnIn; refuse(original,badAccept);
+    assert(!O::MayCertify(accepted));
+    std::cout << "PASS original native acceptance constructs exact durable allocation candidate, giver drift refused; no write or authority\n";
     std::cout << "PASS native Nokhor commission gate: strict IPB1, owner/epoch, ready route, prior reward refusal; no authority\n";
 }

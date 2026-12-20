@@ -136,6 +136,28 @@ namespace IndividualProgressionNokhorRouteRead
     // Raw active commission inputs captured before native acceptance.
     // The IPB1 decoder and native provenance checks remain separate;
     // this is not an authorized allocation or an authority decision.
+    // Raw original server-side quest-giver identity. Source template and
+    // zone are reviewed; a matching runtime DB spawn alone does not attest
+    // installed-world integrity or absence of administrative intervention.
+    struct GiverBinding
+    {
+        U64 runtimeGuid=0,spawn=0;
+        U32 entry=0,originalEntry=0,dataEntry=0,map=0,zone=0,phase=0,spawnMask=0;
+        bool dbData=false,summoned=false;
+        bool operator==(GiverBinding const& o) const
+        {
+            return runtimeGuid==o.runtimeGuid && spawn==o.spawn && entry==o.entry &&
+                originalEntry==o.originalEntry && dataEntry==o.dataEntry &&
+                map==o.map && zone==o.zone && phase==o.phase && spawnMask==o.spawnMask &&
+                dbData==o.dbData && summoned==o.summoned;
+        }
+    };
+    inline bool ValidGiver(GiverBinding const& g)
+    {
+        return g.runtimeGuid && g.spawn && g.entry==15693 && g.originalEntry==15693 &&
+            g.dataEntry==15693 && g.map==1 && g.zone==1377 && g.phase && g.spawnMask==1 &&
+            g.dbData && !g.summoned;
+    }
     struct PreAccept
     {
         U64 domain=0,realmRevision=0,accountRevision=0,characterRevision=0;
@@ -144,6 +166,8 @@ namespace IndividualProgressionNokhorRouteRead
         std::string baseline,commissionAudit;
         Preimage route;
         std::optional<Acore::AltProgressionTrustedSave::NokhorRetryCursor> retryCursor;
+        std::optional<GiverBinding> giver;
+        U64 acceptedAt=0;
     };
     template<class Query> std::optional<PreAccept> CapturePreAccept(
         Query&& query,U32 guid,U32 account,U64 epoch)

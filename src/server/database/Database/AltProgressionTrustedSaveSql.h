@@ -151,6 +151,9 @@ namespace Acore::AltProgressionTrustedSave
         U64 epoch=0, accountRevision=0, characterRevision=0, startedAt=0;
         U32 guid=0, account=0, baselineVersion=0;
         std::string baseline, commissionAudit, freshStart;
+        // Present on the native candidate only. Existing synthetic SQL
+        // fixtures intentionally test persistence without source attestation.
+        std::optional<IndividualProgressionNokhorRouteRead::GiverBinding> nokhorGiver{};
     };
     struct RecipientCredit
     {
@@ -511,7 +514,18 @@ namespace Acore::AltProgressionTrustedSave
         s.occurrence.route=108744;
         s.occurrence.requestKey=*key;
         s.occurrence.canonicalStart=*key+":"+s.freshStart;
-        return true;
+        if (s.nokhorGiver)
+        {
+            auto const& g=*s.nokhorGiver;
+            if (!IndividualProgressionNokhorRouteRead::ValidGiver(g)) return false;
+            // Length-bind the binary route prefix; giver facts are exact
+            // numeric fields, not an alternative request identity.
+            s.occurrence.canonicalStart=*key+":"+Number(s.freshStart.size())+":"+s.freshStart+
+                ":IPNG1:"+Number(g.runtimeGuid)+":"+Number(g.spawn)+":"+Number(g.entry)+":"+
+                Number(g.originalEntry)+":"+Number(g.dataEntry)+":"+Number(g.map)+":"+
+                Number(g.zone)+":"+Number(g.phase)+":"+Number(g.spawnMask)+":1:0";
+        }
+        return s.occurrence.canonicalStart.size()<=1024;
     }
     inline bool MatchesNokhorRetryIdentity(RecipientStart const& s,NokhorRetryCursor const& c)
     {

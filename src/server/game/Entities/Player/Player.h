@@ -22,7 +22,7 @@
 #include "ArenaTeam.h"
 #ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
 #include "AltProgressionRewardDirtySnapshot.h"
-#include "AltProgressionNokhorRouteRead.h"
+#include "AltProgressionTrustedSaveSql.h"
 namespace Acore::AltProgressionTrustedSave { struct NativeSourceMarkerSave; }
 namespace Acore::AltProgressionRewardDirty { struct SettlementResult; }
 #endif
@@ -2967,6 +2967,7 @@ protected:
     std::optional<AltNativeQuestTurnIn> _altNativeQuest;
     Acore::AltProgressionNaturalOrigin::NokhorTrail _altNokhorTrail;
     std::optional<IndividualProgressionNokhorRouteRead::PreAccept> _altNokhorPreAccept;
+    std::optional<Acore::AltProgressionTrustedSave::RecipientStart> _altNokhorCandidate;
     std::optional<IndividualProgressionNokhorRouteRead::PreAccept> CaptureAltNokhorPreAccept() const;
     void ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observation const& observation,
         std::optional<IndividualProgressionNokhorRouteRead::PreAccept> original);
