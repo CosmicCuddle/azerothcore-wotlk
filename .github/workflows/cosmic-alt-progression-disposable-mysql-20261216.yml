@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "21a03701c98b186710848dbd5ca8042d88c15485"
+                  assert pins["trustwriter"] == pins["core"] == "bb4becf6e2ac1dd4989f6f0f5a20e5c610544a1a"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "fb8b1a7bbdd5f2a09010534f06f6675c8ce1f5ba"
               if "trustcheck" in pins:
@@ -289,6 +289,7 @@ jobs:
           GRANT SELECT,INSERT,UPDATE ON ip_trust_writer_harness.* TO 'trustwriter'@'127.0.0.1';
           GRANT SELECT,INSERT,UPDATE ON ip_trust_writer_harness.* TO 'trustwriter'@'localhost';
           SQL
+          seed_trust_writer() {
           test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ip_trust_writer_harness'")" = 0
           test "$(git -C ip hash-object tests/db_harness/alt_forward_trust_schema_candidate.sql)" = 52bd3b7935282a10f88bd2a05ee7f88bc2f9ae4f
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_forward_trust_schema_candidate.sql"
@@ -374,6 +375,8 @@ jobs:
           END//
           DELIMITER ;
           SQL
+          }
+          seed_trust_writer
           CONN="127.0.0.1;$port;trustwriter;trustwriter;ip_trust_writer_harness"
           export COSMIC_TEST_RESTORE_DOMAIN="$(python3 core/tests/character_services/restore_domain_registry_fixture.py)"
           test "$COSMIC_TEST_RESTORE_DOMAIN" = 93
@@ -415,6 +418,30 @@ jobs:
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_active_operation')" = 0
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE (guid=72104 AND money=8500000) OR (guid=72105 AND money=25000000) OR (guid=72106 AND money=100000000)')" = 3
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_resolution WHERE operation_id BETWEEN 173001 AND 173005 AND outcome=1')" = 5
+          # Reinitialize only the exact fresh disposable fixture after its
+          # normal assertions; never use a supplied or production database.
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
+          test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002 AND allocation_domain=91')" = 1
+          mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+          seed_trust_writer
+          mysql_root ip_trust_writer_harness <<'SQL'
+          DELIMITER //
+          CREATE TRIGGER fixture_reject_intent_finalization BEFORE UPDATE ON ip_alt_settlement_intent FOR EACH ROW
+          BEGIN
+            IF OLD.allocation_domain=91 AND OLD.character_guid=72002 AND OLD.state=0 AND NEW.state=1 THEN
+              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture settlement finalization rejected';
+            END IF;
+          END//
+          DELIMITER ;
+          SQL
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --fail-finalization
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-failed-finalization
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002')" = 2
+
 
 
       - name: Focused DEV-04 earned reader standalone and real MySQL verification
