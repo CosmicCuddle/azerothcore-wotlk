@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "5a92f47cf7876ac191b0bae88ed61dd6955a43a1"
+                  assert pins["trustwriter"] == pins["core"] == "84bc95e1e11591c334eec222ee06bf9ea96c9f25"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "f2d5f26d23a4bf9461600946b305572eac8e7e3f"
               if "trustcheck" in pins:
@@ -260,6 +260,11 @@ jobs:
               timeout 60 "$RUNNER_TEMP/$test"
               echo "PASS $test $compiler"
             done
+          done
+          for compiler in g++ clang++-18; do
+            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/core/tests/character_services/alt_reward_dirty_snapshot.cpp" -o "$RUNNER_TEMP/alt_reward_dirty_snapshot"
+            timeout 30 "$RUNNER_TEMP/alt_reward_dirty_snapshot"
+            echo "PASS alt_reward_dirty_snapshot $compiler"
           done
           export CC=clang-18 CXX=clang++-18
           cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/trust-writer-build" \
