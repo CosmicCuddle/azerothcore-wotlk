@@ -1179,6 +1179,20 @@ static void TestNokhorRouteRead()
     assert(route && N::ReadyForFreshAcceptance(*route));
     auto encoded=N::Encode(*route);
     assert(encoded);
+    auto originalCommission=N::CapturePreAccept(query,72003,43,987);
+    assert(originalCommission && originalCommission->epoch==987 &&
+        originalCommission->domain==91 && originalCommission->realmRevision==4 &&
+        originalCommission->accountRevision==5 && originalCommission->characterRevision==8 &&
+        originalCommission->route.generation==103 && originalCommission->generationRevision==1 &&
+        originalCommission->commissionedAt==90 && originalCommission->policy==1 &&
+        originalCommission->baselineVersion==1 && originalCommission->commissionAudit=="fixture-c" &&
+        N::Encode(originalCommission->route)==encoded);
+    assert(!N::CapturePreAccept(query,72003,42,987) && !N::CapturePreAccept(query,72003,43,0));
+    // This fixture intentionally has a non-IPB1 baseline. The read
+    // does not certify it or manufacture eligibility from raw bytes.
+    assert(!IndividualProgressionForwardBaseline::Decode(originalCommission->baseline,
+        originalCommission->baselineVersion,72003,43));
+    std::puts("PASS native pre-accept raw commission/route capture; wrong owner refused; malformed baseline not certified");
     T::OccurrenceStart start{91,4,195,1,108744,77,5,1,"fixture-nokhor-bound","fixture-nokhor-native-shape"};
     T::RecipientStart recipient{start,0,103,1,90,0,5,8,195,72003,43,1,
         std::string("\0base\xFF",6),"fixture-c",*encoded};

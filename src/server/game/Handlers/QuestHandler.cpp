@@ -198,6 +198,13 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& recvData)
                 facts.moneyObjective=quest->GetRewOrReqMoney(_player->GetLevel())<0;
                 facts.sourceSpell=quest->GetSrcSpell()!=0;
             }
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+            std::optional<IndividualProgressionNokhorRouteRead::PreAccept> originalNokhor;
+            if (observe && questId==108744 && accepted.sourceEntry==15693 &&
+                accepted.questAccept->priorStatusAbsent && accepted.questAccept->priorLogAbsent &&
+                accepted.questAccept->priorRewardAbsent && accepted.questAccept->priorObjectiveRowAbsent)
+                originalNokhor=_player->CaptureAltNokhorPreAccept();
+#endif
             _player->AddQuestAndCheckCompletion(quest, object);
             if (observe)
             {
@@ -224,7 +231,7 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& recvData)
                 {
 #ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
                     if (questId==108744)
-                        _player->ObserveAltNokhorAccept(accepted);
+                        _player->ObserveAltNokhorAccept(accepted,std::move(originalNokhor));
 #endif
                     sScriptMgr->OnPlayerAltNaturalOriginObservation(_player,accepted);
                 }

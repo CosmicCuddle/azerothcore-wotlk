@@ -7811,21 +7811,48 @@ bool Player::AltNokhorPrerequisitesPresent() const
         GetQuestRewardStatus(108745) && GetQuestRewardStatus(108746) && GetQuestRewardStatus(108747);
 }
 
+void Player::ResetAltNokhorTrail()
+{
+    _altNokhorTrail.Reset();
+    _altNokhorPreAccept.reset();
+}
+
+std::optional<IndividualProgressionNokhorRouteRead::PreAccept> Player::CaptureAltNokhorPreAccept() const
+{
+    namespace N=IndividualProgressionNokhorRouteRead;
+    auto owner=AltRewardOwner();
+    if (!owner.Valid() || GetSession()->GetPlayer()!=this || !IsInWorld() ||
+        GetSession()->IsHeadless() || GetSession()->GetSecurity()!=SEC_PLAYER || IsGameMaster() ||
+        GetSession()->PlayerLoading() || GetSession()->PlayerLogout() ||
+        GetSession()->IsSocketClosed() || GetSession()->IsKicked() ||
+        IsBeingTeleportedNear() || IsBeingTeleportedFar() || !AltNokhorPrerequisitesPresent())
+        return std::nullopt;
+    // Experimental read only, before AddQuest can mutate the objective.
+    // No commissioning, authorization or database write here.
+    return N::CapturePreAccept([](std::string const& sql){return CharacterDatabase.Query(sql);},
+        owner.guid,owner.account,owner.epoch);
+}
+
 void Player::InvalidateAltNokhorRoute(uint32 quest)
 {
     if (quest==8743 || quest==108743 || (quest>=108744 && quest<=108747) ||
         quest==108850 || quest==108855)
-        _altNokhorTrail.Reset();
+        ResetAltNokhorTrail();
 }
 
-void Player::ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observation const& observation)
+void Player::ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observation const& observation,
+    std::optional<IndividualProgressionNokhorRouteRead::PreAccept> original)
 {
-    _altNokhorTrail.Reset();
+    ResetAltNokhorTrail();
     auto owner=AltRewardOwner();
     if (owner.Valid() && GetSession()->GetPlayer()==this && IsInWorld() &&
         observation.guid==owner.guid && observation.account==owner.account &&
-        AltNokhorPrerequisitesPresent())
-        (void)_altNokhorTrail.Accept(observation,owner.epoch);
+        AltNokhorPrerequisitesPresent() && _altNokhorTrail.Accept(observation,owner.epoch))
+    {
+        if (original && original->epoch==owner.epoch && original->route.guid==owner.guid &&
+            original->route.account==owner.account)
+            _altNokhorPreAccept=std::move(original);
+    }
 }
 
 void Player::ObserveAltNokhorCredit(Acore::AltProgressionNaturalOrigin::Observation const& observation)
@@ -7835,10 +7862,11 @@ void Player::ObserveAltNokhorCredit(Acore::AltProgressionNaturalOrigin::Observat
         observation.guid!=owner.guid || observation.account!=owner.account ||
         !AltNokhorPrerequisitesPresent())
     {
-        _altNokhorTrail.Reset();
+        ResetAltNokhorTrail();
         return;
     }
-    (void)_altNokhorTrail.Credit(observation,owner.epoch);
+    if (!_altNokhorTrail.Credit(observation,owner.epoch))
+        ResetAltNokhorTrail();
 }
 
 void Player::ObserveAltNativeQuestBeforeSave(Acore::AltProgressionNaturalOrigin::Observation const& observation)
@@ -7870,8 +7898,7 @@ void Player::ObserveAltNativeQuestBeforeSave(Acore::AltProgressionNaturalOrigin:
     {
         if (AltNokhorPrerequisitesPresent())
             pending.nokhorTrail=_altNokhorTrail.Take(pending,owner.epoch);
-        else
-            _altNokhorTrail.Reset();
+        ResetAltNokhorTrail(); // no durable caller consumes the raw capture yet
     }
     // Diagnostic boundary; MayCertify remains false. No trusted
     // request is manufactured from this event or from the dirty flag.

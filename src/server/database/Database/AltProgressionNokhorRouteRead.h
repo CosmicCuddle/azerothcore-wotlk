@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace IndividualProgressionNokhorRouteRead
 {
@@ -121,6 +122,62 @@ namespace IndividualProgressionNokhorRouteRead
         }
         return Valid(p)?std::optional<Preimage>{p}:std::nullopt;
     }
+    // Raw active commission inputs captured before native acceptance.
+    // The IPB1 decoder and native provenance checks remain separate;
+    // this is not an authorized allocation or an authority decision.
+    struct PreAccept
+    {
+        U64 domain=0,realmRevision=0,accountRevision=0,characterRevision=0;
+        U64 generationRevision=0,commissionedAt=0,epoch=0;
+        U32 policy=0,baselineVersion=0;
+        std::string baseline,commissionAudit;
+        Preimage route;
+    };
+    template<class Query> std::optional<PreAccept> CapturePreAccept(
+        Query&& query,U32 guid,U32 account,U64 epoch)
+    {
+        if (!guid || !account || !epoch) return std::nullopt;
+        auto const g=std::to_string(guid),a=std::to_string(account);
+        auto rows=query("SELECT r.allocation_domain,r.revision,ac.revision,ch.revision,"
+            "gen.generation,gen.revision,gen.commissioned_at,gen.policy_version,gen.baseline_version,"
+            "gen.baseline,gen.commission_audit FROM characters c"
+            " JOIN ip_alt_trust_scope r ON r.scope_kind=0 AND r.scope_id=1 AND r.account_id=0"
+            " AND r.state=1 AND r.allocation_domain>0"
+            " JOIN ip_alt_trust_scope ac ON ac.scope_kind=1 AND ac.scope_id=c.account AND ac.account_id=c.account AND ac.state=1"
+            " JOIN ip_alt_trust_scope ch ON ch.scope_kind=2 AND ch.scope_id=c.guid AND ch.account_id=c.account AND ch.state=1"
+            " JOIN ip_alt_trust_generation gen ON gen.character_guid=c.guid AND gen.account_id=c.account"
+            " AND gen.scope_kind=2 AND gen.state=1 AND gen.suspended_at IS NULL AND gen.suspend_audit IS NULL"
+            " AND gen.closed_at IS NULL AND gen.close_audit IS NULL"
+            " WHERE c.guid="+g+" AND c.account="+a+" AND c.deleteDate IS NULL"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=c.guid)");
+        if (!rows || rows->GetRowCount()!=1 || rows->GetFieldCount()!=11) return std::nullopt;
+        auto* f=rows->Fetch();
+        if (!f) return std::nullopt;
+        for (unsigned i=0;i<11;++i) if (f[i].IsNull()) return std::nullopt;
+        PreAccept out;
+        out.domain=f[0].template Get<U64>();
+        out.realmRevision=f[1].template Get<U64>();
+        out.accountRevision=f[2].template Get<U64>();
+        out.characterRevision=f[3].template Get<U64>();
+        auto generation=f[4].template Get<U64>();
+        out.generationRevision=f[5].template Get<U64>();
+        out.commissionedAt=f[6].template Get<U64>();
+        out.policy=f[7].template Get<U32>();
+        out.baselineVersion=f[8].template Get<U32>();
+        out.baseline=f[9].template Get<std::string>();
+        out.commissionAudit=f[10].template Get<std::string>();
+        if (!out.domain || !out.realmRevision || !out.accountRevision || !out.characterRevision ||
+            !generation || !out.generationRevision || !out.commissionedAt || !out.policy ||
+            !out.baselineVersion || out.baseline.empty() || out.baseline.size()>2048 ||
+            out.commissionAudit.empty() || out.commissionAudit.size()>128)
+            return std::nullopt;
+        auto route=Capture(query,guid,account,generation);
+        if (!route || !ReadyForFreshAcceptance(*route)) return std::nullopt;
+        out.epoch=epoch;
+        out.route=std::move(*route);
+        return out;
+    }
+
     // Recheck the captured persisted inputs without a replacement snapshot.
     // A caller still needs the reviewed owner/generation/gate, live/world
     // route and canonical proof checks under the protected write boundary.
