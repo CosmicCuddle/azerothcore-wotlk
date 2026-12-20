@@ -1126,7 +1126,7 @@ static void TestNormalOccurrenceAbort()
     std::puts("PASS ordinary occurrence abort atomic exact recipient invalidation without realm suspension or authority mutation; synthetic only");
 }
 
-static void TestNokhorRouteRead(bool retainPending=false)
+static void TestNokhorRouteRead(bool retainPending=false,bool effectPending=false)
 {
     namespace N=IndividualProgressionNokhorRouteRead;
     auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
@@ -1329,6 +1329,26 @@ static void TestNokhorRouteRead(bool retainPending=false)
         retained.rows.front().guid==72003 && retained.rows.front().account==43 &&
         retained.rows.front().observation==T::PendingAllocationObservation::NoMatchingOccurrence);
     assert(Predicate(guarded->precondition) && !Predicate(*originalAssertion));
+    if (effectPending)
+    {
+        // Disposable fault scenario: prepare and commit the guarded effect
+        // but do not submit finalization. Not an actual lost acknowledgement.
+        assert(SubmitSettlement(*guarded)==R::VerifiedCommit);
+        auto found=T::InspectPendingAllocations(query);
+        assert(found.available && found.rows.size()==1);
+        auto const& row=found.rows.front();
+        assert(row.observation==T::PendingAllocationObservation::ExactStartedPair &&
+            row.sequence==Lookup(pendingRequest.occurrence) && row.sequence && row.attempt);
+        auto allocatedRequest=pendingRequest;allocatedRequest.sequence=row.sequence;
+        assert(row.attempt==RecipientId(allocatedRequest));
+        assert(Predicate(pending->prepare.committedProof) &&
+            !Predicate(pending->finish.committedProof) && !Predicate(*originalAssertion));
+        assert(CharacterDatabase.ReleaseCharacterLoad(successor.token)==F::ReleaseResult::Released);
+        T::ScopeSnapshot realm{0,1,1,0,4,0,89,91,"fixture-domain","synthetic"};
+        auto pause=T::BuildScopeSuspension({realm,201,"fixture-allocation-effect-pause","synthetic"});
+        assert(pause && Submit(*pause)==R::VerifiedCommit);
+        return;
+    }
     assert(S::Read(query,72003,43,1,1)); // evidence not revoked
     auto replacement=pendingRequest;
     // Valid original retry cursor must still be blocked by durable pending
@@ -1604,9 +1624,11 @@ int main(int argc,char** argv)
     bool const earlierSource=argc==3 && std::string_view(argv[2])=="--earlier-source";
     bool const allocationPending=argc==3 && std::string_view(argv[2])=="--allocation-pending";
     bool const inspectAllocation=argc==3 && std::string_view(argv[2])=="--inspect-allocation-pending";
+    bool const allocationEffect=argc==3 && std::string_view(argv[2])=="--allocation-effect-pending";
+    bool const inspectEffect=argc==3 && std::string_view(argv[2])=="--inspect-allocation-effect-pending";
     bool const lifecycleAllocation=argc==3 && std::string_view(argv[2])=="--lifecycle-allocation";
     bool const lifecycleSettlement=argc==3 && std::string_view(argv[2])=="--lifecycle-settlement";
-    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare && !earlierSource && !allocationPending && !inspectAllocation && !lifecycleAllocation && !lifecycleSettlement) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare && !earlierSource && !allocationPending && !inspectAllocation && !allocationEffect && !inspectEffect && !lifecycleAllocation && !lifecycleSettlement) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
@@ -1615,6 +1637,22 @@ int main(int argc,char** argv)
     if (lifecycleAllocation || lifecycleSettlement)
     {
         TestLifecyclePending(lifecycleSettlement);
+        CharacterDatabase.Close(); MySQL::Library_End(); return 0;
+    }
+    if (allocationEffect || inspectEffect)
+    {
+        auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+        if (allocationEffect) TestNokhorRouteRead(true,true);
+        auto inventory=T::InspectPendingAllocations(query);
+        assert(inventory.available && inventory.rows.size()==1 &&
+            inventory.rows.front().observation==T::PendingAllocationObservation::ExactStartedPair &&
+            inventory.rows.front().sequence && inventory.rows.front().attempt);
+        auto view=T::InspectStartupRecovery(query);
+        assert(view.state==T::StartupRecoveryState::SuspendedUnresolved && view.pendingAllocationIntents==1 &&
+            view.startedOccurrences==1 && view.startedAttempts==1 && !view.creditedAttempts &&
+            !view.pendingSettlementIntents && !view.activePurchases && !view.onlineCharacters);
+        assert(Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_event) AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority)"));
+        std::puts("PASS retained allocation exact started pair in current/fresh process; no acknowledgement, clearance or authority");
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
     if (allocationPending || inspectAllocation)
