@@ -49,9 +49,9 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "e6924eafd68094d06aee595b8c43e567a7eb868d"
+                  assert pins["trustwriter"] == pins["core"] == "f6ad537ae65b24fce5e20827356181b870cfcb6b"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
-                  assert pins["ip"] == "a5a7e75892f896be00b8cc22c047762d07be7e09"
+                  assert pins["ip"] == "0fc398c3a349230bde5e261f1e9ae79cdb77d7d1"
               if "trustcheck" in pins:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "policycheck" in pins:
@@ -257,6 +257,13 @@ jobs:
           test "$(git -C earned hash-object tests/alt_forward_read.cpp)" = 3ce744fa5bb57f717df97d7e933ed4f867f6344e
           test "$(git -C earned hash-object src/IndividualProgressionForwardBaseline.h)" = 234b2575a0e289fd23bca186377da7d89fde35b3
           test "$(git -C earned hash-object tests/alt_forward_baseline.cpp)" = b9c11e71ddbba7aeac8707fe545c000aaccc5320
+          # The matched IP module now packages its reviewed reader headers.
+          # Verify exact upstream contribution bytes; do not use an external
+          # earned include directory for native module compilation.
+          for header in IndividualProgressionEarnedAuthority.h IndividualProgressionForwardBaseline.h IndividualProgressionForwardEvidence.h IndividualProgressionForwardReadSql.h; do
+            cmp "$GITHUB_WORKSPACE/ip/src/$header" "$GITHUB_WORKSPACE/earned/src/$header"
+          done
+          echo "PASS exact packaged forward authority headers"
           # Native Core must use the exact reviewed IP decoder and receipt policy, not a divergent interpretation.
           codec="$GITHUB_WORKSPACE/core/src/server/game/Entities/Player/AltProgressionCodec"
           cmp "$codec/IndividualProgressionForwardBaseline.h" "$GITHUB_WORKSPACE/earned/src/IndividualProgressionForwardBaseline.h"
@@ -987,8 +994,7 @@ jobs:
               args.append("-fsyntax-only")
               if os.environ["TEST_MODE"] == "trustwriter":
                   args.extend(["-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1",
-                      "-DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1",
-                      "-I"+str(pathlib.Path(os.environ["GITHUB_WORKSPACE"],"earned","src"))])
+                      "-DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1"])
               assert pathlib.Path(e["directory"]).resolve().is_relative_to(build)
               print("SYNTAX CHECK",relative,flush=True)
               result = subprocess.run(args,cwd=e["directory"],text=True,capture_output=True,timeout=300)
