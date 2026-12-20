@@ -727,24 +727,50 @@ static void TestNormalOccurrenceAbort()
     assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
     assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::Unavailable);
     std::puts("PASS attached original load epoch registration, stale and foreign token refusal, purchase exclusion and replay; synthetic only");
-    T::NormalOccurrenceAbort abort{start,id,191,"fixture-native-reset",{{recipient,attempt}}};
+    // A second original recipient in another account shares the same
+    // occurrence. Neither registration nor reset can grant authority.
+    T::ScopeSnapshot otherAccount{1,1,43,43,5,0,89,std::nullopt,"fixture-c-account","synthetic"};
+    T::ScopeSnapshot otherCharacter{2,1,72003,43,8,0,89,std::nullopt,"fixture-c","synthetic"};
+    T::RecipientStart other{start,id,103,1,90,190,5,8,190,72003,43,1,
+        std::string("\0base\xFF",6),"fixture-c","fixture-normal-second"};
+    auto otherOwner=CharacterDatabase.AdmitCharacterLoad(other.guid);
+    assert(otherOwner.Allowed());
+    other.epoch=otherOwner.token.epoch;
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(otherOwner.token,other)==R::VerifiedCommit);
+    auto otherAttempt=RecipientId(other);
+    assert(otherAttempt && otherAttempt!=attempt);
+    assert(CharacterDatabase.ReleaseCharacterLoad(otherOwner.token)==F::ReleaseResult::Released);
+    T::NormalOccurrenceAbort abort{start,id,191,"fixture-native-reset",{{recipient,attempt},{other,otherAttempt}}};
     auto duplicate=abort; duplicate.recipients.push_back(duplicate.recipients.front());
     assert(!T::BuildNormalOccurrenceAbort(duplicate));
-    auto missing=abort; missing.recipients.clear();
+    auto missing=abort; missing.recipients.pop_back();
     auto incomplete=T::BuildNormalOccurrenceAbort(missing);
     assert(incomplete && SubmitSettlement(*incomplete)==R::PreconditionRejected &&
         SubmitSettlement(*incomplete,true)==R::Uncertain);
-    auto stale=abort; ++stale.recipients[0].start.epoch;
+    auto stale=abort; ++stale.recipients[1].start.epoch;
     auto wrong=T::BuildNormalOccurrenceAbort(stale);
     assert(wrong && SubmitSettlement(*wrong)==R::PreconditionRejected &&
         SubmitSettlement(*wrong,true)==R::Uncertain);
+    // The forced inner failures above must roll back the FIRST
+    // recipient's valid update when the SECOND is absent or stale.
+    assert(inspect(recipient).state==I::ExactPending &&
+        inspect(other).state==I::ExactPending);
     auto plan=T::BuildNormalOccurrenceAbort(abort);
     assert(plan && Predicate(plan->precondition));
     assert(SubmitSettlement(*plan,false,true)==R::Uncertain && Predicate(plan->precondition));
+    assert(inspect(recipient).state==I::ExactPending &&
+        inspect(other).state==I::ExactPending);
     assert(SubmitSettlement(*plan)==R::VerifiedCommit && Predicate(plan->committedProof) &&
         SubmitSettlement(*plan)==R::PreconditionRejected);
     auto terminal=inspect(recipient);
     assert(terminal.state==I::ExactNonCurrent && terminal.attempt==attempt);
+    auto otherTerminal=inspect(other);
+    assert(otherTerminal.state==I::ExactNonCurrent && otherTerminal.attempt==otherAttempt);
+    assert(Predicate(T::ScopeExists(otherAccount)) && Predicate(T::ScopeExists(otherCharacter)) &&
+        Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=72003)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=72003)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=72003 AND account=43 AND money=2000)"));
+    std::puts("PASS multi-recipient ordinary abort exact cross-account rollback and atomic terminal disposition; no authority or scope mutation");
     assert(inspect(recipient).attempt==attempt && Predicate(plan->committedProof));
     std::puts("PASS original registration read-only inspection distinguishes missing/conflict/exact pending/noncurrent/unavailable; no retry or grant");
     auto finish=T::BuildOccurrenceCompletion({start,id,192,"must-not-complete"});
