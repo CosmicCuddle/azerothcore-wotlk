@@ -1,6 +1,7 @@
 // CosmicCuddle: synthetic occurrence allocation/completion, no gameplay.
 #include "AltProgressionTrustedSaveSql.h"
 #include "IndividualProgressionForwardCommissionSql.h"
+#include "IndividualProgressionNokhorRouteReadSql.h"
 #include "IndividualProgressionForwardBaseline.h"
 #include "IndividualProgressionForwardReadSql.h"
 #include "IndividualProgressionForwardAssertionSql.h"
@@ -782,6 +783,50 @@ static void TestNormalOccurrenceAbort()
     std::puts("PASS ordinary occurrence abort atomic exact recipient invalidation without realm suspension or authority mutation; synthetic only");
 }
 
+static void TestNokhorRouteRead()
+{
+    namespace N=IndividualProgressionNokhorRouteRead;
+    auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+    auto p=N::Capture(query,72003,43,103);
+    assert(p && !N::Capture(query,72003,42,103) && !N::Capture(query,72003,43,102));
+    for (auto const& q:p->quests) assert(q.reward==0 && !q.objective);
+    auto original=N::Exact(*p); assert(original && Predicate(*original));
+    T::Step reward{
+        "NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72003 AND quest=108745)",
+        "INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72003,108745,0)",
+        "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72003 AND quest=108745 AND active=0)"};
+    assert(Submit(reward)==R::VerifiedCommit && !Predicate(*original));
+    auto inactive=N::Capture(query,72003,43,103);
+    assert(inactive && inactive->quests[3].reward==1 && !inactive->quests[3].objective);
+    auto exactInactive=N::Exact(*inactive); assert(exactInactive && Predicate(*exactInactive));
+    T::Step active{reward.committedProof,
+        "UPDATE character_queststatus_rewarded SET active=1 WHERE guid=72003 AND quest=108745 AND active=0",
+        "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72003 AND quest=108745 AND active=1)"};
+    assert(Submit(active)==R::VerifiedCommit && !Predicate(*exactInactive));
+    auto current=N::Capture(query,72003,43,103);
+    assert(current && current->quests[3].reward==2);
+    auto exactActive=N::Exact(*current); assert(exactActive && Predicate(*exactActive));
+    T::Step objective{
+        "NOT EXISTS (SELECT 1 FROM character_queststatus WHERE guid=72003 AND quest=108850)",
+        "INSERT INTO character_queststatus(guid,quest,status,explored,timer,mobcount1,itemcount6,playercount) VALUES (72003,108850,3,1,123,2,65535,7)",
+        "EXISTS (SELECT 1 FROM character_queststatus WHERE guid=72003 AND quest=108850 AND status=3 AND explored=1 AND timer=123 AND mobcount1=2 AND itemcount6=65535 AND playercount=7)"};
+    assert(Submit(objective)==R::VerifiedCommit && !Predicate(*exactActive));
+    auto present=N::Capture(query,72003,43,103);
+    assert(present && present->quests[6].objective);
+    auto const& counts=*present->quests[6].objective;
+    assert(counts[0]==3 && counts[1]==1 && counts[2]==123 && counts[3]==2 &&
+        counts[12]==65535 && counts[13]==7);
+    auto exactPresent=N::Exact(*present); assert(exactPresent && Predicate(*exactPresent));
+    T::Step drift{objective.committedProof,
+        "UPDATE character_queststatus SET itemcount6=65534 WHERE guid=72003 AND quest=108850 AND itemcount6=65535",
+        "EXISTS (SELECT 1 FROM character_queststatus WHERE guid=72003 AND quest=108850 AND itemcount6=65534)"};
+    assert(Submit(drift)==R::VerifiedCommit && !Predicate(*exactPresent));
+    T::Step cleanup{drift.committedProof,"DELETE FROM character_queststatus WHERE guid=72003 AND quest=108850",objective.precondition};
+    assert(Submit(cleanup)==R::VerifiedCommit && Predicate(*exactActive));
+    assert(Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=72003) AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=72003)"));
+    std::puts("PASS exact eight-quest Nokhor prerequisite input capture and reward/objective drift refusal; no certification");
+}
+
 static void TestAbandonedOccurrenceRecovery()
 {
     T::ScopeSnapshot realm{0,1,1,0,4,0,89,91,"fixture-domain","synthetic"};
@@ -891,6 +936,7 @@ int main(int argc,char** argv)
     TestForwardAllServices();
     TestSupplementalOfferInputs();
     TestNormalOccurrenceAbort();
+    TestNokhorRouteRead();
     TestAbandonedOccurrenceRecovery();
     TestRestoreDomainRotation();
     CharacterDatabase.Close(); MySQL::Library_End(); return 0;
