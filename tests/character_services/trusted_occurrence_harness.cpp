@@ -1205,9 +1205,9 @@ static void TestNokhorRouteRead()
     recipient.sequence=allocated.sequence;
     auto attempt=allocated.attempt;
     assert(recipient.sequence && attempt && recipient.sequence==Lookup(start) && attempt==RecipientId(recipient));
-    auto original=recipient;original.sequence=0;
+    auto replayRequest=recipient;replayRequest.sequence=0;
     T::QuestAllocationIdentity replay{999,999};
-    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,original,&*route,&replay)==R::PreconditionRejected &&
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,replayRequest,&*route,&replay)==R::PreconditionRejected &&
         !replay.sequence && !replay.attempt);
     std::puts("PASS original protected allocation returns exact occurrence and attempt IDs under gate; rejected replay returns no identity");
     T::NormalOccurrenceAbort abort{start,recipient.sequence,196,"fixture-nokhor-cleanup",{{recipient,attempt}}};
