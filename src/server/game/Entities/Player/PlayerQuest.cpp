@@ -682,6 +682,46 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
     RewardQuestWithOrigin(quest, reward, questGiver, announce, isLFGReward, Acore::AltProgressionNaturalOrigin::Path::Unknown);
 }
 
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+void Player::RewardQuestFromValidatedClient(Quest const* quest,uint32 reward,Object* giver)
+{
+    namespace N=Acore::AltProgressionNaturalOrigin;
+    auto owner=AltRewardOwner();
+    // This wrapper is called only after the real packet handler's giver,
+    // interaction, status and CanRewardQuest checks. Scope eligibility
+    // affects only new provenance capture, never the ordinary reward.
+    bool const enter=quest && giver && owner.Valid() && !_altNativeQuest &&
+        !_altRewardTrackingFailed && N::IsQuestMilestone(quest->GetQuestId()) &&
+        !GetQuestRewardStatus(quest->GetQuestId()) &&
+        m_RewardedQuestsSave.count(quest->GetQuestId())==0 &&
+        GetSession()->GetPlayer()==this && !GetSession()->IsHeadless() &&
+        GetSession()->GetSecurity()==SEC_PLAYER && !IsGameMaster() &&
+        IsInWorld() && !GetSession()->PlayerLoading() && !GetSession()->PlayerLogout() &&
+        !GetSession()->IsSocketClosed() && !GetSession()->IsKicked() &&
+        !IsBeingTeleportedNear() && !IsBeingTeleportedFar();
+    if (!enter)
+    {
+        RewardQuestWithOrigin(quest,reward,giver,true,false,N::Path::ClientQuestTurnIn);
+        return;
+    }
+    _altNativeQuest.emplace(AltNativeQuestTurnIn{owner,quest->GetQuestId(),giver->GetGUID().GetRawValue()});
+    struct ScopeEnd
+    {
+        Player& player;
+        ~ScopeEnd()
+        {
+            // Only auxiliary tracking is discarded; never native dirty
+            // rows, never a durable intent or an uncertainty hold.
+            if (player._altRewardDirty)
+                player._altRewardDirty->Detach();
+            player._altRewardDirty.reset();
+            player._altNativeQuest.reset();
+        }
+    } end{*this};
+    RewardQuestWithOrigin(quest,reward,giver,true,false,N::Path::ClientQuestTurnIn);
+}
+#endif
+
 void Player::RewardQuestWithOrigin(Quest const* quest, uint32 reward, Object* questGiver, bool announce, bool isLFGReward,
     Acore::AltProgressionNaturalOrigin::Path origin)
 {
@@ -920,6 +960,12 @@ void Player::RewardQuestWithOrigin(Quest const* quest, uint32 reward, Object* qu
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST_COUNT);
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST, quest->GetQuestId());
 
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    // Exact source row may still be pending here. Do not reorder the
+    // legacy full save, reward effects or post-completion script.
+    if (observe)
+        ObserveAltNativeQuestBeforeSave(observation);
+#endif
     // pussywizard: replaced partial save with full save
     SaveToDB(false, false);
 

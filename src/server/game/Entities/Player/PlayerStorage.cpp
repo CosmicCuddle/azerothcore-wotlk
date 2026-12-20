@@ -7792,6 +7792,47 @@ Acore::AltProgressionRewardDirty::Owner Player::AltRewardOwner() const
     return {token.guid,GetSession()->GetAccountId(),token.epoch};
 }
 
+bool Player::IsAltNativeQuestOwner() const
+{
+    auto owner=AltRewardOwner();
+    return _altNativeQuest && owner.Valid() && owner==_altNativeQuest->owner &&
+        GetSession()->GetPlayer()==this && !GetSession()->IsHeadless() &&
+        GetSession()->GetSecurity()==SEC_PLAYER && !IsGameMaster() && IsInWorld() &&
+        !GetSession()->PlayerLoading() && !GetSession()->PlayerLogout() &&
+        !GetSession()->IsSocketClosed() && !GetSession()->IsKicked() &&
+        !IsBeingTeleportedNear() && !IsBeingTeleportedFar();
+}
+
+void Player::ObserveAltNativeQuestBeforeSave(Acore::AltProgressionNaturalOrigin::Observation const& observation)
+{
+    namespace N=Acore::AltProgressionNaturalOrigin;
+    auto owner=AltRewardOwner();
+    if (_altRewardTrackingFailed || !_altRewardDirty || !IsAltNativeQuestOwner() ||
+        _altNativeQuest->observed || observation.path!=N::Path::ClientQuestTurnIn ||
+        observation.kind!=N::Kind::Quest || observation.guid!=owner.guid ||
+        observation.account!=owner.account || observation.milestoneId!=_altNativeQuest->quest ||
+        observation.sourceGuid!=_altNativeQuest->giver || !observation.normalRecipient)
+        return;
+    auto it=m_RewardedQuestsSave.find(observation.milestoneId);
+    if (it==m_RewardedQuestsSave.end() || !it->second ||
+        !GetQuestRewardStatus(observation.milestoneId) ||
+        !_altRewardDirty->HasInsertion(owner,observation.milestoneId))
+        return;
+    _altNativeQuest->observed=true;
+    _altNativeQuest->preSave=true;
+    struct EndPreSave
+    {
+        bool& active;
+        ~EndPreSave() {active=false;}
+    } end{_altNativeQuest->preSave};
+    auto pending=observation;
+    pending.path=N::Path::ClientQuestBeforeSave;
+    pending.recipientEligible=true; // native reward status only
+    // Diagnostic boundary; MayCertify remains false. No trusted
+    // request is manufactured from this event or from the dirty flag.
+    sScriptMgr->OnPlayerAltNaturalOriginObservation(this,pending);
+}
+
 void Player::TrackAltRewardMutation(uint32 questId,bool insertion)
 {
     namespace D=Acore::AltProgressionRewardDirty;
@@ -7800,7 +7841,7 @@ void Player::TrackAltRewardMutation(uint32 questId,bool insertion)
     auto owner=AltRewardOwner();
     // Ordinary nonprotected players retain legacy behavior. Do not
     // synthesize a tracker for a player without an original load lease.
-    if (!owner.Valid() || !GetSession()->IsAltProgressionOwnerCallback(this))
+    if (!owner.Valid() || (!IsAltNativeQuestOwner() && !GetSession()->IsAltProgressionOwnerCallback(this)))
     {
         if (_altRewardDirty)
         {
@@ -7827,7 +7868,7 @@ void Player::ForgetAltRewardLegacyConsumption()
     if (!_altRewardDirty || _altRewardTrackingFailed)
         return;
     auto owner=AltRewardOwner();
-    if (!owner.Valid() || !GetSession()->IsAltProgressionOwnerCallback(this))
+    if (!owner.Valid() || (!IsAltNativeQuestOwner() && !GetSession()->IsAltProgressionOwnerCallback(this)))
     {
         _altRewardDirty->Detach();
         _altRewardTrackingFailed=true;
@@ -7844,10 +7885,19 @@ Acore::AltProgressionRewardDirty::SettlementResult Player::SettleAltNativeReward
 {
     namespace D=Acore::AltProgressionRewardDirty;
     auto owner=AltRewardOwner();
-    if (_altRewardTrackingFailed || !_altRewardDirty || !owner.Valid() ||
-        !GetSession()->IsAltProgressionOwnerCallback(this) || request.sourceAlreadyPersisted)
+    if (_altRewardTrackingFailed || !_altRewardDirty || !owner.Valid() || request.sourceAlreadyPersisted)
         return {};
     auto const& event=request.settlement.credit.start.occurrence;
+    // A quest settlement must occur at the exact original validated
+    // native pre-save boundary, not a later payment/query callback.
+    if (event.kind==1)
+    {
+        if (!IsAltNativeQuestOwner() || !_altNativeQuest->preSave ||
+            _altNativeQuest->quest!=event.eventId)
+            return {};
+    }
+    else if (!GetSession()->IsAltProgressionOwnerCallback(this))
+        return {};
     auto dirtyInsertion=[this](uint32 quest)
     {
         auto it=m_RewardedQuestsSave.find(quest);

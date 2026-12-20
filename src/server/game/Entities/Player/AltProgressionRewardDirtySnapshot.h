@@ -71,6 +71,15 @@ namespace Acore::AltProgressionRewardDirty
             return Matches(owner) && quest && _entries.erase(quest)!=0;
         }
 
+        // Observation only: exact current native insertion, not durable
+        // evidence. Never use this to reconstruct an earlier save.
+        bool HasInsertion(Owner owner,std::uint32_t quest) const
+        {
+            auto it=_entries.find(quest);
+            return Matches(owner) && it!=_entries.end() &&
+                it->second.mutation==Mutation::InsertIgnore;
+        }
+
         // Capture only a bounded insertion: one marker, optionally one
         // currently dirty source. Earlier source proof is OUTSIDE this
         // class; absent source/dirty flag is not evidence of persistence.

@@ -340,8 +340,12 @@ void WorldSession::HandleQuestgiverChooseRewardOpcode(WorldPacket& recvData)
         }
         if (_player->CanRewardQuest(quest, reward, true))
         {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+            _player->RewardQuestFromValidatedClient(quest,reward,object);
+#else
             _player->RewardQuestWithOrigin(quest, reward, object, true, false,
                 Acore::AltProgressionNaturalOrigin::Path::ClientQuestTurnIn);
+#endif
 
             // Special dialog status update (client does not query this)
             if (!quest->GetQuestMethod())

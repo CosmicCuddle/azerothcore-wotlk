@@ -2950,6 +2950,20 @@ protected:
     // a tracking failure. Ordinary reward saving is unchanged.
     std::unique_ptr<Acore::AltProgressionRewardDirty::Tracker> _altRewardDirty;
     bool _altRewardTrackingFailed=false;
+    // Only the validated client reward handler (WorldSession friend)
+    // enters this synchronous native scope. Never extend the payment
+    // OwnerCallbackContext or infer authority from an arbitrary script.
+    struct AltNativeQuestTurnIn
+    {
+        Acore::AltProgressionRewardDirty::Owner owner;
+        uint32 quest=0;
+        uint64 giver=0;
+        bool preSave=false, observed=false;
+    };
+    std::optional<AltNativeQuestTurnIn> _altNativeQuest;
+    void RewardQuestFromValidatedClient(Quest const* quest,uint32 reward,Object* giver);
+    bool IsAltNativeQuestOwner() const;
+    void ObserveAltNativeQuestBeforeSave(Acore::AltProgressionNaturalOrigin::Observation const& observation);
     Acore::AltProgressionRewardDirty::Owner AltRewardOwner() const;
     void TrackAltRewardMutation(uint32 questId,bool insertion);
     void ForgetAltRewardLegacyConsumption();

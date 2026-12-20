@@ -12,7 +12,7 @@ namespace Acore::AltProgressionNaturalOrigin
 {
     enum class Path : std::uint8_t
     {
-        Unknown, ClientQuestTurnIn, AdministrativeQuestReward, RewardedCreatureKill, AdministrativeKill, ClientQuestAccept, RewardedQuestKillCredit, CthunTerminalCredit
+        Unknown, ClientQuestTurnIn, AdministrativeQuestReward, RewardedCreatureKill, AdministrativeKill, ClientQuestAccept, RewardedQuestKillCredit, CthunTerminalCredit, ClientQuestBeforeSave
     };
     enum class Kind : std::uint8_t { Quest, Encounter };
     // Raw facts at the validated manual accept boundary. They are not a

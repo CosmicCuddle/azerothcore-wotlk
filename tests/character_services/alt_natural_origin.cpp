@@ -6,7 +6,7 @@ int main()
 {
     Observation q{Path::ClientQuestTurnIn,Kind::Quest,10,42,8743,123,1,0,true,true};
     assert(IsOrdinaryPathCandidate(q) && !MayCertify(q));
-    for (auto path : {Path::Unknown,Path::AdministrativeQuestReward,Path::AdministrativeKill,Path::RewardedCreatureKill})
+    for (auto path : {Path::Unknown,Path::AdministrativeQuestReward,Path::AdministrativeKill,Path::RewardedCreatureKill,Path::ClientQuestBeforeSave})
     {
         auto bad=q; bad.path=path;
         assert(!IsOrdinaryPathCandidate(bad) && !MayCertify(bad));
