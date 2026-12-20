@@ -490,6 +490,8 @@ public: /* PlayerScript */
     void OnPlayerUpdateSkill(Player* player, uint32 skillId, uint32 value, uint32 max, uint32 step, uint32 newValue);
     void OnPlayerSetSkill(Player* player, uint32 skillId, uint32 value, uint32 max, uint32 step, uint32 newValue);
     bool OnPlayerCanResurrect(Player* player);
+    bool OnPlayerCanContinueSpiritHealerInteraction(Player* player, Creature* healer);
+    bool OnPlayerCanContinueGossipSelection(Player* player, ObjectGuid const& sender, uint32 menuId, uint32 optionId, bool hasExtraData);
     bool OnPlayerCanGiveLevel(Player* player, uint8 newLevel);
     void OnPlayerSendListInventory(Player* player, ObjectGuid vendorGuid, uint32& vendorEntry);
     void OnPlayerGetReputationPriceDiscount(Player const* player, Creature const* creature, float& discount);

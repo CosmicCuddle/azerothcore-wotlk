@@ -1008,6 +1008,18 @@ bool ScriptMgr::OnPlayerCanResurrect(Player* player)
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_RESURRECT, !script->OnPlayerCanResurrect(player));
 }
 
+bool ScriptMgr::OnPlayerCanContinueSpiritHealerInteraction(Player* player, Creature* healer)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_CONTINUE_SPIRIT_HEALER_INTERACTION,
+        !script->OnPlayerCanContinueSpiritHealerInteraction(player, healer));
+}
+
+bool ScriptMgr::OnPlayerCanContinueGossipSelection(Player* player, ObjectGuid const& sender, uint32 menuId, uint32 optionId, bool hasExtraData)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_CONTINUE_GOSSIP_SELECTION,
+        !script->OnPlayerCanContinueGossipSelection(player, sender, menuId, optionId, hasExtraData));
+}
+
 bool ScriptMgr::OnPlayerCanGiveLevel(Player* player, uint8 newLevel)
 {
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_CAN_GIVE_LEVEL, !script->OnPlayerCanGiveLevel(player, newLevel));

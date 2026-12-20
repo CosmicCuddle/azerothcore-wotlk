@@ -103,6 +103,12 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPacket& recv_data)
         return;
     }
 
+    if (!sScriptMgr->OnPlayerCanContinueGossipSelection(_player, guid, menuId, gossipListId, recv_data.rpos() != recv_data.wpos()))
+    {
+        recv_data.rfinish();
+        return;
+    }
+
     if (!_player->PlayerTalkClass->GetGossipMenu().GetItem(gossipListId))
     {
         recv_data.rfinish();

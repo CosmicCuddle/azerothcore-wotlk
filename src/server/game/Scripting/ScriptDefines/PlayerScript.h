@@ -259,6 +259,8 @@ enum PlayerHook
     PLAYERHOOK_FINAL_TAXI_FARES,
     PLAYERHOOK_CAN_USE_REPAIR_FUNDING,
     PLAYERHOOK_FINAL_REPAIR_PRICE,
+    PLAYERHOOK_CAN_CONTINUE_SPIRIT_HEALER_INTERACTION,
+    PLAYERHOOK_CAN_CONTINUE_GOSSIP_SELECTION,
     PLAYERHOOK_END
 };
 
@@ -902,6 +904,13 @@ public:
      * @return true if player is authorized to resurect
      */
     virtual bool OnPlayerCanResurrect(Player* /*player*/) { return true; }
+
+    // Validated native Spirit Healer interaction. False consumes the request
+    // before ordinary gossip/AI or resurrection; it does not authorize revival.
+    virtual bool OnPlayerCanContinueSpiritHealerInteraction(Player* /*player*/, Creature* /*healer*/) { return true; }
+    // Early packet interception for server-owned menus. Implementations must
+    // validate the complete sender/menu/option context; false consumes.
+    virtual bool OnPlayerCanContinueGossipSelection(Player* /*player*/, ObjectGuid const& /*sender*/, uint32 /*menuId*/, uint32 /*optionId*/, bool /*hasExtraData*/) { return true; }
 
     /**
      * @brief This hook is called, to cancel the normal level up flow

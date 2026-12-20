@@ -160,6 +160,10 @@ void WorldSession::HandleGossipHelloOpcode(WorldPacket& recvData)
     if (!sConditionMgr->IsObjectMeetToConditions(_player, unit, gossipConditions))
         return;
 
+    if (unit->HasNpcFlag(UNIT_NPC_FLAG_SPIRITHEALER) &&
+        !sScriptMgr->OnPlayerCanContinueSpiritHealerInteraction(_player, unit))
+        return;
+
     // set faction visible if needed
     if (FactionTemplateEntry const* factionTemplateEntry = sFactionTemplateStore.LookupEntry(unit->GetFaction()))
         _player->GetReputationMgr().SetVisible(factionTemplateEntry);
@@ -252,6 +256,9 @@ void WorldSession::HandleSpiritHealerActivateOpcode(WorldPacket& recvData)
         LOG_DEBUG("network", "WORLD: HandleSpiritHealerActivateOpcode - Unit ({}) not found or you can not interact with him.", guid.ToString());
         return;
     }
+
+    if (!sScriptMgr->OnPlayerCanContinueSpiritHealerInteraction(_player, unit))
+        return;
 
     // remove fake death
     if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
