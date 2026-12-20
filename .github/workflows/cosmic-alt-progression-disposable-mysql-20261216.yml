@@ -49,8 +49,8 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "8bec24642854d81cd5fca07f2bbae4e081f2660f"
-                  assert pins["earned"] == "308c33236b3f8cae78b887d3db552c44856dd186"
+                  assert pins["trustwriter"] == pins["core"] == "6847b1ad1a05b37896eb4bbf6e6b386ef315cbfa"
+                  assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "fb8b1a7bbdd5f2a09010534f06f6675c8ce1f5ba"
               if "trustcheck" in pins:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
@@ -248,8 +248,8 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C earned rev-parse HEAD)" = 308c33236b3f8cae78b887d3db552c44856dd186
-          test "$(git -C earned hash-object src/IndividualProgressionForwardEvidence.h)" = 3a6854473bb1b98f4103b9edc37eb2002147df3a
+          test "$(git -C earned rev-parse HEAD)" = 4f08bb303c0bd9b091fb26c47be769f61e3e32cf
+          test "$(git -C earned hash-object src/IndividualProgressionForwardEvidence.h)" = cb850630a11606b6cf748b292e4633926684808d
           test "$(git -C earned hash-object src/IndividualProgressionForwardReadSql.h)" = 57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9
           test "$(git -C earned hash-object tests/alt_forward_read.cpp)" = 3ce744fa5bb57f717df97d7e933ed4f867f6344e
           test "$(git -C earned hash-object src/IndividualProgressionForwardBaseline.h)" = 234b2575a0e289fd23bca186377da7d89fde35b3
@@ -340,10 +340,12 @@ jobs:
           INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
             (72001,42,'TrustA',1,1,0,60,1000,'',0,0),(72002,42,'TrustB',1,1,0,60,1000,'',0,0),
             (72003,43,'TrustC',1,1,0,60,2000,'',0,0);
-          INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,66007,1),(72002,66004,1);
+          INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,66007,1);
           INSERT INTO character_settings(guid,source,data) VALUES (72001,'ip_paid_expansion','0 0 0 1 0 0 0 0 ');
           GRANT DELETE ON ip_trust_writer_harness.character_queststatus TO 'trustwriter'@'127.0.0.1';
           GRANT DELETE ON ip_trust_writer_harness.character_queststatus TO 'trustwriter'@'localhost';
+          GRANT DELETE ON ip_trust_writer_harness.character_queststatus_rewarded TO 'trustwriter'@'127.0.0.1';
+          GRANT DELETE ON ip_trust_writer_harness.character_queststatus_rewarded TO 'trustwriter'@'localhost';
           INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES (72002,42,7,1,'fixture-independent-legacy',9,90,0);
           INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES
             (0,1,0,1,4,0,91,'fixture-domain','synthetic',89),
