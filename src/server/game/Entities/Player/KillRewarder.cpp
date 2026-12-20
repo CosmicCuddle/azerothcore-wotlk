@@ -221,6 +221,9 @@ void KillRewarder::_RewardKillCredit(Player* player)
                     player->IsAtLootRewardDistance(target)};
                 observation.sourceEntry=target->GetEntry();
                 observation.questKill=questCredit;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+                player->ObserveAltNokhorCredit(observation);
+#endif
                 sScriptMgr->OnPlayerAltNaturalOriginObservation(player,observation);
             }
             player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE_TYPE, target->GetCreatureType(), 1, target);

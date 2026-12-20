@@ -530,6 +530,9 @@ void Player::AddQuest(Quest const* quest, Object* questGiver)
         return;
 
     uint32 quest_id = quest->GetQuestId();
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(quest_id);
+#endif
 
     // if not exist then created with set uState == NEW and rewarded=false
     QuestStatusData& questStatusData = m_QuestStatus[quest_id];
@@ -662,6 +665,9 @@ void Player::CompleteQuest(uint32 quest_id)
 
 void Player::IncompleteQuest(uint32 quest_id)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(quest_id);
+#endif
     if (quest_id)
     {
         SetQuestStatus(quest_id, QUEST_STATUS_INCOMPLETE);
@@ -996,6 +1002,10 @@ void Player::RewardQuestWithOrigin(Quest const* quest, uint32 reward, Object* qu
 
 void Player::SetRewardedQuest(uint32 quest_id)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    if (!_altNativeQuest || _altNativeQuest->quest!=quest_id || !IsAltNativeQuestOwner())
+        InvalidateAltNokhorRoute(quest_id);
+#endif
     m_RewardedQuests.insert(quest_id);
     m_RewardedQuestsSave[quest_id] = true;
 #ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
@@ -1005,6 +1015,9 @@ void Player::SetRewardedQuest(uint32 quest_id)
 
 void Player::FailQuest(uint32 questId)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(questId);
+#endif
     if (Quest const* quest = sObjectMgr->GetQuestTemplate(questId))
     {
         QuestStatus qStatus = GetQuestStatus(questId);
@@ -1064,6 +1077,9 @@ void Player::FailQuestsOnDeath()
 
 void Player::AbandonQuest(uint32 questId)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(questId);
+#endif
     if (Quest const* quest = sObjectMgr->GetQuestTemplate(questId))
     {
         // It will Destroy quest items on quests abandons.
@@ -1662,6 +1678,12 @@ void Player::SetQuestStatus(uint32 questId, QuestStatus status, bool update /*= 
 
 void Player::RemoveActiveQuest(uint32 questId, bool update /*= true*/)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    // The validated reward's own removal precedes the pre-save observation.
+    // Other removals cannot preserve the transient route.
+    if (!_altNativeQuest || _altNativeQuest->quest!=questId || !IsAltNativeQuestOwner())
+        InvalidateAltNokhorRoute(questId);
+#endif
     QuestStatusMap::iterator itr = m_QuestStatus.find(questId);
     if (itr != m_QuestStatus.end())
     {
@@ -1680,6 +1702,9 @@ void Player::RemoveActiveQuest(uint32 questId, bool update /*= true*/)
 
 void Player::RemoveRewardedQuest(uint32 questId, bool update /*= true*/)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(questId);
+#endif
     RewardedQuestSet::iterator rewItr = m_RewardedQuests.find(questId);
     if (rewItr != m_RewardedQuests.end())
     {

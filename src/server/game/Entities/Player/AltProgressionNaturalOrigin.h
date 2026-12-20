@@ -78,6 +78,12 @@ namespace Acore::AltProgressionNaturalOrigin
         bool Valid() const
         { return eyeGuid && bodyGuid && eyeGuid!=bodyGuid && eyeSpawn && bodySpawn && map==531 && instance; }
     };
+    // Same-attachment ordered raw route facts. Not a durable attempt,
+    // canonical spawn, commissioned baseline or intervention certificate.
+    struct NokhorTrailFacts
+    {
+        std::uint64_t epoch=0,acceptGiver=0,creditedVictim=0;
+    };
     struct Observation
     {
         Path path=Path::Unknown;
@@ -90,6 +96,7 @@ namespace Acore::AltProgressionNaturalOrigin
         std::uint32_t sourceEntry=0;
         std::optional<QuestKillFacts> questKill{};
         std::optional<CthunStart> cthunStart{};
+        std::optional<NokhorTrailFacts> nokhorTrail{};
     };
     constexpr bool IsQuestMilestone(std::uint32_t id)
     {
@@ -197,6 +204,61 @@ namespace Acore::AltProgressionNaturalOrigin
         }
         std::vector<Recipient> const* Completed() const
         {return terminal && !invalid ? &recipients : nullptr;}
+    };
+    // Bounded native sequence: only the actual validated manual acceptance,
+    // exact native counter increment, and original turn-in may correlate.
+    // Owner and quest mutation invalidation are supplied by Player.
+    class NokhorTrail
+    {
+        std::uint32_t guid=0,account=0;
+        NokhorTrailFacts facts{};
+    public:
+        void Reset() {guid=account=0;facts={};}
+        bool Accept(Observation const& o,std::uint64_t epoch)
+        {
+            Reset();
+            if (!epoch || !o.guid || !o.account || o.path!=Path::ClientQuestAccept ||
+                o.kind!=Kind::Quest || o.milestoneId!=108744 || o.sourceEntry!=15693 ||
+                !o.sourceGuid || o.map!=1 || o.instance || !o.normalRecipient || !o.questAccept)
+                return false;
+            auto const& f=*o.questAccept;
+            if (!f.priorStatusAbsent || !f.priorLogAbsent || !f.priorRewardAbsent ||
+                !f.priorObjectiveRowAbsent || !f.activeIncompleteAfter || !f.objectiveRowAfter ||
+                f.exploredAfter || f.playerCreditAfter || f.reputationObjective || f.moneyObjective || f.sourceSpell ||
+                f.requiredNpcOrGo[0]!=15818 || f.requiredNpcOrGoCounts[0]!=1)
+                return false;
+            for (std::size_t i=0;i<f.requiredItemIds.size();++i)
+                if (f.requiredItemIds[i] || f.requiredItemCounts[i] || f.itemsOwnedBefore[i] || f.itemCreditAfter[i])
+                    return false;
+            for (std::size_t i=0;i<f.requiredNpcOrGo.size();++i)
+                if (f.npcOrGoCreditAfter[i] || (i && (f.requiredNpcOrGo[i] || f.requiredNpcOrGoCounts[i])))
+                    return false;
+            guid=o.guid;account=o.account;facts={epoch,o.sourceGuid,0};
+            return true;
+        }
+        bool Credit(Observation const& o,std::uint64_t epoch)
+        {
+            if (!facts.epoch || facts.creditedVictim || epoch!=facts.epoch ||
+                o.guid!=guid || o.account!=account || o.path!=Path::RewardedQuestKillCredit ||
+                o.kind!=Kind::Quest || o.milestoneId!=108744 || o.sourceEntry!=15818 ||
+                !o.sourceGuid || o.map!=1 || o.instance || !o.normalRecipient || !o.recipientEligible ||
+                !o.questKill || !IsNokhorCredit(o.milestoneId,o.sourceEntry,o.questKill->creatureEntry,
+                    o.questKill->objectiveIndex,o.questKill->previousCount,o.questKill->currentCount,o.questKill->requiredCount))
+            {Reset();return false;}
+            facts.creditedVictim=o.sourceGuid;
+            return true;
+        }
+        std::optional<NokhorTrailFacts> Take(Observation const& o,std::uint64_t epoch)
+        {
+            auto const saved=facts;
+            bool const valid=saved.epoch && saved.creditedVictim && saved.epoch==epoch &&
+                o.guid==guid && o.account==account && o.path==Path::ClientQuestBeforeSave &&
+                o.kind==Kind::Quest && o.milestoneId==108744 && o.sourceEntry==15693 &&
+                o.sourceGuid==saved.acceptGiver && o.map==1 && !o.instance &&
+                o.normalRecipient && o.recipientEligible;
+            Reset(); // one shot, including mismatched or replayed turn-in
+            return valid?std::optional<NokhorTrailFacts>{saved}:std::nullopt;
+        }
     };
     // A path observation has no durable objective/encounter provenance.
     // No caller can promote it to earned authority, even after restart.

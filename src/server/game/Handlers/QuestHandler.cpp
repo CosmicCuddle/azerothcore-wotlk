@@ -221,7 +221,13 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& recvData)
                 // counters or ordinary acceptance with trusted provenance.
                 // This path is not an ordinary completion candidate.
                 if (facts.objectiveRowAfter && facts.activeIncompleteAfter)
+                {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+                    if (questId==108744)
+                        _player->ObserveAltNokhorAccept(accepted);
+#endif
                     sScriptMgr->OnPlayerAltNaturalOriginObservation(_player,accepted);
+                }
             }
 
             if (quest->HasFlag(QUEST_FLAGS_PARTY_ACCEPT))

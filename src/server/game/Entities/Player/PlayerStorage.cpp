@@ -7803,6 +7803,44 @@ bool Player::IsAltNativeQuestOwner() const
         !IsBeingTeleportedNear() && !IsBeingTeleportedFar();
 }
 
+bool Player::AltNokhorPrerequisitesPresent() const
+{
+    // Source-reviewed IP quest conditions, raw current status only.
+    // This is not proof that the prerequisites were naturally earned.
+    return (GetQuestRewardStatus(8743) || GetQuestRewardStatus(108743)) &&
+        GetQuestRewardStatus(108745) && GetQuestRewardStatus(108746) && GetQuestRewardStatus(108747);
+}
+
+void Player::InvalidateAltNokhorRoute(uint32 quest)
+{
+    if (quest==8743 || quest==108743 || (quest>=108744 && quest<=108747) ||
+        quest==108850 || quest==108855)
+        _altNokhorTrail.Reset();
+}
+
+void Player::ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observation const& observation)
+{
+    _altNokhorTrail.Reset();
+    auto owner=AltRewardOwner();
+    if (owner.Valid() && GetSession()->GetPlayer()==this && IsInWorld() &&
+        observation.guid==owner.guid && observation.account==owner.account &&
+        AltNokhorPrerequisitesPresent())
+        (void)_altNokhorTrail.Accept(observation,owner.epoch);
+}
+
+void Player::ObserveAltNokhorCredit(Acore::AltProgressionNaturalOrigin::Observation const& observation)
+{
+    auto owner=AltRewardOwner();
+    if (!owner.Valid() || GetSession()->GetPlayer()!=this || !IsInWorld() ||
+        observation.guid!=owner.guid || observation.account!=owner.account ||
+        !AltNokhorPrerequisitesPresent())
+    {
+        _altNokhorTrail.Reset();
+        return;
+    }
+    (void)_altNokhorTrail.Credit(observation,owner.epoch);
+}
+
 void Player::ObserveAltNativeQuestBeforeSave(Acore::AltProgressionNaturalOrigin::Observation const& observation)
 {
     namespace N=Acore::AltProgressionNaturalOrigin;
@@ -7828,6 +7866,13 @@ void Player::ObserveAltNativeQuestBeforeSave(Acore::AltProgressionNaturalOrigin:
     auto pending=observation;
     pending.path=N::Path::ClientQuestBeforeSave;
     pending.recipientEligible=true; // native reward status only
+    if (pending.milestoneId==108744)
+    {
+        if (AltNokhorPrerequisitesPresent())
+            pending.nokhorTrail=_altNokhorTrail.Take(pending,owner.epoch);
+        else
+            _altNokhorTrail.Reset();
+    }
     // Diagnostic boundary; MayCertify remains false. No trusted
     // request is manufactured from this event or from the dirty flag.
     sScriptMgr->OnPlayerAltNaturalOriginObservation(this,pending);

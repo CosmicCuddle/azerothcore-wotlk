@@ -144,6 +144,35 @@ int main()
     credit.sourceEntry=15818;
     credit.questKill=QuestKillFacts{15818,0,0,1,1};
     assert(!IsOrdinaryPathCandidate(credit) && !MayCertify(credit));
+    // Exact transient route is one-shot and never grants authority.
+    Observation accept{Path::ClientQuestAccept,Kind::Quest,10,42,108744,123,1,0,true,false};
+    accept.sourceEntry=15693;
+    accept.questAccept.emplace();
+    auto& f=*accept.questAccept;
+    f.priorStatusAbsent=f.priorLogAbsent=f.priorRewardAbsent=f.priorObjectiveRowAbsent=true;
+    f.activeIncompleteAfter=f.objectiveRowAfter=true;
+    f.requiredNpcOrGo[0]=15818; f.requiredNpcOrGoCounts[0]=1;
+    auto turn=accept;
+    turn.path=Path::ClientQuestBeforeSave; turn.recipientEligible=true; turn.questAccept.reset();
+    credit.map=1;credit.instance=0;credit.sourceGuid=555;
+    NokhorTrail trail;
+    assert(!trail.Take(turn,7));
+    assert(trail.Accept(accept,7));
+    assert(!trail.Take(turn,7)); // no actual kill observation
+    assert(trail.Accept(accept,7) && trail.Credit(credit,7));
+    assert(!trail.Take(turn,8)); // successor attachment
+    assert(trail.Accept(accept,7) && trail.Credit(credit,7));
+    auto observed=trail.Take(turn,7);
+    assert(observed && observed->epoch==7 && observed->acceptGiver==123 && observed->creditedVictim==555);
+    turn.nokhorTrail=observed;
+    assert(!MayCertify(turn) && !IsOrdinaryPathCandidate(turn) && !trail.Take(turn,7));
+    assert(trail.Accept(accept,7));
+    trail.Reset();
+    assert(!trail.Credit(credit,7));
+    auto stale=accept; stale.questAccept->priorObjectiveRowAbsent=false;
+    assert(!trail.Accept(stale,7));
+    assert(trail.Accept(accept,7)); auto wrong=credit; wrong.guid=11;
+    assert(!trail.Credit(wrong,7) && !trail.Take(turn,7));
     auto raidCredit=b; raidCredit.path=Path::RewardedCreatureKill;
     raidCredit.milestoneId=15727; raidCredit.map=531; raidCredit.instance=7; raidCredit.sourceGuid=222;
     CthunStart start{111,222,11,22,531,7,0};

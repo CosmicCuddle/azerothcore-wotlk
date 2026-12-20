@@ -1101,6 +1101,9 @@ class Player : public Unit, public GridObject<Player>
     // and other member destruction, not merely while a session is attached.
     std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _characterWriteLease;
     friend class WorldSession;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    friend class KillRewarder;
+#endif
     friend class CinematicMgr;
     friend void Item::AddToUpdateQueueOf(Player* player);
     friend void Item::RemoveFromUpdateQueueOf(Player* player);
@@ -2961,6 +2964,11 @@ protected:
         bool preSave=false, observed=false;
     };
     std::optional<AltNativeQuestTurnIn> _altNativeQuest;
+    Acore::AltProgressionNaturalOrigin::NokhorTrail _altNokhorTrail;
+    void ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observation const& observation);
+    void ObserveAltNokhorCredit(Acore::AltProgressionNaturalOrigin::Observation const& observation);
+    void InvalidateAltNokhorRoute(uint32 quest);
+    bool AltNokhorPrerequisitesPresent() const;
     void RewardQuestFromValidatedClient(Quest const* quest,uint32 reward,Object* giver);
     bool IsAltNativeQuestOwner() const;
     void ObserveAltNativeQuestBeforeSave(Acore::AltProgressionNaturalOrigin::Observation const& observation);
