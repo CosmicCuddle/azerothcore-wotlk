@@ -365,7 +365,17 @@ namespace Acore::AltProgressionTrustedSave
     // the submission gate, verified canonical producer and writer exclusion.
     // All statements must execute in ONE checked transaction, never separately.
     // No automatic retry on an uncertain outcome.
-    inline std::optional<SettlementPlan> BuildRecipientSettlement(Settlement const& x)
+    // Typed candidate input for the exact native rewarded-row mutations.
+    // Marker must be a new dirty reward; quest source can be an actual new
+    // reward or an independently verified earlier active source. Neither
+    // flag establishes native provenance or attests to actual dirty state.
+    struct NativeSourceMarkerSave
+    {
+        Settlement settlement;
+        bool sourceAlreadyPersisted=false;
+    };
+    inline std::optional<SettlementPlan> BuildRecipientSettlementImpl(Settlement const& x,
+        bool nativeRewardRows,bool sourceAlreadyPersisted)
     {
         auto const& c=x.credit; auto const& s=c.start; auto const& o=s.occurrence;
         auto pending=BuildRecipientCredit(c);
@@ -397,7 +407,39 @@ namespace Acore::AltProgressionTrustedSave
             " AND event_id="+Number(o.eventId)+") OR attempt_id="+Number(c.attempt)+"))";
         auto beforeHead=x.previousEvents?head(x.previousHeadRevision):
             "NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE "+identity+")";
-        auto pre=pending->committedProof+" AND "+PersistedSource(s)+" AND "+
+        auto sourceBefore=PersistedSource(s);
+        std::vector<std::string> rewardWrites;
+        if (nativeRewardRows)
+        {
+            auto marker=66000u+o.stage;
+            if ((o.kind==0 && sourceAlreadyPersisted) || (o.kind==1 && o.eventId==marker))
+                return std::nullopt;
+            auto rewardRow=[&](U32 quest)
+            {
+                return "character_queststatus_rewarded WHERE guid="+Number(s.guid)+" AND quest="+Number(quest);
+            };
+            auto writeReward=[&](U32 quest)
+            {
+                rewardWrites.push_back("INSERT IGNORE INTO character_queststatus_rewarded(guid,quest,active) VALUES ("+
+                    Number(s.guid)+","+Number(quest)+",1)");
+            };
+            // Native INSERT IGNORE cannot reactivate an inactive row.
+            // A new marker or source must be absent, not merely inactive.
+            sourceBefore="NOT EXISTS (SELECT 1 FROM "+rewardRow(marker)+")";
+            if (o.kind==1)
+            {
+                if (sourceAlreadyPersisted)
+                    sourceBefore+=" AND EXISTS (SELECT 1 FROM "+rewardRow(o.eventId)+" AND active=1)";
+                else
+                {
+                    sourceBefore+=" AND NOT EXISTS (SELECT 1 FROM "+rewardRow(o.eventId)+")";
+                    writeReward(o.eventId);
+                }
+            }
+            writeReward(marker);
+            sourceBefore+=" AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(s.guid)+")";
+        }
+        auto pre=pending->committedProof+" AND "+sourceBefore+" AND "+
             ScopeNatural(s,x.naturalRevision)+" AND "+beforeHead+" AND "+events(x.previousEvents)+" AND "+absent;
         // First mandatory assertion: invalid revision=0 forces CHECK failure
         // inside this transaction if any captured preimage has changed.
@@ -437,7 +479,31 @@ namespace Acore::AltProgressionTrustedSave
             Number(o.domain)+" AND occurrence_sequence="+Number(s.sequence)+")";
         auto post=RecipientGate(s)+" AND "+PersistedSource(s)+" AND "+completed+" AND "+ScopeNatural(s,next)+
             " AND "+head(next)+" AND "+settled+" AND "+events(ordinal)+" AND "+exactEvent;
+        if (nativeRewardRows)
+        {
+            auto noPurchase=" AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(s.guid)+")";
+            // First CHECK-backed assertion guards original absence before
+            // any native row is inserted. Final event CHECK proves the
+            // new active source/marker and every intermediate transition.
+            post+=noPurchase;
+            std::vector<std::string> writes{writeHead};
+            writes.insert(writes.end(),rewardWrites.begin(),rewardWrites.end());
+            writes.push_back(settle); writes.push_back(advance); writes.push_back(insertEvent);
+            return SettlementPlan{pre,post,std::move(writes)};
+        }
         return SettlementPlan{pre,post,{writeHead,settle,advance,insertEvent}};
+    }
+
+    inline std::optional<SettlementPlan> BuildRecipientSettlement(Settlement const& x)
+    {
+        return BuildRecipientSettlementImpl(x,false,false);
+    }
+
+    // Isolated typed DML candidate; no actual native save/dirty-state
+    // capture, producer attestation, gate-bound executor or reconciliation.
+    inline std::optional<SettlementPlan> BuildNativeSourceMarkerSettlement(NativeSourceMarkerSave const& x)
+    {
+        return BuildRecipientSettlementImpl(x.settlement,true,x.sourceAlreadyPersisted);
     }
 
     struct ScopeSnapshot

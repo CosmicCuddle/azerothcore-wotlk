@@ -171,13 +171,30 @@ static void Test()
     auto qs=T::BuildRecipientSettlement(qsettle); assert(qs);
     // The fixture deliberately lacks the actual rewarded source quest.
     assert(SubmitSettlement(*qs)==R::PreconditionRejected && SubmitSettlement(*qs,true)==R::Uncertain);
-    // Test-only write of a synthetic source row, not a gameplay grant.
-    T::Step source{"NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743)",
-        "INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,8743,1)",
-        "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=1)"};
-    assert(Submit(source)==R::VerifiedCommit);
-    assert(SubmitSettlement(*qs)==R::VerifiedCommit && SubmitSettlement(*qs)==R::PreconditionRejected);
-    assert(Predicate(qs->committedProof));
+    // New bounded candidate: neither source nor hidden marker is
+    // persisted. The actual reward-row writes and event commit together.
+    auto native=T::BuildNativeSourceMarkerSettlement({qsettle,false});
+    auto earlier=T::BuildNativeSourceMarkerSettlement({qsettle,true});
+    assert(native && earlier && Predicate(native->precondition));
+    assert(SubmitSettlement(*earlier)==R::PreconditionRejected);
+    assert(SubmitSettlement(*native,false,true)==R::Uncertain && Predicate(native->precondition));
+    assert(!Predicate(T::PersistedSource(qb)) &&
+        Predicate("NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004))"));
+    // An inactive existing source is not equivalent to absence. Native
+    // INSERT IGNORE would leave it inactive, not reactivate it.
+    T::Step inactive{"NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743)",
+        "INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,8743,0)",
+        "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=0)"};
+    assert(Submit(inactive)==R::VerifiedCommit);
+    assert(SubmitSettlement(*native)==R::PreconditionRejected &&
+        SubmitSettlement(*native,true)==R::Uncertain &&
+        SubmitSettlement(*earlier)==R::PreconditionRejected && Predicate(inactive.committedProof));
+    T::Step cleanup{inactive.committedProof,"DELETE FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=0",inactive.precondition};
+    assert(Submit(cleanup)==R::VerifiedCommit && Predicate(native->precondition));
+    assert(SubmitSettlement(*native)==R::VerifiedCommit &&
+        SubmitSettlement(*native)==R::PreconditionRejected && Predicate(native->committedProof));
+    assert(Predicate(qs->committedProof) && SubmitSettlement(*earlier)==R::PreconditionRejected);
+    std::puts("PASS native typed source and marker writes plus earned settlement in one synthetic transaction; inactive refusal and rollback");
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2 AND"
         " (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72001)=0 AND"
         " (SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72002 AND natural_revision=3)=1 AND"
