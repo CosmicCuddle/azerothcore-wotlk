@@ -189,8 +189,8 @@ static void Test()
     assert(SubmitSettlement(*native)==R::PreconditionRejected &&
         SubmitSettlement(*native,true)==R::Uncertain &&
         SubmitSettlement(*earlier)==R::PreconditionRejected && Predicate(inactive.committedProof));
-    T::Step cleanup{inactive.committedProof,"DELETE FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=0",inactive.precondition};
-    assert(Submit(cleanup)==R::VerifiedCommit && Predicate(native->precondition));
+    T::Step inactiveRewardCleanup{inactive.committedProof,"DELETE FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=0",inactive.precondition};
+    assert(Submit(inactiveRewardCleanup)==R::VerifiedCommit && Predicate(native->precondition));
     assert(SubmitSettlement(*native)==R::VerifiedCommit &&
         SubmitSettlement(*native)==R::PreconditionRejected && Predicate(native->committedProof));
     assert(Predicate(qs->committedProof) && SubmitSettlement(*earlier)==R::PreconditionRejected);
