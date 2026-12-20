@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "eb0024e53873fb8e594d0f45a8e188b80910e69c"
+                  assert pins["trustwriter"] == pins["core"] == "e6924eafd68094d06aee595b8c43e567a7eb868d"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "a5a7e75892f896be00b8cc22c047762d07be7e09"
               if "trustcheck" in pins:
@@ -465,6 +465,12 @@ jobs:
           test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
           test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002')" = 1
+          # The same actual failed-finalization fixture, in a new process.
+          # Preserve the original trigger rejecting state1 acknowledgement.
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --recover-committed-settlement
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=2 AND recovery_at=203 AND character_guid=72002')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002')" = 2
           mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
           seed_trust_writer
           mysql_root ip_trust_writer_harness <<'SQL'
