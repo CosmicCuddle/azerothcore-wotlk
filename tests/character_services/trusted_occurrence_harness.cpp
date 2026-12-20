@@ -595,6 +595,13 @@ static void TestSupplementalOfferInputs()
     assert(snapshot);
     // Capture through the actual candidate helper; inject a change between
     // the two SELECTs. It must refuse rather than replace either snapshot.
+    auto displayed=O::Display::Capture(query,72104,72104,1,1,false);
+    assert(displayed && displayed->Current(query,72104,72104,false));
+    assert(!displayed->Bind(query,0,72104,72104,false) &&
+        !displayed->Bind(query,174005,72105,72104,false) &&
+        !displayed->Bind(query,174005,72104,72104,true));
+    auto displayBound=displayed->Bind(query,174005,72104,72104,false);
+    assert(displayBound && O::Matches(query,*displayBound,174005,72104,72104,false));
     auto original=O::CaptureBound(query,174002,72104,72104,1,1,false);
     assert(original && O::Matches(query,*original,174002,72104,72104,false));
     assert(!O::Matches(query,*original,174003,72104,72104,false));
@@ -613,12 +620,17 @@ static void TestSupplementalOfferInputs()
     };
     assert(!O::CaptureBound(raceQuery,174004,72104,72104,1,1,false) && reads==3);
     assert(!O::Matches(query,*original,174002,72104,72104,false));
+    assert(!displayed->Current(query,72104,72104,false) &&
+        !displayed->Bind(query,174006,72104,72104,false));
+    assert(!O::Matches(query,*displayBound,174005,72104,72104,false));
     T::Step restore{
         "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72106 AND revision=2)",
         "UPDATE ip_alt_trust_scope SET revision=1 WHERE scope_kind=2 AND scope_id=72106 AND revision=2",
         "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72106 AND revision=1)"};
     assert(Submit(restore)==R::VerifiedCommit && O::Matches(query,*original,174002,72104,72104,false));
     std::puts("PASS combined confirmation capture refuses inter-read drift, no replacement snapshot; synthetic only");
+    assert(displayed->Current(query,72104,72104,false));
+    std::puts("PASS immutable displayed evidence binds only matching confirmation and refuses stale display; synthetic only");
     auto bound=E::BindForwardOffer(174001,72104,72104,1,1,*snapshot,*inputs,false);
     assert(bound && Predicate("1"+bound->For(174001,72104,72104,false)) &&
         !E::BindForwardOffer(174001,72105,72104,1,1,*snapshot,*inputs,false));
@@ -626,6 +638,7 @@ static void TestSupplementalOfferInputs()
     {
         assert(Submit(mutate)==R::VerifiedCommit && !Predicate(*exact) &&
             !Predicate("1"+bound->For(174001,72104,72104,false)));
+        assert(!displayed->Bind(query,174006,72104,72104,false));
         assert(Submit(restore)==R::VerifiedCommit && Predicate(*exact));
     };
     auto oldPreference="EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid=72104 AND revision=1)";
