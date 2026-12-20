@@ -47,9 +47,9 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "0d7c7e3377ec9465a62c3aea0520ad5b7316d0b4"
+                  assert pins["trustwriter"] == pins["core"] == "0df582f019ca67e399d093e4a44935b71bc8b181"
                   assert pins["earned"] == "308c33236b3f8cae78b887d3db552c44856dd186"
-                  assert pins["ip"] == "67d16369c4bed0c2937a3810e61b6037c1531fa2"
+                  assert pins["ip"] == "df6f50c9486633320cb2da464b7d384600ca9060"
               if "trustcheck" in pins:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "policycheck" in pins:
@@ -721,7 +721,7 @@ jobs:
           echo 'PASS five database test programs and one fixture-only recovery command (controlled process boundaries and dedicated connection kill; not a production crash or network partition)'
           # Fresh hosted runner is discarded after the job; no live DB cleanup.
       - name: Isolated runtime and exact diagnostic origin syntax checks (no worldserver build)
-        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'origin'
+        if: steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'origin' || steps.pins.outputs.mode == 'trustwriter'
         env:
           TEST_MODE: ${{ steps.pins.outputs.mode }}
           PIN_ORIGIN: ${{ steps.pins.outputs.earnedcore }}
@@ -786,10 +786,18 @@ jobs:
               del args[output:output+2]
               args.remove("-c")
               args.append("-fsyntax-only")
+              if os.environ["TEST_MODE"] == "trustwriter":
+                  args.extend(["-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1",
+                      "-I"+str(pathlib.Path(os.environ["GITHUB_WORKSPACE"],"earned","src"))])
               assert pathlib.Path(e["directory"]).resolve().is_relative_to(build)
               print("SYNTAX CHECK",relative,flush=True)
               result = subprocess.run(args,cwd=e["directory"],text=True,capture_output=True,timeout=300)
               return relative,result.returncode,result.stdout,result.stderr
+          if os.environ["TEST_MODE"] == "trustwriter":
+              relative,code,out,err=check("modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp")
+              print(out,err,sep="\n")
+              print("PASS" if code==0 else "FAIL","isolated forward confirmation callback syntax",flush=True)
+              raise SystemExit(code)
           if os.environ["TEST_MODE"] == "runtime":
               with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                   results=list(pool.map(check,sources))
