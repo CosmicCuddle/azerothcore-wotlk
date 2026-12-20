@@ -56,6 +56,9 @@ jobs:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "policycheck" in pins:
                   assert pins["policycheck"] == pins["earned"] == "50085133a18164d16ef3f9845de5e546db6f867c"
+              if "naxx" in pins and "backupcheck" not in pins:
+                  assert pins["core"] == "ddead98be68e5f489a8768f791693afc4c8e12b7"
+                  assert pins["naxx"] == "3ce4f4c8392c351fd796892527e28bd6f12187bd"
               if "backupcheck" in pins:
                   assert pins["core"] == pins["backupcheck"] == "fa4e3035b337ca375c96b68f1c444d0e3b7f1b33"
                   assert pins["naxx"] == "78105b65a8e615141b7a1ac739b6cb514162a72d"
