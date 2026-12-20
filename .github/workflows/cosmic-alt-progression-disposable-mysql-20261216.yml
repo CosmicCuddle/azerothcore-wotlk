@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "244af663a16d129e28fba8ea6fded3a599abc0c1"
+                  assert pins["trustwriter"] == pins["core"] == "3b63d8498af042521ea57343f74e65cc1a04b2d3"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "fddcad32baac02fd0e598b07f39f17418508f1e9"
               if "trustcheck" in pins:
@@ -254,6 +254,15 @@ jobs:
           test "$(git -C earned hash-object tests/alt_forward_read.cpp)" = 3ce744fa5bb57f717df97d7e933ed4f867f6344e
           test "$(git -C earned hash-object src/IndividualProgressionForwardBaseline.h)" = 234b2575a0e289fd23bca186377da7d89fde35b3
           test "$(git -C earned hash-object tests/alt_forward_baseline.cpp)" = b9c11e71ddbba7aeac8707fe545c000aaccc5320
+          # Native Core must use the exact reviewed IP decoder and receipt policy, not a divergent interpretation.
+          codec="$GITHUB_WORKSPACE/core/src/server/game/Entities/Player/AltProgressionCodec"
+          cmp "$codec/IndividualProgressionForwardBaseline.h" "$GITHUB_WORKSPACE/earned/src/IndividualProgressionForwardBaseline.h"
+          cmp "$codec/IndividualProgressionReceiptPolicy.h" "$GITHUB_WORKSPACE/earned/src/IndividualProgressionReceiptPolicy.h"
+          cmp "$codec/IndividualProgressionReceiptPolicy.h" "$GITHUB_WORKSPACE/ip/src/IndividualProgressionReceiptPolicy.h"
+          for compiler in g++ clang++-18; do
+            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic -I"$GITHUB_WORKSPACE/core/src/server/database/Database" "$GITHUB_WORKSPACE/core/tests/character_services/alt_nokhor_commission.cpp" -o "$RUNNER_TEMP/alt_nokhor_commission"
+            timeout 30 "$RUNNER_TEMP/alt_nokhor_commission"
+          done
           for compiler in g++ clang++-18; do
             for test in alt_forward_baseline; do
               "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/earned/tests/$test.cpp" -o "$RUNNER_TEMP/$test"
