@@ -4,6 +4,7 @@
 #include "IndividualProgressionForwardBaseline.h"
 #include "IndividualProgressionForwardReadSql.h"
 #include "IndividualProgressionForwardAssertionSql.h"
+#include "IndividualProgressionForwardOfferSql.h"
 #include "IndividualProgressionProtectedPurchaseSql.h"
 #include "DatabaseEnv.h"
 #include "QueryResult.h"
@@ -515,8 +516,11 @@ static void TestForwardAllServices()
         auto snap=S::Read([](std::string const& sql){return CharacterDatabase.Query(sql);},
             quote.buyerGuid,quote.account,1,1);
         assert(snap && snap->evidence.characters.size()==3);
-        auto evidence=E::BindForward(quote.operationId,quote.buyerGuid,quote.account,1,1,*snap,single);
-        assert(evidence);
+        auto inputs=IndividualProgressionForwardOffer::Inputs::Capture(
+            [](std::string const& sql){return CharacterDatabase.Query(sql);},quote.buyerGuid,quote.account);
+        assert(inputs);
+        auto evidence=E::BindForwardOffer(quote.operationId,quote.buyerGuid,quote.account,1,1,*snap,*inputs,single);
+        assert(evidence && Predicate("1"+evidence->For(quote.operationId,quote.buyerGuid,quote.account,single)));
         std::optional<X::ReferenceSelectionGuard> guard;
         if (!single)
         {
@@ -574,6 +578,58 @@ static void TestForwardAllServices()
     std::puts("PASS all five forward-bound paid services and exact sequential entitlements; synthetic only");
 }
 
+// Run after all-service settlement: no new purchase or authority is created.
+// Each mutation affects only disposable rows and must invalidate the prior
+// captured supplementary predicate. Restore the exact old value between cases.
+static void TestSupplementalOfferInputs()
+{
+    namespace O=IndividualProgressionForwardOffer;
+    namespace E=IndividualProgressionEarnedAuthority::EvidencePredicate;
+    namespace S=IndividualProgressionEarnedAuthority::Forward::Sql;
+    auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+    auto inputs=O::Inputs::Capture(query,72104,72104);
+    assert(inputs && !O::Inputs::Capture(query,72104,72105));
+    auto exact=inputs->Exact(72104,72104);
+    assert(exact && Predicate(*exact) && !inputs->Exact(72105,72104));
+    auto snapshot=S::Read(query,72104,72104,1,1);
+    assert(snapshot);
+    auto bound=E::BindForwardOffer(174001,72104,72104,1,1,*snapshot,*inputs,false);
+    assert(bound && Predicate("1"+bound->For(174001,72104,72104,false)) &&
+        !E::BindForwardOffer(174001,72105,72104,1,1,*snapshot,*inputs,false));
+    auto check=[&](T::Step const& mutate,T::Step const& restore)
+    {
+        assert(Submit(mutate)==R::VerifiedCommit && !Predicate(*exact) &&
+            !Predicate("1"+bound->For(174001,72104,72104,false)));
+        assert(Submit(restore)==R::VerifiedCommit && Predicate(*exact));
+    };
+    auto oldPreference="EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid=72104 AND revision=1)";
+    auto newPreference="EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid=72104 AND revision=2)";
+    check({oldPreference,"UPDATE ip_alt_reference SET revision=2 WHERE buyer_guid=72104 AND revision=1",newPreference},
+        {newPreference,"UPDATE ip_alt_reference SET revision=1 WHERE buyer_guid=72104 AND revision=2",oldPreference});
+    auto oldReceipt="EXISTS (SELECT 1 FROM character_settings WHERE guid=72106 AND BINARY data=BINARY '1 0 0 1 25000000 1799999999 0 0 ')";
+    auto newReceipt="EXISTS (SELECT 1 FROM character_settings WHERE guid=72106 AND BINARY data=BINARY '1 0 0 1 25000000 1799999998 0 0 ')";
+    check({oldReceipt,"UPDATE character_settings SET data='1 0 0 1 25000000 1799999998 0 0 ' WHERE guid=72106 AND source='ip_paid_expansion'",newReceipt},
+        {newReceipt,"UPDATE character_settings SET data='1 0 0 1 25000000 1799999999 0 0 ' WHERE guid=72106 AND source='ip_paid_expansion'",oldReceipt});
+    auto oldLevel="EXISTS (SELECT 1 FROM characters WHERE guid=72106 AND level=70)";
+    auto newLevel="EXISTS (SELECT 1 FROM characters WHERE guid=72106 AND level=69)";
+    check({oldLevel,"UPDATE characters SET level=69 WHERE guid=72106 AND level=70",newLevel},
+        {newLevel,"UPDATE characters SET level=70 WHERE guid=72106 AND level=69",oldLevel});
+    auto noObjective="NOT EXISTS (SELECT 1 FROM character_queststatus WHERE guid=72104 AND quest=108744)";
+    auto objective="EXISTS (SELECT 1 FROM character_queststatus WHERE guid=72104 AND quest=108744 AND mobcount1=1)";
+    check({noObjective,"INSERT INTO character_queststatus(guid,quest,status,mobcount1) VALUES (72104,108744,3,1)",objective},
+        {objective,"DELETE FROM character_queststatus WHERE guid=72104 AND quest=108744 AND mobcount1=1",noObjective});
+    // Inactive reward history is absent from the active-only forward reader.
+    // Prove it independently invalidates the original supplemental input set.
+    T::Step inactive{
+        "NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72106 AND quest=108744)",
+        "INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72106,108744,0)",
+        "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72106 AND quest=108744 AND active=0)"};
+    assert(Submit(inactive)==R::VerifiedCommit && !Predicate(*exact));
+    auto forwardOnly=IndividualProgressionForwardAssertion::Build(72104,72104,1,1,*snapshot);
+    assert(forwardOnly && Predicate(*forwardOnly) && !Predicate("1"+bound->For(174001,72104,72104,false)));
+    std::puts("PASS supplemental offer receipt/preference/level/objective/inactive reward drift refusal; synthetic only");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
@@ -585,5 +641,6 @@ int main(int argc,char** argv)
     Test();
     TestForwardPayment();
     TestForwardAllServices();
+    TestSupplementalOfferInputs();
     CharacterDatabase.Close(); MySQL::Library_End(); return 0;
 }
