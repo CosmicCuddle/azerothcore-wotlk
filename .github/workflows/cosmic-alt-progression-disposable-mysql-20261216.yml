@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "bc30d985d3a9ab7297f8f096aa625a675053f2d1"
+                  assert pins["trustwriter"] == pins["core"] == "47912731e644b67998488f1faff2e6501da90375"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "fb8b1a7bbdd5f2a09010534f06f6675c8ce1f5ba"
               if "trustcheck" in pins:
@@ -358,6 +358,14 @@ jobs:
             (101,72001,42,1,1,0x0062617365FF,'fixture-a',90,1,1),
             (102,72002,42,1,1,0x0062617365FF,'fixture-b',90,1,1),
             (103,72003,43,1,1,0x0062617365FF,'fixture-c',90,1,1);
+          DELIMITER //
+          CREATE TRIGGER fixture_reject_registration BEFORE INSERT ON ip_alt_trusted_attempt FOR EACH ROW
+          BEGIN
+            IF NEW.character_guid=72003 AND NEW.allocation_domain=91 AND NEW.fresh_start=0x666978747572652d696e6a65637465642d726567697374726174696f6e2d6661696c757265 THEN
+              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture registration submission rejected';
+            END IF;
+          END//
+          DELIMITER ;
           SQL
           CONN="127.0.0.1;$port;trustwriter;trustwriter;ip_trust_writer_harness"
           export COSMIC_TEST_RESTORE_DOMAIN="$(python3 core/tests/character_services/restore_domain_registry_fixture.py)"
