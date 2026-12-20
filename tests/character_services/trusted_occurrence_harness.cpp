@@ -880,9 +880,48 @@ static void TestAbandonedOccurrenceRecovery()
     auto id=Lookup(start); assert(id);
     T::RecipientStart recipient{start,id,102,1,90,201,5,7,200,72002,42,1,
         std::string("\0base\xFF",6),"fixture-b","fixture-abandoned-recipient"};
-    auto allocate=T::BuildRecipientAllocation(recipient);
-    assert(allocate && Submit(*allocate)==R::VerifiedCommit);
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    auto owner=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
+    assert(owner.Allowed());
+    recipient.epoch=owner.token.epoch;
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::VerifiedCommit);
     auto attempt=RecipientId(recipient); assert(attempt);
+    // Disposable DB BEFORE INSERT trigger refuses this one exact fixture
+    // recipient. The outer predicate really passes and the protected lane
+    // submits once; absence after execution is NOT retry permission.
+    T::RecipientStart failing{start,id,103,1,90,201,5,8,200,72003,43,1,
+        std::string("\0base\xFF",6),"fixture-c","fixture-injected-registration-failure"};
+    auto other=CharacterDatabase.AdmitCharacterLoad(failing.guid);
+    assert(other.Allowed());
+    failing.epoch=other.token.epoch;
+    auto candidate=T::BuildRecipientAllocation(failing,true);
+    assert(candidate && Predicate(candidate->precondition));
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(other.token,failing)==R::Uncertain);
+    auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+    assert(T::InspectRecipientRegistration(query,failing).state==T::RegistrationInspection::Missing);
+    // Change the rejected payload to one the trigger would accept. The
+    // entire original occurrence remains held, not merely its payload.
+    auto replacement=failing; replacement.freshStart="fixture-replacement-refused";
+    auto replacementPlan=T::BuildRecipientAllocation(replacement,true);
+    assert(replacementPlan && Predicate(replacementPlan->precondition));
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(other.token,replacement)==R::Unavailable);
+    assert(CharacterDatabase.ReleaseCharacterLoad(other.token)==F::ReleaseResult::Released);
+    auto next=CharacterDatabase.AdmitCharacterLoad(failing.guid);
+    assert(next.Allowed() && next.token.epoch!=other.token.epoch);
+    replacement.epoch=next.token.epoch;
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(next.token,replacement)==R::Unavailable);
+    assert(CharacterDatabase.ReleaseCharacterLoad(next.token)==F::ReleaseResult::Released);
+    // Another already-registered recipient cannot proceed through the
+    // held occurrence either. A normally rejected replay becomes held.
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::Unavailable);
+    assert(RecipientId(recipient)==attempt && !RecipientId(replacement));
+    assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE allocation_domain=91 AND occurrence_sequence="+
+        T::Number(id)+")=1"));
+    std::puts("PASS actual rejected registration submission records sticky occurrence hold; replacement and new owner refused; readback does not clear");
+    // Existing synthetic stopped-realm administrative recovery below
+    // disposes the durable start and its original registered attempt.
+    // This does not clear the in-process hold or enable startup recovery.
     T::OccurrenceInvalidation abandon{realm,start,id,203,"fixture-abandon"};
     assert(!T::BuildOccurrenceInvalidation(abandon)); // active realm is never sufficient
     auto pause=T::BuildScopeSuspension({realm,201,"fixture-restore-pause","fixture-stopped-realm"});
