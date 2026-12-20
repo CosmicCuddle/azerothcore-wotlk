@@ -9,6 +9,17 @@
 #include <string>
 #include <utility>
 
+namespace Acore::AltProgressionTrustedSave
+{
+    // Durable history cursor captured at the original native accept boundary.
+    // No sequence is allocated or authority granted by this read.
+    struct NokhorRetryCursor
+    {
+        std::uint64_t domain=0,generation=0,count=0,lastSequence=0,lastTerminal=0;
+        std::uint32_t guid=0,account=0;
+    };
+}
+
 namespace IndividualProgressionNokhorRouteRead
 {
     using U32=std::uint32_t;
@@ -132,6 +143,7 @@ namespace IndividualProgressionNokhorRouteRead
         U32 policy=0,baselineVersion=0;
         std::string baseline,commissionAudit;
         Preimage route;
+        std::optional<Acore::AltProgressionTrustedSave::NokhorRetryCursor> retryCursor;
     };
     template<class Query> std::optional<PreAccept> CapturePreAccept(
         Query&& query,U32 guid,U32 account,U64 epoch)

@@ -30,6 +30,7 @@
 #ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
 #include "AltProgressionRewardSettlement.h"
 #include "AltProgressionNokhorCommissionGate.h"
+#include "AltProgressionTrustedSaveSql.h"
 #endif
 #include "DisableMgr.h"
 #include "GameEventMgr.h"
@@ -7836,6 +7837,13 @@ std::optional<IndividualProgressionNokhorRouteRead::PreAccept> Player::CaptureAl
     if (!original || !Acore::AltProgressionNokhorCommission::ValidPreAccept(
         *original,owner.guid,owner.account,owner.epoch))
         return std::nullopt;
+    // Read exactly once, before native AddQuest. The eventual protected
+    // allocator must repeat this history predicate, not recapture it later.
+    namespace T=Acore::AltProgressionTrustedSave;
+    original->retryCursor=T::CaptureNokhorRetryCursor(
+        [](std::string const& sql){return CharacterDatabase.Query(sql);},
+        original->domain,original->route.generation,owner.guid,owner.account);
+    if (!T::MatchesNokhorPreAcceptCursor(*original)) return std::nullopt;
     return original;
 }
 
@@ -7856,7 +7864,8 @@ void Player::ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observat
         AltNokhorPrerequisitesPresent() && _altNokhorTrail.Accept(observation,owner.epoch))
     {
         if (original && Acore::AltProgressionNokhorCommission::ValidPreAccept(
-            *original,owner.guid,owner.account,owner.epoch))
+            *original,owner.guid,owner.account,owner.epoch) &&
+            Acore::AltProgressionTrustedSave::MatchesNokhorPreAcceptCursor(*original))
             _altNokhorPreAccept=std::move(original);
     }
 }

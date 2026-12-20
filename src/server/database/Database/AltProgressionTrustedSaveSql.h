@@ -426,15 +426,17 @@ namespace Acore::AltProgressionTrustedSave
     // Prospective retry identity, not a native acceptance or authority proof.
     // A new key requires a newly observed acceptance AND exact uncredited
     // terminal predecessor history. No time, GUID or process-local nonce.
-    struct NokhorRetryCursor
-    {
-        U64 domain=0,generation=0,count=0,lastSequence=0,lastTerminal=0;
-        U32 guid=0,account=0;
-    };
-    inline bool Valid(NokhorRetryCursor const& c)
+     inline bool Valid(NokhorRetryCursor const& c)
     {
         return c.domain && c.generation && c.guid && c.account &&
             ((c.count==0)==(c.lastSequence==0)) && ((c.count==0)==(c.lastTerminal==0)) && c.count<=c.lastSequence;
+    }
+    inline bool MatchesNokhorPreAcceptCursor(IndividualProgressionNokhorRouteRead::PreAccept const& p)
+    {
+        if (!p.retryCursor || !Valid(*p.retryCursor)) return false;
+        auto const& c=*p.retryCursor;
+        return c.domain==p.domain && c.generation==p.route.generation &&
+            c.guid==p.route.guid && c.account==p.route.account;
     }
     inline std::string NokhorHistoryFrom(NokhorRetryCursor const& c)
     {

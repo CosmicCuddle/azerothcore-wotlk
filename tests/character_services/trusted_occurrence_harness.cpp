@@ -1207,6 +1207,12 @@ static void TestNokhorRouteRead(bool retainPending=false)
     assert(cursor && !cursor->count && !cursor->lastSequence);
     auto exactCursor=T::ExactNokhorRetryCursor(*cursor);
     assert(exactCursor && Predicate(*exactCursor));
+    assert(!T::MatchesNokhorPreAcceptCursor(*originalCommission));
+    originalCommission->retryCursor=cursor;
+    assert(T::MatchesNokhorPreAcceptCursor(*originalCommission));
+    auto wrongCommission=*originalCommission;
+    ++wrongCommission.retryCursor->generation;
+    assert(!T::MatchesNokhorPreAcceptCursor(wrongCommission));
     assert(T::BindNokhorRetryIdentity(recipient,*cursor));
     start=recipient.occurrence;
     auto retimed=recipient; ++retimed.epoch; ++retimed.startedAt; ++retimed.occurrence.startedAt;
@@ -1267,10 +1273,10 @@ static void TestNokhorRouteRead(bool retainPending=false)
     auto successor=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
     assert(successor.Allowed());
     nextRequest.epoch=successor.token.epoch;
-    // Same new key but incorrect predecessor count: the in-transaction
-    // guard must rollback even when the outer predicate is bypassed.
+    // Same new key but incorrect predecessor terminal time: the in-
+    // transaction guard must rollback even when outer predicate is bypassed.
     auto staleCursor=*nextCursor;
-    ++staleCursor.count;
+    ++staleCursor.lastTerminal;
     auto stalePlan=T::BuildQuestAllocation(nextRequest,&*route,false,&staleCursor);
     assert(stalePlan && !Predicate(stalePlan->precondition));
     assert(SubmitSettlement(*stalePlan,true,false)==R::Uncertain && !Lookup(nextRequest.occurrence));
