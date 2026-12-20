@@ -50,7 +50,7 @@ class ProducerConsumerQueue;
 class SQLOperation;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
-namespace Acore::AltProgressionTrustedSave { struct RecipientStart; struct NativeSourceMarkerSave; }
+namespace Acore::AltProgressionTrustedSave { struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; }
 
 template <class T>
 class DatabaseWorkerPool
@@ -312,6 +312,10 @@ public:
     // uncertain registration; exact readback and reviewed recovery required.
     [[nodiscard]] ExclusiveIdleResult TryRegisterTrustedRecipientOnce(CharacterWriteToken token,
         Acore::AltProgressionTrustedSave::RecipientStart const& request);
+    // Isolated recipient-credit recording, no native producer caller.
+    // Requires the exact attached original owner and a completed occurrence.
+    [[nodiscard]] ExclusiveIdleResult TryCreditTrustedRecipientOnce(CharacterWriteToken token,
+        Acore::AltProgressionTrustedSave::RecipientCredit const& request);
     // Isolated attached owner settlement; no gameplay caller. Only typed
     // reward-row DML, never caller-provided SQL or a generic transaction.
     [[nodiscard]] ExclusiveIdleResult TrySettleTrustedRecipientOnce(CharacterWriteToken token,

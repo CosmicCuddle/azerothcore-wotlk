@@ -294,7 +294,7 @@ namespace Acore::AltProgressionTrustedSave
         return {pending?RegistrationInspection::ExactPending:RegistrationInspection::ExactNonCurrent,exact};
     }
 
-    inline std::optional<Step> BuildRecipientCredit(RecipientCredit const& c)
+    inline std::optional<Step> BuildRecipientCredit(RecipientCredit const& c,bool attachedCredit=false)
     {
         auto const& s=c.start; auto const& o=c.completed;
         if (!Valid(s) || !Valid(o.start) || s.sequence!=o.sequence || !c.attempt ||
@@ -304,6 +304,8 @@ namespace Acore::AltProgressionTrustedSave
         auto gate=RecipientGate(s)+" AND "+Exists("sequence_id="+Number(s.sequence)+" AND "+ExactStart(o.start)+
             " AND state=1 AND revision=2 AND terminal_at="+Number(o.completedAt)+
             " AND BINARY completion_proof="+Binary(o.exactProof)+" AND invalidate_audit IS NULL");
+        if (attachedCredit)
+            gate+=" AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(s.guid)+")";
         auto where="attempt_id="+Number(c.attempt)+" AND "+ExactRecipientStart(s);
         auto pre=gate+" AND "+AttemptExists(where+RecipientStarted());
         auto statement="UPDATE ip_alt_trusted_attempt SET state=1,revision=2,credit_proof="+Binary(c.exactCredit)+

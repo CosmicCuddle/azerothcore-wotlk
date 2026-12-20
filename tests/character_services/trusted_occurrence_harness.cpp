@@ -209,9 +209,34 @@ static void Test()
     assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(questOwner.token,qb)==R::VerifiedCommit);
     auto qaid=RecipientId(qb); assert(qaid && qaid!=bid);
     T::OccurrenceCompletion qdone{quest,qid,106,"fixture-quest-proof"};
-    auto qcp=T::BuildOccurrenceCompletion(qdone); assert(qcp && Submit(*qcp)==R::VerifiedCommit);
+    auto qcp=T::BuildOccurrenceCompletion(qdone); assert(qcp);
     T::RecipientCredit qcredit{qb,qdone,qaid,107,"fixture-quest-credit"};
-    auto qcr=T::BuildRecipientCredit(qcredit); assert(qcr && Submit(*qcr)==R::VerifiedCommit);
+    {
+        auto attachedCredit=T::BuildRecipientCredit(qcredit,true);
+        assert(attachedCredit && !Predicate(attachedCredit->precondition));
+        assert(CharacterDatabase.TryCreditTrustedRecipientOnce(questOwner.token,qcredit)==R::PreconditionRejected);
+        assert(Submit(*qcp)==R::VerifiedCommit && Predicate(attachedCredit->precondition));
+        auto staleCredit=qcredit; staleCredit.start.epoch=oldOwner.token.epoch;
+        assert(CharacterDatabase.TryCreditTrustedRecipientOnce(oldOwner.token,staleCredit)==R::Unavailable);
+        auto foreignCreditOwner=CharacterDatabase.AdmitCharacterLoad(72003);
+        assert(foreignCreditOwner.Allowed());
+        assert(CharacterDatabase.TryCreditTrustedRecipientOnce(foreignCreditOwner.token,qcredit)==R::Unavailable);
+        assert(CharacterDatabase.ReleaseCharacterLoad(foreignCreditOwner.token)==OwnerFence::ReleaseResult::Released);
+        auto creditExcludedOwner=CharacterDatabase.AdmitCharacterLoad(72997);
+        assert(creditExcludedOwner.Allowed() &&
+            CharacterDatabase.ReleaseCharacterLoad(creditExcludedOwner.token)==OwnerFence::ReleaseResult::Released);
+        assert(CharacterDatabase.BeginCharacterPurchaseProtection(72997,176003)==OwnerFence::BeginResult::Protected);
+        assert(CharacterDatabase.TryCreditTrustedRecipientOnce(questOwner.token,qcredit)==R::Unavailable &&
+            Predicate(attachedCredit->precondition));
+        assert(CharacterDatabase.EndCharacterPurchaseProtection(72997,176003)==OwnerFence::EndResult::Ended);
+        auto creditExcludedSuccessor=CharacterDatabase.AdmitCharacterLoad(72997);
+        assert(creditExcludedSuccessor.Allowed() &&
+            CharacterDatabase.ReleaseCharacterLoad(creditExcludedSuccessor.token)==OwnerFence::ReleaseResult::Released);
+        assert(CharacterDatabase.TryCreditTrustedRecipientOnce(questOwner.token,qcredit)==R::VerifiedCommit &&
+            Predicate(attachedCredit->committedProof));
+        assert(CharacterDatabase.TryCreditTrustedRecipientOnce(questOwner.token,qcredit)==R::PreconditionRejected);
+        std::puts("PASS attached credit exact original owner, completed occurrence, purchase exclusion and replay; no authority grant");
+    }
     T::Settlement qsettle{qcredit,2,2,108,1};
     auto qs=T::BuildRecipientSettlement(qsettle); assert(qs);
     // The fixture deliberately lacks the actual rewarded source quest.
@@ -953,6 +978,13 @@ static void TestAbandonedOccurrenceRecovery()
     // Another already-registered recipient cannot proceed through the
     // held occurrence either. A normally rejected replay becomes held.
     assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::Unavailable);
+    {
+        T::RecipientCredit heldCredit{recipient,{start,id,201,"fixture-held-completion"},attempt,202,"fixture-held-credit"};
+        assert(T::BuildRecipientCredit(heldCredit,true));
+        // The held occurrence is refused at authorization, before even
+        // checking the not-yet-completed durable occurrence predicate.
+        assert(CharacterDatabase.TryCreditTrustedRecipientOnce(owner.token,heldCredit)==R::Unavailable);
+    }
     assert(RecipientId(recipient)==attempt && !RecipientId(replacement));
     assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE allocation_domain=91 AND occurrence_sequence="+

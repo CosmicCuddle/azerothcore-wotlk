@@ -823,6 +823,39 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryRe
 }
 
 template <class T>
+typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryCreditTrustedRecipientOnce(
+    CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientCredit const& request)
+{
+    using Result=ExclusiveIdleResult;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        (void)token; (void)request;
+        return Result::Unavailable;
+    }
+    else
+    {
+        auto const& original=request.start;
+        if (!token.guid || !token.epoch || token.guid!=original.guid || token.epoch!=original.epoch)
+            return Result::Unavailable;
+        auto plan=Acore::AltProgressionTrustedSave::BuildRecipientCredit(request,true);
+        if (!plan) return Result::Unavailable;
+        auto transaction=BeginTransaction();
+        transaction->Append(plan->statement);
+        TrustedOccurrenceHold hold{original.occurrence.domain,original.sequence,token.epoch,token.guid,
+            original.occurrence.requestKey,original.occurrence.canonicalStart};
+        // Credit recording is not settlement or proof of native eligibility.
+        // Use exactly the existing publication/owner and uncertainty boundary.
+        return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
+            [this,token,&hold] { return _characterFence.OwnsLoad(token) &&
+                !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
+            [this,&hold](Result outcome) {
+                if (outcome==Result::Uncertain)
+                    _trustedOccurrenceHolds.push_back(std::move(hold));
+            });
+    }
+}
+
+template <class T>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TrySettleTrustedRecipientOnce(
     CharacterWriteToken token,Acore::AltProgressionTrustedSave::NativeSourceMarkerSave const& request)
 {
