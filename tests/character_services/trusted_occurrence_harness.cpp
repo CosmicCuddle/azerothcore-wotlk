@@ -688,6 +688,12 @@ static void TestNormalOccurrenceAbort()
     auto owner=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
     assert(owner.Allowed() && owner.token.epoch!=retired.token.epoch);
     recipient.epoch=owner.token.epoch;
+    using I=T::RegistrationInspection;
+    auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+    auto inspect=[&](T::RecipientStart const& request){return T::InspectRecipientRegistration(query,request);};
+    assert(inspect(recipient).state==I::Missing);
+    auto absentQuery=[](std::string const& sql)->decltype(CharacterDatabase.Query(sql)){return {};};
+    assert(T::InspectRecipientRegistration(absentQuery,recipient).state==I::Unavailable);
     auto staleRecipient=recipient; staleRecipient.epoch=retired.token.epoch;
     assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(retired.token,staleRecipient)==R::Unavailable);
     assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(retired.token,recipient)==R::Unavailable);
@@ -706,6 +712,16 @@ static void TestNormalOccurrenceAbort()
     assert(successor.Allowed() && CharacterDatabase.ReleaseCharacterLoad(successor.token)==F::ReleaseResult::Released);
     assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::VerifiedCommit);
     auto attempt=RecipientId(recipient); assert(attempt);
+    auto recorded=inspect(recipient);
+    assert(recorded.state==I::ExactPending && recorded.attempt==attempt);
+    auto inconsistent=recipient; inconsistent.freshStart+="different";
+    assert(inspect(inconsistent).state==I::Conflicting);
+    inconsistent=recipient; inconsistent.baseline+="different";
+    assert(inspect(inconsistent).state==I::Conflicting);
+    inconsistent=recipient; inconsistent.account=43;
+    assert(inspect(inconsistent).state==I::Conflicting);
+    inconsistent=recipient; inconsistent.epoch=0;
+    assert(inspect(inconsistent).state==I::Unavailable);
     assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::PreconditionRejected);
     assert(RecipientId(recipient)==attempt);
     assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
@@ -727,6 +743,10 @@ static void TestNormalOccurrenceAbort()
     assert(SubmitSettlement(*plan,false,true)==R::Uncertain && Predicate(plan->precondition));
     assert(SubmitSettlement(*plan)==R::VerifiedCommit && Predicate(plan->committedProof) &&
         SubmitSettlement(*plan)==R::PreconditionRejected);
+    auto terminal=inspect(recipient);
+    assert(terminal.state==I::ExactNonCurrent && terminal.attempt==attempt);
+    assert(inspect(recipient).attempt==attempt && Predicate(plan->committedProof));
+    std::puts("PASS original registration read-only inspection distinguishes missing/conflict/exact pending/noncurrent/unavailable; no retry or grant");
     auto finish=T::BuildOccurrenceCompletion({start,id,192,"must-not-complete"});
     assert(finish && Submit(*finish)==R::PreconditionRejected && Submit(*finish,true)==R::Uncertain);
     assert(Predicate(T::ScopeExists(realm)) && Predicate(T::ScopeExists(character)) &&

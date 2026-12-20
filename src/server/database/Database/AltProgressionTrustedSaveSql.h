@@ -240,6 +240,60 @@ namespace Acore::AltProgressionTrustedSave
             " AND attempt_id>0 AND "+RecipientGate(s)+" AND "+
             Exists("sequence_id="+Number(s.sequence)+" AND "+ExactStart(s.occurrence)+Started());
     }
+    // Read-only inspection of the ORIGINAL registration identity after
+    // a lost acknowledgement. No result authorises retry, credit, a new
+    // allocation, admission, clearing a hold, or renewed trust.
+    enum class RegistrationInspection : U8
+    {
+        Unavailable, Missing, Conflicting, ExactPending, ExactNonCurrent
+    };
+    struct RegistrationReadback
+    {
+        RegistrationInspection state=RegistrationInspection::Unavailable;
+        U64 attempt=0;
+    };
+
+    inline std::optional<std::string> InspectRecipientRegistrationSql(RecipientStart const& s)
+    {
+        if (!Valid(s)) return std::nullopt;
+        auto const& o=s.occurrence;
+        auto occurrence="sequence_id="+Number(s.sequence)+" AND "+ExactStart(o);
+        // Baseline and commission audit are immutable generation inputs,
+        // not stored again in the attempt. Verify them even after closure.
+        auto generation="EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE generation="+
+            Number(s.generation)+" AND character_guid="+Number(s.guid)+" AND account_id="+
+            Number(s.account)+" AND policy_version="+Number(o.policyVersion)+" AND baseline_version="+
+            Number(s.baselineVersion)+" AND BINARY baseline="+Binary(s.baseline)+
+            " AND BINARY commission_audit="+Binary(s.commissionAudit)+" AND commissioned_at="+
+            Number(s.commissionedAt)+")";
+        auto exact="("+ExactRecipientStart(s)+" AND "+Exists(occurrence)+" AND "+generation+")";
+        auto pending="("+exact+RecipientStarted()+" AND "+Exists(occurrence+Started())+
+            " AND "+RecipientGate(s)+
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(s.guid)+"))";
+        return "SELECT COUNT(*),COALESCE(MAX(CASE WHEN "+exact+" THEN attempt_id ELSE 0 END),0),"
+            "COALESCE(MAX(CASE WHEN "+pending+" THEN attempt_id ELSE 0 END),0)"
+            " FROM ip_alt_trusted_attempt WHERE "+RecipientIdentity(s);
+    }
+
+    // One statement distinguishes an unavailable read from a verified
+    // missing identity. ExactPending describes persisted rows only; it
+    // does not attest to an attached owner or an eligible native event.
+    template<class Query> RegistrationReadback InspectRecipientRegistration(Query&& query,RecipientStart const& s)
+    {
+        auto sql=InspectRecipientRegistrationSql(s);
+        if (!sql) return {};
+        auto row=query(*sql);
+        if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=3) return {};
+        auto* fields=row->Fetch();
+        if (!fields || fields[0].IsNull() || fields[1].IsNull() || fields[2].IsNull()) return {};
+        auto count=fields[0].template Get<U64>(), exact=fields[1].template Get<U64>(),
+            pending=fields[2].template Get<U64>();
+        if (count>1 || (pending && pending!=exact) || (!count && (exact || pending))) return {};
+        if (!count) return {RegistrationInspection::Missing,0};
+        if (!exact) return {RegistrationInspection::Conflicting,0};
+        return {pending?RegistrationInspection::ExactPending:RegistrationInspection::ExactNonCurrent,exact};
+    }
+
     inline std::optional<Step> BuildRecipientCredit(RecipientCredit const& c)
     {
         auto const& s=c.start; auto const& o=c.completed;
