@@ -389,6 +389,23 @@ static void Test(bool failFinalization=false)
         auto nextRequest=typed; nextRequest.settlement.credit.start.epoch=nextOwner.token.epoch;
         assert(CharacterDatabase.TrySettleTrustedRecipientOnce(nextOwner.token,nextRequest)==R::Unavailable);
         assert(CharacterDatabase.ReleaseCharacterLoad(nextOwner.token)==OwnerFence::ReleaseResult::Released);
+        namespace O=IndividualProgressionForwardOffer;
+        namespace S=IndividualProgressionEarnedAuthority::Forward::Sql;
+        namespace E=IndividualProgressionEarnedAuthority::EvidencePredicate;
+        auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+        // Evidence remains readable and intact; it is the purchase
+        // assertion, not the independent evidence, that must refuse.
+        auto evidence=S::Read(query,72001,42,1,1);
+        assert(evidence);
+        auto bound=E::BindForward(174099,72001,42,1,1,*evidence,false);
+        assert(bound && !Predicate("1"+bound->For(174099,72001,42,false)));
+        assert(!O::Display::Capture(query,72001,42,1,1,false) &&
+            !O::CaptureBound(query,174100,72001,42,1,1,false));
+        assert(!O::Display::Capture(query,72002,42,1,1,true) &&
+            !O::CaptureBound(query,174101,72002,42,1,1,true));
+        auto unrelated=O::Display::Capture(query,72104,72104,1,1,false);
+        assert(unrelated && unrelated->Bind(query,174102,72104,72104,false));
+        std::puts("PASS actual pending settlement refuses affected account forward display/binding and exact purchase assertion; unrelated account unaffected");
         std::puts("PASS actual intent finalization rejection after verified terminal effect; exact pending intent and sticky hold retained, no retry");
         return;
     }
@@ -1263,6 +1280,13 @@ int main(int argc,char** argv)
         assert(Predicate("(SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002)=1"
             " AND (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"
             " AND (SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004) AND active=1)=2"));
+        namespace O=IndividualProgressionForwardOffer;
+        auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+        assert(!O::CaptureBound(query,174103,72001,42,1,1,false) &&
+            !O::Display::Capture(query,72002,42,1,1,true));
+        auto independent=O::Display::Capture(query,72104,72104,1,1,false);
+        assert(independent && independent->Bind(query,174104,72104,72104,false));
+        std::puts("PASS fresh process pending settlement blocks affected purchase evidence without revoking unrelated evidence");
         std::puts("PASS new process observes actual failed finalization with committed effect and unresolved durable intent; no reconstructed owner or clearance");
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
