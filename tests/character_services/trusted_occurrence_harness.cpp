@@ -1192,17 +1192,24 @@ static void TestNokhorRouteRead()
     auto plan=T::BuildQuestAllocation(recipient,&*route);
     assert(plan && Predicate(plan->precondition));
     assert(Submit(objective)==R::VerifiedCommit);
-    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route)==R::PreconditionRejected && !Lookup(start));
+    T::QuestAllocationIdentity allocated{999,999};
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route,&allocated)==R::PreconditionRejected &&
+        !allocated.sequence && !allocated.attempt && !Lookup(start));
     // Even if the outer check were bypassed by a fixture, the second
     // statement repeats the exact route and rolls the allocation back.
     assert(SubmitSettlement(*plan,true,false)==R::Uncertain && !Lookup(start));
     T::Step removeObjective{objective.committedProof,
         "DELETE FROM character_queststatus WHERE guid=72003 AND quest=108850",objective.precondition};
     assert(Submit(removeObjective)==R::VerifiedCommit);
-    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route)==R::VerifiedCommit);
-    recipient.sequence=Lookup(start);
-    auto attempt=RecipientId(recipient);
-    assert(recipient.sequence && attempt);
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route,&allocated)==R::VerifiedCommit);
+    recipient.sequence=allocated.sequence;
+    auto attempt=allocated.attempt;
+    assert(recipient.sequence && attempt && recipient.sequence==Lookup(start) && attempt==RecipientId(recipient));
+    auto original=recipient;original.sequence=0;
+    T::QuestAllocationIdentity replay{999,999};
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,original,&*route,&replay)==R::PreconditionRejected &&
+        !replay.sequence && !replay.attempt);
+    std::puts("PASS original protected allocation returns exact occurrence and attempt IDs under gate; rejected replay returns no identity");
     T::NormalOccurrenceAbort abort{start,recipient.sequence,196,"fixture-nokhor-cleanup",{{recipient,attempt}}};
     auto abandon=T::BuildNormalOccurrenceAbort(abort);
     assert(abandon && SubmitSettlement(*abandon)==R::VerifiedCommit);

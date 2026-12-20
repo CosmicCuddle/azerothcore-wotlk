@@ -434,6 +434,24 @@ namespace Acore::AltProgressionTrustedSave
         return SettlementPlan{gate+" AND "+allocation->precondition,post,{allocation->statement,insert}};
     }
 
+    // Returned only from the original acknowledged allocation execution,
+    // never reconstructed from an earlier lookup or successor attachment.
+    struct QuestAllocationIdentity
+    {
+        U64 sequence=0,attempt=0;
+    };
+    inline std::optional<std::string> NokhorAllocationIdentitySql(RecipientStart const& request,
+        IndividualProgressionNokhorRouteRead::Preimage const& route)
+    {
+        auto plan=BuildQuestAllocation(request,&route);
+        if (!plan) return std::nullopt;
+        auto sequence="(SELECT sequence_id FROM ip_alt_trusted_occurrence WHERE "+
+            ExactStart(request.occurrence)+Started()+" AND sequence_id>0)";
+        auto attempt="(SELECT attempt_id FROM ip_alt_trusted_attempt WHERE "+
+            ExactRecipientStart(request,sequence)+RecipientStarted()+" AND attempt_id>0)";
+        return "SELECT "+sequence+","+attempt+" WHERE "+plan->committedProof;
+    }
+
     // Exact encoding of the allocated shared occurrence, not recipient ID.
     // Canonical route/mapping still requires the reviewed producer.
     inline std::string EventKey(RecipientStart const& s)

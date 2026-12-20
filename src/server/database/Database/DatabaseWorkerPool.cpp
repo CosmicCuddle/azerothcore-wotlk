@@ -668,16 +668,20 @@ template <typename Authorize, typename Record>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::ExclusiveIdleCore(
     std::string_view precondition,SQLTransaction<T> const& transaction,std::string_view committedProof,
     Authorize&& authorize,Record&& record,
-    Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan const* durable,bool requireAcknowledgement)
+    Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan const* durable,bool requireAcknowledgement,
+    std::string_view allocationIdentitySql,Acore::AltProgressionTrustedSave::QuestAllocationIdentity* allocated)
 {
     using Result=ExclusiveIdleResult;
     if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
     {
-        (void)precondition; (void)transaction; (void)committedProof; (void)authorize; (void)record; (void)durable; (void)requireAcknowledgement;
+        (void)precondition; (void)transaction; (void)committedProof; (void)authorize; (void)record; (void)durable; (void)requireAcknowledgement; (void)allocationIdentitySql; (void)allocated;
         return Result::Unavailable;
     }
     else
     {
+        if ((allocated && (allocationIdentitySql.empty() || !requireAcknowledgement || durable)) ||
+            (!allocated && !allocationIdentitySql.empty()))
+            return Result::Unavailable;
         if (precondition.empty() || committedProof.empty() || !transaction || !transaction->GetSize())
             return Result::Unavailable;
         // Existing character prepared statements often exist only on
@@ -791,6 +795,27 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
             // advances the intent, even if the effect may have committed.
             outcome=(!(durable || requireAcknowledgement) || acknowledged) && read(committedProof)==1 ?
                 Result::VerifiedCommit : Result::Uncertain;
+            if (allocated && outcome==Result::VerifiedCommit)
+            {
+                // Same original execution, connection and publication
+                // gate as the commit and proof. Failure cannot authorize
+                // another allocation or a later lookup-based continuation.
+                outcome=Result::Uncertain;
+                std::unique_ptr<ResultSet> row(connection->Query(allocationIdentitySql));
+                if (row && row->GetRowCount()==1 && row->GetFieldCount()==2 && row->NextRow())
+                {
+                    auto* f=row->Fetch();
+                    if (f && !f[0].IsNull() && !f[1].IsNull())
+                    {
+                        auto sequence=f[0].template Get<uint64>(),attempt=f[1].template Get<uint64>();
+                        if (sequence && attempt)
+                        {
+                            *allocated={sequence,attempt};
+                            outcome=Result::VerifiedCommit;
+                        }
+                    }
+                }
+            }
             if (durable && outcome==Result::VerifiedCommit)
             {
                 // Only this original execution may finalize the retained
@@ -880,9 +905,12 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
 template <class T>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAllocateTrustedQuestOnce(
     CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientStart const& request,
-    IndividualProgressionNokhorRouteRead::Preimage const* nokhor)
+    IndividualProgressionNokhorRouteRead::Preimage const* nokhor,
+    Acore::AltProgressionTrustedSave::QuestAllocationIdentity* allocated)
 {
     using Result=ExclusiveIdleResult;
+    if (allocated) *allocated={};
+    if (allocated && !nokhor) return Result::Unavailable;
     if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
     {
         (void)token; (void)request; (void)nokhor;
@@ -894,6 +922,13 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
             return Result::Unavailable;
         auto plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request,nokhor);
         if (!plan) return Result::Unavailable;
+        std::string identitySql;
+        if (allocated)
+        {
+            auto sql=Acore::AltProgressionTrustedSave::NokhorAllocationIdentitySql(request,*nokhor);
+            if (!sql) return Result::Unavailable;
+            identitySql=std::move(*sql);
+        }
         auto transaction=BeginTransaction();
         for (auto const& sql:plan->statements) transaction->Append(sql);
         TrustedOccurrenceHold hold{request.occurrence.domain,0,token.epoch,token.guid,
@@ -904,7 +939,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
             [this,&hold](Result outcome) {
                 if (outcome==Result::Uncertain)
                     _trustedOccurrenceHolds.push_back(std::move(hold));
-            },nullptr,nokhor!=nullptr);
+            },nullptr,nokhor!=nullptr,identitySql,allocated);
     }
 }
 

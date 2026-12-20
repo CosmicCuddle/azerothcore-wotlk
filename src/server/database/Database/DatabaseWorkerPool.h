@@ -51,7 +51,7 @@ class SQLOperation;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
 namespace IndividualProgressionNokhorRouteRead { struct Preimage; }
-namespace Acore::AltProgressionTrustedSave { struct DurableSettlementIntentPlan; struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
+namespace Acore::AltProgressionTrustedSave { struct DurableSettlementIntentPlan; struct QuestAllocationIdentity; struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
 
 template <class T>
 class DatabaseWorkerPool
@@ -317,7 +317,8 @@ public:
     // be zero before allocation. No later independent quest registration.
     [[nodiscard]] ExclusiveIdleResult TryAllocateTrustedQuestOnce(CharacterWriteToken token,
         Acore::AltProgressionTrustedSave::RecipientStart const& request,
-        IndividualProgressionNokhorRouteRead::Preimage const* nokhor=nullptr);
+        IndividualProgressionNokhorRouteRead::Preimage const* nokhor=nullptr,
+        Acore::AltProgressionTrustedSave::QuestAllocationIdentity* allocated=nullptr);
     // Isolated forward-authority registration candidate, no live caller.
     // Existing attached load token must match the original recipient
     // preparation epoch. Only the reviewed typed builder's DML is accepted.
@@ -417,7 +418,9 @@ private:
     ExclusiveIdleResult ExclusiveIdleCore(std::string_view precondition, SQLTransaction<T> const& transaction,
         std::string_view committedProof, Authorize&& authorize, Record&& record,
         Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan const* durable = nullptr,
-        bool requireAcknowledgement=false);
+        bool requireAcknowledgement=false,
+        std::string_view allocationIdentitySql={},
+        Acore::AltProgressionTrustedSave::QuestAllocationIdentity* allocated=nullptr);
 
     //! Gets a free connection in the synchronous connection pool.
     //! Caller MUST call t->Unlock() after touching the MySQL context to prevent deadlocks.
