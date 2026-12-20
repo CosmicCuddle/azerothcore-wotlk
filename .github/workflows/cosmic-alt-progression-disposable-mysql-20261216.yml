@@ -47,9 +47,9 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "3fd8c4d56211042eb414d29bafe9134bcfbf8d45"
+                  assert pins["trustwriter"] == pins["core"] == "de6b0f5d05c4fe81a8d22690d3f75aa1cf993788"
                   assert pins["earned"] == "c6b9bac5bf259ee1e9dbd05ac598b24243c4533a"
-                  assert pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
+                  assert pins["ip"] == "af4c1c7f0a670e2971c7c875fa12cf191da2b0f0"
               if "trustcheck" in pins:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "policycheck" in pins:
@@ -220,7 +220,7 @@ jobs:
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
-      - name: Verify suspended attempt invalidation and terminal generation closure
+      - name: Verify reviewed clean-start commissioning with scope suspended
         if: steps.pins.outputs.mode == 'trustwriter'
         shell: bash
         run: |
@@ -262,11 +262,16 @@ jobs:
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_forward_trust_schema_candidate.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/characters.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_queststatus_rewarded.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_queststatus.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_settings.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_purchase_schema_candidate.sql"
           mysql_root ip_trust_writer_harness <<'SQL'
           INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
             (72001,42,'TrustA',1,1,0,60,1000,'',0,0),(72002,42,'TrustB',1,1,0,60,1000,'',0,0);
           INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,66007,1),(72002,66004,1);
+          INSERT INTO character_settings(guid,source,data) VALUES (72001,'ip_paid_expansion','0 0 0 1 0 0 0 0 ');
+          GRANT DELETE ON ip_trust_writer_harness.character_queststatus TO 'trustwriter'@'127.0.0.1';
+          GRANT DELETE ON ip_trust_writer_harness.character_queststatus TO 'trustwriter'@'localhost';
           INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES (72002,42,7,1,'fixture-independent-legacy',9,90,0);
           INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES
             (0,1,0,1,4,0,91,'fixture-domain','synthetic',89),
@@ -283,7 +288,10 @@ jobs:
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1 AND revision=2')" = 0
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=3 AND revision=3 AND credit_proof IS NOT NULL')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_generation WHERE generation=101 AND state=2 AND revision=2')" = 1
-          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72001 AND natural_revision=2')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72001 AND natural_revision=3')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_generation WHERE character_guid=72001 AND state=1 AND baseline_version=1')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_settings WHERE guid=72001')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=2 AND revision=3')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72001')" = 0
