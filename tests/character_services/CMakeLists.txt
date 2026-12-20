@@ -87,3 +87,8 @@ endif()
 alt_progression_test(alt_trusted_occurrence_harness
   "${CMAKE_CURRENT_LIST_DIR}/trusted_occurrence_harness.cpp" TRUE)
 target_include_directories(alt_trusted_occurrence_harness PRIVATE "${CMAKE_SOURCE_DIR}/src/server/database/Database")
+
+# Read adapter overlay on the noninstalled trust harness only.
+if(DEFINED ALT_PROGRESSION_EARNED_SOURCE AND NOT "${ALT_PROGRESSION_EARNED_SOURCE}" STREQUAL "")
+  target_include_directories(alt_trusted_occurrence_harness PRIVATE "${ALT_PROGRESSION_EARNED_SOURCE}/src")
+endif()

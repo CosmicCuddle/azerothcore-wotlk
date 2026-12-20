@@ -1,6 +1,7 @@
 // CosmicCuddle: synthetic occurrence allocation/completion, no gameplay.
 #include "AltProgressionTrustedSaveSql.h"
 #include "IndividualProgressionForwardCommissionSql.h"
+#include "IndividualProgressionForwardReadSql.h"
 #include "DatabaseEnv.h"
 #include "QueryResult.h"
 #include "Field.h"
@@ -179,6 +180,27 @@ static void Test()
         " (SELECT COUNT(*) FROM characters WHERE money=1000)=2"));
     std::puts("PASS native atomic recipient settlement, persisted marker/source refusal, forced rollback, independent recipient, append once; synthetic only");
 
+    namespace F=IndividualProgressionEarnedAuthority::Forward;
+    namespace S=F::Sql;
+    auto read=[](uint32 buyer=72001,uint32 account=42)
+    {
+        return S::Read([](std::string const& sql){return CharacterDatabase.Query(sql);},buyer,account,1,1);
+    };
+    auto before=read();
+    assert(before && before->evidence.characters.size()==2 && before->evidence.occurrences.size()==2);
+    auto const& beforeA=before->evidence.characters[0];
+    auto const& beforeB=before->evidence.characters[1];
+    assert(beforeA.current.guid==72001 && beforeA.attempts.size()==1 && beforeA.attempts[0].state==1);
+    assert(beforeB.current.guid==72002 && beforeB.heads.size()==1 && beforeB.heads[0].events.size()==2 &&
+        !beforeB.heads[0].natural.revoked && beforeB.legacy && beforeB.legacy->revision==9);
+    assert(beforeA.attempts[0].creditProof && *beforeA.attempts[0].creditProof==creditA.exactCredit);
+    assert(!read(72001,43) && !read(99999,42));
+    auto missingGateRows=before->rows;
+    auto gate=std::find_if(missingGateRows.begin(),missingGateRows.end(),[](auto const& row)
+    {return row[0] && *row[0]=="1" && row[1] && *row[1]=="0";});
+    assert(gate!=missingGateRows.end());
+    missingGateRows.erase(gate);
+    assert(!S::Decode(72001,42,1,1,std::move(missingGateRows)));
     // Suspend A before a hypothetical administrative intervention.
     T::ScopeSnapshot scopeA{2,1,72001,42,6,1,89,std::nullopt,"fixture-a","synthetic"};
     T::ScopeSnapshot scopeB{2,1,72002,42,7,3,89,std::nullopt,"fixture-b","synthetic"};
@@ -239,6 +261,17 @@ static void Test()
         " (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72001)=0"));
     std::puts("PASS exact pending attempt invalidation and terminal generation closure, unresolved refusal and rollback, shared history retained; synthetic only");
 
+    auto after=read();
+    assert(after && after->rows!=before->rows && after->evidence.characters.size()==2);
+    assert(after->evidence.characters[0].scope.state==0 &&
+        after->evidence.characters[0].generations[0].state==2 &&
+        after->evidence.characters[0].attempts[0].state==3 &&
+        after->evidence.characters[0].attempts[0].creditProof==beforeA.attempts[0].creditProof);
+    assert(after->evidence.characters[1].heads[0].natural.revoked &&
+        after->evidence.characters[1].heads[0].events.size()==2 &&
+        after->evidence.characters[1].legacy->revision==9);
+    std::puts("PASS real six-table ResultSet, independent binary evidence, shared occurrence, retained revoked history, stale snapshot and missing gate refusal");
+    std::fflush(stdout);
     // Commission an exact clean baseline, while keeping the character
     // scope suspended. The old generation and invalidated credit remain.
     namespace C=IndividualProgressionForwardCommission;
@@ -269,7 +302,13 @@ static void Test()
         objective.precondition};
     assert(Submit(cleanup)==R::VerifiedCommit);
     assert(SubmitSettlement(*cp,false,true)==R::Uncertain && Predicate(cl->committedProof));
-    assert(SubmitSettlement(*cp)==R::VerifiedCommit && SubmitSettlement(*cp)==R::PreconditionRejected);
+    auto outcome=SubmitSettlement(*cp);
+    if (outcome!=R::VerifiedCommit)
+    {
+        std::fprintf(stderr,"Commission synthetic outcome=%d pre=%d post=%d oldClosure=%d\\n",
+            static_cast<int>(outcome),Predicate(cp->precondition),Predicate(cp->committedProof),Predicate(cl->committedProof));
+    }
+    assert(outcome==R::VerifiedCommit && SubmitSettlement(*cp)==R::PreconditionRejected);
     assert(Predicate(cp->committedProof));
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trust_generation WHERE character_guid=72001 AND state=1 AND baseline_version=1)=1 AND"
         " (SELECT COUNT(*) FROM ip_alt_trust_generation WHERE generation=101 AND state=2)=1 AND"
@@ -277,6 +316,10 @@ static void Test()
         " (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72001)=0 AND"
         " (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2 AND"
         " (SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0)=1"));
+    auto fresh=read();
+    assert(fresh && fresh->evidence.characters[0].generations.size()==2 &&
+        fresh->evidence.characters[0].scope.state==0 && fresh->evidence.characters[0].heads.empty());
+    assert(fresh->evidence.characters[0].generations.back().baseline==*C::Encode(baseline));
     std::puts("PASS exact clean-start commissioning, stale/active objective refusal, rollback and replay refusal, scope remains suspended; synthetic only");
 }
 int main(int argc,char** argv)
