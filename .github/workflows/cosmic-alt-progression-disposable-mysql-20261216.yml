@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "38c263f56edf85d326ec8f489e7ed80d06f3b272"
+                  assert pins["trustwriter"] == pins["core"] == "0dd4ee2f6bdd7d1636a147fa12b575f50007f2e9"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "f2d5f26d23a4bf9461600946b305572eac8e7e3f"
               if "trustcheck" in pins:
@@ -262,9 +262,11 @@ jobs:
             done
           done
           for compiler in g++ clang++-18; do
-            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/core/tests/character_services/alt_reward_dirty_snapshot.cpp" -o "$RUNNER_TEMP/alt_reward_dirty_snapshot"
-            timeout 30 "$RUNNER_TEMP/alt_reward_dirty_snapshot"
-            echo "PASS alt_reward_dirty_snapshot $compiler"
+            for test in alt_reward_dirty_snapshot alt_natural_origin; do
+              "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/core/tests/character_services/$test.cpp" -o "$RUNNER_TEMP/$test"
+              timeout 30 "$RUNNER_TEMP/$test"
+              echo "PASS $test $compiler"
+            done
           done
           export CC=clang-18 CXX=clang++-18
           cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/trust-writer-build" \
@@ -874,7 +876,7 @@ jobs:
           cp -a "$GITHUB_WORKSPACE/pb" "$GITHUB_WORKSPACE/core/modules/mod-playerbots"
           export CC=clang-18 CXX=clang++-18
           script_mode=minimal-static
-          if [ "$PIN_ORIGIN" = 0fc4f2c767c53df4aebfe65294d153a72813ec05 ]; then script_mode=static; fi
+          if [ "$PIN_ORIGIN" = 0fc4f2c767c53df4aebfe65294d153a72813ec05 ] || [ "$TEST_MODE" = trustwriter ]; then script_mode=static; fi
           cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-runtime-syntax" \
             -DAPPS_BUILD=world-only -DSCRIPTS="$script_mode" -DMODULES=static -DTOOLS_BUILD=none \
             -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
@@ -935,14 +937,21 @@ jobs:
                   "modules/mod-character-services/src/CharacterServices.cpp",
                   "src/server/game/Entities/Player/PlayerQuest.cpp",
                   "src/server/game/Entities/Player/PlayerStorage.cpp",
-                  "src/server/game/Entities/Player/Player.cpp"]
-              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                  "src/server/game/Entities/Player/Player.cpp",
+                  "src/server/game/Handlers/QuestHandler.cpp",
+                  "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
+                  "src/server/game/Entities/Player/KillRewarder.cpp",
+                  "src/server/game/Entities/Unit/Unit.cpp",
+                  "src/server/scripts/Commands/cs_misc.cpp",
+                  "src/server/scripts/Commands/cs_quest.cpp",
+                  "src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_cthun.cpp"]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                   results=list(pool.map(check,focused))
               for relative,code,out,err in results:
                   print(out,err,sep="\n")
                   print("PASS" if code==0 else "FAIL",relative,flush=True)
               if any(code for _,code,_,_ in results): raise SystemExit(1)
-              print("PASS isolated displayed evidence and Vezrath callback syntax",flush=True)
+              print("PASS isolated native origin, player save, displayed evidence and Vezrath callback syntax",flush=True)
               raise SystemExit(0)
           if os.environ["TEST_MODE"] == "runtime":
               with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
