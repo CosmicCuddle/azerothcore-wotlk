@@ -233,6 +233,7 @@ void KillRewarder::_RewardKillCredit(Player* player)
                     target->GetGUID().GetRawValue(),target->GetMapId(),target->GetInstanceId(),
                     session && !session->IsHeadless() && session->GetSecurity()==SEC_PLAYER && !player->IsGameMaster(),
                     player->IsAtLootRewardDistance(target)};
+                N::CthunDeathScope::Capture(_victim,player->GetGUID().GetRawValue(),observation);
                 sScriptMgr->OnPlayerAltNaturalOriginObservation(player,observation);
             }
         }

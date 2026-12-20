@@ -4,6 +4,7 @@
 #include <array>
 #include <optional>
 #include <string>
+#include <vector>
 
 #define COSMIC_ALT_NATURAL_ORIGIN_API_VERSION 1
 
@@ -11,7 +12,7 @@ namespace Acore::AltProgressionNaturalOrigin
 {
     enum class Path : std::uint8_t
     {
-        Unknown, ClientQuestTurnIn, AdministrativeQuestReward, RewardedCreatureKill, AdministrativeKill, ClientQuestAccept, RewardedQuestKillCredit
+        Unknown, ClientQuestTurnIn, AdministrativeQuestReward, RewardedCreatureKill, AdministrativeKill, ClientQuestAccept, RewardedQuestKillCredit, CthunTerminalCredit
     };
     enum class Kind : std::uint8_t { Quest, Encounter };
     // Raw facts at the validated manual accept boundary. They are not a
@@ -69,6 +70,14 @@ namespace Acore::AltProgressionNaturalOrigin
         }
         std::optional<QuestKillFacts> Facts() const { return facts; }
     };
+    // Transient source facts, not a durable occurrence identity.
+    struct CthunStart
+    {
+        std::uint64_t eyeGuid=0,bodyGuid=0;
+        std::uint32_t eyeSpawn=0,bodySpawn=0,map=0,instance=0,difficulty=0;
+        bool Valid() const
+        { return eyeGuid && bodyGuid && eyeGuid!=bodyGuid && eyeSpawn && bodySpawn && map==531 && instance; }
+    };
     struct Observation
     {
         Path path=Path::Unknown;
@@ -80,6 +89,7 @@ namespace Acore::AltProgressionNaturalOrigin
         std::optional<QuestAcceptFacts> questAccept{};
         std::uint32_t sourceEntry=0;
         std::optional<QuestKillFacts> questKill{};
+        std::optional<CthunStart> cthunStart{};
     };
     constexpr bool IsQuestMilestone(std::uint32_t id)
     {
@@ -136,6 +146,58 @@ namespace Acore::AltProgressionNaturalOrigin
             return o.path==Path::ClientQuestTurnIn && IsQuestMilestone(o.milestoneId);
         return o.kind==Kind::Encounter && o.path==Path::RewardedCreatureKill && IsBossMilestone(o.milestoneId);
     }
+    // Correlate only the exact native death and its individually observed
+    // reward recipients. Nested deaths mask the outer stack context.
+    class CthunDeathScope
+    {
+    public:
+        struct Recipient { std::uint64_t rawGuid; Observation credit; };
+    private:
+        inline static thread_local CthunDeathScope* current=nullptr;
+        CthunDeathScope* const previous=current;
+        void const* const victim;
+        std::vector<Recipient> recipients;
+        bool invalid=false,terminal=false;
+    public:
+        explicit CthunDeathScope(void const* v):victim(v) {current=this;}
+        ~CthunDeathScope() {current=previous;}
+        CthunDeathScope(CthunDeathScope const&)=delete;
+        CthunDeathScope& operator=(CthunDeathScope const&)=delete;
+        static void Capture(void const* v,std::uint64_t rawGuid,Observation const& o)
+        {
+            auto* s=current;
+            if (!s || !v || s->victim!=v || s->invalid || s->terminal || !rawGuid ||
+                !IsOrdinaryPathCandidate(o) || o.kind!=Kind::Encounter ||
+                o.milestoneId!=15727 || o.map!=531 || !o.instance) return;
+            for (auto const& r:s->recipients)
+                if (r.rawGuid==rawGuid || r.credit.guid==o.guid) {s->invalid=true;return;}
+            // Candidate diagnostic bound; do not truncate the captured set.
+            if (s->recipients.size()>=40) {s->invalid=true;return;}
+            s->recipients.push_back({rawGuid,o});
+        }
+        static void Finish(void const* v,CthunStart const& start,
+            std::uint64_t bodyGuid,std::uint32_t bodySpawn,std::uint32_t map,
+            std::uint32_t instance,std::uint32_t difficulty,bool transitioned)
+        {
+            auto* s=current;
+            if (!s || !v || s->victim!=v || s->invalid || s->terminal ||
+                !transitioned || !start.Valid() || start.bodyGuid!=bodyGuid ||
+                start.bodySpawn!=bodySpawn || start.map!=map ||
+                start.instance!=instance || start.difficulty!=difficulty) return;
+            for (auto const& r:s->recipients)
+                if (r.credit.sourceGuid!=bodyGuid || r.credit.map!=map ||
+                    r.credit.instance!=instance) {s->invalid=true;return;}
+            for (auto& r:s->recipients)
+            {
+                r.credit.path=Path::CthunTerminalCredit;
+                r.credit.sourceEntry=15727;
+                r.credit.cthunStart=start;
+            }
+            s->terminal=true;
+        }
+        std::vector<Recipient> const* Completed() const
+        {return terminal && !invalid ? &recipients : nullptr;}
+    };
     // A path observation has no durable objective/encounter provenance.
     // No caller can promote it to earned authority, even after restart.
     constexpr bool MayCertify(Observation const&) { return false; }

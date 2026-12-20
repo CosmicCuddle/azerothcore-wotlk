@@ -144,4 +144,35 @@ int main()
     credit.sourceEntry=15818;
     credit.questKill=QuestKillFacts{15818,0,0,1,1};
     assert(!IsOrdinaryPathCandidate(credit) && !MayCertify(credit));
+    auto raidCredit=b; raidCredit.path=Path::RewardedCreatureKill;
+    raidCredit.milestoneId=15727; raidCredit.map=531; raidCredit.instance=7; raidCredit.sourceGuid=222;
+    CthunStart start{111,222,11,22,531,7,0};
+    assert(start.Valid());
+    {
+        CthunDeathScope scope(&victim);
+        CthunDeathScope::Capture(&victim,100,raidCredit);
+        auto alt=raidCredit; alt.guid=12;
+        CthunDeathScope::Capture(&victim,101,alt);
+        CthunDeathScope::Finish(&victim,start,222,22,531,7,0,false);
+        assert(!scope.Completed());
+        {
+            CthunDeathScope nestedScope(nullptr);
+            CthunDeathScope::Finish(&victim,start,222,22,531,7,0,true);
+            assert(!scope.Completed());
+        }
+        CthunDeathScope::Finish(&victim,start,222,22,531,8,0,true);
+        assert(!scope.Completed());
+        CthunDeathScope::Finish(&victim,start,222,22,531,7,0,true);
+        auto* result=scope.Completed();
+        assert(result && result->size()==2 && (*result)[1].credit.guid==12);
+        assert((*result)[0].credit.path==Path::CthunTerminalCredit);
+        assert(!IsOrdinaryPathCandidate((*result)[0].credit) && !MayCertify((*result)[0].credit));
+    }
+    {
+        CthunDeathScope scope(&victim);
+        CthunDeathScope::Capture(&victim,100,raidCredit);
+        CthunDeathScope::Capture(&victim,100,raidCredit);
+        CthunDeathScope::Finish(&victim,start,222,22,531,7,0,true);
+        assert(!scope.Completed());
+    }
 }
