@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "fce7e84b1a51e9ca80ff307978d91d3493c24902"
+                  assert pins["trustwriter"] == pins["core"] == "2655e945c97d443049ef1e3dc8e0b11cf293f447"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "fb8b1a7bbdd5f2a09010534f06f6675c8ce1f5ba"
               if "trustcheck" in pins:
@@ -367,7 +367,7 @@ jobs:
           END//
           CREATE TRIGGER fixture_reject_registration BEFORE INSERT ON ip_alt_trusted_attempt FOR EACH ROW
           BEGIN
-            IF NEW.character_guid=72003 AND NEW.allocation_domain=91 AND NEW.fresh_start=0x666978747572652d696e6a65637465642d726567697374726174696f6e2d6661696c757265 THEN
+            IF NEW.allocation_domain=91 AND ((NEW.character_guid=72003 AND NEW.fresh_start=0x666978747572652d696e6a65637465642d726567697374726174696f6e2d6661696c757265) OR (NEW.character_guid=72002 AND NEW.event_kind=1 AND BINARY NEW.fresh_start='fixture-injected-quest-registration-failure')) THEN
               SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture registration submission rejected';
             END IF;
           END//
