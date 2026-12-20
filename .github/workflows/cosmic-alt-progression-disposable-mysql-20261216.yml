@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "37308f044d41d79954b736ef3707ebd4971071bd"
+                  assert pins["trustwriter"] == pins["core"] == "fce7e84b1a51e9ca80ff307978d91d3493c24902"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "fb8b1a7bbdd5f2a09010534f06f6675c8ce1f5ba"
               if "trustcheck" in pins:
@@ -359,6 +359,12 @@ jobs:
             (102,72002,42,1,1,0x0062617365FF,'fixture-b',90,1,1),
             (103,72003,43,1,1,0x0062617365FF,'fixture-c',90,1,1);
           DELIMITER //
+          CREATE TRIGGER fixture_reject_allocation BEFORE INSERT ON ip_alt_trusted_occurrence FOR EACH ROW
+          BEGIN
+            IF NEW.allocation_domain=91 AND BINARY NEW.request_key='fixture-injected-allocation-failure' AND BINARY NEW.canonical_start='fixture-injected-allocation-start' THEN
+              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture allocation submission rejected';
+            END IF;
+          END//
           CREATE TRIGGER fixture_reject_registration BEFORE INSERT ON ip_alt_trusted_attempt FOR EACH ROW
           BEGIN
             IF NEW.character_guid=72003 AND NEW.allocation_domain=91 AND NEW.fresh_start=0x666978747572652d696e6a65637465642d726567697374726174696f6e2d6661696c757265 THEN
