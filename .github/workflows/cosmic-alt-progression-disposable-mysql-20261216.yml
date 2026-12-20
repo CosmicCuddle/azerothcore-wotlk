@@ -47,7 +47,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "20bc3f05eca6e45c413b2072152b244c18b896b7"
+                  assert pins["trustwriter"] == pins["core"] == "03bbe24f912054fc83784dcc7656fa80ca8b5ba1"
                   assert pins["earned"] == "864a0b8499b55df460d043d30401bf3fcb2742bb"
                   assert pins["ip"] == "840984d49267b6fbaec1fa4ebc8f96e1400ec2ef"
               if "trustcheck" in pins:
@@ -273,6 +273,28 @@ jobs:
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_queststatus.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_settings.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_purchase_schema_candidate.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_managed_purchase_schema_candidate.sql"
+          mysql_root ip_trust_writer_harness <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
+            (72101,72101,'PayHold',1,1,0,60,40000000,'',0,0),
+            (72102,72102,'PayDebit',1,1,0,60,40000000,'',0,0),
+            (72103,72103,'PaySuccess',1,1,0,60,40000000,'',0,0);
+          INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72101,66007,1),(72102,66007,1),(72103,66007,1);
+          INSERT INTO character_settings(guid,source,data) VALUES
+            (72101,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),
+            (72102,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),
+            (72103,'ip_paid_expansion','0 0 0 1 0 0 0 0 ');
+          INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES
+            (72101,72101,7,1,'synthetic-pay-hold',1,90,0),(72102,72102,7,1,'synthetic-pay-debit',1,90,0),(72103,72103,7,1,'synthetic-pay-success',1,90,0);
+          INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES
+            (1,72101,72101,0,1,0,NULL,'synthetic-hold-account','synthetic',89),(2,72101,72101,0,1,0,NULL,'synthetic-hold-character','synthetic',89),
+            (1,72102,72102,0,1,0,NULL,'synthetic-debit-account','synthetic',89),(2,72102,72102,0,1,0,NULL,'synthetic-debit-character','synthetic',89),
+            (1,72103,72103,0,1,0,NULL,'synthetic-pay-account','synthetic',89),(2,72103,72103,0,1,0,NULL,'synthetic-pay-character','synthetic',89);
+          GRANT DELETE ON ip_trust_writer_harness.ip_alt_active_operation TO 'trustwriter'@'127.0.0.1';
+          GRANT DELETE ON ip_trust_writer_harness.ip_alt_active_operation TO 'trustwriter'@'localhost';
+          SQL
+
           mysql_root ip_trust_writer_harness <<'SQL'
           INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
             (72001,42,'TrustA',1,1,0,60,1000,'',0,0),(72002,42,'TrustB',1,1,0,60,1000,'',0,0);
@@ -306,8 +328,12 @@ jobs:
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=4 AND revoked=1')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72001 AND state=0 AND revision=7')" = 1
-          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus_rewarded')" = 3
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid IN (72001,72002)')" = 3
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE money=1000')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE guid IN (72101,72102) AND money=40000000')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE guid=72103 AND money=15000000')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_active_operation')" = 0
+
       - name: Focused DEV-04 earned reader standalone and real MySQL verification
         if: steps.pins.outputs.mode == 'read'
         env:
