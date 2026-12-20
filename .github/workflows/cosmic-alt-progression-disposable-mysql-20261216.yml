@@ -47,7 +47,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "1cc2b0371b26c759fef25a496302be60a73d172e"
+                  assert pins["trustwriter"] == pins["core"] == "63ac5b64d0e1475ee4cb0e0af2d4b5fb2f7142a7"
                   assert pins["earned"] == "308c33236b3f8cae78b887d3db552c44856dd186"
                   assert pins["ip"] == "c53dede9d2360f84cfa0988e89d5cbfaef7e665d"
               if "trustcheck" in pins:
@@ -316,7 +316,8 @@ jobs:
 
           mysql_root ip_trust_writer_harness <<'SQL'
           INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
-            (72001,42,'TrustA',1,1,0,60,1000,'',0,0),(72002,42,'TrustB',1,1,0,60,1000,'',0,0);
+            (72001,42,'TrustA',1,1,0,60,1000,'',0,0),(72002,42,'TrustB',1,1,0,60,1000,'',0,0),
+            (72003,43,'TrustC',1,1,0,60,2000,'',0,0);
           INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,66007,1),(72002,66004,1);
           INSERT INTO character_settings(guid,source,data) VALUES (72001,'ip_paid_expansion','0 0 0 1 0 0 0 0 ');
           GRANT DELETE ON ip_trust_writer_harness.character_queststatus TO 'trustwriter'@'127.0.0.1';
@@ -326,10 +327,13 @@ jobs:
             (0,1,0,1,4,0,91,'fixture-domain','synthetic',89),
             (1,42,42,1,5,0,NULL,'fixture-account','synthetic',89),
             (2,72001,42,1,6,1,NULL,'fixture-a','synthetic',89),
-            (2,72002,42,1,7,1,NULL,'fixture-b','synthetic',89);
+            (2,72002,42,1,7,1,NULL,'fixture-b','synthetic',89),
+            (1,43,43,1,5,0,NULL,'fixture-c-account','synthetic',89),
+            (2,72003,43,1,8,0,NULL,'fixture-c','synthetic',89);
           INSERT INTO ip_alt_trust_generation(generation,character_guid,account_id,policy_version,baseline_version,baseline,commission_audit,commissioned_at,state,revision) VALUES
             (101,72001,42,1,1,0x0062617365FF,'fixture-a',90,1,1),
-            (102,72002,42,1,1,0x0062617365FF,'fixture-b',90,1,1);
+            (102,72002,42,1,1,0x0062617365FF,'fixture-b',90,1,1),
+            (103,72003,43,1,1,0x0062617365FF,'fixture-c',90,1,1);
           SQL
           CONN="127.0.0.1;$port;trustwriter;trustwriter;ip_trust_writer_harness"
           export COSMIC_TEST_RESTORE_DOMAIN="$(python3 core/tests/character_services/restore_domain_registry_fixture.py)"
@@ -338,6 +342,9 @@ jobs:
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=1 AND revision=2')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=2 AND revision=2 AND completion_proof IS NULL AND invalidate_audit IS NOT NULL')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state IN (0,1)')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=3 AND revision=2 AND invalidate_audit=0x666978747572652D6E61746976652D7265736574 AND character_guid IN (72002,72003)')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72003 AND account_id=43 AND state=1 AND revision=8 AND natural_revision=0')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72003')" = 0
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=0 AND scope_id=1 AND state=0 AND revision=6 AND allocation_domain=93')" = 1
 
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1 AND revision=2')" = 0
