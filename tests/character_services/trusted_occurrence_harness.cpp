@@ -63,7 +63,7 @@ static uint64 RecipientId(T::RecipientStart const& s)
     auto row=CharacterDatabase.Query(*query);
     return row && row->GetRowCount()==1 && !row->Fetch()[0].IsNull()?row->Fetch()[0].Get<uint64>():0;
 }
-static void Test(bool failFinalization=false,bool failPrepare=false)
+static void Test(bool failFinalization=false,bool failPrepare=false,bool earlierSource=false)
 {
     assert(Predicate("DATABASE()='ip_trust_writer_harness' AND CURRENT_USER() LIKE 'trustwriter@%'"));
     T::OccurrenceStart s{91,4,100,1,351019,77,7,0,std::string("\0request'\\",10),std::string("\0start\xFF",7)};
@@ -350,6 +350,38 @@ static void Test(bool failFinalization=false,bool failPrepare=false)
         SubmitSettlement(*earlier)==R::PreconditionRejected && Predicate(inactive.committedProof));
     T::Step inactiveRewardCleanup{inactive.committedProof,"DELETE FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=0",inactive.precondition};
     assert(Submit(inactiveRewardCleanup)==R::VerifiedCommit && Predicate(native->precondition));
+    if (earlierSource)
+    {
+        // A separate native-equivalent INSERT IGNORE fixture commits the
+        // actual source before marker settlement. This is not attestation
+        // of a live RewardQuest callback or of its queued save.
+        T::Step saveSource{
+            "NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743)",
+            "INSERT IGNORE INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,8743,1)",
+            "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=1)"};
+        assert(Submit(saveSource)==R::VerifiedCommit && Predicate(earlier->precondition) &&
+            !Predicate(native->precondition));
+        // Prove that a failed marker/event transaction does NOT roll back
+        // the independently committed source. No trusted runtime retry:
+        // this forced rollback uses only the disposable raw builder fixture.
+        assert(SubmitSettlement(*earlier,false,true)==R::Uncertain &&
+            Predicate(saveSource.committedProof) && Predicate(earlier->precondition) &&
+            Predicate("NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=66004)"));
+        T::NativeSourceMarkerSave request{qsettle,true};
+        auto intent=T::BuildDurableSettlementIntent(request);
+        assert(intent && Predicate(intent->prepare.precondition));
+        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,{qsettle,false})==R::PreconditionRejected);
+        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,request)==R::VerifiedCommit &&
+            Predicate(intent->finish.committedProof) && Predicate(earlier->committedProof) &&
+            Predicate(saveSource.committedProof));
+        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,request)==R::PreconditionRejected &&
+            CharacterDatabase.ReleaseCharacterLoad(questOwner.token)==OwnerFence::ReleaseResult::Released);
+        assert(Predicate("(SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004) AND active=1)=2"
+            " AND (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"
+            " AND (SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE character_guid=72002 AND state=1)=1"));
+        std::puts("PASS earlier independently persisted source retained through marker rollback and exact typed marker/event settlement; no source rewrite or replay; synthetic only");
+        return;
+    }
     T::NativeSourceMarkerSave typed{qsettle,false};
     auto durableSettlement=T::BuildDurableSettlementIntent(typed);
     assert(durableSettlement && Predicate(durableSettlement->prepare.precondition));
@@ -1294,7 +1326,8 @@ int main(int argc,char** argv)
     bool const failFinalization=argc==3 && std::string_view(argv[2])=="--fail-finalization";
     bool const inspectFailed=argc==3 && std::string_view(argv[2])=="--inspect-failed-finalization";
     bool const failPrepare=argc==3 && std::string_view(argv[2])=="--fail-prepare";
-    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    bool const earlierSource=argc==3 && std::string_view(argv[2])=="--earlier-source";
+    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare && !earlierSource) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
@@ -1343,8 +1376,8 @@ int main(int argc,char** argv)
         }
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
-    Test(failFinalization,failPrepare);
-    if (failFinalization || failPrepare)
+    Test(failFinalization,failPrepare,earlierSource);
+    if (failFinalization || failPrepare || earlierSource)
     {
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
