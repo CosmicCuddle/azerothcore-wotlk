@@ -755,6 +755,50 @@ namespace Acore::AltProgressionTrustedSave
         return SettlementPlan{before,ready+" AND "+Exists(identity),std::move(writes)};
     }
 
+    // Stopped-realm startup inventory. This is intentionally read-only:
+    // even a drained suspended database does NOT authorize trust/sales,
+    // clear a hold, reconstruct an epoch or attest external writer exclusion.
+    enum class StartupRecoveryState : U8
+    {
+        Unavailable, ActiveRealmRequiresSuspension, SuspendedUnresolved, SuspendedDrained
+    };
+    struct StartupRecoveryReadback
+    {
+        StartupRecoveryState state=StartupRecoveryState::Unavailable;
+        U64 domain=0,realmRevision=0,startedOccurrences=0,startedAttempts=0,
+            creditedAttempts=0,activePurchases=0,onlineCharacters=0;
+    };
+    template<class Query> StartupRecoveryReadback InspectStartupRecovery(Query&& query)
+    {
+        auto row=query(std::string(
+            "SELECT state,allocation_domain,revision,"
+            "(SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=0),"
+            "(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=0),"
+            "(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1),"
+            "(SELECT COUNT(*) FROM ip_alt_active_operation),"
+            "(SELECT COUNT(*) FROM characters WHERE online<>0)"
+            " FROM ip_alt_trust_scope WHERE scope_kind=0 AND scope_id=1 AND account_id=0"
+            " AND natural_revision=0 AND changed_at>0 AND OCTET_LENGTH(audit_id) BETWEEN 1 AND 128"
+            " AND OCTET_LENGTH(reason) BETWEEN 1 AND 256"));
+        if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=8) return {};
+        auto* f=row->Fetch();
+        if (!f) return {};
+        for (unsigned i=0;i<8;++i) if (f[i].IsNull()) return {};
+        auto state=f[0].template Get<U64>();
+        StartupRecoveryReadback out;
+        out.domain=f[1].template Get<U64>(); out.realmRevision=f[2].template Get<U64>();
+        out.startedOccurrences=f[3].template Get<U64>(); out.startedAttempts=f[4].template Get<U64>();
+        out.creditedAttempts=f[5].template Get<U64>(); out.activePurchases=f[6].template Get<U64>();
+        out.onlineCharacters=f[7].template Get<U64>();
+        if (state>1 || !out.domain || !out.realmRevision) return {};
+        if (state==1) out.state=StartupRecoveryState::ActiveRealmRequiresSuspension;
+        else if (out.startedOccurrences || out.startedAttempts || out.creditedAttempts ||
+            out.activePurchases || out.onlineCharacters)
+            out.state=StartupRecoveryState::SuspendedUnresolved;
+        else out.state=StartupRecoveryState::SuspendedDrained;
+        return out;
+    }
+
     struct RestoreDomainRotation
     {
         ScopeSnapshot realm;

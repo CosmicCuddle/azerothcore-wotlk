@@ -958,6 +958,14 @@ static void TestAbandonedOccurrenceRecovery()
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE allocation_domain=91 AND occurrence_sequence="+
         T::Number(id)+")=1"));
     std::puts("PASS actual rejected registration submission records sticky occurrence hold; replacement and new owner refused; readback does not clear");
+    using Recovery=T::StartupRecoveryState;
+    auto restartView=T::InspectStartupRecovery(query);
+    assert(restartView.state==Recovery::ActiveRealmRequiresSuspension &&
+        restartView.domain==91 && restartView.realmRevision==4 &&
+        restartView.startedOccurrences==1 && restartView.startedAttempts==1 &&
+        restartView.creditedAttempts==0 && restartView.activePurchases==0);
+    auto missingRecoveryQuery=[](std::string const& sql)->decltype(CharacterDatabase.Query(sql)){return {};};
+    assert(T::InspectStartupRecovery(missingRecoveryQuery).state==Recovery::Unavailable);
     // Existing synthetic stopped-realm administrative recovery below
     // disposes the durable start and its original registered attempt.
     // This does not clear the in-process hold or enable startup recovery.
@@ -968,6 +976,9 @@ static void TestAbandonedOccurrenceRecovery()
     realm.state=0; ++realm.revision; realm.changedAt=201;
     realm.audit="fixture-restore-pause"; realm.reason="fixture-stopped-realm";
     abandon.realm=realm;
+    restartView=T::InspectStartupRecovery(query);
+    assert(restartView.state==Recovery::SuspendedUnresolved && restartView.realmRevision==5 &&
+        restartView.startedOccurrences==1 && restartView.startedAttempts==1);
     auto stale=abandon; ++stale.realm.revision;
     auto invalid=T::BuildOccurrenceInvalidation(stale);
     assert(invalid && Submit(*invalid)==R::PreconditionRejected && Submit(*invalid,true)==R::Uncertain);
@@ -993,6 +1004,12 @@ static void TestAbandonedOccurrenceRecovery()
             " AND (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=4 AND revoked=1)=1"
             " AND (SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0)=1"));
     std::puts("PASS stopped-realm abandoned occurrence invalidation after exact recipient disposition; no resume or authority grant");
+    restartView=T::InspectStartupRecovery(query);
+    assert(restartView.state==Recovery::SuspendedDrained && restartView.domain==91 &&
+        restartView.realmRevision==5 && !restartView.startedOccurrences && !restartView.startedAttempts &&
+        !restartView.creditedAttempts && !restartView.activePurchases && !restartView.onlineCharacters);
+    std::puts("PASS read-only durable startup inventory distinguishes active, unresolved, drained and unavailable; no resume");
+
 }
 
 static void TestRestoreDomainRotation()
@@ -1046,12 +1063,24 @@ static void TestRestoreDomainRotation()
 
 int main(int argc,char** argv)
 {
-    if (argc!=2 || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    bool const inspectOnly=argc==3 && std::string_view(argv[2])=="--inspect-suspended-drained";
+    if ((argc!=2 && !inspectOnly) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
     CharacterDatabase.SetConnectionInfo(argv[1],1,1);
     if (CharacterDatabase.Open()) {MySQL::Library_End(); return 2;}
+    if (inspectOnly)
+    {
+        // A separate executable invocation has no previous in-process hold
+        // or load epoch. Inspect retained state, never authorize activation.
+        auto view=T::InspectStartupRecovery([](std::string const& sql){return CharacterDatabase.Query(sql);});
+        assert(view.state==T::StartupRecoveryState::SuspendedDrained &&
+            view.domain==93 && view.realmRevision==6 && !view.startedOccurrences &&
+            !view.startedAttempts && !view.creditedAttempts && !view.activePurchases && !view.onlineCharacters);
+        std::puts("PASS fresh process durable suspended recovery inventory; no reconstructed owner or automatic activation");
+        CharacterDatabase.Close(); MySQL::Library_End(); return 0;
+    }
     Test();
     TestForwardPayment();
     TestForwardAllServices();
