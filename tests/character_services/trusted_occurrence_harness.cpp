@@ -671,6 +671,44 @@ static void TestSupplementalOfferInputs()
 
 // Synthetic stopped-realm recovery after all payment tests. The existing
 // completed shared occurrence and revoked natural history must survive.
+static void TestNormalOccurrenceAbort()
+{
+    T::ScopeSnapshot realm{0,1,1,0,4,0,89,91,"fixture-domain","synthetic"};
+    T::ScopeSnapshot character{2,1,72002,42,7,4,89,std::nullopt,"fixture-b","synthetic"};
+    T::OccurrenceStart start{91,4,190,1,15727,78,6,0,"fixture-normal-abort","fixture-normal-start"};
+    auto allocation=T::BuildOccurrenceAllocation(start);
+    assert(allocation && Submit(*allocation)==R::VerifiedCommit);
+    auto id=Lookup(start); assert(id);
+    T::RecipientStart recipient{start,id,102,1,90,190,5,7,190,72002,42,1,
+        std::string("\0base\xFF",6),"fixture-b","fixture-normal-recipient"};
+    auto allocate=T::BuildRecipientAllocation(recipient);
+    assert(allocate && Submit(*allocate)==R::VerifiedCommit);
+    auto attempt=RecipientId(recipient); assert(attempt);
+    T::NormalOccurrenceAbort abort{start,id,191,"fixture-native-reset",{{recipient,attempt}}};
+    auto duplicate=abort; duplicate.recipients.push_back(duplicate.recipients.front());
+    assert(!T::BuildNormalOccurrenceAbort(duplicate));
+    auto missing=abort; missing.recipients.clear();
+    auto incomplete=T::BuildNormalOccurrenceAbort(missing);
+    assert(incomplete && SubmitSettlement(*incomplete)==R::PreconditionRejected &&
+        SubmitSettlement(*incomplete,true)==R::Uncertain);
+    auto stale=abort; ++stale.recipients[0].start.epoch;
+    auto wrong=T::BuildNormalOccurrenceAbort(stale);
+    assert(wrong && SubmitSettlement(*wrong)==R::PreconditionRejected &&
+        SubmitSettlement(*wrong,true)==R::Uncertain);
+    auto plan=T::BuildNormalOccurrenceAbort(abort);
+    assert(plan && Predicate(plan->precondition));
+    assert(SubmitSettlement(*plan,false,true)==R::Uncertain && Predicate(plan->precondition));
+    assert(SubmitSettlement(*plan)==R::VerifiedCommit && Predicate(plan->committedProof) &&
+        SubmitSettlement(*plan)==R::PreconditionRejected);
+    auto finish=T::BuildOccurrenceCompletion({start,id,192,"must-not-complete"});
+    assert(finish && Submit(*finish)==R::PreconditionRejected && Submit(*finish,true)==R::Uncertain);
+    assert(Predicate(T::ScopeExists(realm)) && Predicate(T::ScopeExists(character)) &&
+        Predicate("(SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"
+            " AND (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=4 AND revoked=1)=1"
+            " AND (SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0)=1"));
+    std::puts("PASS ordinary occurrence abort atomic exact recipient invalidation without realm suspension or authority mutation; synthetic only");
+}
+
 static void TestAbandonedOccurrenceRecovery()
 {
     T::ScopeSnapshot realm{0,1,1,0,4,0,89,91,"fixture-domain","synthetic"};
@@ -760,7 +798,7 @@ static void TestRestoreDomainRotation()
     oldStart.domain=93; oldStart.realmRevision=6;
     auto newAllocation=T::BuildOccurrenceAllocation(oldStart);
     assert(newAllocation && Submit(*newAllocation)==R::PreconditionRejected); // still suspended
-    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE allocation_domain=91)=3"
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE allocation_domain=91)=4"
         " AND (SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE allocation_domain=93)=0"
         " AND (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"
         " AND (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=4 AND revoked=1)=1"));
@@ -779,6 +817,7 @@ int main(int argc,char** argv)
     TestForwardPayment();
     TestForwardAllServices();
     TestSupplementalOfferInputs();
+    TestNormalOccurrenceAbort();
     TestAbandonedOccurrenceRecovery();
     TestRestoreDomainRotation();
     CharacterDatabase.Close(); MySQL::Library_End(); return 0;

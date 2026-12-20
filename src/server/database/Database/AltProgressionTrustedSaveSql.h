@@ -467,6 +467,67 @@ namespace Acore::AltProgressionTrustedSave
         return Step{pre,sql,post};
     }
 
+    struct NormalAbortRecipient
+    {
+        RecipientStart start;
+        U64 attempt=0;
+    };
+    struct NormalOccurrenceAbort
+    {
+        OccurrenceStart start;
+        U64 sequence=0,at=0;
+        std::string resetAudit;
+        std::vector<NormalAbortRecipient> recipients;
+    };
+    // Ordinary, positively observed native reset/abandon only. This is
+    // a SQL candidate, not attestation of a real reset or writer ownership.
+    // No realm suspension, source revocation or gameplay restriction.
+    // Unknown interventions must use the separate administrative path.
+    inline std::optional<SettlementPlan> BuildNormalOccurrenceAbort(NormalOccurrenceAbort const& x)
+    {
+        auto const& s=x.start;
+        if (!Valid(s) || !x.sequence || x.at<s.startedAt || x.resetAudit.empty() ||
+            x.resetAudit.size()>128 || x.recipients.size()>40) return std::nullopt;
+        auto identity="sequence_id="+Number(x.sequence)+" AND "+ExactStart(s);
+        auto occurrence=Exists(identity+Started());
+        auto scope="allocation_domain="+Number(s.domain)+" AND occurrence_sequence="+Number(x.sequence);
+        auto count="(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE "+scope+")="+Number(x.recipients.size());
+        auto before=Realm(s)+" AND "+occurrence+" AND "+count;
+        auto ready=Realm(s)+" AND "+count;
+        std::vector<std::string> writes;
+        std::vector<U64> attempts;
+        std::vector<U32> owners;
+        for (auto const& r:x.recipients)
+        {
+            auto const& p=r.start;
+            if (!Valid(p) || !r.attempt || p.sequence!=x.sequence ||
+                ExactStart(p.occurrence)!=ExactStart(s) || x.at<p.startedAt) return std::nullopt;
+            for (auto id:attempts) if (id==r.attempt) return std::nullopt;
+            for (auto id:owners) if (id==p.guid) return std::nullopt;
+            attempts.push_back(r.attempt); owners.push_back(p.guid);
+            auto row="attempt_id="+Number(r.attempt)+" AND "+ExactRecipientStart(p);
+            auto prior=row+RecipientStarted();
+            auto terminal="state=3,revision=2,terminal_at="+Number(x.at)+",invalidate_audit="+Binary(x.resetAudit);
+            auto after=row+" AND state=3 AND revision=2 AND terminal_at="+Number(x.at)+
+                " AND BINARY invalidate_audit="+Binary(x.resetAudit)+" AND credit_proof IS NULL AND credited_at IS NULL";
+            auto gate=RecipientGate(p);
+            before+=" AND "+gate+" AND "+AttemptExists(prior);
+            ready+=" AND "+gate+" AND "+AttemptExists(after);
+            // No subquery on this UPDATE's target table. The final checked
+            // occurrence update verifies the complete recipient postimage.
+            writes.push_back("UPDATE ip_alt_trusted_attempt SET "+terminal+" WHERE "+prior+
+                " AND "+gate+" AND "+occurrence);
+        }
+        // Any missing/extra/stale recipient or gate forces CHECK revision>0
+        // to fail and rolls back all preceding recipient mutations.
+        writes.push_back("UPDATE ip_alt_trusted_occurrence SET state=2,revision=CASE WHEN ("+
+            ready+") THEN 2 ELSE 0 END,terminal_at="+Number(x.at)+",invalidate_audit="+Binary(x.resetAudit)+
+            " WHERE "+identity+Started());
+        auto post=ready+" AND "+Exists(identity+" AND state=2 AND revision=2 AND terminal_at="+
+            Number(x.at)+" AND completion_proof IS NULL AND BINARY invalidate_audit="+Binary(x.resetAudit));
+        return SettlementPlan{before,post,std::move(writes)};
+    }
+
     struct RestoreDomainRotation
     {
         ScopeSnapshot realm;
