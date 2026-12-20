@@ -60,8 +60,8 @@ jobs:
                   assert pins["core"] == "ddead98be68e5f489a8768f791693afc4c8e12b7"
                   assert pins["naxx"] == "3ce4f4c8392c351fd796892527e28bd6f12187bd"
               if "backupcheck" in pins:
-                  assert pins["core"] == pins["backupcheck"] == "fa4e3035b337ca375c96b68f1c444d0e3b7f1b33"
-                  assert pins["naxx"] == "78105b65a8e615141b7a1ac739b6cb514162a72d"
+                  assert pins["core"] == pins["backupcheck"] == "f6ad537ae65b24fce5e20827356181b870cfcb6b"
+                  assert pins["naxx"] == "3ce4f4c8392c351fd796892527e28bd6f12187bd"
               if "readcheck" in pins:
                   assert pins["readcheck"] == pins["earned"] == "e831c00f6232400650c4800dcd69fcd7c34e7959"
               if "origincheck" in pins:
