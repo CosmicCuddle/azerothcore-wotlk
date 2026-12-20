@@ -770,6 +770,27 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryEx
 }
 
 template <class T>
+bool DatabaseWorkerPool<T>::PrepareTrustedOccurrenceWrite(TrustedOccurrenceHold const& hold)
+{
+    // Called ONLY by ExclusiveIdleCore authorization under submission gate.
+    // Match an affected occurrence, not just one recipient or session.
+    for (auto const& prior:_trustedOccurrenceHolds)
+        if (prior.domain==hold.domain && (prior.sequence==hold.sequence ||
+            prior.requestKey==hold.requestKey || prior.canonicalStart==hold.canonicalStart))
+            return false;
+    // Reserve storage BEFORE any effect. Outcome recording then moves an
+    // already constructed record without allocating after a possible commit.
+    try
+    {
+        if (_trustedOccurrenceHolds.size()==_trustedOccurrenceHolds.max_size())
+            return false;
+        _trustedOccurrenceHolds.reserve(_trustedOccurrenceHolds.size()+1);
+    }
+    catch (...) { return false; }
+    return true;
+}
+
+template <class T>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryRegisterTrustedRecipientOnce(
     CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientStart const& request)
 {
@@ -787,13 +808,51 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryRe
         if (!plan) return Result::Unavailable;
         auto transaction=BeginTransaction();
         transaction->Append(plan->statement);
-        // Same existing publication gate/registry as purchase protection.
-        // No new lock, no general raw SQL authorisation, no relaxation of
-        // RawSensitive. Native provenance and uncertainty quarantine for
-        // the occurrence are still obligations of the future trusted caller.
+        TrustedOccurrenceHold hold{request.occurrence.domain,request.sequence,token.epoch,token.guid,
+            request.occurrence.requestKey,request.occurrence.canonicalStart};
+        // Same publication gate/registry as purchase protection. Native
+        // provenance and durable startup recovery remain separate gates.
         return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
-            [this,token] { return _characterFence.OwnsLoad(token) && !_characterFence.RawSensitive(); },
-            [](Result) {});
+            [this,token,&hold] { return _characterFence.OwnsLoad(token) &&
+                !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
+            [this,&hold](Result outcome) {
+                if (outcome==Result::Uncertain)
+                    _trustedOccurrenceHolds.push_back(std::move(hold));
+            });
+    }
+}
+
+template <class T>
+typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TrySettleTrustedRecipientOnce(
+    CharacterWriteToken token,Acore::AltProgressionTrustedSave::NativeSourceMarkerSave const& request)
+{
+    using Result=ExclusiveIdleResult;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        (void)token; (void)request;
+        return Result::Unavailable;
+    }
+    else
+    {
+        auto const& original=request.settlement.credit.start;
+        if (!token.guid || !token.epoch || token.guid!=original.guid || token.epoch!=original.epoch)
+            return Result::Unavailable;
+        auto plan=Acore::AltProgressionTrustedSave::BuildNativeSourceMarkerSettlement(request);
+        if (!plan) return Result::Unavailable;
+        auto transaction=BeginTransaction();
+        for (auto const& statement:plan->statements) transaction->Append(statement);
+        TrustedOccurrenceHold hold{original.occurrence.domain,original.sequence,token.epoch,token.guid,
+            original.occurrence.requestKey,original.occurrence.canonicalStart};
+        // No gameplay callbacks under the gate. This candidate is not
+        // permission to bypass native dirty capture, canonical provenance,
+        // durable unresolved-state reconciliation or other lifecycle checks.
+        return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
+            [this,token,&hold] { return _characterFence.OwnsLoad(token) &&
+                !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
+            [this,&hold](Result outcome) {
+                if (outcome==Result::Uncertain)
+                    _trustedOccurrenceHolds.push_back(std::move(hold));
+            });
     }
 }
 

@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 /** @file DatabaseWorkerPool.h */
@@ -49,7 +50,7 @@ class ProducerConsumerQueue;
 class SQLOperation;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
-namespace Acore::AltProgressionTrustedSave { struct RecipientStart; }
+namespace Acore::AltProgressionTrustedSave { struct RecipientStart; struct NativeSourceMarkerSave; }
 
 template <class T>
 class DatabaseWorkerPool
@@ -311,6 +312,11 @@ public:
     // uncertain registration; exact readback and reviewed recovery required.
     [[nodiscard]] ExclusiveIdleResult TryRegisterTrustedRecipientOnce(CharacterWriteToken token,
         Acore::AltProgressionTrustedSave::RecipientStart const& request);
+    // Isolated attached owner settlement; no gameplay caller. Only typed
+    // reward-row DML, never caller-provided SQL or a generic transaction.
+    [[nodiscard]] ExclusiveIdleResult TrySettleTrustedRecipientOnce(CharacterWriteToken token,
+        Acore::AltProgressionTrustedSave::NativeSourceMarkerSave const& request);
+
     [[nodiscard]] bool BlocksCharacterAdmission(uint32 guid) const;
     [[nodiscard]] CharacterWriteDiagnostics DescribeCharacterWriteDiagnostics() const;
 
@@ -393,6 +399,18 @@ private:
         std::make_shared<std::atomic<std::size_t>>(0);
     // Lock order: _characterSubmissionGate, then the registry's own mutex.
     Acore::CharacterWriteOrdering::Fence::Registry _characterFence;
+    // Process-local sticky evidence hold, protected by the EXISTING submission
+    // gate. Not a second character ownership registry or a durable recovery
+    // implementation. No readback-based or automatic clearing.
+    struct TrustedOccurrenceHold
+    {
+        uint64 domain,sequence,epoch;
+        uint32 guid;
+        std::string requestKey,canonicalStart;
+    };
+    std::vector<TrustedOccurrenceHold> _trustedOccurrenceHolds;
+    [[nodiscard]] bool PrepareTrustedOccurrenceWrite(TrustedOccurrenceHold const& hold);
+
 
     //! Queue shared by async worker threads.
     std::unique_ptr<ProducerConsumerQueue<SQLOperation*>> _queue;

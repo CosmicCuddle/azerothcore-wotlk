@@ -161,7 +161,13 @@ static void Test()
     assert(qp && Submit(*qp)==R::VerifiedCommit);
     auto qid=Lookup(quest); assert(qid && qid!=id);
     auto qb=b; qb.occurrence=quest; qb.sequence=qid; qb.startedAt=105; qb.freshStart="fixture-quest-fresh";
-    auto qbp=T::BuildRecipientAllocation(qb); assert(qbp && Submit(*qbp)==R::VerifiedCommit);
+    namespace OwnerFence=Acore::CharacterWriteOrdering::Fence;
+    auto oldOwner=CharacterDatabase.AdmitCharacterLoad(qb.guid);
+    assert(oldOwner.Allowed() && CharacterDatabase.ReleaseCharacterLoad(oldOwner.token)==OwnerFence::ReleaseResult::Released);
+    auto questOwner=CharacterDatabase.AdmitCharacterLoad(qb.guid);
+    assert(questOwner.Allowed() && questOwner.token.epoch!=oldOwner.token.epoch);
+    qb.epoch=questOwner.token.epoch;
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(questOwner.token,qb)==R::VerifiedCommit);
     auto qaid=RecipientId(qb); assert(qaid && qaid!=bid);
     T::OccurrenceCompletion qdone{quest,qid,106,"fixture-quest-proof"};
     auto qcp=T::BuildOccurrenceCompletion(qdone); assert(qcp && Submit(*qcp)==R::VerifiedCommit);
@@ -191,8 +197,28 @@ static void Test()
         SubmitSettlement(*earlier)==R::PreconditionRejected && Predicate(inactive.committedProof));
     T::Step inactiveRewardCleanup{inactive.committedProof,"DELETE FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=0",inactive.precondition};
     assert(Submit(inactiveRewardCleanup)==R::VerifiedCommit && Predicate(native->precondition));
-    assert(SubmitSettlement(*native)==R::VerifiedCommit &&
-        SubmitSettlement(*native)==R::PreconditionRejected && Predicate(native->committedProof));
+    T::NativeSourceMarkerSave typed{qsettle,false};
+    auto oldTyped=typed; oldTyped.settlement.credit.start.epoch=oldOwner.token.epoch;
+    assert(CharacterDatabase.TrySettleTrustedRecipientOnce(oldOwner.token,oldTyped)==R::Unavailable);
+    assert(CharacterDatabase.TrySettleTrustedRecipientOnce(oldOwner.token,typed)==R::Unavailable);
+    auto otherOwner=CharacterDatabase.AdmitCharacterLoad(72003);
+    assert(otherOwner.Allowed());
+    assert(CharacterDatabase.TrySettleTrustedRecipientOnce(otherOwner.token,typed)==R::Unavailable);
+    assert(CharacterDatabase.ReleaseCharacterLoad(otherOwner.token)==OwnerFence::ReleaseResult::Released);
+    auto excludedOwner=CharacterDatabase.AdmitCharacterLoad(72998);
+    assert(excludedOwner.Allowed() && CharacterDatabase.ReleaseCharacterLoad(excludedOwner.token)==OwnerFence::ReleaseResult::Released);
+    assert(CharacterDatabase.BeginCharacterPurchaseProtection(72998,176002)==OwnerFence::BeginResult::Protected);
+    assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::Unavailable);
+    assert(Predicate(native->precondition));
+    assert(CharacterDatabase.EndCharacterPurchaseProtection(72998,176002)==OwnerFence::EndResult::Ended);
+    auto excludedSuccessor=CharacterDatabase.AdmitCharacterLoad(72998);
+    assert(excludedSuccessor.Allowed() && CharacterDatabase.ReleaseCharacterLoad(excludedSuccessor.token)==OwnerFence::ReleaseResult::Released);
+    assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::VerifiedCommit &&
+        CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::PreconditionRejected &&
+        Predicate(native->committedProof));
+    assert(CharacterDatabase.ReleaseCharacterLoad(questOwner.token)==OwnerFence::ReleaseResult::Released);
+    assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::Unavailable);
+    std::puts("PASS typed attached settlement executor exact original owner, stale/foreign/released refusal, purchase exclusion and replay");
     assert(Predicate(qs->committedProof) && SubmitSettlement(*earlier)==R::PreconditionRejected);
     std::puts("PASS native typed source and marker writes plus earned settlement in one synthetic transaction; inactive refusal and rollback");
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2 AND"
