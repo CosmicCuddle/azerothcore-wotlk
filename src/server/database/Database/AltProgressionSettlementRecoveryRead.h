@@ -4,6 +4,8 @@
 #pragma once
 #include "AltProgressionTrustedSaveSql.h"
 #include <vector>
+#include <charconv>
+#include <type_traits>
 
 namespace Acore::AltProgressionTrustedSave
 {
@@ -89,5 +91,157 @@ namespace Acore::AltProgressionTrustedSave
         if (out.rows.size()!=result->GetRowCount()) return {};
         out.available=true;
         return out;
+    }
+
+    // Decode the exact retained IPAI1 record, not a reconstructed native
+    // observation. Numeric fields must be canonical and bounded; embedded
+    // binary data is length-delimited. Giver bytes already live inside
+    // canonicalStart. No successful decode can authorize a new attempt.
+    inline std::optional<RecipientStart> DecodeAllocationIntent(std::string_view bytes)
+    {
+        if (bytes.size()>16384 || bytes.substr(0,5)!="IPAI1") return std::nullopt;
+        auto original=bytes;
+        bytes.remove_prefix(5);
+        auto parse=[](std::string_view v,U64& n)
+        {
+            if (v.empty() || (v.size()>1 && v.front()=='0')) return false;
+            auto r=std::from_chars(v.data(),v.data()+v.size(),n);
+            return r.ec==std::errc{} && r.ptr==v.data()+v.size();
+        };
+        auto take=[&](std::string& value,std::size_t limit)
+        {
+            auto colon=bytes.find(':');
+            U64 n=0;
+            if (colon==std::string_view::npos || !parse(bytes.substr(0,colon),n) ||
+                n>limit || n>bytes.size()-colon-1) return false;
+            bytes.remove_prefix(colon+1);
+            value=std::string(bytes.substr(0,static_cast<std::size_t>(n)));
+            bytes.remove_prefix(static_cast<std::size_t>(n));
+            return true;
+        };
+        auto number=[&](auto& n)
+        {
+            std::string raw; U64 value=0;
+            using N=std::decay_t<decltype(n)>;
+            if (!take(raw,20) || !parse(raw,value) || value>std::numeric_limits<N>::max()) return false;
+            n=static_cast<N>(value); return true;
+        };
+        RecipientStart s;
+        auto& o=s.occurrence;
+        if (!number(o.domain) || !number(o.realmRevision) || !number(o.startedAt) ||
+            !number(o.policyVersion) || !number(o.eventId) || !number(o.route) ||
+            !number(o.stage) || !number(o.kind) || !take(o.requestKey,128) || !take(o.canonicalStart,1024) ||
+            !number(s.generation) || !number(s.generationRevision) || !number(s.commissionedAt) ||
+            !number(s.epoch) || !number(s.accountRevision) || !number(s.characterRevision) ||
+            !number(s.startedAt) || !number(s.guid) || !number(s.account) || !number(s.baselineVersion) ||
+            !take(s.baseline,2048) || !take(s.commissionAudit,128) || !take(s.freshStart,2048) || !bytes.empty())
+            return std::nullopt;
+        auto shape=s; shape.sequence=1;
+        if (!Valid(shape) || o.policyVersion!=1 || o.kind!=1 || o.stage!=5 || o.eventId!=108744 ||
+            o.route!=108744 || o.requestKey.compare(0,NokhorRequestPrefix.size(),NokhorRequestPrefix)!=0)
+            return std::nullopt;
+        auto encoded=NokhorIntentPayload(s);
+        return encoded && *encoded==original?std::optional<RecipientStart>{std::move(s)}:std::nullopt;
+    }
+
+    enum class PendingAllocationObservation : U8
+    {
+        Unverified, NoMatchingOccurrence, ExactStartedPair
+    };
+    struct PendingAllocationRow
+    {
+        U64 domain=0,epoch=0,sequence=0,attempt=0;
+        U32 guid=0,account=0,currentAccount=0;
+        PendingAllocationObservation observation=PendingAllocationObservation::Unverified;
+    };
+    struct PendingAllocationInventory
+    {
+        bool available=false,exceedsLimit=false;
+        std::vector<PendingAllocationRow> rows;
+    };
+
+    // A bounded first read identifies retained rows even if malformed or
+    // transferred. For a valid payload, a second exact per-row read repeats
+    // the entire original intent and compares the durable occurrence and
+    // sole original attempt. Any drift/failed read stays unverified.
+    // No-match is NOT proof of noncommit. Never authorizes clearance.
+    template<class Query>
+    PendingAllocationInventory InspectPendingAllocations(Query&& query)
+    {
+        auto result=query(std::string(
+            "SELECT i.allocation_domain,i.preparation_epoch,i.character_guid,i.account_id,c.account,"
+            "i.request_key,i.canonical_start,i.intent_payload,i.occurrence_sequence,i.attempt_id"
+            " FROM (SELECT 1 AS inventory_anchor) root LEFT JOIN ip_alt_allocation_intent i ON i.state=0"
+            " LEFT JOIN characters c ON c.guid=i.character_guid"
+            " ORDER BY i.allocation_domain,i.request_key LIMIT 257"));
+        if (!result || result->GetFieldCount()!=10 || !result->GetRowCount()) return {};
+        PendingAllocationInventory out;
+        if (result->GetRowCount()>256) {out.exceedsLimit=true;return out;}
+        if (result->GetRowCount()==1)
+        {
+            auto* f=result->Fetch();
+            if (!f) return {};
+            if (f[0].IsNull())
+            {
+                for (unsigned i=1;i<10;++i) if (!f[i].IsNull()) return {};
+                out.available=true;return out;
+            }
+        }
+        do
+        {
+            auto* f=result->Fetch();
+            if (!f) return {};
+            for (unsigned i:{0u,1u,2u,3u,5u,6u,7u}) if (f[i].IsNull()) return {};
+            PendingAllocationRow row;
+            row.domain=f[0].template Get<U64>(); row.epoch=f[1].template Get<U64>();
+            row.guid=f[2].template Get<U32>(); row.account=f[3].template Get<U32>();
+            if (!f[4].IsNull()) row.currentAccount=f[4].template Get<U32>();
+            if (!row.domain || !row.epoch || !row.guid || !row.account) return {};
+            auto key=f[5].template Get<std::string>(),canonical=f[6].template Get<std::string>();
+            auto payload=f[7].template Get<std::string>();
+            auto s=DecodeAllocationIntent(payload);
+            if (s && f[8].IsNull() && f[9].IsNull() &&
+                s->occurrence.domain==row.domain && s->epoch==row.epoch &&
+                s->guid==row.guid && s->account==row.account &&
+                s->occurrence.requestKey==key && s->occurrence.canonicalStart==canonical)
+            {
+                auto const& o=s->occurrence;
+                auto pending=NokhorPendingIntent(*s);
+                auto seq="(SELECT sequence_id FROM ip_alt_trusted_occurrence WHERE "+ExactStart(o)+Started()+")";
+                auto partition="allocation_domain="+Number(o.domain)+" AND occurrence_sequence="+seq;
+                auto attempt="(SELECT attempt_id FROM ip_alt_trusted_attempt WHERE "+
+                    ExactRecipientStart(*s,seq)+RecipientStarted()+")";
+                auto pair=Exists(ExactStart(o)+Started())+" AND (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE "+
+                    partition+")=1 AND "+AttemptExists(ExactRecipientStart(*s,seq)+RecipientStarted());
+                if (pending)
+                {
+                    auto observation=query("SELECT CASE WHEN "+Collision(o)+" THEN 1 WHEN "+pair+
+                        " THEN 2 ELSE 0 END,CASE WHEN "+pair+" THEN "+seq+" ELSE NULL END,CASE WHEN "+
+                        pair+" THEN "+attempt+" ELSE NULL END WHERE "+*pending);
+                    if (observation && observation->GetRowCount()==1 && observation->GetFieldCount()==3)
+                    {
+                        auto* v=observation->Fetch();
+                        if (v && !v[0].IsNull())
+                        {
+                            auto status=v[0].template Get<U64>();
+                            if (status==1 && v[1].IsNull() && v[2].IsNull())
+                                row.observation=PendingAllocationObservation::NoMatchingOccurrence;
+                            else if (status==2 && !v[1].IsNull() && !v[2].IsNull())
+                            {
+                                auto sequence=v[1].template Get<U64>(),id=v[2].template Get<U64>();
+                                if (sequence && id)
+                                {
+                                    row.sequence=sequence;row.attempt=id;
+                                    row.observation=PendingAllocationObservation::ExactStartedPair;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.rows.push_back(row);
+        } while (result->NextRow());
+        if (out.rows.size()!=result->GetRowCount()) return {};
+        out.available=true;return out;
     }
 }

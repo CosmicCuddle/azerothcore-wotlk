@@ -1297,6 +1297,17 @@ static void TestNokhorRouteRead(bool retainPending=false)
     assert(T::BindNokhorRetryIdentity(pendingRequest,*thirdCursor));
     auto pending=T::BuildDurableNokhorAllocation(pendingRequest,*route,&*thirdCursor);
     auto guarded=T::BuildQuestAllocation(pendingRequest,&*route,true,&*thirdCursor);
+    auto payload=T::NokhorIntentPayload(pendingRequest);
+    assert(payload);
+    auto decoded=T::DecodeAllocationIntent(*payload);
+    assert(decoded && T::NokhorIntentPayload(*decoded)==payload && !decoded->sequence);
+    for (std::size_t n=0;n<payload->size();++n)
+        assert(!T::DecodeAllocationIntent(std::string_view(*payload).substr(0,n)));
+    assert(!T::DecodeAllocationIntent(*payload+"x"));
+    auto noncanonical=*payload; noncanonical.insert(5,"0");
+    assert(!T::DecodeAllocationIntent(noncanonical));
+    auto empty=T::InspectPendingAllocations(query);
+    assert(empty.available && empty.rows.empty() && !empty.exceedsLimit);
     assert(pending && guarded && !Predicate(guarded->precondition));
     assert(SubmitSettlement(*guarded,true,false)==R::Uncertain && !Lookup(pendingRequest.occurrence));
     // The raw allocation fixture deliberately started with natural_revision=0.
@@ -1313,6 +1324,10 @@ static void TestNokhorRouteRead(bool retainPending=false)
     auto originalAssertion=IndividualProgressionForwardAssertion::Build(72003,43,1,1,*originalSnapshot);
     assert(originalAssertion && Predicate(*originalAssertion));
     assert(Submit(pending->prepare)==R::VerifiedCommit && Predicate(pending->prepare.committedProof));
+    auto retained=T::InspectPendingAllocations(query);
+    assert(retained.available && retained.rows.size()==1 &&
+        retained.rows.front().guid==72003 && retained.rows.front().account==43 &&
+        retained.rows.front().observation==T::PendingAllocationObservation::NoMatchingOccurrence);
     assert(Predicate(guarded->precondition) && !Predicate(*originalAssertion));
     assert(S::Read(query,72003,43,1,1)); // evidence not revoked
     auto replacement=pendingRequest;
@@ -1564,7 +1579,12 @@ static void TestLifecyclePending(bool settlement)
         Predicate(T::NoPendingTrustIntents(72104,72104)));
     assert(SubmitSettlement(*closeB)==R::PreconditionRejected && SubmitSettlement(*closeB,true)==R::Uncertain);
     assert(SubmitSettlement(*commission)==R::PreconditionRejected && SubmitSettlement(*commission,true)==R::Uncertain);
-    assert(Predicate(intent.committedProof) && Predicate(closeA->committedProof) &&
+    // The old closure postproof includes absence of pending intents;
+    // a later intent intentionally invalidates that broader predicate.
+    // Verify the exact terminal generation independently.
+    assert(Predicate(intent.committedProof) && !Predicate(closeA->committedProof) &&
+        Predicate("EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE "+T::GenerationIdentity(ga)+
+            " AND state=2 AND revision=2 AND closed_at=110 AND BINARY close_audit='fixture-lifecycle-close-a')") &&
         Predicate(T::ScopeExists(a)) && Predicate(T::ScopeExists(b)) &&
         Predicate("EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE generation=102 AND state=1 AND revision=1)"
             " AND NOT EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE character_guid=72001 AND state IN (0,1))"
@@ -1611,6 +1631,20 @@ int main(int argc,char** argv)
         auto rotate=T::BuildRestoreDomainRotation({realm,93,205,"fixture-domain-93","synthetic"});
         assert(rotate && Predicate(T::ScopeExists(realm)) && Submit(*rotate)==R::PreconditionRejected);
         assert(Predicate("(SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=0)=2"));
+        auto inventory=T::InspectPendingAllocations(query);
+        assert(inventory.available && !inventory.exceedsLimit && inventory.rows.size()==2);
+        unsigned missing=0,unverified=0;
+        for (auto const& row:inventory.rows)
+        {
+            if (row.guid==72003 && row.account==43 && row.currentAccount==43 &&
+                row.observation==T::PendingAllocationObservation::NoMatchingOccurrence) ++missing;
+            if (row.guid==72106 && row.account==42 && row.currentAccount==72104 &&
+                row.observation==T::PendingAllocationObservation::Unverified) ++unverified;
+        }
+        assert(missing==1 && unverified==1);
+        auto failed=T::InspectPendingAllocations([](std::string const&){return QueryResult{};});
+        assert(!failed.available && !failed.exceedsLimit && failed.rows.empty());
+        std::puts("PASS retained allocation inventory original payload, missing occurrence and transferred malformed record; no clearance");
         assert(!IndividualProgressionForwardOffer::CaptureBound(query,176003,72104,72104,1,1,false));
         std::puts("PASS retained allocation blocks drained startup and domain rotation in current/fresh process; no clearance");
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
