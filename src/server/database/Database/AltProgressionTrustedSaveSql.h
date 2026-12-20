@@ -386,8 +386,45 @@ namespace Acore::AltProgressionTrustedSave
     // both rows atomically; no ownerless occurrence or later registration.
     // sequence==0 means the server has not yet allocated a sequence.
     // No native provenance attestation is inferred from these SQL shapes.
+    // One exact typed payload/identity is used by intent preparation,
+    // the mandatory in-transaction effect assertion, and finalization.
+    inline std::optional<std::string> NokhorIntentPayload(RecipientStart const& s)
+    {
+        auto const& o=s.occurrence;
+        std::string payload="IPAI1";
+        auto field=[&](std::string_view bytes)
+        { payload+=Number(bytes.size()); payload+=':'; payload.append(bytes); };
+        auto number=[&](U64 n){field(Number(n));};
+        for (auto n:{o.domain,o.realmRevision,o.startedAt,U64(o.policyVersion),U64(o.eventId),
+            U64(o.route),U64(o.stage),U64(o.kind)}) number(n);
+        field(o.requestKey); field(o.canonicalStart);
+        for (auto n:{s.generation,s.generationRevision,s.commissionedAt,s.epoch,s.accountRevision,
+            s.characterRevision,s.startedAt,U64(s.guid),U64(s.account),U64(s.baselineVersion)}) number(n);
+        field(s.baseline); field(s.commissionAudit); field(s.freshStart);
+        if (payload.size()>16384) return std::nullopt;
+        return payload;
+    }
+    inline std::optional<std::string> NokhorIntentIdentity(RecipientStart const& s)
+    {
+        auto payload=NokhorIntentPayload(s);
+        if (!payload) return std::nullopt;
+        auto const& o=s.occurrence;
+        auto key="allocation_domain="+Number(o.domain)+" AND BINARY request_key="+Binary(o.requestKey);
+        auto exact=key+" AND character_guid="+Number(s.guid)+" AND account_id="+Number(s.account)+
+            " AND preparation_epoch="+Number(s.epoch)+" AND BINARY canonical_start="+Binary(o.canonicalStart)+
+            " AND BINARY intent_payload="+Binary(*payload);
+        return exact;
+    }
+    inline std::optional<std::string> NokhorPendingIntent(RecipientStart const& s)
+    {
+        auto exact=NokhorIntentIdentity(s);
+        if (!exact) return std::nullopt;
+        return "EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE "+*exact+
+            " AND state=0 AND occurrence_sequence IS NULL AND attempt_id IS NULL)";
+    }
+
     inline std::optional<SettlementPlan> BuildQuestAllocation(RecipientStart const& request,
-        IndividualProgressionNokhorRouteRead::Preimage const* nokhor=nullptr)
+        IndividualProgressionNokhorRouteRead::Preimage const* nokhor=nullptr,bool requirePending=false)
     {
         if (request.sequence || request.occurrence.kind!=1) return std::nullopt;
         // No unbound allocation of this route through the generic entry.
@@ -395,7 +432,7 @@ namespace Acore::AltProgressionTrustedSave
         // No free-form SQL or separate authority store.
         namespace N=IndividualProgressionNokhorRouteRead;
         bool const isNokhor=request.occurrence.eventId==108744;
-        if (isNokhor!=(nokhor!=nullptr)) return std::nullopt;
+        if (isNokhor!=(nokhor!=nullptr) || (requirePending && !nokhor)) return std::nullopt;
         std::string routeGate;
         if (nokhor)
         {
@@ -406,6 +443,12 @@ namespace Acore::AltProgressionTrustedSave
                 !encoded || !exact || request.freshStart!=*encoded)
                 return std::nullopt;
             routeGate=" AND "+*exact;
+            if (requirePending)
+            {
+                auto pending=NokhorPendingIntent(request);
+                if (!pending) return std::nullopt;
+                routeGate+=" AND "+*pending;
+            }
         }
         auto shape=request; shape.sequence=1; // validate shape, never persist this placeholder
         if (!Valid(shape)) return std::nullopt;
@@ -693,28 +736,19 @@ namespace Acore::AltProgressionTrustedSave
         auto effect=BuildQuestAllocation(s,&route);
         if (!effect) return std::nullopt;
         auto const& o=s.occurrence;
-        std::string payload="IPAI1";
-        auto field=[&](std::string_view bytes)
-        { payload+=Number(bytes.size()); payload+=':'; payload.append(bytes); };
-        auto number=[&](U64 n){field(Number(n));};
-        for (auto n:{o.domain,o.realmRevision,o.startedAt,U64(o.policyVersion),U64(o.eventId),
-            U64(o.route),U64(o.stage),U64(o.kind)}) number(n);
-        field(o.requestKey); field(o.canonicalStart);
-        for (auto n:{s.generation,s.generationRevision,s.commissionedAt,s.epoch,s.accountRevision,
-            s.characterRevision,s.startedAt,U64(s.guid),U64(s.account),U64(s.baselineVersion)}) number(n);
-        field(s.baseline); field(s.commissionAudit); field(s.freshStart);
-        if (payload.size()>16384) return std::nullopt;
+        auto payload=NokhorIntentPayload(s);
+        auto exactIdentity=NokhorIntentIdentity(s);
+        auto pendingIdentity=NokhorPendingIntent(s);
+        if (!payload || !exactIdentity || !pendingIdentity) return std::nullopt;
         auto table=std::string("ip_alt_allocation_intent");
-        auto key="allocation_domain="+Number(o.domain)+" AND BINARY request_key="+Binary(o.requestKey);
-        auto exact=key+" AND character_guid="+Number(s.guid)+" AND account_id="+Number(s.account)+
-            " AND preparation_epoch="+Number(s.epoch)+" AND BINARY canonical_start="+Binary(o.canonicalStart)+
-            " AND BINARY intent_payload="+Binary(payload);
+        auto const& exact=*exactIdentity;
         auto exists=[&](std::string const& where){return "EXISTS (SELECT 1 FROM "+table+" WHERE "+where+")";};
         auto collision="(allocation_domain="+Number(o.domain)+" AND (BINARY request_key="+Binary(o.requestKey)+
             " OR BINARY canonical_start="+Binary(o.canonicalStart)+")) OR (state=0 AND (character_guid="+
-            Number(s.guid)+" OR account_id="+Number(s.account)+"))";
+            Number(s.guid)+" OR account_id="+Number(s.account)+
+            " OR character_guid IN (SELECT guid FROM characters WHERE account="+Number(s.account)+")))";
         auto before=effect->precondition+" AND NOT "+exists(collision);
-        auto pending=exists(exact+" AND state=0 AND occurrence_sequence IS NULL AND attempt_id IS NULL");
+        auto const& pending=*pendingIdentity;
         auto sequence="(SELECT sequence_id FROM ip_alt_trusted_occurrence WHERE "+ExactStart(o)+Started()+" AND sequence_id>0)";
         auto attempt="(SELECT attempt_id FROM ip_alt_trusted_attempt WHERE "+ExactRecipientStart(s,sequence)+RecipientStarted()+" AND attempt_id>0)";
         auto verified=exists(exact+" AND state=1 AND occurrence_sequence="+sequence+" AND attempt_id="+attempt);
@@ -722,7 +756,7 @@ namespace Acore::AltProgressionTrustedSave
             "(allocation_domain,request_key,canonical_start,character_guid,account_id,preparation_epoch,intent_payload,state)"
             " SELECT CASE WHEN ("+before+") THEN "+Number(o.domain)+" ELSE 0 END,"+
             Binary(o.requestKey)+","+Binary(o.canonicalStart)+","+Number(s.guid)+","+Number(s.account)+","+
-            Number(s.epoch)+","+Binary(payload)+",0";
+            Number(s.epoch)+","+Binary(*payload)+",0";
         auto finish=effect->committedProof+" AND "+pending;
         auto update="UPDATE "+table+" SET state=1,occurrence_sequence="+sequence+",attempt_id="+attempt+
             " WHERE "+exact+" AND state=0 AND occurrence_sequence IS NULL AND attempt_id IS NULL AND "+effect->committedProof;
@@ -991,7 +1025,7 @@ namespace Acore::AltProgressionTrustedSave
     {
         StartupRecoveryState state=StartupRecoveryState::Unavailable;
         U64 domain=0,realmRevision=0,startedOccurrences=0,startedAttempts=0,
-            creditedAttempts=0,activePurchases=0,onlineCharacters=0,pendingSettlementIntents=0;
+            creditedAttempts=0,activePurchases=0,onlineCharacters=0,pendingSettlementIntents=0,pendingAllocationIntents=0;
     };
     template<class Query> StartupRecoveryReadback InspectStartupRecovery(Query&& query)
     {
@@ -1002,14 +1036,15 @@ namespace Acore::AltProgressionTrustedSave
             "(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1),"
             "(SELECT COUNT(*) FROM ip_alt_active_operation),"
             "(SELECT COUNT(*) FROM characters WHERE online<>0),"
-            "(SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0)"
+            "(SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0),"
+            "(SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=0)"
             " FROM ip_alt_trust_scope WHERE scope_kind=0 AND scope_id=1 AND account_id=0"
             " AND natural_revision=0 AND changed_at>0 AND OCTET_LENGTH(audit_id) BETWEEN 1 AND 128"
             " AND OCTET_LENGTH(reason) BETWEEN 1 AND 256"));
-        if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=9) return {};
+        if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=10) return {};
         auto* f=row->Fetch();
         if (!f) return {};
-        for (unsigned i=0;i<9;++i) if (f[i].IsNull()) return {};
+        for (unsigned i=0;i<10;++i) if (f[i].IsNull()) return {};
         auto state=f[0].template Get<U64>();
         StartupRecoveryReadback out;
         out.domain=f[1].template Get<U64>(); out.realmRevision=f[2].template Get<U64>();
@@ -1017,10 +1052,11 @@ namespace Acore::AltProgressionTrustedSave
         out.creditedAttempts=f[5].template Get<U64>(); out.activePurchases=f[6].template Get<U64>();
         out.onlineCharacters=f[7].template Get<U64>();
         out.pendingSettlementIntents=f[8].template Get<U64>();
+        out.pendingAllocationIntents=f[9].template Get<U64>();
         if (state>1 || !out.domain || !out.realmRevision) return {};
         if (state==1) out.state=StartupRecoveryState::ActiveRealmRequiresSuspension;
         else if (out.startedOccurrences || out.startedAttempts || out.creditedAttempts ||
-            out.activePurchases || out.onlineCharacters || out.pendingSettlementIntents)
+            out.activePurchases || out.onlineCharacters || out.pendingSettlementIntents || out.pendingAllocationIntents)
             out.state=StartupRecoveryState::SuspendedUnresolved;
         else out.state=StartupRecoveryState::SuspendedDrained;
         return out;
@@ -1054,7 +1090,9 @@ namespace Acore::AltProgressionTrustedSave
             Number(x.reservedDomain)+") AND NOT EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE state IN (0,1))"
             " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation)"
             " AND NOT EXISTS (SELECT 1 FROM characters WHERE online<>0)"
-            " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state=0)";
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state=0)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE state=0 OR allocation_domain="+
+            Number(x.reservedDomain)+")";
         auto sql="UPDATE ip_alt_trust_scope SET allocation_domain="+Number(x.reservedDomain)+
             ",revision="+Number(after.revision)+",changed_at="+Number(x.at)+
             ",audit_id="+Binary(x.audit)+",reason="+Binary(x.reason)+

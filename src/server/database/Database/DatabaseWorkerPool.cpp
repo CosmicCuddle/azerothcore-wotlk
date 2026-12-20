@@ -926,12 +926,16 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
         auto plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request,nokhor);
         if (!plan) return Result::Unavailable;
         std::string identitySql;
+        auto initialPrecondition=plan->precondition;
         std::optional<Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan> durable;
         if (allocated)
         {
             auto sql=Acore::AltProgressionTrustedSave::NokhorAllocationIdentitySql(request,*nokhor);
             durable=Acore::AltProgressionTrustedSave::BuildDurableNokhorAllocation(request,*nokhor);
-            if (!sql || !durable) return Result::Unavailable;
+            // Initial gate runs before intent creation; effect gate repeats
+            // the exact pending intent in the mandatory recipient INSERT.
+            plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request,nokhor,true);
+            if (!sql || !durable || !plan) return Result::Unavailable;
             identitySql=std::move(*sql);
         }
         auto transaction=BeginTransaction();
@@ -939,7 +943,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
         TrustedOccurrenceHold hold{request.occurrence.domain,0,token.epoch,token.guid,
             request.occurrence.requestKey,request.occurrence.canonicalStart};
         if (durable) hold.settlementAccount=request.account;
-        return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
+        return ExclusiveIdleCore(initialPrecondition,transaction,plan->committedProof,
             [this,token,&hold] { return _characterFence.OwnsLoad(token) &&
                 !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
             [this,&hold](Result outcome) {

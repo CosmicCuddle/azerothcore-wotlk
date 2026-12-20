@@ -1126,7 +1126,7 @@ static void TestNormalOccurrenceAbort()
     std::puts("PASS ordinary occurrence abort atomic exact recipient invalidation without realm suspension or authority mutation; synthetic only");
 }
 
-static void TestNokhorRouteRead()
+static void TestNokhorRouteRead(bool retainPending=false)
 {
     namespace N=IndividualProgressionNokhorRouteRead;
     auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
@@ -1235,6 +1235,7 @@ static void TestNokhorRouteRead()
     assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
     assert(Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=72003) AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=72003)"));
     std::puts("PASS exact typed Nokhor route allocation rejects missing and stale prerequisite binding; verified synthetic allocation and abort; no authority");
+    if (!retainPending) return;
     // A retained pending intent must refuse a replacement even after
     // detaching the owner. Synthetic fixture, no runtime recovery permission.
     auto successor=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
@@ -1243,7 +1244,17 @@ static void TestNokhorRouteRead()
     pendingRequest.occurrence.requestKey="fixture-nokhor-pending";
     pendingRequest.occurrence.canonicalStart="fixture-nokhor-pending-start";
     auto pending=T::BuildDurableNokhorAllocation(pendingRequest,*route);
-    assert(pending && Submit(pending->prepare)==R::VerifiedCommit && Predicate(pending->prepare.committedProof));
+    auto guarded=T::BuildQuestAllocation(pendingRequest,&*route,true);
+    assert(pending && guarded && !Predicate(guarded->precondition));
+    assert(SubmitSettlement(*guarded,true,false)==R::Uncertain && !Lookup(pendingRequest.occurrence));
+    namespace S=IndividualProgressionEarnedAuthority::Forward::Sql;
+    auto originalSnapshot=S::Read(query,72003,43,1,1);
+    assert(originalSnapshot);
+    auto originalAssertion=IndividualProgressionForwardAssertion::Build(72003,43,1,1,*originalSnapshot);
+    assert(originalAssertion && Predicate(*originalAssertion));
+    assert(Submit(pending->prepare)==R::VerifiedCommit && Predicate(pending->prepare.committedProof));
+    assert(Predicate(guarded->precondition) && !Predicate(*originalAssertion));
+    assert(S::Read(query,72003,43,1,1)); // evidence not revoked
     auto replacement=pendingRequest;
     replacement.occurrence.requestKey="fixture-nokhor-replacement";
     replacement.occurrence.canonicalStart="fixture-nokhor-replacement-start";
@@ -1253,6 +1264,25 @@ static void TestNokhorRouteRead()
     assert(CharacterDatabase.ReleaseCharacterLoad(successor.token)==F::ReleaseResult::Released);
     assert(Predicate(pending->prepare.committedProof) && !Lookup(pendingRequest.occurrence));
     std::puts("PASS retained Nokhor allocation intent and exact original IDs; pending replacement refused; no authority");
+    std::puts("PASS actual transaction refuses absent pending intent; pending original account blocks exact purchase assertion");
+    namespace O=IndividualProgressionForwardOffer;
+    auto independent=O::Display::Capture(query,72104,72104,1,1,false);
+    assert(independent && independent->Bind(query,176001,72104,72104,false));
+    // Simulated account transfer: a retained row names an old account,
+    // while the affected character belongs to a different current account.
+    T::Step transferred{
+        "NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE BINARY request_key='fixture-transferred')",
+        "INSERT INTO ip_alt_allocation_intent(allocation_domain,request_key,canonical_start,character_guid,account_id,preparation_epoch,intent_payload,state) VALUES (91,'fixture-transferred','fixture-transferred-start',72106,42,987,'fixture-transfer',0)",
+        "EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE BINARY request_key='fixture-transferred' AND state=0)"};
+    assert(Submit(transferred)==R::VerifiedCommit);
+    assert(!independent->Current(query,72104,72104,false) &&
+        !independent->Bind(query,176001,72104,72104,false) &&
+        !O::CaptureBound(query,176002,72104,72104,1,1,false));
+    assert(T::InspectStartupRecovery(query).pendingAllocationIntents==2);
+    T::ScopeSnapshot realm{0,1,1,0,4,0,89,91,"fixture-domain","synthetic"};
+    auto pause=T::BuildScopeSuspension({realm,201,"fixture-allocation-pause","synthetic"});
+    assert(pause && Submit(*pause)==R::VerifiedCommit);
+    std::puts("PASS pending allocation blocks original and current account evidence, no authority or auto-clear");
 }
 
 static void TestAbandonedOccurrenceRecovery()
@@ -1436,12 +1466,32 @@ int main(int argc,char** argv)
     bool const inspectFailed=argc==3 && std::string_view(argv[2])=="--inspect-failed-finalization";
     bool const failPrepare=argc==3 && std::string_view(argv[2])=="--fail-prepare";
     bool const earlierSource=argc==3 && std::string_view(argv[2])=="--earlier-source";
-    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare && !earlierSource) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    bool const allocationPending=argc==3 && std::string_view(argv[2])=="--allocation-pending";
+    bool const inspectAllocation=argc==3 && std::string_view(argv[2])=="--inspect-allocation-pending";
+    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare && !earlierSource && !allocationPending && !inspectAllocation) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
     CharacterDatabase.SetConnectionInfo(argv[1],1,1);
     if (CharacterDatabase.Open()) {MySQL::Library_End(); return 2;}
+    if (allocationPending || inspectAllocation)
+    {
+        auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+        if (allocationPending)
+            TestNokhorRouteRead(true);
+        auto view=T::InspectStartupRecovery(query);
+        assert(view.state==T::StartupRecoveryState::SuspendedUnresolved &&
+            view.domain==91 && view.realmRevision==5 && view.pendingAllocationIntents==2 &&
+            !view.startedOccurrences && !view.startedAttempts && !view.creditedAttempts &&
+            !view.pendingSettlementIntents && !view.activePurchases && !view.onlineCharacters);
+        T::ScopeSnapshot realm{0,0,1,0,5,0,201,91,"fixture-allocation-pause","synthetic"};
+        auto rotate=T::BuildRestoreDomainRotation({realm,93,205,"fixture-domain-93","synthetic"});
+        assert(rotate && Predicate(T::ScopeExists(realm)) && Submit(*rotate)==R::PreconditionRejected);
+        assert(Predicate("(SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=0)=2"));
+        assert(!IndividualProgressionForwardOffer::CaptureBound(query,176003,72104,72104,1,1,false));
+        std::puts("PASS retained allocation blocks drained startup and domain rotation in current/fresh process; no clearance");
+        CharacterDatabase.Close(); MySQL::Library_End(); return 0;
+    }
     if (inspectFailed)
     {
         auto inventory=T::InspectPendingSettlements([](std::string const& sql){return CharacterDatabase.Query(sql);});
