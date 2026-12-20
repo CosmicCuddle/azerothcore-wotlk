@@ -63,7 +63,7 @@ static uint64 RecipientId(T::RecipientStart const& s)
     auto row=CharacterDatabase.Query(*query);
     return row && row->GetRowCount()==1 && !row->Fetch()[0].IsNull()?row->Fetch()[0].Get<uint64>():0;
 }
-static void Test()
+static void Test(bool failFinalization=false)
 {
     assert(Predicate("DATABASE()='ip_trust_writer_harness' AND CURRENT_USER() LIKE 'trustwriter@%'"));
     T::OccurrenceStart s{91,4,100,1,351019,77,7,0,std::string("\0request'\\",10),std::string("\0start\xFF",7)};
@@ -371,6 +371,27 @@ static void Test()
     assert(CharacterDatabase.EndCharacterPurchaseProtection(72998,176002)==OwnerFence::EndResult::Ended);
     auto excludedSuccessor=CharacterDatabase.AdmitCharacterLoad(72998);
     assert(excludedSuccessor.Allowed() && CharacterDatabase.ReleaseCharacterLoad(excludedSuccessor.token)==OwnerFence::ReleaseResult::Released);
+    if (failFinalization)
+    {
+        // The disposable BEFORE UPDATE trigger rejects only intent
+        // finalization. The actual source/marker/event effect must commit.
+        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::Uncertain);
+        assert(Predicate(native->committedProof) &&
+            Predicate(durableSettlement->prepare.committedProof) &&
+            !Predicate(durableSettlement->finish.committedProof));
+        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::Unavailable &&
+            CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,changedIntent)==R::Unavailable);
+        assert(Predicate("(SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0)=1 AND "
+            "(SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"));
+        assert(CharacterDatabase.ReleaseCharacterLoad(questOwner.token)==OwnerFence::ReleaseResult::Released);
+        auto nextOwner=CharacterDatabase.AdmitCharacterLoad(qb.guid);
+        assert(nextOwner.Allowed() && nextOwner.token.epoch!=questOwner.token.epoch);
+        auto nextRequest=typed; nextRequest.settlement.credit.start.epoch=nextOwner.token.epoch;
+        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(nextOwner.token,nextRequest)==R::Unavailable);
+        assert(CharacterDatabase.ReleaseCharacterLoad(nextOwner.token)==OwnerFence::ReleaseResult::Released);
+        std::puts("PASS actual intent finalization rejection after verified terminal effect; exact pending intent and sticky hold retained, no retry");
+        return;
+    }
     assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::VerifiedCommit &&
         CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::PreconditionRejected &&
         Predicate(native->committedProof));
@@ -1225,12 +1246,26 @@ int main(int argc,char** argv)
 {
     bool const inspectOnly=argc==3 && std::string_view(argv[2])=="--inspect-suspended-drained";
     bool const inspectPending=argc==3 && std::string_view(argv[2])=="--inspect-suspended-intent";
-    if ((argc!=2 && !inspectOnly && !inspectPending) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    bool const failFinalization=argc==3 && std::string_view(argv[2])=="--fail-finalization";
+    bool const inspectFailed=argc==3 && std::string_view(argv[2])=="--inspect-failed-finalization";
+    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
     CharacterDatabase.SetConnectionInfo(argv[1],1,1);
     if (CharacterDatabase.Open()) {MySQL::Library_End(); return 2;}
+    if (inspectFailed)
+    {
+        auto view=T::InspectStartupRecovery([](std::string const& sql){return CharacterDatabase.Query(sql);});
+        assert(view.state==T::StartupRecoveryState::ActiveRealmRequiresSuspension &&
+            view.domain==91 && view.realmRevision==4 && view.pendingSettlementIntents==1 &&
+            !view.startedOccurrences && !view.startedAttempts && !view.activePurchases && !view.onlineCharacters);
+        assert(Predicate("(SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002)=1"
+            " AND (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"
+            " AND (SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004) AND active=1)=2"));
+        std::puts("PASS new process observes actual failed finalization with committed effect and unresolved durable intent; no reconstructed owner or clearance");
+        CharacterDatabase.Close(); MySQL::Library_End(); return 0;
+    }
     if (inspectOnly || inspectPending)
     {
         // A separate executable invocation has no previous in-process hold
@@ -1255,7 +1290,11 @@ int main(int argc,char** argv)
         }
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
-    Test();
+    Test(failFinalization);
+    if (failFinalization)
+    {
+        CharacterDatabase.Close(); MySQL::Library_End(); return 0;
+    }
     TestForwardPayment();
     TestForwardAllServices();
     TestSupplementalOfferInputs();
