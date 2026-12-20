@@ -1173,6 +1173,9 @@ public:
     bool PrepareNpcRepairConfirmation(ObjectGuid npcGuid, ObjectGuid itemGuid, bool guildBank, uint64& requestId, uint32& copper);
     bool ConfirmNpcRepair(uint64 requestId);
     void CancelNpcServiceConfirmation();
+    // Trusted delegated adapters must independently verify current bot ownership.
+    bool BindNpcServiceMasterConsent(Player const* master, uint64 requestId, bool taxi);
+    bool ConfirmNpcServiceForMaster(Player const* master, uint64 requestId, bool taxi, uint32& copper);
     bool ShowNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> const& nodes);
     bool ShowNpcRepairConfirmation(ObjectGuid npcGuid, ObjectGuid itemGuid, bool guildBank);
     bool HandleNpcServiceGossipSelection(ObjectGuid npcGuid, uint32 menuId, uint32 optionId, bool hasExtraData);
@@ -3216,6 +3219,14 @@ private:
     };
     Optional<PendingNpcTaxiConfirmation> m_pendingNpcTaxiConfirmation;
     Optional<PendingNpcRepairConfirmation> m_pendingNpcRepairConfirmation;
+    struct PendingNpcMasterConsent
+    {
+        uint64 requestId;
+        ObjectGuid master;
+        WorldSession const* session;
+        bool taxi;
+    };
+    Optional<PendingNpcMasterConsent> m_pendingNpcMasterConsent;
     bool CanConfirmNpcRepair() const;
     bool CaptureNpcRepairItems(ObjectGuid itemGuid, std::vector<NpcRepairEntry>& items) const;
     bool NpcRepairItemsUnchanged(ObjectGuid itemGuid, std::vector<NpcRepairEntry> const& expected) const;

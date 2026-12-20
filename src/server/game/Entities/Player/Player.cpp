@@ -10854,8 +10854,63 @@ bool Player::HandleNpcServiceGossipSelection(ObjectGuid npcGuid, uint32 menuId, 
     return true;
 }
 
+bool Player::BindNpcServiceMasterConsent(Player const* master, uint64 requestId, bool taxi)
+{
+    if (!RequiresNativeNpcServicePricing() || !master || master == this || !master->GetSession() ||
+        !master->IsInWorld() || master->GetSession()->IsLoggingOut() ||
+        !requestId || m_pendingNpcMasterConsent || m_npcServiceConfirmationBusy)
+        return false;
+    auto const now = std::chrono::steady_clock::now();
+    if (taxi ? (!m_pendingNpcTaxiConfirmation || m_pendingNpcTaxiConfirmation->id != requestId ||
+            now >= m_pendingNpcTaxiConfirmation->expires) :
+        (!m_pendingNpcRepairConfirmation || m_pendingNpcRepairConfirmation->id != requestId ||
+            now >= m_pendingNpcRepairConfirmation->expires))
+        return false;
+    m_pendingNpcMasterConsent = PendingNpcMasterConsent{requestId, master->GetGUID(), master->GetSession(), taxi};
+    return true;
+}
+
+bool Player::ConfirmNpcServiceForMaster(Player const* master, uint64 requestId, bool taxi, uint32& copper)
+{
+    copper = 0;
+    if (!RequiresNativeNpcServicePricing() || !master || !master->GetSession() ||
+        !master->IsInWorld() || master->GetSession()->IsLoggingOut() ||
+        !m_pendingNpcMasterConsent || !requestId || m_npcServiceConfirmationBusy ||
+        m_pendingNpcMasterConsent->requestId != requestId || m_pendingNpcMasterConsent->taxi != taxi ||
+        m_pendingNpcMasterConsent->master != master->GetGUID() ||
+        m_pendingNpcMasterConsent->session != master->GetSession())
+        return false;
+    // The quote was issued to this specific master, for this service.
+    // Consume the consent before calling the ordinary one-use backend.
+    m_pendingNpcMasterConsent.reset();
+    uint64 total = 0;
+    if (taxi)
+    {
+        if (!m_pendingNpcTaxiConfirmation || m_pendingNpcTaxiConfirmation->id != requestId)
+            return false;
+        for (uint32 fare : m_pendingNpcTaxiConfirmation->fares)
+            total += fare;
+    }
+    else
+    {
+        if (!m_pendingNpcRepairConfirmation || m_pendingNpcRepairConfirmation->id != requestId)
+            return false;
+        total = m_pendingNpcRepairConfirmation->copper;
+    }
+    if (total > MAX_MONEY_AMOUNT)
+    {
+        CancelNpcServiceConfirmation();
+        return false;
+    }
+    if (!(taxi ? ConfirmNpcTaxiRoute(requestId) : ConfirmNpcRepair(requestId)))
+        return false;
+    copper = uint32(total);
+    return true;
+}
+
 void Player::CancelNpcServiceConfirmation()
 {
+    m_pendingNpcMasterConsent.reset();
     m_pendingNpcTaxiConfirmation.reset();
     m_pendingNpcRepairConfirmation.reset();
     // Invalidation during a quote hook must not publish a stale request.
@@ -10916,7 +10971,7 @@ bool Player::PrepareNpcTaxiConfirmation(ObjectGuid npcGuid, std::vector<uint32> 
 
 bool Player::ConfirmNpcTaxiRoute(uint64 requestId)
 {
-    if (m_npcServiceConfirmationBusy || m_confirmedTaxiDepartureInProgress ||
+    if (m_pendingNpcMasterConsent || m_npcServiceConfirmationBusy || m_confirmedTaxiDepartureInProgress ||
         !requestId || !m_pendingNpcTaxiConfirmation || m_pendingNpcTaxiConfirmation->id != requestId)
         return false;
 
@@ -11068,7 +11123,7 @@ bool Player::PrepareNpcRepairConfirmation(ObjectGuid npcGuid, ObjectGuid itemGui
 
 bool Player::ConfirmNpcRepair(uint64 requestId)
 {
-    if (m_npcServiceConfirmationBusy || m_confirmedTaxiDepartureInProgress ||
+    if (m_pendingNpcMasterConsent || m_npcServiceConfirmationBusy || m_confirmedTaxiDepartureInProgress ||
         !requestId || !m_pendingNpcRepairConfirmation || m_pendingNpcRepairConfirmation->id != requestId)
         return false;
     PendingNpcRepairConfirmation quote = std::move(*m_pendingNpcRepairConfirmation);
