@@ -1,5 +1,6 @@
 // CosmicCuddle: synthetic occurrence allocation/completion, no gameplay.
 #include "AltProgressionTrustedSaveSql.h"
+#include "AltProgressionSettlementRecoveryRead.h"
 #include "../../src/server/game/Entities/Player/AltProgressionRewardSettlement.h"
 #include "IndividualProgressionForwardCommissionSql.h"
 #include "IndividualProgressionNokhorRouteReadSql.h"
@@ -1358,6 +1359,15 @@ int main(int argc,char** argv)
     if (CharacterDatabase.Open()) {MySQL::Library_End(); return 2;}
     if (inspectFailed)
     {
+        auto inventory=T::InspectPendingSettlements([](std::string const& sql){return CharacterDatabase.Query(sql);});
+        assert(inventory.available && !inventory.exceedsLimit && inventory.rows.size()==1);
+        auto const& retained=inventory.rows.front();
+        assert(retained.domain==91 && retained.guid==72002 && retained.account==42 &&
+            retained.observation==T::PendingObservation::SettledWithEvent);
+        assert(Predicate("EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state=0 AND attempt_id="+
+            T::Number(retained.attempt)+" AND occurrence_sequence="+T::Number(retained.sequence)+
+            " AND preparation_epoch="+T::Number(retained.epoch)+")"));
+        std::puts("PASS read-only recovery inventory identifies retained settled/event rows without acknowledging or clearing intent");
         auto view=T::InspectStartupRecovery([](std::string const& sql){return CharacterDatabase.Query(sql);});
         assert(view.state==T::StartupRecoveryState::ActiveRealmRequiresSuspension &&
             view.domain==91 && view.realmRevision==4 && view.pendingSettlementIntents==1 &&
@@ -1385,6 +1395,9 @@ int main(int argc,char** argv)
         if (inspectPending)
         {
             assert(view.state==T::StartupRecoveryState::SuspendedUnresolved && view.pendingSettlementIntents==1);
+            auto inventory=T::InspectPendingSettlements([](std::string const& sql){return CharacterDatabase.Query(sql);});
+            assert(inventory.available && inventory.rows.size()==1 && inventory.rows.front().domain==91 &&
+                inventory.rows.front().observation==T::PendingObservation::SettledWithEvent);
             T::ScopeSnapshot realm{0,0,1,0,6,0,205,93,"fixture-domain-93","fixture-restore-domain"};
             auto rotate=T::BuildRestoreDomainRotation({realm,94,206,"fixture-domain-94","fixture-restore-domain"});
             assert(rotate && Predicate(T::ScopeExists(realm)) && !Predicate(rotate->precondition));
@@ -1395,6 +1408,10 @@ int main(int argc,char** argv)
         else
         {
             assert(view.state==T::StartupRecoveryState::SuspendedDrained && !view.pendingSettlementIntents);
+            // Empty Query and failed Query are indistinguishable here;
+            // only startup's scalar count is verified, not an empty list.
+            auto inventory=T::InspectPendingSettlements([](std::string const& sql){return CharacterDatabase.Query(sql);});
+            assert(!inventory.available && inventory.rows.empty());
             std::puts("PASS fresh process durable suspended recovery inventory; no reconstructed owner or automatic activation");
         }
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
