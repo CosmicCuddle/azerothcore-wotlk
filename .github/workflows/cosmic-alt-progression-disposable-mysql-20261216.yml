@@ -263,7 +263,7 @@ jobs:
           done
           for compiler in g++ clang++-18; do
             for test in alt_reward_dirty_snapshot alt_natural_origin; do
-              "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/core/tests/character_services/$test.cpp" -o "$RUNNER_TEMP/$test"
+              "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic -I"$GITHUB_WORKSPACE/core/src/server/game/Entities/Player" "$GITHUB_WORKSPACE/core/tests/character_services/$test.cpp" -o "$RUNNER_TEMP/$test"
               timeout 30 "$RUNNER_TEMP/$test"
               echo "PASS $test $compiler"
             done
