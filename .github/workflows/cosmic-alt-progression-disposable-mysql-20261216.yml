@@ -49,9 +49,9 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "64eff53a2bef27ab4d6e15d5c8fd58c4e8b23ab0"
+                  assert pins["trustwriter"] == pins["core"] == "ada9ecff8ca2396a44be02c4ab4c306b2b729d41"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
-                  assert pins["ip"] == "fddcad32baac02fd0e598b07f39f17418508f1e9"
+                  assert pins["ip"] == "2f17b0ac33247abb66a8d233bbaf45774449de04"
               if "trustcheck" in pins:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "policycheck" in pins:
@@ -491,6 +491,18 @@ jobs:
           timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --earlier-source
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=1 AND character_guid=72002')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004) AND active=1')" = 2
+          # Focused pending allocation case on a fresh isolated fixture.
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
+          test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=1 AND character_guid=72002')" = 1
+          mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+          seed_trust_writer
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --allocation-pending
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-allocation-pending
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=0')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 0
 
 
 
