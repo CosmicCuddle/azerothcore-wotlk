@@ -1195,7 +1195,7 @@ static void TestNokhorRouteRead()
     assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route)==R::PreconditionRejected && !Lookup(start));
     // Even if the outer check were bypassed by a fixture, the second
     // statement repeats the exact route and rolls the allocation back.
-    assert(SubmitSettlement(*plan,false,true)==R::Uncertain && !Lookup(start));
+    assert(SubmitSettlement(*plan,true,false)==R::Uncertain && !Lookup(start));
     T::Step removeObjective{objective.committedProof,
         "DELETE FROM character_queststatus WHERE guid=72003 AND quest=108850",objective.precondition};
     assert(Submit(removeObjective)==R::VerifiedCommit);
