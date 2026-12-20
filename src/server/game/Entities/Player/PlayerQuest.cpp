@@ -930,6 +930,9 @@ void Player::SetRewardedQuest(uint32 quest_id)
 {
     m_RewardedQuests.insert(quest_id);
     m_RewardedQuestsSave[quest_id] = true;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    TrackAltRewardMutation(quest_id,true);
+#endif
 }
 
 void Player::FailQuest(uint32 questId)
@@ -1614,6 +1617,9 @@ void Player::RemoveRewardedQuest(uint32 questId, bool update /*= true*/)
     {
         m_RewardedQuests.erase(rewItr);
         m_RewardedQuestsSave[questId] = false;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        TrackAltRewardMutation(questId,false);
+#endif
     }
 
     if (update)

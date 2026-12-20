@@ -19,6 +19,11 @@
 #define _PLAYER_H
 
 #include "ArenaTeam.h"
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+#include "AltProgressionRewardDirtySnapshot.h"
+namespace Acore::AltProgressionTrustedSave { struct NativeSourceMarkerSave; }
+namespace Acore::AltProgressionRewardDirty { struct SettlementResult; }
+#endif
 #include "Battleground.h"
 #include "CharmInfo.h"
 #include "CharacterCache.h"
@@ -2935,6 +2940,18 @@ protected:
 
     RewardedQuestSet m_RewardedQuests;
     QuestStatusSaveMap m_RewardedQuestsSave;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    // Isolated native adapter, no public provenance/settlement entry point.
+    // The tracker is never rebound to a successor or reconstructed after
+    // a tracking failure. Ordinary reward saving is unchanged.
+    std::unique_ptr<Acore::AltProgressionRewardDirty::Tracker> _altRewardDirty;
+    bool _altRewardTrackingFailed=false;
+    Acore::AltProgressionRewardDirty::Owner AltRewardOwner() const;
+    void TrackAltRewardMutation(uint32 questId,bool insertion);
+    void ForgetAltRewardLegacyConsumption();
+    Acore::AltProgressionRewardDirty::SettlementResult SettleAltNativeRewards(
+        Acore::AltProgressionTrustedSave::NativeSourceMarkerSave const& request);
+#endif
     void SendQuestGiverStatusMultiple();
 
     SkillStatusMap mSkillStatus;

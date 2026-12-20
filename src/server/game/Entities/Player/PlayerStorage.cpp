@@ -27,6 +27,9 @@
 #include "Common.h"
 #include "Config.h"
 #include "DatabaseEnv.h"
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+#include "AltProgressionRewardSettlement.h"
+#endif
 #include "DisableMgr.h"
 #include "GameEventMgr.h"
 #include "GameObjectAI.h"
@@ -7770,8 +7773,104 @@ void Player::AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirt
     }
 
     if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+    {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        ForgetAltRewardLegacyConsumption();
+#endif
         m_RewardedQuestsSave.clear();
+    }
 }
+
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+Acore::AltProgressionRewardDirty::Owner Player::AltRewardOwner() const
+{
+    if (!_characterWriteLease || !GetSession())
+        return {};
+    auto token=_characterWriteLease->Token();
+    if (token.guid!=GetGUID().GetCounter())
+        return {};
+    return {token.guid,GetSession()->GetAccountId(),token.epoch};
+}
+
+void Player::TrackAltRewardMutation(uint32 questId,bool insertion)
+{
+    namespace D=Acore::AltProgressionRewardDirty;
+    if (_altRewardTrackingFailed)
+        return;
+    auto owner=AltRewardOwner();
+    // Ordinary nonprotected players retain legacy behavior. Do not
+    // synthesize a tracker for a player without an original load lease.
+    if (!owner.Valid() || !GetSession()->IsAltProgressionOwnerCallback(this))
+    {
+        if (_altRewardDirty)
+        {
+            _altRewardDirty->Detach();
+            _altRewardTrackingFailed=true;
+        }
+        return;
+    }
+    try
+    {
+        if (!_altRewardDirty)
+            _altRewardDirty=std::make_unique<D::Tracker>(owner);
+        if (_altRewardDirty->Changed(owner,questId,insertion?D::Mutation::InsertIgnore:D::Mutation::Delete))
+            return;
+    }
+    catch (...) { /* Keep native dirty state and fail closed for certification. */ }
+    if (_altRewardDirty)
+        _altRewardDirty->Detach();
+    _altRewardTrackingFailed=true;
+}
+
+void Player::ForgetAltRewardLegacyConsumption()
+{
+    if (!_altRewardDirty || _altRewardTrackingFailed)
+        return;
+    auto owner=AltRewardOwner();
+    if (!owner.Valid() || !GetSession()->IsAltProgressionOwnerCallback(this))
+    {
+        _altRewardDirty->Detach();
+        _altRewardTrackingFailed=true;
+        return;
+    }
+    // Legacy full/partial saves consume on submission, not acknowledged
+    // durability. Never manufacture an earlier-source proof here.
+    for (auto const& entry:m_RewardedQuestsSave)
+        (void)_altRewardDirty->ConsumedByLegacySave(owner,entry.first);
+}
+
+Acore::AltProgressionRewardDirty::SettlementResult Player::SettleAltNativeRewards(
+    Acore::AltProgressionTrustedSave::NativeSourceMarkerSave const& request)
+{
+    namespace D=Acore::AltProgressionRewardDirty;
+    auto owner=AltRewardOwner();
+    if (_altRewardTrackingFailed || !_altRewardDirty || !owner.Valid() ||
+        !GetSession()->IsAltProgressionOwnerCallback(this) || request.sourceAlreadyPersisted)
+        return {};
+    auto const& event=request.settlement.credit.start.occurrence;
+    auto dirtyInsertion=[this](uint32 quest)
+    {
+        auto it=m_RewardedQuestsSave.find(quest);
+        return it!=m_RewardedQuestsSave.end() && it->second &&
+            m_RewardedQuests.find(quest)!=m_RewardedQuests.end();
+    };
+    if (event.stage<1 || event.stage>18 || event.kind>1 ||
+        !dirtyInsertion(66000u+event.stage) || (event.kind==1 && !dirtyInsertion(event.eventId)))
+        return {};
+    // Synchronous finite submission; no scripts, full save or callbacks
+    // while the database gate is held. The returned IDs are the exact
+    // matching tracked changes, never the entire native dirty map.
+    auto result=D::SubmitNewRewards(*_altRewardDirty,owner,_characterWriteLease->Token(),request);
+    if (result.outcome==D::Result::VerifiedCommit)
+        for (std::size_t i=0;i<result.acknowledged.count;++i)
+        {
+            auto quest=result.acknowledged.quests[i];
+            if (dirtyInsertion(quest))
+                m_RewardedQuestsSave.erase(quest);
+        }
+    return result;
+}
+#endif
 
 void Player::_SaveDailyQuestStatus(CharacterDatabaseTransaction trans)
 {
