@@ -423,8 +423,102 @@ namespace Acore::AltProgressionTrustedSave
             " AND state=0 AND occurrence_sequence IS NULL AND attempt_id IS NULL)";
     }
 
+    // Prospective retry identity, not a native acceptance or authority proof.
+    // A new key requires a newly observed acceptance AND exact uncredited
+    // terminal predecessor history. No time, GUID or process-local nonce.
+    struct NokhorRetryCursor
+    {
+        U64 domain=0,generation=0,count=0,lastSequence=0;
+        U32 guid=0,account=0;
+    };
+    inline bool Valid(NokhorRetryCursor const& c)
+    {
+        return c.domain && c.generation && c.guid && c.account &&
+            ((c.count==0)==(c.lastSequence==0)) && c.count<=c.lastSequence;
+    }
+    inline std::string NokhorHistoryFrom(NokhorRetryCursor const& c)
+    {
+        return " FROM ip_alt_trusted_attempt a"
+            " LEFT JOIN ip_alt_trusted_occurrence o ON o.allocation_domain=a.allocation_domain"
+            " AND o.sequence_id=a.occurrence_sequence"
+            " LEFT JOIN ip_alt_allocation_intent i ON i.allocation_domain=o.allocation_domain"
+            " AND BINARY i.request_key=BINARY o.request_key"
+            " WHERE a.character_guid="+Number(c.guid)+" AND a.generation="+Number(c.generation)+
+            " AND a.event_kind=1 AND a.event_id=108744";
+    }
+    inline std::string NokhorHistorySafe(NokhorRetryCursor const& c)
+    {
+        return "a.account_id="+Number(c.account)+" AND a.allocation_domain="+Number(c.domain)+
+            " AND a.policy_version=1 AND a.stage=5 AND a.state=3 AND a.revision=2"
+            " AND a.credit_proof IS NULL AND a.credited_at IS NULL"
+            " AND a.terminal_at IS NOT NULL AND a.invalidate_audit IS NOT NULL"
+            " AND o.policy_version=1 AND o.stage=5 AND o.event_kind=1 AND o.event_id=108744"
+            " AND o.state=2 AND o.revision=2 AND o.completion_proof IS NULL"
+            " AND o.terminal_at=a.terminal_at AND BINARY o.invalidate_audit=BINARY a.invalidate_audit"
+            " AND o.realm_revision=a.realm_revision AND o.started_at<=a.started_at"
+            " AND (SELECT COUNT(*) FROM ip_alt_trusted_attempt sole WHERE sole.allocation_domain=a.allocation_domain"
+            " AND sole.occurrence_sequence=a.occurrence_sequence)=1"
+            " AND i.state=1 AND i.occurrence_sequence=a.occurrence_sequence AND i.attempt_id=a.attempt_id"
+            " AND i.character_guid=a.character_guid AND i.account_id=a.account_id"
+            " AND i.preparation_epoch=a.preparation_epoch AND BINARY i.canonical_start=BINARY o.canonical_start";
+    }
+    inline std::string NokhorSafeCount(NokhorRetryCursor const& c)
+    {
+        return "COALESCE(SUM(CASE WHEN ("+NokhorHistorySafe(c)+") THEN 1 ELSE 0 END),0)";
+    }
+    template<class Query> std::optional<NokhorRetryCursor> CaptureNokhorRetryCursor(
+        Query&& query,U64 domain,U64 generation,U32 guid,U32 account)
+    {
+        NokhorRetryCursor c{domain,generation,0,0,guid,account};
+        if (!Valid(c)) return std::nullopt;
+        auto row=query("SELECT COUNT(*),COALESCE(MAX(a.occurrence_sequence),0),"+
+            NokhorSafeCount(c)+NokhorHistoryFrom(c));
+        if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=3) return std::nullopt;
+        auto* f=row->Fetch();
+        if (!f || f[0].IsNull() || f[1].IsNull() || f[2].IsNull()) return std::nullopt;
+        c.count=f[0].template Get<U64>(); c.lastSequence=f[1].template Get<U64>();
+        if (!Valid(c) || c.count!=f[2].template Get<U64>()) return std::nullopt;
+        return c;
+    }
+    inline std::optional<std::string> ExactNokhorRetryCursor(NokhorRetryCursor const& c)
+    {
+        if (!Valid(c)) return std::nullopt;
+        return "EXISTS (SELECT COUNT(*)"+NokhorHistoryFrom(c)+" HAVING COUNT(*)="+Number(c.count)+
+            " AND COALESCE(MAX(a.occurrence_sequence),0)="+Number(c.lastSequence)+
+            " AND "+NokhorSafeCount(c)+"="+Number(c.count)+")";
+    }
+    inline constexpr std::string_view NokhorRequestPrefix="IPNQ1:";
+    inline std::optional<std::string> NokhorRequestKey(NokhorRetryCursor const& c)
+    {
+        if (!Valid(c)) return std::nullopt;
+        return std::string(NokhorRequestPrefix)+Number(c.domain)+":"+Number(c.generation)+":"+Number(c.lastSequence);
+    }
+    inline bool BindNokhorRetryIdentity(RecipientStart& s,NokhorRetryCursor const& c)
+    {
+        auto key=NokhorRequestKey(c);
+        if (!key || s.sequence || s.occurrence.domain!=c.domain || s.generation!=c.generation ||
+            s.guid!=c.guid || s.account!=c.account || s.occurrence.policyVersion!=1 ||
+            s.occurrence.eventId!=108744 || s.occurrence.stage!=5 || s.occurrence.kind!=1 ||
+            s.freshStart.empty() || s.freshStart.size()>900)
+            return false;
+        // Candidate versioned quest-template route discriminator, not an
+        // installed-world manifest or permission to enable certification.
+        s.occurrence.route=108744;
+        s.occurrence.requestKey=*key;
+        s.occurrence.canonicalStart=*key+":"+s.freshStart;
+        return true;
+    }
+    inline bool MatchesNokhorRetryIdentity(RecipientStart const& s,NokhorRetryCursor const& c)
+    {
+        auto expected=s;
+        return BindNokhorRetryIdentity(expected,c) && expected.occurrence.route==s.occurrence.route &&
+            expected.occurrence.requestKey==s.occurrence.requestKey &&
+            expected.occurrence.canonicalStart==s.occurrence.canonicalStart;
+    }
+
     inline std::optional<SettlementPlan> BuildQuestAllocation(RecipientStart const& request,
-        IndividualProgressionNokhorRouteRead::Preimage const* nokhor=nullptr,bool requirePending=false)
+        IndividualProgressionNokhorRouteRead::Preimage const* nokhor=nullptr,bool requirePending=false,
+        NokhorRetryCursor const* cursor=nullptr)
     {
         if (request.sequence || request.occurrence.kind!=1) return std::nullopt;
         // No unbound allocation of this route through the generic entry.
@@ -433,6 +527,16 @@ namespace Acore::AltProgressionTrustedSave
         namespace N=IndividualProgressionNokhorRouteRead;
         bool const isNokhor=request.occurrence.eventId==108744;
         if (isNokhor!=(nokhor!=nullptr) || (requirePending && !nokhor)) return std::nullopt;
+        bool const reserved=request.occurrence.requestKey.compare(0,NokhorRequestPrefix.size(),NokhorRequestPrefix)==0;
+        if (reserved!=(cursor!=nullptr) || (cursor && (!nokhor || !MatchesNokhorRetryIdentity(request,*cursor))))
+            return std::nullopt;
+        std::string retryGate;
+        if (cursor)
+        {
+            auto exact=ExactNokhorRetryCursor(*cursor);
+            if (!exact) return std::nullopt;
+            retryGate=" AND "+*exact;
+        }
         std::string routeGate;
         if (nokhor)
         {
@@ -460,7 +564,7 @@ namespace Acore::AltProgressionTrustedSave
         auto occurrence=ExactStart(o)+Started()+" AND sequence_id>0";
         auto sequence="(SELECT sequence_id FROM ip_alt_trusted_occurrence WHERE "+occurrence+")";
         auto partition="allocation_domain="+Number(o.domain)+" AND occurrence_sequence="+sequence;
-        auto before=gate+" AND "+allocation->committedProof+
+        auto before=gate+retryGate+" AND "+allocation->committedProof+
             " AND NOT "+AttemptExists(partition);
         auto insert="INSERT INTO ip_alt_trusted_attempt"
             "(character_guid,account_id,generation,policy_version,allocation_domain,occurrence_sequence,"
@@ -474,7 +578,9 @@ namespace Acore::AltProgressionTrustedSave
         auto post=gate+" AND "+allocation->committedProof+
             " AND (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE "+partition+")=1 AND "+
             AttemptExists(ExactRecipientStart(request,sequence)+RecipientStarted()+" AND attempt_id>0");
-        return SettlementPlan{gate+" AND "+allocation->precondition,post,{allocation->statement,insert}};
+        // The successful INSERT changes history, so cursor belongs in
+        // the original precondition and mandatory effect guard, not postproof.
+        return SettlementPlan{gate+retryGate+" AND "+allocation->precondition,post,{allocation->statement,insert}};
     }
 
     // Returned only from the original acknowledged allocation execution,
@@ -484,9 +590,9 @@ namespace Acore::AltProgressionTrustedSave
         U64 sequence=0,attempt=0;
     };
     inline std::optional<std::string> NokhorAllocationIdentitySql(RecipientStart const& request,
-        IndividualProgressionNokhorRouteRead::Preimage const& route)
+        IndividualProgressionNokhorRouteRead::Preimage const& route,NokhorRetryCursor const* cursor=nullptr)
     {
-        auto plan=BuildQuestAllocation(request,&route);
+        auto plan=BuildQuestAllocation(request,&route,false,cursor);
         if (!plan) return std::nullopt;
         auto sequence="(SELECT sequence_id FROM ip_alt_trusted_occurrence WHERE "+
             ExactStart(request.occurrence)+Started()+" AND sequence_id>0)";
@@ -731,9 +837,10 @@ namespace Acore::AltProgressionTrustedSave
     // A pending intent blocks a replacement request for the original owner.
     // Only original acknowledged execution may finish; no recovery retry.
     inline std::optional<DurableSettlementIntentPlan> BuildDurableNokhorAllocation(
-        RecipientStart const& s,IndividualProgressionNokhorRouteRead::Preimage const& route)
+        RecipientStart const& s,IndividualProgressionNokhorRouteRead::Preimage const& route,
+        NokhorRetryCursor const* cursor=nullptr)
     {
-        auto effect=BuildQuestAllocation(s,&route);
+        auto effect=BuildQuestAllocation(s,&route,false,cursor);
         if (!effect) return std::nullopt;
         auto const& o=s.occurrence;
         auto payload=NokhorIntentPayload(s);

@@ -51,7 +51,7 @@ class SQLOperation;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
 namespace IndividualProgressionNokhorRouteRead { struct Preimage; }
-namespace Acore::AltProgressionTrustedSave { struct DurableSettlementIntentPlan; struct QuestAllocationIdentity; struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
+namespace Acore::AltProgressionTrustedSave { struct DurableSettlementIntentPlan; struct QuestAllocationIdentity; struct NokhorRetryCursor; struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
 
 template <class T>
 class DatabaseWorkerPool
@@ -318,7 +318,8 @@ public:
     [[nodiscard]] ExclusiveIdleResult TryAllocateTrustedQuestOnce(CharacterWriteToken token,
         Acore::AltProgressionTrustedSave::RecipientStart const& request,
         IndividualProgressionNokhorRouteRead::Preimage const* nokhor=nullptr,
-        Acore::AltProgressionTrustedSave::QuestAllocationIdentity* allocated=nullptr);
+        Acore::AltProgressionTrustedSave::QuestAllocationIdentity* allocated=nullptr,
+        Acore::AltProgressionTrustedSave::NokhorRetryCursor const* cursor=nullptr);
     // Isolated forward-authority registration candidate, no live caller.
     // Existing attached load token must match the original recipient
     // preparation epoch. Only the reviewed typed builder's DML is accepted.

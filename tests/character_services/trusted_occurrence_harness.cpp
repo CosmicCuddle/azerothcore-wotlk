@@ -1203,11 +1203,23 @@ static void TestNokhorRouteRead(bool retainPending=false)
     assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient)==R::Unavailable);
     auto altered=recipient; altered.freshStart+="x";
     assert(!T::BuildQuestAllocation(altered,&*route));
-    auto plan=T::BuildQuestAllocation(recipient,&*route);
+    auto cursor=T::CaptureNokhorRetryCursor(query,91,103,72003,43);
+    assert(cursor && !cursor->count && !cursor->lastSequence);
+    auto exactCursor=T::ExactNokhorRetryCursor(*cursor);
+    assert(exactCursor && Predicate(*exactCursor));
+    assert(T::BindNokhorRetryIdentity(recipient,*cursor));
+    start=recipient.occurrence;
+    auto retimed=recipient; ++retimed.epoch; ++retimed.startedAt; ++retimed.occurrence.startedAt;
+    assert(T::BindNokhorRetryIdentity(retimed,*cursor) &&
+        retimed.occurrence.requestKey==start.requestKey && retimed.occurrence.canonicalStart==start.canonicalStart);
+    auto wrongCursor=*cursor; wrongCursor.account=42;
+    assert(!T::BuildQuestAllocation(recipient,&*route,false,&wrongCursor));
+    assert(!T::BuildQuestAllocation(recipient,&*route));
+    auto plan=T::BuildQuestAllocation(recipient,&*route,false,&*cursor);
     assert(plan && Predicate(plan->precondition));
     assert(Submit(objective)==R::VerifiedCommit);
     T::QuestAllocationIdentity allocated{999,999};
-    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route,&allocated)==R::PreconditionRejected &&
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route,&allocated,&*cursor)==R::PreconditionRejected &&
         !allocated.sequence && !allocated.attempt && !Lookup(start));
     // Even if the outer check were bypassed by a fixture, the second
     // statement repeats the exact route and rolls the allocation back.
@@ -1215,23 +1227,35 @@ static void TestNokhorRouteRead(bool retainPending=false)
     T::Step removeObjective{objective.committedProof,
         "DELETE FROM character_queststatus WHERE guid=72003 AND quest=108850",objective.precondition};
     assert(Submit(removeObjective)==R::VerifiedCommit);
-    auto durable=T::BuildDurableNokhorAllocation(recipient,*route);
+    auto durable=T::BuildDurableNokhorAllocation(recipient,*route,&*cursor);
     assert(durable && Predicate(durable->prepare.precondition));
-    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route,&allocated)==R::VerifiedCommit);
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route,&allocated,&*cursor)==R::VerifiedCommit);
+    assert(!Predicate(*exactCursor) && !T::CaptureNokhorRetryCursor(query,91,103,72003,43));
     assert(Predicate(durable->finish.committedProof));
-    assert(Predicate("EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE allocation_domain=91 AND state=1 AND BINARY request_key='fixture-nokhor-bound' AND occurrence_sequence="+
-        T::Number(allocated.sequence)+" AND attempt_id="+T::Number(allocated.attempt)+")"));
+    assert(Predicate("EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE allocation_domain=91 AND state=1 AND BINARY request_key="+
+        T::Binary(start.requestKey)+" AND occurrence_sequence="+T::Number(allocated.sequence)+" AND attempt_id="+T::Number(allocated.attempt)+")"));
     recipient.sequence=allocated.sequence;
     auto attempt=allocated.attempt;
     assert(recipient.sequence && attempt && recipient.sequence==Lookup(start) && attempt==RecipientId(recipient));
     auto replayRequest=recipient;replayRequest.sequence=0;
     T::QuestAllocationIdentity replay{999,999};
-    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,replayRequest,&*route,&replay)==R::PreconditionRejected &&
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,replayRequest,&*route,&replay,&*cursor)==R::PreconditionRejected &&
         !replay.sequence && !replay.attempt);
     std::puts("PASS original protected allocation returns exact occurrence and attempt IDs under gate; rejected replay returns no identity");
     T::NormalOccurrenceAbort abort{start,recipient.sequence,196,"fixture-nokhor-cleanup",{{recipient,attempt}}};
     auto abandon=T::BuildNormalOccurrenceAbort(abort);
     assert(abandon && SubmitSettlement(*abandon)==R::VerifiedCommit);
+    auto nextCursor=T::CaptureNokhorRetryCursor(query,91,103,72003,43);
+    assert(nextCursor && nextCursor->count==1 && nextCursor->lastSequence==recipient.sequence &&
+        !T::CaptureNokhorRetryCursor(query,92,103,72003,43) &&
+        !T::CaptureNokhorRetryCursor(query,91,103,72003,42));
+    auto nextRequest=replayRequest;
+    assert(T::BindNokhorRetryIdentity(nextRequest,*nextCursor) &&
+        nextRequest.occurrence.requestKey!=start.requestKey &&
+        nextRequest.occurrence.canonicalStart!=start.canonicalStart);
+    assert(!Predicate(*exactCursor) && Predicate(*T::ExactNokhorRetryCursor(*nextCursor)));
+    assert(!T::BuildQuestAllocation(nextRequest,&*route,false,&*cursor));
+    std::puts("PASS durable Nokhor retry identity stable within predecessor, advanced only after exact uncredited abort");
     assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
     assert(Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=72003) AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=72003)"));
     std::puts("PASS exact typed Nokhor route allocation rejects missing and stale prerequisite binding; verified synthetic allocation and abort; no authority");
@@ -1241,10 +1265,9 @@ static void TestNokhorRouteRead(bool retainPending=false)
     auto successor=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
     assert(successor.Allowed());
     auto pendingRequest=recipient; pendingRequest.sequence=0; pendingRequest.epoch=successor.token.epoch;
-    pendingRequest.occurrence.requestKey="fixture-nokhor-pending";
-    pendingRequest.occurrence.canonicalStart="fixture-nokhor-pending-start";
-    auto pending=T::BuildDurableNokhorAllocation(pendingRequest,*route);
-    auto guarded=T::BuildQuestAllocation(pendingRequest,&*route,true);
+    assert(T::BindNokhorRetryIdentity(pendingRequest,*nextCursor));
+    auto pending=T::BuildDurableNokhorAllocation(pendingRequest,*route,&*nextCursor);
+    auto guarded=T::BuildQuestAllocation(pendingRequest,&*route,true,&*nextCursor);
     assert(pending && guarded && !Predicate(guarded->precondition));
     assert(SubmitSettlement(*guarded,true,false)==R::Uncertain && !Lookup(pendingRequest.occurrence));
     // The raw allocation fixture deliberately started with natural_revision=0.

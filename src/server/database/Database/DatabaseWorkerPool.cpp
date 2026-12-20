@@ -909,32 +909,33 @@ template <class T>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAllocateTrustedQuestOnce(
     CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientStart const& request,
     IndividualProgressionNokhorRouteRead::Preimage const* nokhor,
-    Acore::AltProgressionTrustedSave::QuestAllocationIdentity* allocated)
+    Acore::AltProgressionTrustedSave::QuestAllocationIdentity* allocated,
+    Acore::AltProgressionTrustedSave::NokhorRetryCursor const* cursor)
 {
     using Result=ExclusiveIdleResult;
     if (allocated) *allocated={};
-    if (bool(allocated)!=bool(nokhor)) return Result::Unavailable;
+    if (bool(allocated)!=bool(nokhor) || (cursor && !nokhor)) return Result::Unavailable;
     if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
     {
-        (void)token; (void)request; (void)nokhor;
+        (void)token; (void)request; (void)nokhor; (void)cursor;
         return Result::Unavailable;
     }
     else
     {
         if (!token.guid || !token.epoch || token.guid!=request.guid || token.epoch!=request.epoch)
             return Result::Unavailable;
-        auto plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request,nokhor);
+        auto plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request,nokhor,false,cursor);
         if (!plan) return Result::Unavailable;
         std::string identitySql;
         auto initialPrecondition=plan->precondition;
         std::optional<Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan> durable;
         if (allocated)
         {
-            auto sql=Acore::AltProgressionTrustedSave::NokhorAllocationIdentitySql(request,*nokhor);
-            durable=Acore::AltProgressionTrustedSave::BuildDurableNokhorAllocation(request,*nokhor);
+            auto sql=Acore::AltProgressionTrustedSave::NokhorAllocationIdentitySql(request,*nokhor,cursor);
+            durable=Acore::AltProgressionTrustedSave::BuildDurableNokhorAllocation(request,*nokhor,cursor);
             // Initial gate runs before intent creation; effect gate repeats
             // the exact pending intent in the mandatory recipient INSERT.
-            plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request,nokhor,true);
+            plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request,nokhor,true,cursor);
             if (!sql || !durable || !plan) return Result::Unavailable;
             identitySql=std::move(*sql);
         }
