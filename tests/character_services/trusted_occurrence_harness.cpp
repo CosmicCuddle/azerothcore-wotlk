@@ -718,6 +718,55 @@ static void TestAbandonedOccurrenceRecovery()
     std::puts("PASS stopped-realm abandoned occurrence invalidation after exact recipient disposition; no resume or authority grant");
 }
 
+static void TestRestoreDomainRotation()
+{
+    // The external fixture has retained domain92 even though the restored
+    // DB has domain91. The independently fsynced new reservation is 93.
+    assert(Env("COSMIC_TEST_RESTORE_DOMAIN","93"));
+    T::ScopeSnapshot realm{0,0,1,0,5,0,201,91,"fixture-restore-pause","fixture-stopped-realm"};
+    T::RestoreDomainRotation rotate{realm,93,205,"fixture-domain-93","fixture-restore-domain"};
+    auto old=rotate; old.reservedDomain=91;
+    assert(!T::BuildRestoreDomainRotation(old));
+    old=rotate; old.realm.state=1;
+    assert(!T::BuildRestoreDomainRotation(old));
+    old=rotate; old.realm.revision=std::numeric_limits<uint64>::max();
+    assert(!T::BuildRestoreDomainRotation(old));
+    namespace O=IndividualProgressionForwardOffer;
+    auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+    auto display=O::Display::Capture(query,72104,72104,1,1,false);
+    assert(display && display->Current(query,72104,72104,false));
+    auto stale=rotate; --stale.realm.revision;
+    auto bad=T::BuildRestoreDomainRotation(stale);
+    assert(bad && Submit(*bad)==R::PreconditionRejected && Submit(*bad,true)==R::Uncertain);
+    auto plan=T::BuildRestoreDomainRotation(rotate);
+    assert(plan && Predicate(plan->precondition));
+    T::Step online{"EXISTS (SELECT 1 FROM characters WHERE guid=72104 AND online=0)",
+        "UPDATE characters SET online=1 WHERE guid=72104 AND online=0",
+        "EXISTS (SELECT 1 FROM characters WHERE guid=72104 AND online=1)"};
+    assert(Submit(online)==R::VerifiedCommit && Submit(*plan)==R::PreconditionRejected &&
+        Submit(*plan,true)==R::Uncertain);
+    T::Step offline{online.committedProof,"UPDATE characters SET online=0 WHERE guid=72104 AND online=1",online.precondition};
+    assert(Submit(offline)==R::VerifiedCommit);
+    // Force rollback of the exact candidate, then one verified transition.
+    T::SettlementPlan failure{plan->precondition,plan->committedProof,{plan->statement}};
+    assert(SubmitSettlement(failure,false,true)==R::Uncertain && Predicate(T::ScopeExists(realm)));
+    assert(Submit(*plan)==R::VerifiedCommit && Predicate(plan->committedProof) &&
+        Submit(*plan)==R::PreconditionRejected);
+    assert(!display->Current(query,72104,72104,false) &&
+        !display->Bind(query,175001,72104,72104,false));
+    T::OccurrenceStart oldStart{91,4,206,1,351019,77,7,0,"old-domain","old-domain-start"};
+    auto oldAllocation=T::BuildOccurrenceAllocation(oldStart);
+    assert(oldAllocation && Submit(*oldAllocation)==R::PreconditionRejected);
+    oldStart.domain=93; oldStart.realmRevision=6;
+    auto newAllocation=T::BuildOccurrenceAllocation(oldStart);
+    assert(newAllocation && Submit(*newAllocation)==R::PreconditionRejected); // still suspended
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE allocation_domain=91)=3"
+        " AND (SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE allocation_domain=93)=0"
+        " AND (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"
+        " AND (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=4 AND revoked=1)=1"));
+    std::puts("PASS audited restore domain rotation, stale quote rejection, rollback and no automatic resume; synthetic only");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
@@ -731,5 +780,6 @@ int main(int argc,char** argv)
     TestForwardAllServices();
     TestSupplementalOfferInputs();
     TestAbandonedOccurrenceRecovery();
+    TestRestoreDomainRotation();
     CharacterDatabase.Close(); MySQL::Library_End(); return 0;
 }

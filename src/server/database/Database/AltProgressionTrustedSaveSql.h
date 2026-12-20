@@ -467,6 +467,41 @@ namespace Acore::AltProgressionTrustedSave
         return Step{pre,sql,post};
     }
 
+    struct RestoreDomainRotation
+    {
+        ScopeSnapshot realm;
+        U64 reservedDomain=0,at=0;
+        std::string audit,reason;
+    };
+    // Candidate SQL transition only. reservedDomain must have been
+    // durably reserved in the independent, non-restored operator registry
+    // BEFORE submission. The builder cannot attest that external record,
+    // operator authority or exclusive access. Never reuse a reservation
+    // after uncertainty; never resume the realm here.
+    inline std::optional<Step> BuildRestoreDomainRotation(RestoreDomainRotation const& x)
+    {
+        auto const& r=x.realm;
+        if (!Valid(r) || r.kind!=0 || r.state!=0 || !r.domain ||
+            x.reservedDomain<=*r.domain || r.revision==std::numeric_limits<U64>::max() ||
+            x.at<r.changedAt || x.audit.empty() || x.audit.size()>128 ||
+            x.audit==r.audit || x.reason.empty() || x.reason.size()>256)
+            return std::nullopt;
+        auto after=r; after.domain=x.reservedDomain; ++after.revision;
+        after.changedAt=x.at; after.audit=x.audit; after.reason=x.reason;
+        // Refuse any unresolved occurrence, recipient or purchase, including
+        // other domains. This is intentionally conservative for stopped-realm
+        // restore; do not dispose of any of these records implicitly.
+        auto ready="NOT EXISTS (SELECT 1 FROM ip_alt_trusted_occurrence WHERE state=0 OR allocation_domain="+
+            Number(x.reservedDomain)+") AND NOT EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE state IN (0,1))"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation)"
+            " AND NOT EXISTS (SELECT 1 FROM characters WHERE online<>0)";
+        auto sql="UPDATE ip_alt_trust_scope SET allocation_domain="+Number(x.reservedDomain)+
+            ",revision="+Number(after.revision)+",changed_at="+Number(x.at)+
+            ",audit_id="+Binary(x.audit)+",reason="+Binary(x.reason)+
+            " WHERE "+ExactScope(r)+" AND "+ready;
+        return Step{ScopeExists(r)+" AND "+ready,sql,ScopeExists(after)+" AND "+ready};
+    }
+
     struct NaturalRevocation
     {
         ScopeSnapshot character;
