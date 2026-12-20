@@ -49,9 +49,9 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "c5c9946c08719bc5a3577b5521b22919cd168158"
+                  assert pins["trustwriter"] == pins["core"] == "392e1b8eea23d25521397e77c790e9cb6e18b6ed"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
-                  assert pins["ip"] == "fa22b9128dfa2cdfe422ae3360f83a590656a7aa"
+                  assert pins["ip"] == "64674526469be113bd5381a241fc213f418e9282"
               if "trustcheck" in pins:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "policycheck" in pins:
@@ -441,6 +441,29 @@ jobs:
           timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-failed-finalization
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002')" = 2
+          # Second focused fault case; reinitialize only the exact hosted
+          # fixture created in this job, after the previous checks.
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
+          test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002')" = 1
+          mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+          seed_trust_writer
+          mysql_root ip_trust_writer_harness <<'SQL'
+          DELIMITER //
+          CREATE TRIGGER fixture_reject_intent_prepare BEFORE INSERT ON ip_alt_settlement_intent FOR EACH ROW
+          BEGIN
+            IF NEW.allocation_domain=91 AND NEW.character_guid=72002 AND NEW.state=0 THEN
+              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture settlement intent preparation rejected';
+            END IF;
+          END//
+          DELIMITER ;
+          SQL
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --fail-prepare
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004)')" = 0
+
 
 
 
