@@ -102,6 +102,13 @@ static void Test()
     assert(planA && planB && Submit(*planA)==R::VerifiedCommit && Submit(*planB)==R::VerifiedCommit);
     auto aid=RecipientId(a),bid=RecipientId(b);
     assert(aid && bid && aid!=bid);
+    // Third registered recipient from another account. A positively
+    // complete terminal fixture will establish that C received no credit.
+    T::RecipientStart noCredit{s,id,103,1,90,100,5,8,100,72003,43,1,
+        std::string("\0base\xFF",6),"fixture-c","fixture-left-before-credit"};
+    auto third=T::BuildRecipientAllocation(noCredit);
+    assert(third && Submit(*third)==R::VerifiedCommit);
+    auto thirdId=RecipientId(noCredit); assert(thirdId && thirdId!=aid && thirdId!=bid);
     assert(Submit(*planA)==R::PreconditionRejected && RecipientId(a)==aid);
     auto changed=a; changed.freshStart="not-the-original-start";
     auto changedPlan=T::BuildRecipientAllocation(changed);
@@ -123,7 +130,7 @@ static void Test()
     assert(staleC && Submit(*staleC)==R::PreconditionRejected && Submit(*staleC,true)==R::Uncertain);
     assert(Submit(*ca)==R::VerifiedCommit && Submit(*ca)==R::PreconditionRejected);
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1)=1 AND"
-        " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=0)=1"));
+        " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=0)=2"));
     T::RecipientCredit creditB{b,done,bid,103,"second-recipient"};
     auto cb=T::BuildRecipientCredit(creditB);
     assert(cb && Submit(*cb)==R::VerifiedCommit && Submit(*cb)==R::PreconditionRejected);
@@ -148,6 +155,37 @@ static void Test()
         " (SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND natural_revision=1)=2"));
     assert(SubmitSettlement(*sb)==R::VerifiedCommit && SubmitSettlement(*sb)==R::PreconditionRejected);
     assert(Predicate(sb->committedProof));
+    using D=T::TerminalRecipientDisposition;
+    T::CompletedNoncreditDisposition noncredit{done,104,"fixture-terminal-noncredit",{
+        {a,aid,D::CreditedRecorded,102,0,creditA.exactCredit},
+        {b,bid,D::CreditedSettled,103,104,creditB.exactCredit},
+        {noCredit,thirdId,D::NotCredited,0,0,{}}}};
+    auto unknown=noncredit; unknown.recipients[2].disposition=D::Unknown;
+    assert(!T::BuildCompletedNoncreditDisposition(unknown));
+    auto duplicate=noncredit; duplicate.recipients.push_back(duplicate.recipients.back());
+    assert(!T::BuildCompletedNoncreditDisposition(duplicate));
+    auto omitted=noncredit; omitted.recipients.erase(omitted.recipients.begin());
+    auto incomplete=T::BuildCompletedNoncreditDisposition(omitted);
+    assert(incomplete && SubmitSettlement(*incomplete)==R::PreconditionRejected &&
+        SubmitSettlement(*incomplete,true)==R::Uncertain);
+    auto falseClassification=noncredit;
+    falseClassification.recipients[0]={a,aid,D::NotCredited,0,0,{}};
+    auto falsePlan=T::BuildCompletedNoncreditDisposition(falseClassification);
+    assert(falsePlan && SubmitSettlement(*falsePlan)==R::PreconditionRejected &&
+        SubmitSettlement(*falsePlan,true)==R::Uncertain);
+    auto staleTerminal=noncredit; ++staleTerminal.recipients[1].start.epoch;
+    auto staleTerminalPlan=T::BuildCompletedNoncreditDisposition(staleTerminal);
+    assert(staleTerminalPlan && SubmitSettlement(*staleTerminalPlan)==R::PreconditionRejected &&
+        SubmitSettlement(*staleTerminalPlan,true)==R::Uncertain);
+    auto nc=T::BuildCompletedNoncreditDisposition(noncredit);
+    assert(nc && Predicate(nc->precondition) && !Predicate(nc->committedProof));
+    assert(SubmitSettlement(*nc,false,true)==R::Uncertain && Predicate(nc->precondition));
+    assert(SubmitSettlement(*nc)==R::VerifiedCommit && Predicate(nc->committedProof) &&
+        SubmitSettlement(*nc)==R::PreconditionRejected);
+    assert(Predicate(ca->committedProof) && Predicate(sb->committedProof) &&
+        Predicate(complete->committedProof) &&
+        Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=72003)"));
+    std::puts("PASS completed occurrence noncredit exact complete partition, credited/settled preservation, rollback and replay; synthetic only");
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=2)=1 AND"
         " (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1)=1 AND"
         " (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002 AND ordinal=1)=1 AND"

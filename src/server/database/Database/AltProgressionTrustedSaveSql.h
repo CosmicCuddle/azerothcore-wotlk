@@ -650,6 +650,111 @@ namespace Acore::AltProgressionTrustedSave
         return SettlementPlan{before,post,std::move(writes)};
     }
 
+    // Candidate complete terminal classification of ALL original registrations.
+    // Unknown/missing native observations are never treated as noncredit.
+    // DEV-04 must independently establish semantic completeness and bind
+    // these classifications to the exact canonical completion proof.
+    enum class TerminalRecipientDisposition : U8
+    {
+        Unknown, NotCredited, CreditedPending, CreditedRecorded, CreditedSettled
+    };
+    struct TerminalRecipient
+    {
+        RecipientStart start;
+        U64 attempt=0;
+        TerminalRecipientDisposition disposition=TerminalRecipientDisposition::Unknown;
+        U64 creditedAt=0,settledAt=0;
+        std::string exactCredit;
+    };
+    struct CompletedNoncreditDisposition
+    {
+        OccurrenceCompletion completed;
+        U64 at=0;
+        std::string audit;
+        std::vector<TerminalRecipient> recipients;
+    };
+    // SQL candidate only: no positive native proof verification or
+    // publication/uncertainty bypass. Completed occurrence remains intact.
+    // Each known noncredited state0 attempt is terminally invalidated;
+    // all positively credited recipients retain their exact existing state.
+    inline std::optional<SettlementPlan> BuildCompletedNoncreditDisposition(CompletedNoncreditDisposition const& x)
+    {
+        using D=TerminalRecipientDisposition;
+        auto const& c=x.completed; auto const& s=c.start;
+        auto completion=BuildOccurrenceCompletion(c);
+        if (!completion || s.kind!=0 || x.at<c.completedAt || x.audit.empty() ||
+            x.audit.size()>128 || x.recipients.empty() || x.recipients.size()>40) return std::nullopt;
+        auto identity="sequence_id="+Number(c.sequence)+" AND "+ExactStart(s)+
+            " AND state=1 AND revision=2 AND terminal_at="+Number(c.completedAt)+
+            " AND BINARY completion_proof="+Binary(c.exactProof)+" AND invalidate_audit IS NULL";
+        auto scope="allocation_domain="+Number(s.domain)+" AND occurrence_sequence="+Number(c.sequence);
+        auto count="(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE "+scope+")="+Number(x.recipients.size());
+        auto before=completion->committedProof+" AND "+count;
+        auto ready=Realm(s)+" AND "+count;
+        std::vector<std::string> writes;
+        std::vector<U64> attempts;
+        std::vector<U32> owners;
+        for (auto const& r:x.recipients)
+        {
+            auto const& p=r.start;
+            if (!Valid(p) || !r.attempt || p.sequence!=c.sequence ||
+                ExactStart(p.occurrence)!=ExactStart(s) || c.completedAt<p.startedAt) return std::nullopt;
+            for (auto id:attempts) if (id==r.attempt) return std::nullopt;
+            for (auto id:owners) if (id==p.guid) return std::nullopt;
+            attempts.push_back(r.attempt); owners.push_back(p.guid);
+            auto row="attempt_id="+Number(r.attempt)+" AND "+ExactRecipientStart(p);
+            auto gate=RecipientGate(p)+" AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+
+                Number(p.guid)+")";
+            auto prior=row,after=row;
+            switch (r.disposition)
+            {
+                case D::NotCredited:
+                case D::CreditedPending:
+                    if (r.creditedAt || r.settledAt || !r.exactCredit.empty()) return std::nullopt;
+                    prior+=RecipientStarted();
+                    after=prior;
+                    if (r.disposition==D::NotCredited)
+                    {
+                        auto terminal="state=3,revision=2,terminal_at="+Number(x.at)+",invalidate_audit="+Binary(x.audit);
+                        after=row+" AND state=3 AND revision=2 AND terminal_at="+Number(x.at)+
+                            " AND BINARY invalidate_audit="+Binary(x.audit)+" AND credit_proof IS NULL AND credited_at IS NULL";
+                        writes.push_back("UPDATE ip_alt_trusted_attempt SET "+terminal+" WHERE "+prior+
+                            " AND "+gate+" AND "+Exists(identity));
+                    }
+                    break;
+                case D::CreditedRecorded:
+                case D::CreditedSettled:
+                    if (r.creditedAt<c.completedAt || r.creditedAt>x.at || r.exactCredit.empty() ||
+                        r.exactCredit.size()>2048) return std::nullopt;
+                    prior+=" AND BINARY credit_proof="+Binary(r.exactCredit)+" AND credited_at="+Number(r.creditedAt)+
+                        " AND invalidate_audit IS NULL";
+                    if (r.disposition==D::CreditedRecorded)
+                    {
+                        if (r.settledAt) return std::nullopt;
+                        prior+=" AND state=1 AND revision=2 AND terminal_at IS NULL";
+                    }
+                    else
+                    {
+                        if (r.settledAt<r.creditedAt || r.settledAt>x.at) return std::nullopt;
+                        prior+=" AND state=2 AND revision=3 AND terminal_at="+Number(r.settledAt);
+                    }
+                    after=prior;
+                    break;
+                default: return std::nullopt;
+            }
+            before+=" AND "+gate+" AND "+AttemptExists(prior);
+            ready+=" AND "+gate+" AND "+AttemptExists(after);
+        }
+        if (writes.empty()) return std::nullopt; // no new durable disposition
+        // CHECK revision>0 is a mandatory assertion on the still-exact
+        // completed occurrence. On success its revision remains 2 and
+        // every original completion/audit byte remains unchanged.
+        // No UPDATE reads its own target table through a subquery.
+        writes.push_back("UPDATE ip_alt_trusted_occurrence SET revision=CASE WHEN ("+
+            ready+") THEN 2 ELSE 0 END WHERE "+identity);
+        return SettlementPlan{before,ready+" AND "+Exists(identity),std::move(writes)};
+    }
+
     struct RestoreDomainRotation
     {
         ScopeSnapshot realm;
