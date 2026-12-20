@@ -492,6 +492,88 @@ static void TestForwardPayment()
     std::puts("PASS forward evidence real phase59/60 stale rollback, unpaid cancellation, protected legacy TBC debit once and successor release; synthetic only");
 }
 
+// Same approved legacy-only eligibility and tariffs as the previously
+// verified combined protected runtime suite; forward evidence is an
+// additional exact preimage, not a grant. Each confirmation captures
+// a new snapshot only after the previous operation has settled.
+static void TestForwardAllServices()
+{
+    namespace X=IndividualProgressionExclusiveExpansion;
+    namespace P=IndividualProgressionAltPurchase;
+    namespace E=IndividualProgressionEarnedAuthority::EvidencePredicate;
+    namespace S=IndividualProgressionEarnedAuthority::Forward::Sql;
+    namespace Protected=IndividualProgressionProtectedPurchase;
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    using PR=decltype(CharacterDatabase)::PurchaseStepResult;
+    auto deliver=[](P::Quote const& quote,P::Snapshot& before)
+    {
+        auto after=P::ExpectedAfter(quote,before,1800000010);
+        assert(after);
+        X::Plan plan{quote,before,*after,1800000010};
+        assert(X::Valid(plan));
+        bool const single=quote.service==P::Service::Tbc || quote.service==P::Service::Wrath;
+        auto snap=S::Read([](std::string const& sql){return CharacterDatabase.Query(sql);},
+            quote.buyerGuid,quote.account,1,1);
+        assert(snap && snap->evidence.characters.size()==3);
+        auto evidence=E::BindForward(quote.operationId,quote.buyerGuid,quote.account,1,1,*snap,single);
+        assert(evidence);
+        std::optional<X::ReferenceSelectionGuard> guard;
+        if (!single)
+        {
+            guard=X::CaptureReferenceSelection(plan,1,0);
+            assert(guard);
+            if (quote.service==P::Service::Travel)
+            {
+                auto overstated=plan; overstated.quote.ceiling=13;
+                assert(!X::CaptureReferenceSelection(overstated,1,0));
+            }
+        }
+        auto const* selection=guard?&*guard:nullptr;
+        assert(Predicate(X::BuildOfflineHold(plan,selection,&*evidence).precondition));
+        auto owner=CharacterDatabase.AdmitCharacterLoad(quote.buyerGuid);
+        assert(owner.Allowed());
+        assert(Protected::Deliver(plan,selection,&*evidence)==X::OfflineDelivery::Retained);
+        assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
+        auto outcome=Protected::Deliver(plan,selection,&*evidence);
+        if (outcome!=X::OfflineDelivery::Settled)
+            std::fprintf(stderr,"Forward service=%u outcome=%d fresh=%d retained=%d\n",
+                static_cast<unsigned>(quote.service),static_cast<int>(outcome),
+                Predicate(X::Fresh(plan)),Predicate(X::ReservedTerminalProof(plan,X::TerminalSlot::Retained)));
+        assert(outcome==X::OfflineDelivery::Settled &&
+            Predicate(X::ReservedTerminalProof(plan,X::TerminalSlot::Retained)));
+        assert(Protected::Deliver(plan,selection,&*evidence)==X::OfflineDelivery::Retained);
+        F::Admission successor{F::AdmitResult::Invalid,{}};
+        assert(Protected::AdmitRetainedSuccessor(quote.buyerGuid,quote.account+1,successor)!=PR::VerifiedCommit &&
+            !successor.Allowed());
+        assert(Protected::AdmitRetainedSuccessor(quote.buyerGuid,quote.account,successor)==PR::VerifiedCommit &&
+            successor.Allowed() && Predicate(X::BuildRetainedRelease(plan,X::RetainedOutcome::Paid).proof));
+        assert(CharacterDatabase.ReleaseCharacterLoad(successor.token)==F::ReleaseResult::Released);
+        before=*after;
+        std::printf("PASS forward protected service %u debit and successor once\n",static_cast<unsigned>(quote.service));
+    };
+    P::Snapshot alt{72104,72104,70000000,0,0,0,true,"0 0 0 1 0 0 0 0 "};
+    deliver({173001,72104,72104,9999,P::Service::NextTier,0,1,7,72106,1,1,1,1500000},alt);
+    deliver({173002,72104,72104,9999,P::Service::Travel,1,1,12,72106,1,2,1,500000},alt);
+    deliver({173003,72104,72104,9999,P::Service::Complete,1,7,7,72106,1,3,1,34500000},alt);
+    assert(X::HasSettledPurchasedVanillaFinal(72104,72104));
+    deliver({173004,72104,72104,9999,P::Service::Tbc,7,7,0,0,0,4,1,25000000},alt);
+    P::Snapshot wrath{72105,72104,100000000,P::StageBit(13),0,0,true,
+        "1 0 0 1 25000000 1799999999 0 0 "};
+    deliver({173005,72105,72104,9999,P::Service::Wrath,13,13,0,0,0,1,1,75000000},wrath);
+    assert(alt.money==8500000 && alt.rewardedMarkers==127 && alt.purchasedMarkers==127 &&
+        X::ReadSettledTravelOperation(72104,72104)==173002 && wrath.money==25000000);
+    assert(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=72104 AND money=8500000)"
+        " AND EXISTS (SELECT 1 FROM characters WHERE guid=72105 AND money=25000000)"
+        " AND EXISTS (SELECT 1 FROM characters WHERE guid=72106 AND money=100000000)"
+        " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72104 AND quest IN (66008,10259))"
+        " AND NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72105 AND quest=66014)"
+        " AND (SELECT COUNT(*) FROM ip_alt_purchased_milestone WHERE buyer_guid=72104)=7"
+        " AND (SELECT COUNT(*) FROM ip_alt_resolution WHERE operation_id BETWEEN 173001 AND 173005 AND outcome=1)=5"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid IN (72104,72105))"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid IN (72104,72105,72106))"));
+    std::puts("PASS all five forward-bound paid services and exact sequential entitlements; synthetic only");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
@@ -502,5 +584,6 @@ int main(int argc,char** argv)
     if (CharacterDatabase.Open()) {MySQL::Library_End(); return 2;}
     Test();
     TestForwardPayment();
+    TestForwardAllServices();
     CharacterDatabase.Close(); MySQL::Library_End(); return 0;
 }
