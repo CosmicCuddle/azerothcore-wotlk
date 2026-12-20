@@ -200,8 +200,15 @@ static void Test()
     auto nc=T::BuildCompletedNoncreditDisposition(noncredit);
     assert(nc && Predicate(nc->precondition) && !Predicate(nc->committedProof));
     assert(SubmitSettlement(*nc,false,true)==R::Uncertain && Predicate(nc->precondition));
-    assert(SubmitSettlement(*nc)==R::VerifiedCommit && Predicate(nc->committedProof) &&
-        SubmitSettlement(*nc)==R::PreconditionRejected);
+    {
+        assert(CharacterDatabase.TryDisposeTrustedBossNoncreditOnce(unknown)==R::Unavailable);
+        assert(CharacterDatabase.TryDisposeTrustedBossNoncreditOnce(omitted)==R::PreconditionRejected);
+        assert(CharacterDatabase.TryDisposeTrustedBossNoncreditOnce(staleTerminal)==R::PreconditionRejected);
+        assert(CharacterDatabase.TryDisposeTrustedBossNoncreditOnce(noncredit)==R::VerifiedCommit &&
+            Predicate(nc->committedProof) &&
+            CharacterDatabase.TryDisposeTrustedBossNoncreditOnce(noncredit)==R::PreconditionRejected);
+        std::puts("PASS typed completed boss noncredit disposition through protected submission gate");
+    }
     assert(Predicate(ca->committedProof) && Predicate(sb->committedProof) &&
         Predicate(complete->committedProof) &&
         Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=72003)"));
@@ -893,8 +900,25 @@ static void TestNormalOccurrenceAbort()
     assert(SubmitSettlement(*plan,false,true)==R::Uncertain && Predicate(plan->precondition));
     assert(inspect(recipient).state==I::ExactPending &&
         inspect(other).state==I::ExactPending);
-    assert(SubmitSettlement(*plan)==R::VerifiedCommit && Predicate(plan->committedProof) &&
-        SubmitSettlement(*plan)==R::PreconditionRejected);
+    {
+        assert(CharacterDatabase.TryAbortTrustedBossOccurrenceOnce(missing)==R::PreconditionRejected);
+        assert(CharacterDatabase.TryAbortTrustedBossOccurrenceOnce(stale)==R::PreconditionRejected);
+        auto protectedPlan=T::BuildNormalOccurrenceAbort(abort,true);
+        assert(protectedPlan && Predicate(protectedPlan->precondition));
+        auto resetExcludedOwner=CharacterDatabase.AdmitCharacterLoad(72996);
+        assert(resetExcludedOwner.Allowed() && CharacterDatabase.ReleaseCharacterLoad(resetExcludedOwner.token)==F::ReleaseResult::Released);
+        assert(CharacterDatabase.BeginCharacterPurchaseProtection(72996,176004)==F::BeginResult::Protected);
+        assert(CharacterDatabase.TryAbortTrustedBossOccurrenceOnce(abort)==R::Unavailable &&
+            Predicate(protectedPlan->precondition));
+        assert(CharacterDatabase.EndCharacterPurchaseProtection(72996,176004)==F::EndResult::Ended);
+        auto resetExcludedSuccessor=CharacterDatabase.AdmitCharacterLoad(72996);
+        assert(resetExcludedSuccessor.Allowed() &&
+            CharacterDatabase.ReleaseCharacterLoad(resetExcludedSuccessor.token)==F::ReleaseResult::Released);
+        assert(CharacterDatabase.TryAbortTrustedBossOccurrenceOnce(abort)==R::VerifiedCommit &&
+            Predicate(protectedPlan->committedProof) &&
+            CharacterDatabase.TryAbortTrustedBossOccurrenceOnce(abort)==R::PreconditionRejected);
+        std::puts("PASS typed shared boss abort through protected gate, purchase exclusion and replay");
+    }
     auto terminal=inspect(recipient);
     assert(terminal.state==I::ExactNonCurrent && terminal.attempt==attempt);
     auto otherTerminal=inspect(other);
@@ -1010,6 +1034,15 @@ static void TestAbandonedOccurrenceRecovery()
         auto heldPlan=T::BuildRegisteredOccurrenceCompletion(heldCompletion);
         assert(heldPlan && Predicate(heldPlan->precondition));
         assert(CharacterDatabase.TryCompleteTrustedOccurrenceOnce(heldCompletion)==R::Unavailable);
+        T::NormalOccurrenceAbort heldAbort{start,id,202,"fixture-held-reset",{{recipient,attempt}}};
+        auto heldAbortPlan=T::BuildNormalOccurrenceAbort(heldAbort,true);
+        assert(heldAbortPlan && Predicate(heldAbortPlan->precondition));
+        assert(CharacterDatabase.TryAbortTrustedBossOccurrenceOnce(heldAbort)==R::Unavailable);
+        T::CompletedNoncreditDisposition heldNoncredit{heldCredit.completed,202,"fixture-held-noncredit",
+            {{recipient,attempt,T::TerminalRecipientDisposition::NotCredited,0,0,{}}}};
+        assert(T::BuildCompletedNoncreditDisposition(heldNoncredit));
+        assert(CharacterDatabase.TryDisposeTrustedBossNoncreditOnce(heldNoncredit)==R::Unavailable);
+
 
         // The held occurrence is refused at authorization, before even
         // checking the not-yet-completed durable occurrence predicate.

@@ -865,6 +865,70 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryCo
 }
 
 template <class T>
+typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAbortTrustedBossOccurrenceOnce(
+    Acore::AltProgressionTrustedSave::NormalOccurrenceAbort const& request)
+{
+    using Result=ExclusiveIdleResult;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        (void)request;
+        return Result::Unavailable;
+    }
+    else
+    {
+        auto plan=Acore::AltProgressionTrustedSave::BuildNormalOccurrenceAbort(request,true);
+        if (!plan) return Result::Unavailable;
+        auto const& start=request.start;
+        auto transaction=BeginTransaction();
+        for (auto const& statement:plan->statements) transaction->Append(statement);
+        TrustedOccurrenceHold hold{start.domain,request.sequence,0,0,start.requestKey,start.canonicalStart};
+        for (auto const& r:request.recipients)
+            hold.originalRecipients.push_back({r.start.guid,r.start.epoch});
+        // Shared terminal disposition uses exact original durable identities,
+        // not an arbitrary live controlling character. Never resolve an
+        // uncertain occurrence here; audited recovery is separate.
+        return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
+            [this,&hold] { return !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
+            [this,&hold](Result outcome) {
+                if (outcome==Result::Uncertain)
+                    _trustedOccurrenceHolds.push_back(std::move(hold));
+            });
+    }
+}
+
+template <class T>
+typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryDisposeTrustedBossNoncreditOnce(
+    Acore::AltProgressionTrustedSave::CompletedNoncreditDisposition const& request)
+{
+    using Result=ExclusiveIdleResult;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        (void)request;
+        return Result::Unavailable;
+    }
+    else
+    {
+        auto plan=Acore::AltProgressionTrustedSave::BuildCompletedNoncreditDisposition(request);
+        if (!plan) return Result::Unavailable;
+        auto const& start=request.completed.start;
+        auto transaction=BeginTransaction();
+        for (auto const& statement:plan->statements) transaction->Append(statement);
+        TrustedOccurrenceHold hold{start.domain,request.completed.sequence,0,0,start.requestKey,start.canonicalStart};
+        for (auto const& r:request.recipients)
+            hold.originalRecipients.push_back({r.start.guid,r.start.epoch});
+        // Shared terminal disposition uses exact original durable identities,
+        // not an arbitrary live controlling character. Never resolve an
+        // uncertain occurrence here; audited recovery is separate.
+        return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
+            [this,&hold] { return !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
+            [this,&hold](Result outcome) {
+                if (outcome==Result::Uncertain)
+                    _trustedOccurrenceHolds.push_back(std::move(hold));
+            });
+    }
+}
+
+template <class T>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryCreditTrustedRecipientOnce(
     CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientCredit const& request)
 {

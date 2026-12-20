@@ -652,11 +652,11 @@ namespace Acore::AltProgressionTrustedSave
     // a SQL candidate, not attestation of a real reset or writer ownership.
     // No realm suspension, source revocation or gameplay restriction.
     // Unknown interventions must use the separate administrative path.
-    inline std::optional<SettlementPlan> BuildNormalOccurrenceAbort(NormalOccurrenceAbort const& x)
+    inline std::optional<SettlementPlan> BuildNormalOccurrenceAbort(NormalOccurrenceAbort const& x,bool protectedBoss=false)
     {
         auto const& s=x.start;
         if (!Valid(s) || !x.sequence || x.at<s.startedAt || x.resetAudit.empty() ||
-            x.resetAudit.size()>128 || x.recipients.size()>40) return std::nullopt;
+            x.resetAudit.size()>128 || x.recipients.size()>40 || (protectedBoss && s.kind!=0)) return std::nullopt;
         auto identity="sequence_id="+Number(x.sequence)+" AND "+ExactStart(s);
         auto occurrence=Exists(identity+Started());
         auto scope="allocation_domain="+Number(s.domain)+" AND occurrence_sequence="+Number(x.sequence);
@@ -680,6 +680,8 @@ namespace Acore::AltProgressionTrustedSave
             auto after=row+" AND state=3 AND revision=2 AND terminal_at="+Number(x.at)+
                 " AND BINARY invalidate_audit="+Binary(x.resetAudit)+" AND credit_proof IS NULL AND credited_at IS NULL";
             auto gate=RecipientGate(p);
+            if (protectedBoss)
+                gate+=" AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(p.guid)+")";
             before+=" AND "+gate+" AND "+AttemptExists(prior);
             ready+=" AND "+gate+" AND "+AttemptExists(after);
             // No subquery on this UPDATE's target table. The final checked

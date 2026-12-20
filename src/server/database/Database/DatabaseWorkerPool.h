@@ -50,7 +50,7 @@ class ProducerConsumerQueue;
 class SQLOperation;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
-namespace Acore::AltProgressionTrustedSave { struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; }
+namespace Acore::AltProgressionTrustedSave { struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
 
 template <class T>
 class DatabaseWorkerPool
@@ -319,6 +319,13 @@ public:
     [[nodiscard]] ExclusiveIdleResult TryCompleteTrustedOccurrenceOnce(
         Acore::AltProgressionTrustedSave::RegisteredOccurrenceCompletion const& request,
         CharacterWriteToken questOwner = {});
+    // Separate shared boss reset and completed noncredit transitions.
+    // Native observation/semantic attestation and durable recovery remain
+    // mandatory; a process-local hold cannot be cleared through either.
+    [[nodiscard]] ExclusiveIdleResult TryAbortTrustedBossOccurrenceOnce(
+        Acore::AltProgressionTrustedSave::NormalOccurrenceAbort const& request);
+    [[nodiscard]] ExclusiveIdleResult TryDisposeTrustedBossNoncreditOnce(
+        Acore::AltProgressionTrustedSave::CompletedNoncreditDisposition const& request);
     // Isolated recipient-credit recording, no native producer caller.
     // Requires the exact attached original owner and a completed occurrence.
     [[nodiscard]] ExclusiveIdleResult TryCreditTrustedRecipientOnce(CharacterWriteToken token,
