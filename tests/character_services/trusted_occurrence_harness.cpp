@@ -1,5 +1,6 @@
 // CosmicCuddle: synthetic occurrence allocation/completion, no gameplay.
 #include "AltProgressionTrustedSaveSql.h"
+#include "../../src/server/game/Entities/Player/AltProgressionRewardSettlement.h"
 #include "IndividualProgressionForwardCommissionSql.h"
 #include "IndividualProgressionNokhorRouteReadSql.h"
 #include "IndividualProgressionForwardBaseline.h"
@@ -403,11 +404,26 @@ static void Test(bool failFinalization=false,bool failPrepare=false,bool earlier
     assert(CharacterDatabase.EndCharacterPurchaseProtection(72998,176002)==OwnerFence::EndResult::Ended);
     auto excludedSuccessor=CharacterDatabase.AdmitCharacterLoad(72998);
     assert(excludedSuccessor.Allowed() && CharacterDatabase.ReleaseCharacterLoad(excludedSuccessor.token)==OwnerFence::ReleaseResult::Released);
+    namespace D=Acore::AltProgressionRewardDirty;
+    D::Owner dirtyOwner{qb.guid,qb.account,questOwner.token.epoch};
+    D::Tracker dirty(dirtyOwner);
+    using Mutation=D::Mutation;
+    assert(dirty.Changed(dirtyOwner,8743,Mutation::InsertIgnore));
+    assert(dirty.Changed(dirtyOwner,66004,Mutation::InsertIgnore));
+    assert(dirty.Changed(dirtyOwner,66005,Mutation::InsertIgnore));
+    auto dirtyBefore=dirty.Capture(dirtyOwner,66004,8743);
+    assert(dirtyBefore && dirty.Current(dirtyOwner,*dirtyBefore));
+    auto wrongAccount=typed; ++wrongAccount.settlement.credit.start.account;
+    assert(D::SubmitNewRewards(dirty,dirtyOwner,questOwner.token,wrongAccount).outcome==R::Unavailable);
+    assert(D::SubmitNewRewards(dirty,dirtyOwner,questOwner.token,{qsettle,true}).outcome==R::Unavailable);
+    assert(dirty.Current(dirtyOwner,*dirtyBefore));
     if (failPrepare)
     {
         // Actual rejection of the write-ahead intent INSERT. The effect
         // must never be submitted; no durable intent row exists.
-        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::Uncertain);
+        auto dirtyFailure=D::SubmitNewRewards(dirty,dirtyOwner,questOwner.token,typed);
+        assert(dirtyFailure.outcome==R::Uncertain && !dirtyFailure.acknowledged.count &&
+            dirty.Current(dirtyOwner,*dirtyBefore));
         assert(Predicate(native->precondition) && !Predicate(native->committedProof) &&
             !Predicate(durableSettlement->prepare.committedProof) &&
             Predicate("(SELECT COUNT(*) FROM ip_alt_settlement_intent)=0"));
@@ -435,7 +451,9 @@ static void Test(bool failFinalization=false,bool failPrepare=false,bool earlier
     {
         // The disposable BEFORE UPDATE trigger rejects only intent
         // finalization. The actual source/marker/event effect must commit.
-        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::Uncertain);
+        auto dirtyFailure=D::SubmitNewRewards(dirty,dirtyOwner,questOwner.token,typed);
+        assert(dirtyFailure.outcome==R::Uncertain && !dirtyFailure.acknowledged.count &&
+            dirty.Current(dirtyOwner,*dirtyBefore));
         assert(Predicate(native->committedProof) &&
             Predicate(durableSettlement->prepare.committedProof) &&
             !Predicate(durableSettlement->finish.committedProof));
@@ -469,9 +487,14 @@ static void Test(bool failFinalization=false,bool failPrepare=false,bool earlier
         std::puts("PASS actual intent finalization rejection after verified terminal effect; exact pending intent and sticky hold retained, no retry");
         return;
     }
-    assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::VerifiedCommit &&
-        CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::PreconditionRejected &&
+    auto dirtyResult=D::SubmitNewRewards(dirty,dirtyOwner,questOwner.token,typed);
+    assert(dirtyResult.outcome==R::VerifiedCommit && dirtyResult.acknowledged.count==2 &&
+        dirtyResult.acknowledged.quests[0]==8743 && dirtyResult.acknowledged.quests[1]==66004 &&
+        !dirty.Current(dirtyOwner,*dirtyBefore) && dirty.Capture(dirtyOwner,66005,std::nullopt));
+    assert(D::SubmitNewRewards(dirty,dirtyOwner,questOwner.token,typed).outcome==R::Unavailable);
+    assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::PreconditionRejected &&
         Predicate(native->committedProof));
+    std::puts("PASS exact typed settlement acknowledges only captured dirty rows after verified commit; unrelated row retained");
     assert(Predicate(durableSettlement->finish.committedProof) && !Predicate(durableSettlement->prepare.precondition) &&
         !Predicate(changedDurable->finish.committedProof));
     std::puts("PASS durable exact settlement intent prepared before effect and finalized on verified commit; no replacement");

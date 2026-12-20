@@ -25,6 +25,13 @@ int main()
         assert(!tracker.Acknowledge(owner,*snap,outcome).count && tracker.Current(owner,*snap));
     for (auto other:{successor,foreign,wrongAccount})
         assert(!tracker.Acknowledge(other,*snap,O::VerifiedCommit).count && !tracker.Current(other,*snap));
+    // A recreated tracker with identical owner and version is not the
+    // original instance. Its new mutations cannot be acknowledged.
+    D::Tracker replacement(owner);
+    assert(replacement.Changed(owner,8743,M::InsertIgnore));
+    assert(replacement.Changed(owner,66004,M::InsertIgnore));
+    assert(!replacement.Current(owner,*snap) &&
+        !replacement.Acknowledge(owner,*snap,O::VerifiedCommit).count);
     // Identical-value replacement must remain dirty.
     assert(tracker.Changed(owner,8743,M::InsertIgnore) && !tracker.Current(owner,*snap));
     auto ack=tracker.Acknowledge(owner,*snap,O::VerifiedCommit);

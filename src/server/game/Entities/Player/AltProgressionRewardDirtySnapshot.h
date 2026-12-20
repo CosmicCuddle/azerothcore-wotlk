@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 
 namespace Acore::AltProgressionRewardDirty
@@ -25,6 +26,7 @@ namespace Acore::AltProgressionRewardDirty
 
     class Tracker final
     {
+        struct Instance final {};
         struct Entry
         {
             std::uint32_t quest=0;
@@ -37,6 +39,7 @@ namespace Acore::AltProgressionRewardDirty
         {
             friend class Tracker;
             Owner owner;
+            std::shared_ptr<Instance const> instance;
             std::array<Entry,2> rows{};
             std::size_t count=0;
             Snapshot()=default;
@@ -79,6 +82,7 @@ namespace Acore::AltProgressionRewardDirty
                 return std::nullopt;
             Snapshot snap;
             snap.owner=owner;
+            snap.instance=_instance;
             auto add=[&](std::uint32_t quest)
             {
                 auto it=_entries.find(quest);
@@ -96,7 +100,7 @@ namespace Acore::AltProgressionRewardDirty
         // No mutex, callbacks, SQL or world access inside this helper.
         bool Current(Owner owner,Snapshot const& snap) const
         {
-            if (!Matches(owner) || !(snap.owner==owner) || !snap.count || snap.count>2)
+            if (!Matches(owner) || !(snap.owner==owner) || snap.instance!=_instance || !snap.count || snap.count>2)
                 return false;
             for (std::size_t i=0;i<snap.count;++i)
                 if (!Same(snap.rows[i])) return false;
@@ -116,7 +120,7 @@ namespace Acore::AltProgressionRewardDirty
         {
             Acknowledged result;
             if (outcome!=SaveOutcome::VerifiedCommit || !Matches(owner) ||
-                !(snap.owner==owner) || !snap.count || snap.count>2)
+                !(snap.owner==owner) || snap.instance!=_instance || !snap.count || snap.count>2)
                 return result;
             for (std::size_t i=0;i<snap.count;++i)
                 if (Same(snap.rows[i]))
@@ -140,6 +144,7 @@ namespace Acore::AltProgressionRewardDirty
                 it->second.mutation==entry.mutation;
         }
         Owner const _owner;
+        std::shared_ptr<Instance const> const _instance=std::make_shared<Instance>();
         bool _attached=true;
         std::uint64_t _version=0;
         std::map<std::uint32_t,Entry> _entries;
