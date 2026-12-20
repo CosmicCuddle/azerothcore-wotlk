@@ -764,8 +764,10 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
             catch (...) { return Result::Unavailable; }
             try
             {
-                (void)connection->ExecuteTransactionOnce(prepareIntent);
-                if (read(durable->prepare.committedProof)!=1)
+                // Readback cannot convert a lost commit acknowledgement
+                // into authorization to submit a subsequent effect.
+                if (!connection->ExecuteTransactionOnce(prepareIntent) ||
+                    read(durable->prepare.committedProof)!=1)
                 {
                     record(Result::Uncertain);
                     return Result::Uncertain;
@@ -782,18 +784,23 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
         Result outcome=Result::Uncertain;
         try
         {
-            (void)connection->ExecuteTransactionOnce(transaction);
-            outcome=read(committedProof)==1 ? Result::VerifiedCommit : Result::Uncertain;
+            bool const acknowledged=connection->ExecuteTransactionOnce(transaction);
+            // Keep legacy checked-transaction semantics unchanged.
+            // The durable native settlement lane requires BOTH original
+            // commit acknowledgement and exact proof. A lost ack never
+            // advances the intent, even if the effect may have committed.
+            outcome=(!durable || acknowledged) && read(committedProof)==1 ?
+                Result::VerifiedCommit : Result::Uncertain;
             if (durable && outcome==Result::VerifiedCommit)
             {
                 // Only this original execution may finalize the retained
-                // intent after positive durable effect readback. Failure
-                // remains uncertain, never retry or authorize a restart.
+                // intent after acknowledged commit and exact effect proof.
+                // Failure remains uncertain, never retry or authorize restart.
                 outcome=Result::Uncertain;
                 if (read(durable->finish.precondition)==1)
                 {
-                    (void)connection->ExecuteTransactionOnce(finishIntent);
-                    if (read(durable->finish.committedProof)==1)
+                    if (connection->ExecuteTransactionOnce(finishIntent) &&
+                        read(durable->finish.committedProof)==1)
                         outcome=Result::VerifiedCommit;
                 }
             }
