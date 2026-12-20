@@ -50,7 +50,7 @@ class ProducerConsumerQueue;
 class SQLOperation;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
-namespace Acore::AltProgressionTrustedSave { struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
+namespace Acore::AltProgressionTrustedSave { struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
 
 template <class T>
 class DatabaseWorkerPool
@@ -305,6 +305,12 @@ public:
         std::string_view precondition, SQLTransaction<T> const& transaction, std::string_view committedProof,
         Acore::CharacterWriteOrdering::Fence::Admission& admission,
         Acore::CharacterWriteOrdering::Fence::StepAuthorization* refusal = nullptr);
+    // Isolated shared boss allocation, before individual registration.
+    // An uncertain allocation has no verified sequence; hold its exact
+    // request/start identities before releasing the submission gate.
+    // No native caller, certification or authorization from lookup.
+    [[nodiscard]] ExclusiveIdleResult TryAllocateTrustedBossOccurrenceOnce(
+        Acore::AltProgressionTrustedSave::OccurrenceStart const& request);
     // Isolated forward-authority registration candidate, no live caller.
     // Existing attached load token must match the original recipient
     // preparation epoch. Only the reviewed typed builder's DML is accepted.

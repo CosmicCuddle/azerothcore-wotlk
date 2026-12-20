@@ -76,10 +76,33 @@ static void Test()
     assert(stalePlan && Submit(*stalePlan)==R::PreconditionRejected);
     assert(Submit(*stalePlan,true)==R::Uncertain);
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence)=0"));
+    {
+        auto rejected=s;
+        rejected.requestKey="fixture-injected-allocation-failure";
+        rejected.canonicalStart="fixture-injected-allocation-start";
+        auto failingPlan=T::BuildOccurrenceAllocation(rejected);
+        assert(failingPlan && Predicate(failingPlan->precondition));
+        assert(CharacterDatabase.TryAllocateTrustedBossOccurrenceOnce(rejected)==R::Uncertain);
+        assert(!Lookup(rejected));
+        auto sameRequest=rejected; sameRequest.canonicalStart="fixture-replacement-start";
+        auto sameStart=rejected; sameStart.requestKey="fixture-replacement-request";
+        assert(Predicate(T::BuildOccurrenceAllocation(sameRequest)->precondition) &&
+            Predicate(T::BuildOccurrenceAllocation(sameStart)->precondition));
+        assert(CharacterDatabase.TryAllocateTrustedBossOccurrenceOnce(sameRequest)==R::Unavailable &&
+            CharacterDatabase.TryAllocateTrustedBossOccurrenceOnce(sameStart)==R::Unavailable &&
+            CharacterDatabase.TryAllocateTrustedBossOccurrenceOnce(rejected)==R::Unavailable);
+        assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence)=0"));
+        auto questOnly=s; questOnly.kind=1;
+        assert(CharacterDatabase.TryAllocateTrustedBossOccurrenceOnce(questOnly)==R::Unavailable);
+        assert(CharacterDatabase.TryAllocateTrustedBossOccurrenceOnce(invalid)==R::Unavailable);
+        assert(CharacterDatabase.TryAllocateTrustedBossOccurrenceOnce(stale)==R::PreconditionRejected);
+        std::puts("PASS failed shared allocation retains exact request/start hold before gate release; no readback clearance");
+    }
     auto plan=T::BuildOccurrenceAllocation(s);
-    assert(plan && Submit(*plan)==R::VerifiedCommit);
+    assert(plan && CharacterDatabase.TryAllocateTrustedBossOccurrenceOnce(s)==R::VerifiedCommit);
     auto id=Lookup(s);
-    assert(id && Submit(*plan)==R::PreconditionRejected && Lookup(s)==id);
+    assert(id && CharacterDatabase.TryAllocateTrustedBossOccurrenceOnce(s)==R::PreconditionRejected && Lookup(s)==id);
+    std::puts("PASS typed shared boss allocation and independent zero-sequence request; replay refused");
     auto conflict=s; conflict.canonicalStart="different";
     auto conflictPlan=T::BuildOccurrenceAllocation(conflict);
     assert(conflictPlan && Submit(*conflictPlan)==R::PreconditionRejected && !Lookup(conflict));

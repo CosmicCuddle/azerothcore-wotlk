@@ -775,7 +775,7 @@ bool DatabaseWorkerPool<T>::PrepareTrustedOccurrenceWrite(TrustedOccurrenceHold 
     // Called ONLY by ExclusiveIdleCore authorization under submission gate.
     // Match an affected occurrence, not just one recipient or session.
     for (auto const& prior:_trustedOccurrenceHolds)
-        if (prior.domain==hold.domain && (prior.sequence==hold.sequence ||
+        if (prior.domain==hold.domain && ((prior.sequence && hold.sequence && prior.sequence==hold.sequence) ||
             prior.requestKey==hold.requestKey || prior.canonicalStart==hold.canonicalStart))
             return false;
     // Reserve storage BEFORE any effect. Outcome recording then moves an
@@ -788,6 +788,37 @@ bool DatabaseWorkerPool<T>::PrepareTrustedOccurrenceWrite(TrustedOccurrenceHold 
     }
     catch (...) { return false; }
     return true;
+}
+
+template <class T>
+typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAllocateTrustedBossOccurrenceOnce(
+    Acore::AltProgressionTrustedSave::OccurrenceStart const& request)
+{
+    using Result=ExclusiveIdleResult;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        (void)request;
+        return Result::Unavailable;
+    }
+    else
+    {
+        if (request.kind!=0) return Result::Unavailable;
+        auto plan=Acore::AltProgressionTrustedSave::BuildOccurrenceAllocation(request);
+        if (!plan) return Result::Unavailable;
+        auto transaction=BeginTransaction();
+        transaction->Append(plan->statement);
+        // The database, not the caller, allocates the sequence. Unknown
+        // sequence is not a wildcard: retain the exact request/start.
+        // Stable canonical producer identity and durable startup/consumer
+        // containment remain required before using this in gameplay.
+        TrustedOccurrenceHold hold{request.domain,0,0,0,request.requestKey,request.canonicalStart};
+        return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
+            [this,&hold] { return !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
+            [this,&hold](Result outcome) {
+                if (outcome==Result::Uncertain)
+                    _trustedOccurrenceHolds.push_back(std::move(hold));
+            });
+    }
 }
 
 template <class T>
