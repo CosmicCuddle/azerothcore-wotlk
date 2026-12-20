@@ -244,4 +244,82 @@ namespace Acore::AltProgressionTrustedSave
         if (out.rows.size()!=result->GetRowCount()) return {};
         out.available=true;return out;
     }
+
+    struct AllocationRecoveryAbort
+    {
+        ScopeSnapshot realm,character;
+        GenerationSnapshot generation;
+        std::string originalPayload;
+        U64 sequence=0,attempt=0,at=0;
+        std::string audit;
+    };
+
+    // Offline, explicitly audited recovery candidate ONLY. Requires external
+    // writer exclusion and operator review BEFORE invocation; neither the
+    // inventory nor this builder establishes those external prerequisites.
+    // Refuse a missing/ambiguous pair, transfer, credit, event, or active
+    // purchase. Do not acknowledge the original effect. Preserve all bytes,
+    // invalidate both exact uncredited starts, and terminally mark intent
+    // with a distinct recovery disposition in ONE checked transaction.
+    inline std::optional<SettlementPlan> BuildAllocationRecoveryAbort(AllocationRecoveryAbort const& x)
+    {
+        auto original=DecodeAllocationIntent(x.originalPayload);
+        if (!original || !x.sequence || !x.attempt || x.audit.empty() || x.audit.size()>128)
+            return std::nullopt;
+        auto s=*original; s.sequence=x.sequence;
+        auto const& o=s.occurrence;
+        auto const& r=x.realm; auto const& c=x.character; auto const& g=x.generation;
+        if (!Valid(s) || !Valid(r) || r.kind!=0 || r.state!=0 || !r.domain ||
+            *r.domain!=o.domain || r.revision<=o.realmRevision ||
+            !SuspendedOwner(c,g) || c.revision<=s.characterRevision ||
+            c.id!=s.guid || c.account!=s.account || g.id!=s.generation ||
+            g.policy!=o.policyVersion || g.baselineVersion!=s.baselineVersion ||
+            g.baseline!=s.baseline || g.commissionAudit!=s.commissionAudit ||
+            g.commissionedAt!=s.commissionedAt || g.revision<s.generationRevision ||
+            x.at<r.changedAt || x.at<c.changedAt || x.at<s.startedAt ||
+            (g.suspendedAt && x.at<*g.suspendedAt)) return std::nullopt;
+        auto exact=NokhorIntentIdentity(s);
+        if (!exact) return std::nullopt;
+        auto pendingWhere=*exact+" AND state=0 AND occurrence_sequence IS NULL AND attempt_id IS NULL"
+            " AND recovery_at IS NULL AND recovery_audit IS NULL";
+        auto intentExists=[](std::string const& w)
+        { return "EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE "+w+")"; };
+        auto pending=intentExists(pendingWhere);
+        auto occurrence="sequence_id="+Number(x.sequence)+" AND "+ExactStart(o);
+        auto recipient="attempt_id="+Number(x.attempt)+" AND "+ExactRecipientStart(s);
+        auto partition="allocation_domain="+Number(o.domain)+" AND occurrence_sequence="+Number(x.sequence);
+        auto gate=ScopeExists(r)+" AND "+ScopeExists(c)+
+            " AND EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE "+ExactOpenGeneration(g)+")"+
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid="+Number(s.guid)+" AND account="+Number(s.account)+" AND deleteDate IS NULL)"+
+            " AND NOT EXISTS (SELECT 1 FROM characters WHERE online<>0)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE allocation_domain="+Number(o.domain)+
+            " AND (occurrence_sequence="+Number(x.sequence)+" OR attempt_id="+Number(x.attempt)+"))"+
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE (allocation_domain="+Number(o.domain)+
+            " AND occurrence_sequence="+Number(x.sequence)+") OR attempt_id="+Number(x.attempt)+")"+
+            " AND (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE "+partition+")=1";
+        auto beforeA=recipient+RecipientStarted();
+        auto beforeO=occurrence+Started();
+        auto terminal=" AND terminal_at="+Number(x.at)+" AND BINARY invalidate_audit="+Binary(x.audit);
+        auto afterA=recipient+" AND state=3 AND revision=2 AND credit_proof IS NULL AND credited_at IS NULL"+terminal;
+        auto afterO=occurrence+" AND state=2 AND revision=2 AND completion_proof IS NULL"+terminal;
+        auto pre=gate+" AND "+pending+" AND "+AttemptExists(beforeA)+" AND "+Exists(beforeO);
+        auto invalidate="UPDATE ip_alt_trusted_attempt SET state=3,revision=2,terminal_at="+Number(x.at)+
+            ",invalidate_audit="+Binary(x.audit)+" WHERE "+beforeA+" AND "+ScopeExists(r)+" AND "+ScopeExists(c)+
+            " AND "+pending+" AND "+Exists(beforeO);
+        // The mandatory occurrence update repeats the attempt postimage;
+        // revision=0 forces rollback of any partial recipient mutation.
+        auto abort="UPDATE ip_alt_trusted_occurrence SET state=2,revision=CASE WHEN ("+
+            gate+" AND "+pending+" AND "+AttemptExists(afterA)+") THEN 2 ELSE 0 END,terminal_at="+
+            Number(x.at)+",invalidate_audit="+Binary(x.audit)+" WHERE "+beforeO;
+        auto both=gate+" AND "+AttemptExists(afterA)+" AND "+Exists(afterO);
+        // Do not read this UPDATE's own target in a subquery. Its exact
+        // pending WHERE is mandatory; state=255 forces CHECK rollback.
+        auto finish="UPDATE ip_alt_allocation_intent SET state=CASE WHEN ("+both+
+            ") THEN 2 ELSE 255 END,occurrence_sequence="+Number(x.sequence)+",attempt_id="+Number(x.attempt)+
+            ",recovery_at="+Number(x.at)+",recovery_audit="+Binary(x.audit)+" WHERE "+pendingWhere;
+        auto retained=*exact+" AND state=2 AND occurrence_sequence="+Number(x.sequence)+" AND attempt_id="+
+            Number(x.attempt)+" AND recovery_at="+Number(x.at)+" AND BINARY recovery_audit="+Binary(x.audit);
+        return SettlementPlan{pre,both+" AND "+intentExists(retained),{invalidate,abort,finish}};
+    }
 }

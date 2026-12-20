@@ -1626,9 +1626,10 @@ int main(int argc,char** argv)
     bool const inspectAllocation=argc==3 && std::string_view(argv[2])=="--inspect-allocation-pending";
     bool const allocationEffect=argc==3 && std::string_view(argv[2])=="--allocation-effect-pending";
     bool const inspectEffect=argc==3 && std::string_view(argv[2])=="--inspect-allocation-effect-pending";
+    bool const disposeEffect=argc==3 && std::string_view(argv[2])=="--dispose-allocation-effect-pending";
     bool const lifecycleAllocation=argc==3 && std::string_view(argv[2])=="--lifecycle-allocation";
     bool const lifecycleSettlement=argc==3 && std::string_view(argv[2])=="--lifecycle-settlement";
-    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare && !earlierSource && !allocationPending && !inspectAllocation && !allocationEffect && !inspectEffect && !lifecycleAllocation && !lifecycleSettlement) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare && !earlierSource && !allocationPending && !inspectAllocation && !allocationEffect && !inspectEffect && !disposeEffect && !lifecycleAllocation && !lifecycleSettlement) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
@@ -1637,6 +1638,52 @@ int main(int argc,char** argv)
     if (lifecycleAllocation || lifecycleSettlement)
     {
         TestLifecyclePending(lifecycleSettlement);
+        CharacterDatabase.Close(); MySQL::Library_End(); return 0;
+    }
+    if (disposeEffect)
+    {
+        auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+        auto rows=T::InspectPendingAllocations(query);
+        assert(rows.available && rows.rows.size()==1 && rows.rows.front().observation==T::PendingAllocationObservation::ExactStartedPair);
+        auto const& observed=rows.rows.front();
+        auto raw=query("SELECT intent_payload FROM ip_alt_allocation_intent WHERE state=0");
+        assert(raw && raw->GetRowCount()==1 && !raw->Fetch()[0].IsNull());
+        auto payload=raw->Fetch()[0].Get<std::string>();
+        auto original=T::DecodeAllocationIntent(payload);
+        assert(original && original->guid==72003 && original->account==43);
+        T::ScopeSnapshot realm{0,0,1,0,5,0,201,91,"fixture-allocation-effect-pause","synthetic"};
+        T::ScopeSnapshot character{2,1,72003,43,8,1,89,std::nullopt,"fixture-c","synthetic"};
+        T::GenerationSnapshot generation{103,1,90,72003,43,1,1,1,original->baseline,original->commissionAudit,std::nullopt,std::nullopt};
+        T::AllocationRecoveryAbort recovery{realm,character,generation,payload,observed.sequence,observed.attempt,203,"fixture-audited-allocation-abort"};
+        assert(!T::BuildAllocationRecoveryAbort(recovery));
+        auto suspend=T::BuildScopeSuspension({character,202,"fixture-recovery-suspend","synthetic"});
+        assert(suspend && Submit(*suspend)==R::VerifiedCommit);
+        character.state=0; ++character.revision; character.changedAt=202; character.audit="fixture-recovery-suspend";
+        recovery.character=character;
+        auto plan=T::BuildAllocationRecoveryAbort(recovery);
+        assert(plan && Predicate(plan->precondition));
+        auto wrong=recovery; ++wrong.attempt;
+        auto invalid=T::BuildAllocationRecoveryAbort(wrong);
+        assert(invalid && SubmitSettlement(*invalid)==R::PreconditionRejected);
+        wrong=recovery; wrong.originalPayload+="x";
+        assert(!T::BuildAllocationRecoveryAbort(wrong));
+        // The exact pending pair and scope must survive a final-statement
+        // failure, not be partially aborted or reclassified as acknowledged.
+        assert(SubmitSettlement(*plan,false,true)==R::Uncertain && Predicate(plan->precondition));
+        auto outcome=SubmitSettlement(*plan);
+        assert(outcome==R::VerifiedCommit && Predicate(plan->committedProof) &&
+            SubmitSettlement(*plan)==R::PreconditionRejected);
+        auto inventory=T::InspectPendingAllocations(query);
+        assert(inventory.available && inventory.rows.empty());
+        auto startup=T::InspectStartupRecovery(query);
+        assert(startup.state==T::StartupRecoveryState::SuspendedDrained && !startup.pendingAllocationIntents &&
+            !startup.startedAttempts && !startup.startedOccurrences && !startup.creditedAttempts);
+        assert(Predicate("EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE state=2 AND recovery_at=203"
+            " AND BINARY recovery_audit='fixture-audited-allocation-abort' AND occurrence_sequence="+T::Number(observed.sequence)+
+            " AND attempt_id="+T::Number(observed.attempt)+") AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_event)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority)"));
+        assert(!T::CaptureNokhorRetryCursor(query,91,103,72003,43)); // not original acknowledgement
+        std::puts("PASS audited uncredited allocation recovery abort; rollback, retained terminal evidence, no authority or retry");
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
     if (allocationEffect || inspectEffect)
