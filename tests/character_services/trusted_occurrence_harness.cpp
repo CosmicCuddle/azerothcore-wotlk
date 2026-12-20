@@ -63,7 +63,7 @@ static uint64 RecipientId(T::RecipientStart const& s)
     auto row=CharacterDatabase.Query(*query);
     return row && row->GetRowCount()==1 && !row->Fetch()[0].IsNull()?row->Fetch()[0].Get<uint64>():0;
 }
-static void Test(bool failFinalization=false)
+static void Test(bool failFinalization=false,bool failPrepare=false)
 {
     assert(Predicate("DATABASE()='ip_trust_writer_harness' AND CURRENT_USER() LIKE 'trustwriter@%'"));
     T::OccurrenceStart s{91,4,100,1,351019,77,7,0,std::string("\0request'\\",10),std::string("\0start\xFF",7)};
@@ -371,6 +371,34 @@ static void Test(bool failFinalization=false)
     assert(CharacterDatabase.EndCharacterPurchaseProtection(72998,176002)==OwnerFence::EndResult::Ended);
     auto excludedSuccessor=CharacterDatabase.AdmitCharacterLoad(72998);
     assert(excludedSuccessor.Allowed() && CharacterDatabase.ReleaseCharacterLoad(excludedSuccessor.token)==OwnerFence::ReleaseResult::Released);
+    if (failPrepare)
+    {
+        // Actual rejection of the write-ahead intent INSERT. The effect
+        // must never be submitted; no durable intent row exists.
+        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::Uncertain);
+        assert(Predicate(native->precondition) && !Predicate(native->committedProof) &&
+            !Predicate(durableSettlement->prepare.committedProof) &&
+            Predicate("(SELECT COUNT(*) FROM ip_alt_settlement_intent)=0"));
+        assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::Unavailable);
+        assert(CharacterDatabase.ReleaseCharacterLoad(questOwner.token)==OwnerFence::ReleaseResult::Released);
+        // A different buyer on the original reference account. Its
+        // protected step must fail before SQL even if a predicate passes.
+        // Use an inert fixture transaction, not a real purchase.
+        auto buyer=CharacterDatabase.AdmitCharacterLoad(72001);
+        assert(buyer.Allowed() && CharacterDatabase.ReleaseCharacterLoad(buyer.token)==OwnerFence::ReleaseResult::Released);
+        assert(CharacterDatabase.BeginCharacterPurchaseProtection(72001,176006)==OwnerFence::BeginResult::Protected);
+        auto tx=CharacterDatabase.BeginTransaction();
+        tx->Append("UPDATE characters SET money=money WHERE guid=72001");
+        using PR=decltype(CharacterDatabase)::PurchaseStepResult;
+        assert(CharacterDatabase.TryAuthorizedPurchaseStepOnce(72001,176006,OwnerFence::Step::Hold,
+            "1",tx,"1",nullptr,42)==PR::Unavailable);
+        assert(CharacterDatabase.EndCharacterPurchaseProtection(72001,176006)==OwnerFence::EndResult::Ended);
+        assert(Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=72001) AND "
+            "EXISTS (SELECT 1 FROM characters WHERE guid=72001 AND money=1000) AND "
+            "NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004))"));
+        std::puts("PASS actual intent prepare rejection prevents effect and same-account protected payment despite absent durable intent");
+        return;
+    }
     if (failFinalization)
     {
         // The disposable BEFORE UPDATE trigger rejects only intent
@@ -1265,7 +1293,8 @@ int main(int argc,char** argv)
     bool const inspectPending=argc==3 && std::string_view(argv[2])=="--inspect-suspended-intent";
     bool const failFinalization=argc==3 && std::string_view(argv[2])=="--fail-finalization";
     bool const inspectFailed=argc==3 && std::string_view(argv[2])=="--inspect-failed-finalization";
-    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    bool const failPrepare=argc==3 && std::string_view(argv[2])=="--fail-prepare";
+    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
@@ -1314,8 +1343,8 @@ int main(int argc,char** argv)
         }
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
-    Test(failFinalization);
-    if (failFinalization)
+    Test(failFinalization,failPrepare);
+    if (failFinalization || failPrepare)
     {
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }

@@ -295,7 +295,8 @@ public:
     [[nodiscard]] PurchaseStepResult TryAuthorizedPurchaseStepOnce(uint32 guid, uint64 operationId,
         CharacterPurchaseStep step, std::string_view precondition, SQLTransaction<T> const& transaction,
         std::string_view committedProof,
-        Acore::CharacterWriteOrdering::Fence::StepAuthorization* refusal = nullptr);
+        Acore::CharacterWriteOrdering::Fence::StepAuthorization* refusal = nullptr,
+        uint32 forwardAccount = 0);
     Acore::CharacterWriteOrdering::Fence::EndResult EndCharacterPurchaseProtection(uint32 guid, uint64 operationId);
     //! Operation whose settled hold the successor must release, if any.
     [[nodiscard]] std::optional<uint64> PendingCharacterHoldRelease(uint32 guid) const;
@@ -437,6 +438,7 @@ private:
         uint32 guid;
         std::string requestKey,canonicalStart;
         std::vector<CharacterWriteToken> originalRecipients{};
+        uint32 settlementAccount=0; // original immutable account for terminal settlement hold
     };
     std::vector<TrustedOccurrenceHold> _trustedOccurrenceHolds;
     [[nodiscard]] bool PrepareTrustedOccurrenceWrite(TrustedOccurrenceHold const& hold);

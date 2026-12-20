@@ -1094,6 +1094,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TrySe
         for (auto const& statement:plan->statements) transaction->Append(statement);
         TrustedOccurrenceHold hold{original.occurrence.domain,original.sequence,token.epoch,token.guid,
             original.occurrence.requestKey,original.occurrence.canonicalStart};
+        hold.settlementAccount=original.account;
         // No gameplay callbacks under the gate. This candidate is not
         // permission to bypass native dirty capture, canonical provenance,
         // durable unresolved-state reconciliation or other lifecycle checks.
@@ -1130,13 +1131,15 @@ Fence::BeginResult DatabaseWorkerPool<T>::BeginCharacterPurchaseProtection(uint3
 template <class T>
 typename DatabaseWorkerPool<T>::PurchaseStepResult DatabaseWorkerPool<T>::TryAuthorizedPurchaseStepOnce(
     uint32 guid, uint64 operationId, CharacterPurchaseStep step, std::string_view precondition,
-    SQLTransaction<T> const& transaction, std::string_view committedProof, Fence::StepAuthorization* refusal)
+    SQLTransaction<T> const& transaction, std::string_view committedProof, Fence::StepAuthorization* refusal,
+    uint32 forwardAccount)
 {
     if (refusal)
         *refusal = Fence::StepAuthorization::Authorized;
     if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
     {
         (void)guid; (void)operationId; (void)step; (void)precondition; (void)transaction; (void)committedProof;
+        (void)forwardAccount;
         return PurchaseStepResult::Unavailable;
     }
     else
@@ -1148,6 +1151,17 @@ typename DatabaseWorkerPool<T>::PurchaseStepResult DatabaseWorkerPool<T>::TryAut
         auto result = ExclusiveIdleCore(precondition, transaction, committedProof,
             [&]
             {
+                // Same gate as trusted settlement publication. Refuse new
+                // forward payment steps even when durable intent creation
+                // itself was uncertain and no row exists. Do not prevent
+                // cancellation or release of an already protected purchase.
+                // Account comes from the immutable server-built quote, whose
+                // SQL preimage verifies the current buyer/account binding.
+                if (forwardAccount && (step==Fence::Step::Hold || step==Fence::Step::Reserve ||
+                    step==Fence::Step::SettleDebit))
+                    for (auto const& held:_trustedOccurrenceHolds)
+                        if (held.settlementAccount==forwardAccount || (held.guid==guid && held.settlementAccount))
+                            return false;
                 reached = true;
                 authorization = _characterFence.AuthorizeStep(guid, operationId, step);
                 return authorization == Fence::StepAuthorization::Authorized;
