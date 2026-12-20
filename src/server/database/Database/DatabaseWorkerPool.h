@@ -311,6 +311,10 @@ public:
     // No native caller, certification or authorization from lookup.
     [[nodiscard]] ExclusiveIdleResult TryAllocateTrustedBossOccurrenceOnce(
         Acore::AltProgressionTrustedSave::OccurrenceStart const& request);
+    // Atomic quest start and sole original attached recipient; sequence must
+    // be zero before allocation. No later independent quest registration.
+    [[nodiscard]] ExclusiveIdleResult TryAllocateTrustedQuestOnce(CharacterWriteToken token,
+        Acore::AltProgressionTrustedSave::RecipientStart const& request);
     // Isolated forward-authority registration candidate, no live caller.
     // Existing attached load token must match the original recipient
     // preparation epoch. Only the reviewed typed builder's DML is accepted.

@@ -245,17 +245,51 @@ static void Test()
     // production template/acquisition proof is NOT established by this.
     auto quest=s; quest.startedAt=105; quest.eventId=8743; quest.stage=4; quest.kind=1;
     quest.requestKey="quest-request"; quest.canonicalStart="fixture-quest-start";
-    auto qp=T::BuildOccurrenceAllocation(quest);
-    assert(qp && Submit(*qp)==R::VerifiedCommit);
-    auto qid=Lookup(quest); assert(qid && qid!=id);
-    auto qb=b; qb.occurrence=quest; qb.sequence=qid; qb.startedAt=105; qb.freshStart="fixture-quest-fresh";
+    auto qb=b; qb.occurrence=quest; qb.sequence=0; qb.startedAt=105; qb.freshStart="fixture-quest-fresh";
     namespace OwnerFence=Acore::CharacterWriteOrdering::Fence;
     auto oldOwner=CharacterDatabase.AdmitCharacterLoad(qb.guid);
     assert(oldOwner.Allowed() && CharacterDatabase.ReleaseCharacterLoad(oldOwner.token)==OwnerFence::ReleaseResult::Released);
     auto questOwner=CharacterDatabase.AdmitCharacterLoad(qb.guid);
     assert(questOwner.Allowed() && questOwner.token.epoch!=oldOwner.token.epoch);
     qb.epoch=questOwner.token.epoch;
-    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(questOwner.token,qb)==R::VerifiedCommit);
+    {
+        auto plan=T::BuildQuestAllocation(qb); assert(plan && Predicate(plan->precondition));
+        auto stale=qb; stale.epoch=oldOwner.token.epoch;
+        assert(CharacterDatabase.TryAllocateTrustedQuestOnce(oldOwner.token,stale)==R::Unavailable &&
+            CharacterDatabase.TryAllocateTrustedQuestOnce(oldOwner.token,qb)==R::Unavailable);
+        auto foreign=qb; foreign.guid=72003;
+        assert(CharacterDatabase.TryAllocateTrustedQuestOnce(questOwner.token,foreign)==R::Unavailable);
+        auto staleScope=qb; staleScope.characterRevision=1;
+        assert(CharacterDatabase.TryAllocateTrustedQuestOnce(questOwner.token,staleScope)==R::PreconditionRejected);
+        auto badSequence=qb; badSequence.sequence=1;
+        assert(!T::BuildQuestAllocation(badSequence));
+        auto failed=qb; failed.occurrence.requestKey="fixture-failed-quest-request";
+        failed.occurrence.canonicalStart="fixture-failed-quest-start";
+        failed.freshStart="fixture-injected-quest-registration-failure";
+        auto failure=T::BuildQuestAllocation(failed);
+        assert(failure && Predicate(failure->precondition));
+        assert(CharacterDatabase.TryAllocateTrustedQuestOnce(questOwner.token,failed)==R::Uncertain &&
+            !Lookup(failed.occurrence));
+        assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence)=1"));
+        failed.freshStart="fixture-replacement-quest-fresh";
+        assert(Predicate(T::BuildQuestAllocation(failed)->precondition) &&
+            CharacterDatabase.TryAllocateTrustedQuestOnce(questOwner.token,failed)==R::Unavailable);
+        auto exclusion=CharacterDatabase.AdmitCharacterLoad(72995);
+        assert(exclusion.Allowed() && CharacterDatabase.ReleaseCharacterLoad(exclusion.token)==OwnerFence::ReleaseResult::Released);
+        assert(CharacterDatabase.BeginCharacterPurchaseProtection(72995,176005)==OwnerFence::BeginResult::Protected);
+        assert(CharacterDatabase.TryAllocateTrustedQuestOnce(questOwner.token,qb)==R::Unavailable &&
+            !Lookup(quest));
+        assert(CharacterDatabase.EndCharacterPurchaseProtection(72995,176005)==OwnerFence::EndResult::Ended);
+        auto successor=CharacterDatabase.AdmitCharacterLoad(72995);
+        assert(successor.Allowed() && CharacterDatabase.ReleaseCharacterLoad(successor.token)==OwnerFence::ReleaseResult::Released);
+        assert(CharacterDatabase.TryAllocateTrustedQuestOnce(questOwner.token,qb)==R::VerifiedCommit &&
+            Predicate(plan->committedProof) &&
+            CharacterDatabase.TryAllocateTrustedQuestOnce(questOwner.token,qb)==R::PreconditionRejected);
+        std::puts("PASS atomic attached quest allocation and sole recipient, stale/foreign/purchase exclusion, rejected second insert rollback and sticky hold");
+    }
+    auto qid=Lookup(quest); assert(qid && qid!=id);
+    qb.sequence=qid;
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(questOwner.token,qb)==R::Unavailable);
     auto qaid=RecipientId(qb); assert(qaid && qaid!=bid);
     T::OccurrenceCompletion qdone{quest,qid,106,"fixture-quest-proof"};
     auto qcp=T::BuildOccurrenceCompletion(qdone); assert(qcp);

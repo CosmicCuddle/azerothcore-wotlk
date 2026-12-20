@@ -822,6 +822,36 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
 }
 
 template <class T>
+typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAllocateTrustedQuestOnce(
+    CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientStart const& request)
+{
+    using Result=ExclusiveIdleResult;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        (void)token; (void)request;
+        return Result::Unavailable;
+    }
+    else
+    {
+        if (!token.guid || !token.epoch || token.guid!=request.guid || token.epoch!=request.epoch)
+            return Result::Unavailable;
+        auto plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request);
+        if (!plan) return Result::Unavailable;
+        auto transaction=BeginTransaction();
+        for (auto const& sql:plan->statements) transaction->Append(sql);
+        TrustedOccurrenceHold hold{request.occurrence.domain,0,token.epoch,token.guid,
+            request.occurrence.requestKey,request.occurrence.canonicalStart};
+        return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
+            [this,token,&hold] { return _characterFence.OwnsLoad(token) &&
+                !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
+            [this,&hold](Result outcome) {
+                if (outcome==Result::Uncertain)
+                    _trustedOccurrenceHolds.push_back(std::move(hold));
+            });
+    }
+}
+
+template <class T>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryRegisterTrustedRecipientOnce(
     CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientStart const& request)
 {
@@ -835,6 +865,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryRe
     {
         if (!token.guid || !token.epoch || token.guid!=request.guid || token.epoch!=request.epoch)
             return Result::Unavailable;
+        if (request.occurrence.kind!=0) return Result::Unavailable;
         auto plan=Acore::AltProgressionTrustedSave::BuildRecipientAllocation(request,true);
         if (!plan) return Result::Unavailable;
         auto transaction=BeginTransaction();

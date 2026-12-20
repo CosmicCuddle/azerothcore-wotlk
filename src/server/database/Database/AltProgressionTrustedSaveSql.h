@@ -187,21 +187,29 @@ namespace Acore::AltProgressionTrustedSave
             Number(s.commissionedAt)+" AND state=1 AND revision="+Number(s.generationRevision)+
             " AND suspended_at IS NULL AND suspend_audit IS NULL AND closed_at IS NULL AND close_audit IS NULL)";
     }
-    inline std::string RecipientIdentity(RecipientStart const& s)
+    inline std::string RecipientIdentity(RecipientStart const& s,std::string const& sequence)
     {
         return "allocation_domain="+Number(s.occurrence.domain)+" AND occurrence_sequence="+
-            Number(s.sequence)+" AND character_guid="+Number(s.guid);
+            sequence+" AND character_guid="+Number(s.guid);
     }
-    inline std::string ExactRecipientStart(RecipientStart const& s)
+    inline std::string RecipientIdentity(RecipientStart const& s)
+    {
+        return RecipientIdentity(s,Number(s.sequence));
+    }
+    inline std::string ExactRecipientStart(RecipientStart const& s,std::string const& sequence)
     {
         auto const& o=s.occurrence;
-        return RecipientIdentity(s)+" AND account_id="+Number(s.account)+
+        return RecipientIdentity(s,sequence)+" AND account_id="+Number(s.account)+
             " AND generation="+Number(s.generation)+" AND policy_version="+Number(o.policyVersion)+
             " AND stage="+Number(o.stage)+" AND event_kind="+Number(o.kind)+" AND event_id="+Number(o.eventId)+
             " AND preparation_epoch="+Number(s.epoch)+" AND generation_revision="+Number(s.generationRevision)+
             " AND realm_revision="+Number(o.realmRevision)+" AND account_revision="+Number(s.accountRevision)+
             " AND character_revision="+Number(s.characterRevision)+" AND BINARY fresh_start="+Binary(s.freshStart)+
             " AND started_at="+Number(s.startedAt);
+    }
+    inline std::string ExactRecipientStart(RecipientStart const& s)
+    {
+        return ExactRecipientStart(s,Number(s.sequence));
     }
     inline std::string RecipientStarted()
     {
@@ -372,6 +380,40 @@ namespace Acore::AltProgressionTrustedSave
         std::string precondition, committedProof;
         std::vector<std::string> statements;
     };
+
+    // A quest starts with exactly one attached original recipient. Allocate
+    // both rows atomically; no ownerless occurrence or later registration.
+    // sequence==0 means the server has not yet allocated a sequence.
+    // No native provenance attestation is inferred from these SQL shapes.
+    inline std::optional<SettlementPlan> BuildQuestAllocation(RecipientStart const& request)
+    {
+        if (request.sequence || request.occurrence.kind!=1) return std::nullopt;
+        auto shape=request; shape.sequence=1; // validate shape, never persist this placeholder
+        if (!Valid(shape)) return std::nullopt;
+        auto const& o=request.occurrence;
+        auto allocation=BuildOccurrenceAllocation(o);
+        if (!allocation) return std::nullopt;
+        auto gate=RecipientGate(request)+
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(request.guid)+")";
+        auto occurrence=ExactStart(o)+Started()+" AND sequence_id>0";
+        auto sequence="(SELECT sequence_id FROM ip_alt_trusted_occurrence WHERE "+occurrence+")";
+        auto partition="allocation_domain="+Number(o.domain)+" AND occurrence_sequence="+sequence;
+        auto before=gate+" AND "+allocation->committedProof+
+            " AND NOT "+AttemptExists(partition);
+        auto insert="INSERT INTO ip_alt_trusted_attempt"
+            "(character_guid,account_id,generation,policy_version,allocation_domain,occurrence_sequence,"
+            "stage,event_kind,event_id,preparation_epoch,generation_revision,realm_revision,"
+            "account_revision,character_revision,fresh_start,started_at,state,revision) SELECT "+
+            Number(request.guid)+","+Number(request.account)+","+Number(request.generation)+","+Number(o.policyVersion)+","+
+            Number(o.domain)+","+sequence+","+Number(o.stage)+","+Number(o.kind)+","+Number(o.eventId)+
+            ",CASE WHEN ("+before+") THEN "+Number(request.epoch)+" ELSE 0 END,"+Number(request.generationRevision)+","+
+            Number(o.realmRevision)+","+Number(request.accountRevision)+","+Number(request.characterRevision)+","+
+            Binary(request.freshStart)+","+Number(request.startedAt)+",0,1";
+        auto post=gate+" AND "+allocation->committedProof+
+            " AND (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE "+partition+")=1 AND "+
+            AttemptExists(ExactRecipientStart(request,sequence)+RecipientStarted()+" AND attempt_id>0");
+        return SettlementPlan{gate+" AND "+allocation->precondition,post,{allocation->statement,insert}};
+    }
 
     // Exact encoding of the allocated shared occurrence, not recipient ID.
     // Canonical route/mapping still requires the reviewed producer.
