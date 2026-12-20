@@ -1,6 +1,7 @@
 // CosmicCuddle: synthetic occurrence allocation/completion, no gameplay.
 #include "AltProgressionTrustedSaveSql.h"
 #include "IndividualProgressionForwardCommissionSql.h"
+#include "IndividualProgressionForwardBaseline.h"
 #include "IndividualProgressionForwardReadSql.h"
 #include "IndividualProgressionForwardAssertionSql.h"
 #include "IndividualProgressionProtectedPurchaseSql.h"
@@ -380,6 +381,26 @@ static void Test()
     assert(fresh && fresh->evidence.characters[0].generations.size()==2 &&
         fresh->evidence.characters[0].scope.state==0 && fresh->evidence.characters[0].heads.empty());
     assert(fresh->evidence.characters[0].generations.back().baseline==*C::Encode(baseline));
+    namespace B=IndividualProgressionForwardBaseline;
+    static_assert(C::TrackedRewards==B::TrackedRewards);
+    auto const& stored=fresh->evidence.characters[0].generations.back().baseline;
+    auto decoded=B::Decode(stored,1,72001,42);
+    assert(decoded && decoded->guid==baseline.guid && decoded->account==baseline.account &&
+        decoded->money==baseline.money && decoded->race==baseline.race &&
+        decoded->playerClass==baseline.playerClass && decoded->level==baseline.level &&
+        decoded->rewards==baseline.rewards && decoded->receipt==baseline.receipt);
+    assert(B::NoPriorTrackedReward(*decoded,108744) && !B::Decode(stored,1,72002,42));
+    auto historical=baseline;
+    historical.money=0xFFFFFFFFu; historical.level=59;
+    historical.rewards[18]=1; historical.rewards[20]=2;
+    historical.receipt="1 0 1 1 12345 123 0 0 ";
+    auto encoded=C::Encode(historical);
+    assert(encoded);
+    auto parsed=B::Decode(*encoded,1,historical.guid,historical.account);
+    assert(parsed && parsed->money==historical.money && parsed->level==historical.level &&
+        parsed->rewards==historical.rewards && parsed->receipt==historical.receipt &&
+        !B::NoPriorTrackedReward(*parsed,8743) && !B::NoPriorTrackedReward(*parsed,108744));
+    std::puts("PASS actual IPB1 writer and reader byte compatibility, historical preimage and prior reward refusal; no authority grant");
     auto exactFresh=A::Build(72001,42,1,1,*fresh);
     assert(exactFresh && Predicate(*exactFresh) && !Predicate(*exactAfter));
     std::puts("PASS exact clean-start commissioning, stale/active objective refusal, rollback and replay refusal, scope remains suspended; synthetic only");
