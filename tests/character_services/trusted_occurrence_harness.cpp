@@ -516,11 +516,11 @@ static void TestForwardAllServices()
         auto snap=S::Read([](std::string const& sql){return CharacterDatabase.Query(sql);},
             quote.buyerGuid,quote.account,1,1);
         assert(snap && snap->evidence.characters.size()==3);
-        auto inputs=IndividualProgressionForwardOffer::Inputs::Capture(
-            [](std::string const& sql){return CharacterDatabase.Query(sql);},quote.buyerGuid,quote.account);
-        assert(inputs);
-        auto evidence=E::BindForwardOffer(quote.operationId,quote.buyerGuid,quote.account,1,1,*snap,*inputs,single);
-        assert(evidence && Predicate("1"+evidence->For(quote.operationId,quote.buyerGuid,quote.account,single)));
+        auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+        auto evidence=IndividualProgressionForwardOffer::CaptureBound(query,
+            quote.operationId,quote.buyerGuid,quote.account,1,1,single);
+        assert(evidence && IndividualProgressionForwardOffer::Matches(query,*evidence,
+            quote.operationId,quote.buyerGuid,quote.account,single));
         std::optional<X::ReferenceSelectionGuard> guard;
         if (!single)
         {
@@ -593,6 +593,32 @@ static void TestSupplementalOfferInputs()
     assert(exact && Predicate(*exact) && !inputs->Exact(72105,72104));
     auto snapshot=S::Read(query,72104,72104,1,1);
     assert(snapshot);
+    // Capture through the actual candidate helper; inject a change between
+    // the two SELECTs. It must refuse rather than replace either snapshot.
+    auto original=O::CaptureBound(query,174002,72104,72104,1,1,false);
+    assert(original && O::Matches(query,*original,174002,72104,72104,false));
+    assert(!O::Matches(query,*original,174003,72104,72104,false));
+    unsigned reads=0;
+    auto raceQuery=[&](std::string const& sql)
+    {
+        if (++reads==2)
+        {
+            T::Step drift{
+                "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72106 AND revision=1)",
+                "UPDATE ip_alt_trust_scope SET revision=2 WHERE scope_kind=2 AND scope_id=72106 AND revision=1",
+                "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72106 AND revision=2)"};
+            assert(Submit(drift)==R::VerifiedCommit);
+        }
+        return query(sql);
+    };
+    assert(!O::CaptureBound(raceQuery,174004,72104,72104,1,1,false) && reads==3);
+    assert(!O::Matches(query,*original,174002,72104,72104,false));
+    T::Step restore{
+        "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72106 AND revision=2)",
+        "UPDATE ip_alt_trust_scope SET revision=1 WHERE scope_kind=2 AND scope_id=72106 AND revision=2",
+        "EXISTS (SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72106 AND revision=1)"};
+    assert(Submit(restore)==R::VerifiedCommit && O::Matches(query,*original,174002,72104,72104,false));
+    std::puts("PASS combined confirmation capture refuses inter-read drift, no replacement snapshot; synthetic only");
     auto bound=E::BindForwardOffer(174001,72104,72104,1,1,*snapshot,*inputs,false);
     assert(bound && Predicate("1"+bound->For(174001,72104,72104,false)) &&
         !E::BindForwardOffer(174001,72105,72104,1,1,*snapshot,*inputs,false));
