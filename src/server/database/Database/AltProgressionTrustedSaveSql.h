@@ -684,6 +684,51 @@ namespace Acore::AltProgressionTrustedSave
             {finish,update,verified+" AND "+effect->committedProof}};
     }
 
+    // Retained pre-allocation identity, before either auto-generated ID exists.
+    // A pending intent blocks a replacement request for the original owner.
+    // Only original acknowledged execution may finish; no recovery retry.
+    inline std::optional<DurableSettlementIntentPlan> BuildDurableNokhorAllocation(
+        RecipientStart const& s,IndividualProgressionNokhorRouteRead::Preimage const& route)
+    {
+        auto effect=BuildQuestAllocation(s,&route);
+        if (!effect) return std::nullopt;
+        auto const& o=s.occurrence;
+        std::string payload="IPAI1";
+        auto field=[&](std::string_view bytes)
+        { payload+=Number(bytes.size()); payload+=':'; payload.append(bytes); };
+        auto number=[&](U64 n){field(Number(n));};
+        for (auto n:{o.domain,o.realmRevision,o.startedAt,U64(o.policyVersion),U64(o.eventId),
+            U64(o.route),U64(o.stage),U64(o.kind)}) number(n);
+        field(o.requestKey); field(o.canonicalStart);
+        for (auto n:{s.generation,s.generationRevision,s.commissionedAt,s.epoch,s.accountRevision,
+            s.characterRevision,s.startedAt,U64(s.guid),U64(s.account),U64(s.baselineVersion)}) number(n);
+        field(s.baseline); field(s.commissionAudit); field(s.freshStart);
+        if (payload.size()>16384) return std::nullopt;
+        auto table=std::string("ip_alt_allocation_intent");
+        auto key="allocation_domain="+Number(o.domain)+" AND BINARY request_key="+Binary(o.requestKey);
+        auto exact=key+" AND character_guid="+Number(s.guid)+" AND account_id="+Number(s.account)+
+            " AND preparation_epoch="+Number(s.epoch)+" AND BINARY canonical_start="+Binary(o.canonicalStart)+
+            " AND BINARY intent_payload="+Binary(payload);
+        auto exists=[&](std::string const& where){return "EXISTS (SELECT 1 FROM "+table+" WHERE "+where+")";};
+        auto collision="(allocation_domain="+Number(o.domain)+" AND (BINARY request_key="+Binary(o.requestKey)+
+            " OR BINARY canonical_start="+Binary(o.canonicalStart)+")) OR (state=0 AND (character_guid="+
+            Number(s.guid)+" OR account_id="+Number(s.account)+"))";
+        auto before=effect->precondition+" AND NOT "+exists(collision);
+        auto pending=exists(exact+" AND state=0 AND occurrence_sequence IS NULL AND attempt_id IS NULL");
+        auto sequence="(SELECT sequence_id FROM ip_alt_trusted_occurrence WHERE "+ExactStart(o)+Started()+" AND sequence_id>0)";
+        auto attempt="(SELECT attempt_id FROM ip_alt_trusted_attempt WHERE "+ExactRecipientStart(s,sequence)+RecipientStarted()+" AND attempt_id>0)";
+        auto verified=exists(exact+" AND state=1 AND occurrence_sequence="+sequence+" AND attempt_id="+attempt);
+        auto insert="INSERT INTO "+table+
+            "(allocation_domain,request_key,canonical_start,character_guid,account_id,preparation_epoch,intent_payload,state)"
+            " SELECT CASE WHEN ("+before+") THEN "+Number(o.domain)+" ELSE 0 END,"+
+            Binary(o.requestKey)+","+Binary(o.canonicalStart)+","+Number(s.guid)+","+Number(s.account)+","+
+            Number(s.epoch)+","+Binary(payload)+",0";
+        auto finish=effect->committedProof+" AND "+pending;
+        auto update="UPDATE "+table+" SET state=1,occurrence_sequence="+sequence+",attempt_id="+attempt+
+            " WHERE "+exact+" AND state=0 AND occurrence_sequence IS NULL AND attempt_id IS NULL AND "+effect->committedProof;
+        return DurableSettlementIntentPlan{{before,insert,pending},{finish,update,verified+" AND "+effect->committedProof}};
+    }
+
     struct ScopeSnapshot
     {
         U8 kind=0,state=0;

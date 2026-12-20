@@ -679,7 +679,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
     }
     else
     {
-        if ((allocated && (allocationIdentitySql.empty() || !requireAcknowledgement || durable)) ||
+        if ((allocated && (allocationIdentitySql.empty() || !requireAcknowledgement)) ||
             (!allocated && !allocationIdentitySql.empty()))
             return Result::Unavailable;
         if (precondition.empty() || committedProof.empty() || !transaction || !transaction->GetSize())
@@ -786,6 +786,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
         // Even a false acknowledgement may hide a committed operation.
         // Never retry or infer rejection from missing acknowledgement.
         Result outcome=Result::Uncertain;
+        Acore::AltProgressionTrustedSave::QuestAllocationIdentity originalIdentity{};
         try
         {
             bool const acknowledged=connection->ExecuteTransactionOnce(transaction);
@@ -810,7 +811,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
                         auto sequence=f[0].template Get<uint64>(),attempt=f[1].template Get<uint64>();
                         if (sequence && attempt)
                         {
-                            *allocated={sequence,attempt};
+                            originalIdentity={sequence,attempt};
                             outcome=Result::VerifiedCommit;
                         }
                     }
@@ -831,6 +832,8 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
             }
         }
         catch (...) { outcome=Result::Uncertain; }
+        if (allocated && outcome==Result::VerifiedCommit)
+            *allocated=originalIdentity;
         record(outcome);
         return outcome;
     }
@@ -910,7 +913,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
 {
     using Result=ExclusiveIdleResult;
     if (allocated) *allocated={};
-    if (allocated && !nokhor) return Result::Unavailable;
+    if (bool(allocated)!=bool(nokhor)) return Result::Unavailable;
     if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
     {
         (void)token; (void)request; (void)nokhor;
@@ -923,23 +926,26 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
         auto plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request,nokhor);
         if (!plan) return Result::Unavailable;
         std::string identitySql;
+        std::optional<Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan> durable;
         if (allocated)
         {
             auto sql=Acore::AltProgressionTrustedSave::NokhorAllocationIdentitySql(request,*nokhor);
-            if (!sql) return Result::Unavailable;
+            durable=Acore::AltProgressionTrustedSave::BuildDurableNokhorAllocation(request,*nokhor);
+            if (!sql || !durable) return Result::Unavailable;
             identitySql=std::move(*sql);
         }
         auto transaction=BeginTransaction();
         for (auto const& sql:plan->statements) transaction->Append(sql);
         TrustedOccurrenceHold hold{request.occurrence.domain,0,token.epoch,token.guid,
             request.occurrence.requestKey,request.occurrence.canonicalStart};
+        if (durable) hold.settlementAccount=request.account;
         return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
             [this,token,&hold] { return _characterFence.OwnsLoad(token) &&
                 !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
             [this,&hold](Result outcome) {
                 if (outcome==Result::Uncertain)
                     _trustedOccurrenceHolds.push_back(std::move(hold));
-            },nullptr,nokhor!=nullptr,identitySql,allocated);
+            },durable?&*durable:nullptr,nokhor!=nullptr,identitySql,allocated);
     }
 }
 

@@ -1215,7 +1215,12 @@ static void TestNokhorRouteRead()
     T::Step removeObjective{objective.committedProof,
         "DELETE FROM character_queststatus WHERE guid=72003 AND quest=108850",objective.precondition};
     assert(Submit(removeObjective)==R::VerifiedCommit);
+    auto durable=T::BuildDurableNokhorAllocation(recipient,*route);
+    assert(durable && Predicate(durable->prepare.precondition));
     assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route,&allocated)==R::VerifiedCommit);
+    assert(Predicate(durable->finish.committedProof));
+    assert(Predicate("EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE allocation_domain=91 AND state=1 AND BINARY request_key='fixture-nokhor-bound' AND occurrence_sequence="+
+        T::Number(allocated.sequence)+" AND attempt_id="+T::Number(allocated.attempt)+")"));
     recipient.sequence=allocated.sequence;
     auto attempt=allocated.attempt;
     assert(recipient.sequence && attempt && recipient.sequence==Lookup(start) && attempt==RecipientId(recipient));
@@ -1230,6 +1235,24 @@ static void TestNokhorRouteRead()
     assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
     assert(Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=72003) AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=72003)"));
     std::puts("PASS exact typed Nokhor route allocation rejects missing and stale prerequisite binding; verified synthetic allocation and abort; no authority");
+    // A retained pending intent must refuse a replacement even after
+    // detaching the owner. Synthetic fixture, no runtime recovery permission.
+    auto successor=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
+    assert(successor.Allowed());
+    auto pendingRequest=recipient; pendingRequest.sequence=0; pendingRequest.epoch=successor.token.epoch;
+    pendingRequest.occurrence.requestKey="fixture-nokhor-pending";
+    pendingRequest.occurrence.canonicalStart="fixture-nokhor-pending-start";
+    auto pending=T::BuildDurableNokhorAllocation(pendingRequest,*route);
+    assert(pending && Submit(pending->prepare)==R::VerifiedCommit && Predicate(pending->prepare.committedProof));
+    auto replacement=pendingRequest;
+    replacement.occurrence.requestKey="fixture-nokhor-replacement";
+    replacement.occurrence.canonicalStart="fixture-nokhor-replacement-start";
+    T::QuestAllocationIdentity refused{999,999};
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(successor.token,replacement,&*route,&refused)==R::Unavailable &&
+        !refused.sequence && !refused.attempt && !Lookup(replacement.occurrence));
+    assert(CharacterDatabase.ReleaseCharacterLoad(successor.token)==F::ReleaseResult::Released);
+    assert(Predicate(pending->prepare.committedProof) && !Lookup(pendingRequest.occurrence));
+    std::puts("PASS retained Nokhor allocation intent and exact original IDs; pending replacement refused; no authority");
 }
 
 static void TestAbandonedOccurrenceRecovery()
