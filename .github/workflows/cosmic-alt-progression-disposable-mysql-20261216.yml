@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "2655e945c97d443049ef1e3dc8e0b11cf293f447"
+                  assert pins["trustwriter"] == pins["core"] == "21a03701c98b186710848dbd5ca8042d88c15485"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "fb8b1a7bbdd5f2a09010534f06f6675c8ce1f5ba"
               if "trustcheck" in pins:
@@ -298,6 +298,7 @@ jobs:
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_settings.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_purchase_schema_candidate.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/tests/character_services/alt_settlement_intent_candidate.sql"
           mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_managed_purchase_schema_candidate.sql"
           mysql_root ip_trust_writer_harness <<'SQL'
           INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
@@ -378,6 +379,13 @@ jobs:
           test "$COSMIC_TEST_RESTORE_DOMAIN" = 93
           timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN"
           timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-suspended-drained
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=1 AND character_guid=72002 AND allocation_domain=91')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0')" = 0
+          # Simulate retained pre-finalization intent after a committed terminal effect; disposable fixture only.
+          # This is not an actual lost commit acknowledgement or process crash injection.
+          mysql_root ip_trust_writer_harness -e 'UPDATE ip_alt_settlement_intent SET state=0 WHERE state=1 AND character_guid=72002 AND allocation_domain=91'
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-suspended-intent
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002 AND allocation_domain=91')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=1 AND revision=2')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=2 AND revision=2 AND completion_proof IS NULL AND invalidate_audit IS NOT NULL')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state IN (0,1)')" = 0
