@@ -43,9 +43,11 @@ jobs:
           path = pathlib.Path("control/docs/alt-progression-ci-pins.json")
           pins = json.loads(path.read_text(), object_pairs_hook=unique_pairs)
           required = {"core", "ip", "cs", "pb"}
-          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"}, required | {"naxx", "backupcheck"}, required | {"earned", "policycheck"}, required | {"trustcheck"}, required | {"trustwriter"}, required | {"trustwriter", "earned"})
+          assert isinstance(pins, dict) and set(pins) in (required, required | {"naxx"}, required | {"fence"}, required | {"earned"}, required | {"earned", "earnedcore"}, required | {"natural"}, required | {"earned", "earnedcore", "origincheck"}, required | {"earned", "readcheck"}, required | {"naxx", "backupcheck"}, required | {"earned", "policycheck"}, required | {"trustcheck"}, required | {"trustwriter"}, required | {"trustwriter", "earned"}, required | {"earned", "forwardcheck"})
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              print("mode=forward" if "forwardcheck" in pins else "mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
+              if "forwardcheck" in pins:
+                  assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
                   assert pins["trustwriter"] == pins["core"] == "8bec24642854d81cd5fca07f2bbae4e081f2660f"
                   assert pins["earned"] == "308c33236b3f8cae78b887d3db552c44856dd186"
@@ -108,7 +110,7 @@ jobs:
           sudo systemctl start mysql
           python3 natural/tests/db_harness/validate_natural_authority_schema.py
       - name: Checkout pinned Core
-        if: steps.pins.outputs.mode != 'natural' && steps.pins.outputs.mode != 'trust'
+        if: steps.pins.outputs.mode != 'natural' && steps.pins.outputs.mode != 'trust' && steps.pins.outputs.mode != 'forward'
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.pins.outputs.core }}
@@ -155,13 +157,33 @@ jobs:
           path: ip
           persist-credentials: false
       - name: Checkout isolated DEV-04 earned policy candidate
-        if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'read' || steps.pins.outputs.mode == 'policy' || steps.pins.outputs.mode == 'trustwriter') && steps.pins.outputs.earned != ''
+        if: (steps.pins.outputs.mode == 'runtime' || steps.pins.outputs.mode == 'read' || steps.pins.outputs.mode == 'policy' || steps.pins.outputs.mode == 'forward' || steps.pins.outputs.mode == 'trustwriter') && steps.pins.outputs.earned != ''
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
           ref: ${{ steps.pins.outputs.earned }}
           path: earned
           persist-credentials: false
+      - name: Verify exact DEV-04 forward reader lifecycle model only
+        if: steps.pins.outputs.mode == 'forward'
+        env:
+          PIN_EARNED: ${{ steps.pins.outputs.earned }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C earned rev-parse HEAD)" = "$PIN_EARNED"
+          test "$(git -C earned hash-object src/IndividualProgressionForwardEvidence.h)" = cb850630a11606b6cf748b292e4633926684808d
+          test "$(git -C earned hash-object tests/alt_forward_evidence.cpp)" = 5efbbcdbc6e0f495d51516573dd43bfbc9560151
+          test "$(git -C earned hash-object src/IndividualProgressionForwardReadSql.h)" = 57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9
+          test "$(git -C earned hash-object tests/alt_forward_read.cpp)" = 3ce744fa5bb57f717df97d7e933ed4f867f6344e
+          for compiler in g++ clang++; do
+            for test in alt_forward_evidence alt_forward_read; do
+              "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic "$GITHUB_WORKSPACE/earned/tests/$test.cpp" -o "$RUNNER_TEMP/$test"
+              timeout 60 "$RUNNER_TEMP/$test"
+              echo "PASS $test $compiler"
+            done
+          done
       - name: Verify exact duplicate-origin policy only
         if: steps.pins.outputs.mode == 'policy'
         env:
