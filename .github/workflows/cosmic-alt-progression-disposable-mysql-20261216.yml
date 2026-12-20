@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "6847b1ad1a05b37896eb4bbf6e6b386ef315cbfa"
+                  assert pins["trustwriter"] == pins["core"] == "90e5e0ee6da3736956bd48e4ec64502bdf6e03b9"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "fb8b1a7bbdd5f2a09010534f06f6675c8ce1f5ba"
               if "trustcheck" in pins:
