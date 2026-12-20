@@ -49,9 +49,9 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "f12206f078722d958cb830fdcf5ac143317b8f03"
+                  assert pins["trustwriter"] == pins["core"] == "b56ecd7fceb4a4107806ae0a0a4e0f83d98847f0"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
-                  assert pins["ip"] == "f2d5f26d23a4bf9461600946b305572eac8e7e3f"
+                  assert pins["ip"] == "fddcad32baac02fd0e598b07f39f17418508f1e9"
               if "trustcheck" in pins:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "policycheck" in pins:
@@ -397,7 +397,7 @@ jobs:
           timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-suspended-intent
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002 AND allocation_domain=91')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=1 AND revision=2')" = 2
-          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=2 AND revision=2 AND completion_proof IS NULL AND invalidate_audit IS NOT NULL')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=2 AND revision=2 AND completion_proof IS NULL AND invalidate_audit IS NOT NULL')" = 3
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state IN (0,1)')" = 0
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=3 AND revision=2 AND invalidate_audit=0x666978747572652D6E61746976652D7265736574 AND character_guid IN (72002,72003)')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72003 AND account_id=43 AND state=1 AND revision=8 AND natural_revision=0')" = 1
