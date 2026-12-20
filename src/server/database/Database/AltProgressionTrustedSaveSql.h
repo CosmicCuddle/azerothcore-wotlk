@@ -428,13 +428,13 @@ namespace Acore::AltProgressionTrustedSave
     // terminal predecessor history. No time, GUID or process-local nonce.
     struct NokhorRetryCursor
     {
-        U64 domain=0,generation=0,count=0,lastSequence=0;
+        U64 domain=0,generation=0,count=0,lastSequence=0,lastTerminal=0;
         U32 guid=0,account=0;
     };
     inline bool Valid(NokhorRetryCursor const& c)
     {
         return c.domain && c.generation && c.guid && c.account &&
-            ((c.count==0)==(c.lastSequence==0)) && c.count<=c.lastSequence;
+            ((c.count==0)==(c.lastSequence==0)) && ((c.count==0)==(c.lastTerminal==0)) && c.count<=c.lastSequence;
     }
     inline std::string NokhorHistoryFrom(NokhorRetryCursor const& c)
     {
@@ -452,7 +452,7 @@ namespace Acore::AltProgressionTrustedSave
             " AND a.policy_version=1 AND a.stage=5 AND a.state=3 AND a.revision=2"
             " AND a.credit_proof IS NULL AND a.credited_at IS NULL"
             " AND a.terminal_at IS NOT NULL AND a.invalidate_audit IS NOT NULL"
-            " AND o.policy_version=1 AND o.stage=5 AND o.event_kind=1 AND o.event_id=108744"
+            " AND o.policy_version=1 AND o.stage=5 AND o.event_kind=1 AND o.event_id=108744 AND o.canonical_route=108744"
             " AND o.state=2 AND o.revision=2 AND o.completion_proof IS NULL"
             " AND o.terminal_at=a.terminal_at AND BINARY o.invalidate_audit=BINARY a.invalidate_audit"
             " AND o.realm_revision=a.realm_revision AND o.started_at<=a.started_at"
@@ -469,15 +469,16 @@ namespace Acore::AltProgressionTrustedSave
     template<class Query> std::optional<NokhorRetryCursor> CaptureNokhorRetryCursor(
         Query&& query,U64 domain,U64 generation,U32 guid,U32 account)
     {
-        NokhorRetryCursor c{domain,generation,0,0,guid,account};
+        NokhorRetryCursor c{domain,generation,0,0,0,guid,account};
         if (!Valid(c)) return std::nullopt;
-        auto row=query("SELECT COUNT(*),COALESCE(MAX(a.occurrence_sequence),0),"+
+        auto row=query("SELECT COUNT(*),COALESCE(MAX(a.occurrence_sequence),0),COALESCE(MAX(a.terminal_at),0),"+
             NokhorSafeCount(c)+NokhorHistoryFrom(c));
-        if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=3) return std::nullopt;
+        if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=4) return std::nullopt;
         auto* f=row->Fetch();
-        if (!f || f[0].IsNull() || f[1].IsNull() || f[2].IsNull()) return std::nullopt;
+        if (!f || f[0].IsNull() || f[1].IsNull() || f[2].IsNull() || f[3].IsNull()) return std::nullopt;
         c.count=f[0].template Get<U64>(); c.lastSequence=f[1].template Get<U64>();
-        if (!Valid(c) || c.count!=f[2].template Get<U64>()) return std::nullopt;
+        c.lastTerminal=f[2].template Get<U64>();
+        if (!Valid(c) || c.count!=f[3].template Get<U64>()) return std::nullopt;
         return c;
     }
     inline std::optional<std::string> ExactNokhorRetryCursor(NokhorRetryCursor const& c)
@@ -485,6 +486,7 @@ namespace Acore::AltProgressionTrustedSave
         if (!Valid(c)) return std::nullopt;
         return "EXISTS (SELECT COUNT(*)"+NokhorHistoryFrom(c)+" HAVING COUNT(*)="+Number(c.count)+
             " AND COALESCE(MAX(a.occurrence_sequence),0)="+Number(c.lastSequence)+
+            " AND COALESCE(MAX(a.terminal_at),0)="+Number(c.lastTerminal)+
             " AND "+NokhorSafeCount(c)+"="+Number(c.count)+")";
     }
     inline constexpr std::string_view NokhorRequestPrefix="IPNQ1:";
@@ -499,6 +501,7 @@ namespace Acore::AltProgressionTrustedSave
         if (!key || s.sequence || s.occurrence.domain!=c.domain || s.generation!=c.generation ||
             s.guid!=c.guid || s.account!=c.account || s.occurrence.policyVersion!=1 ||
             s.occurrence.eventId!=108744 || s.occurrence.stage!=5 || s.occurrence.kind!=1 ||
+            s.occurrence.startedAt<c.lastTerminal || s.startedAt<s.occurrence.startedAt ||
             s.freshStart.empty() || s.freshStart.size()>900)
             return false;
         // Candidate versioned quest-template route discriminator, not an
@@ -528,7 +531,8 @@ namespace Acore::AltProgressionTrustedSave
         bool const isNokhor=request.occurrence.eventId==108744;
         if (isNokhor!=(nokhor!=nullptr) || (requirePending && !nokhor)) return std::nullopt;
         bool const reserved=request.occurrence.requestKey.compare(0,NokhorRequestPrefix.size(),NokhorRequestPrefix)==0;
-        if (reserved!=(cursor!=nullptr) || (cursor && (!nokhor || !MatchesNokhorRetryIdentity(request,*cursor))))
+        if (isNokhor!=(cursor!=nullptr) || reserved!=(cursor!=nullptr) ||
+            (cursor && (!nokhor || !MatchesNokhorRetryIdentity(request,*cursor))))
             return std::nullopt;
         std::string retryGate;
         if (cursor)

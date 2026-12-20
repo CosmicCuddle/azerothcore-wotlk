@@ -1250,6 +1250,8 @@ static void TestNokhorRouteRead(bool retainPending=false)
         !T::CaptureNokhorRetryCursor(query,92,103,72003,43) &&
         !T::CaptureNokhorRetryCursor(query,91,103,72003,42));
     auto nextRequest=replayRequest;
+    assert(nextCursor->lastTerminal==196 && !T::BindNokhorRetryIdentity(nextRequest,*nextCursor));
+    nextRequest.startedAt=nextRequest.occurrence.startedAt=197;
     assert(T::BindNokhorRetryIdentity(nextRequest,*nextCursor) &&
         nextRequest.occurrence.requestKey!=start.requestKey &&
         nextRequest.occurrence.canonicalStart!=start.canonicalStart);
@@ -1264,10 +1266,31 @@ static void TestNokhorRouteRead(bool retainPending=false)
     // detaching the owner. Synthetic fixture, no runtime recovery permission.
     auto successor=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
     assert(successor.Allowed());
-    auto pendingRequest=recipient; pendingRequest.sequence=0; pendingRequest.epoch=successor.token.epoch;
-    assert(T::BindNokhorRetryIdentity(pendingRequest,*nextCursor));
-    auto pending=T::BuildDurableNokhorAllocation(pendingRequest,*route,&*nextCursor);
-    auto guarded=T::BuildQuestAllocation(pendingRequest,&*route,true,&*nextCursor);
+    nextRequest.epoch=successor.token.epoch;
+    // Same new key but incorrect predecessor count: the in-transaction
+    // guard must rollback even when the outer predicate is bypassed.
+    auto staleCursor=*nextCursor;
+    ++staleCursor.count;
+    auto stalePlan=T::BuildQuestAllocation(nextRequest,&*route,false,&staleCursor);
+    assert(stalePlan && !Predicate(stalePlan->precondition));
+    assert(SubmitSettlement(*stalePlan,true,false)==R::Uncertain && !Lookup(nextRequest.occurrence));
+    T::QuestAllocationIdentity retryIds{};
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(successor.token,nextRequest,&*route,&retryIds,&*nextCursor)==R::VerifiedCommit &&
+        retryIds.sequence>recipient.sequence && retryIds.attempt!=attempt);
+    assert(!T::CaptureNokhorRetryCursor(query,91,103,72003,43));
+    nextRequest.sequence=retryIds.sequence;
+    auto retryAbort=T::BuildNormalOccurrenceAbort({nextRequest.occurrence,retryIds.sequence,198,
+        "fixture-nokhor-retry-abort",{{nextRequest,retryIds.attempt}}});
+    assert(retryAbort && SubmitSettlement(*retryAbort)==R::VerifiedCommit);
+    auto thirdCursor=T::CaptureNokhorRetryCursor(query,91,103,72003,43);
+    assert(thirdCursor && thirdCursor->count==2 && thirdCursor->lastSequence==retryIds.sequence &&
+        thirdCursor->lastTerminal==198);
+    std::puts("PASS verified new durable allocation after uncredited abort; stale cursor forced rollback");
+    auto pendingRequest=nextRequest; pendingRequest.sequence=0;
+    pendingRequest.startedAt=pendingRequest.occurrence.startedAt=199;
+    assert(T::BindNokhorRetryIdentity(pendingRequest,*thirdCursor));
+    auto pending=T::BuildDurableNokhorAllocation(pendingRequest,*route,&*thirdCursor);
+    auto guarded=T::BuildQuestAllocation(pendingRequest,&*route,true,&*thirdCursor);
     assert(pending && guarded && !Predicate(guarded->precondition));
     assert(SubmitSettlement(*guarded,true,false)==R::Uncertain && !Lookup(pendingRequest.occurrence));
     // The raw allocation fixture deliberately started with natural_revision=0.
@@ -1287,10 +1310,10 @@ static void TestNokhorRouteRead(bool retainPending=false)
     assert(Predicate(guarded->precondition) && !Predicate(*originalAssertion));
     assert(S::Read(query,72003,43,1,1)); // evidence not revoked
     auto replacement=pendingRequest;
-    replacement.occurrence.requestKey="fixture-nokhor-replacement";
-    replacement.occurrence.canonicalStart="fixture-nokhor-replacement-start";
+    // Valid original retry cursor must still be blocked by durable pending
+    // intent, even if the request itself is otherwise well-formed.
     T::QuestAllocationIdentity refused{999,999};
-    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(successor.token,replacement,&*route,&refused)==R::Unavailable &&
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(successor.token,replacement,&*route,&refused,&*thirdCursor)==R::Unavailable &&
         !refused.sequence && !refused.attempt && !Lookup(replacement.occurrence));
     assert(CharacterDatabase.ReleaseCharacterLoad(successor.token)==F::ReleaseResult::Released);
     assert(Predicate(pending->prepare.committedProof) && !Lookup(pendingRequest.occurrence));
