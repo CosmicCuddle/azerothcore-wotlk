@@ -681,9 +681,36 @@ static void TestNormalOccurrenceAbort()
     auto id=Lookup(start); assert(id);
     T::RecipientStart recipient{start,id,102,1,90,190,5,7,190,72002,42,1,
         std::string("\0base\xFF",6),"fixture-b","fixture-normal-recipient"};
-    auto allocate=T::BuildRecipientAllocation(recipient);
-    assert(allocate && Submit(*allocate)==R::VerifiedCommit);
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    auto retired=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
+    assert(retired.Allowed());
+    assert(CharacterDatabase.ReleaseCharacterLoad(retired.token)==F::ReleaseResult::Released);
+    auto owner=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
+    assert(owner.Allowed() && owner.token.epoch!=retired.token.epoch);
+    recipient.epoch=owner.token.epoch;
+    auto staleRecipient=recipient; staleRecipient.epoch=retired.token.epoch;
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(retired.token,staleRecipient)==R::Unavailable);
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(retired.token,recipient)==R::Unavailable);
+    auto foreign=recipient; foreign.guid=72001;
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,foreign)==R::Unavailable);
+    assert(!RecipientId(recipient));
+    // Existing purchase guard also protects against unrelated raw DML;
+    // this candidate must not bypass that exclusion.
+    auto unrelated=CharacterDatabase.AdmitCharacterLoad(72999);
+    assert(unrelated.Allowed() && CharacterDatabase.ReleaseCharacterLoad(unrelated.token)==F::ReleaseResult::Released);
+    assert(CharacterDatabase.BeginCharacterPurchaseProtection(72999,176001)==F::BeginResult::Protected);
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::Unavailable);
+    assert(!RecipientId(recipient));
+    assert(CharacterDatabase.EndCharacterPurchaseProtection(72999,176001)==F::EndResult::Ended);
+    auto successor=CharacterDatabase.AdmitCharacterLoad(72999);
+    assert(successor.Allowed() && CharacterDatabase.ReleaseCharacterLoad(successor.token)==F::ReleaseResult::Released);
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::VerifiedCommit);
     auto attempt=RecipientId(recipient); assert(attempt);
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::PreconditionRejected);
+    assert(RecipientId(recipient)==attempt);
+    assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
+    assert(CharacterDatabase.TryRegisterTrustedRecipientOnce(owner.token,recipient)==R::Unavailable);
+    std::puts("PASS attached original load epoch registration, stale and foreign token refusal, purchase exclusion and replay; synthetic only");
     T::NormalOccurrenceAbort abort{start,id,191,"fixture-native-reset",{{recipient,attempt}}};
     auto duplicate=abort; duplicate.recipients.push_back(duplicate.recipients.front());
     assert(!T::BuildNormalOccurrenceAbort(duplicate));

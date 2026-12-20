@@ -212,11 +212,13 @@ namespace Acore::AltProgressionTrustedSave
     {
         return "EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE "+where+")";
     }
-    inline std::optional<Step> BuildRecipientAllocation(RecipientStart const& s)
+    inline std::optional<Step> BuildRecipientAllocation(RecipientStart const& s,bool attachedRegistration=false)
     {
         if (!Valid(s)) return std::nullopt;
         auto const& o=s.occurrence;
         auto gate=RecipientGate(s)+" AND "+Exists("sequence_id="+Number(s.sequence)+" AND "+ExactStart(o)+Started());
+        if (attachedRegistration)
+            gate+=" AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(s.guid)+")";
         auto pre=gate+" AND NOT "+AttemptExists(RecipientIdentity(s));
         // The CHECK on preparation_epoch forces a stale in-transaction
         // insert to fail. Still only a pending attempt, never authority.

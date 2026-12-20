@@ -17,6 +17,7 @@
 
 #include "DatabaseWorkerPool.h"
 #include "AdhocStatement.h"
+#include "AltProgressionTrustedSaveSql.h"
 #include "CharacterDatabase.h"
 #include "Errors.h"
 #include "Log.h"
@@ -766,6 +767,34 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryEx
     if (result==ExclusiveIdleResult::Unavailable && _characterFence.RawSensitive())
         return ExclusiveIdleResult::Busy;
     return result;
+}
+
+template <class T>
+typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryRegisterTrustedRecipientOnce(
+    CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientStart const& request)
+{
+    using Result=ExclusiveIdleResult;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        (void)token; (void)request;
+        return Result::Unavailable;
+    }
+    else
+    {
+        if (!token.guid || !token.epoch || token.guid!=request.guid || token.epoch!=request.epoch)
+            return Result::Unavailable;
+        auto plan=Acore::AltProgressionTrustedSave::BuildRecipientAllocation(request,true);
+        if (!plan) return Result::Unavailable;
+        auto transaction=BeginTransaction();
+        transaction->Append(plan->statement);
+        // Same existing publication gate/registry as purchase protection.
+        // No new lock, no general raw SQL authorisation, no relaxation of
+        // RawSensitive. Native provenance and uncertainty quarantine for
+        // the occurrence are still obligations of the future trusted caller.
+        return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
+            [this,token] { return _characterFence.OwnsLoad(token) && !_characterFence.RawSensitive(); },
+            [](Result) {});
+    }
 }
 
 template <class T>

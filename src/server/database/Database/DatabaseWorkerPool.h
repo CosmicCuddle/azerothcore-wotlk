@@ -49,6 +49,7 @@ class ProducerConsumerQueue;
 class SQLOperation;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
+namespace Acore::AltProgressionTrustedSave { struct RecipientStart; }
 
 template <class T>
 class DatabaseWorkerPool
@@ -303,6 +304,13 @@ public:
         std::string_view precondition, SQLTransaction<T> const& transaction, std::string_view committedProof,
         Acore::CharacterWriteOrdering::Fence::Admission& admission,
         Acore::CharacterWriteOrdering::Fence::StepAuthorization* refusal = nullptr);
+    // Isolated forward-authority registration candidate, no live caller.
+    // Existing attached load token must match the original recipient
+    // preparation epoch. Only the reviewed typed builder's DML is accepted.
+    // Busy/rejected/uncertain are not authority. Never blindly retry an
+    // uncertain registration; exact readback and reviewed recovery required.
+    [[nodiscard]] ExclusiveIdleResult TryRegisterTrustedRecipientOnce(CharacterWriteToken token,
+        Acore::AltProgressionTrustedSave::RecipientStart const& request);
     [[nodiscard]] bool BlocksCharacterAdmission(uint32 guid) const;
     [[nodiscard]] CharacterWriteDiagnostics DescribeCharacterWriteDiagnostics() const;
 
