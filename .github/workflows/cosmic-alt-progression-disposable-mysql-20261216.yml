@@ -47,7 +47,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "32e1de0327f615fc26be86d827645c0f247e1365"
+                  assert pins["trustwriter"] == pins["core"] == "be047c303cd10c33af6126d7c0d2097da0a9d2ca"
                   assert pins["earned"] == "308c33236b3f8cae78b887d3db552c44856dd186"
                   assert pins["ip"] == "c53dede9d2360f84cfa0988e89d5cbfaef7e665d"
               if "trustcheck" in pins:
@@ -332,11 +332,13 @@ jobs:
             (102,72002,42,1,1,0x0062617365FF,'fixture-b',90,1,1);
           SQL
           CONN="127.0.0.1;$port;trustwriter;trustwriter;ip_trust_writer_harness"
+          export COSMIC_TEST_RESTORE_DOMAIN="$(python3 core/tests/character_services/restore_domain_registry_fixture.py)"
+          test "$COSMIC_TEST_RESTORE_DOMAIN" = 93
           timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN"
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=1 AND revision=2')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=2 AND revision=2 AND completion_proof IS NULL AND invalidate_audit IS NOT NULL')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state IN (0,1)')" = 0
-          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=0 AND scope_id=1 AND state=0 AND revision=5 AND allocation_domain=91')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=0 AND scope_id=1 AND state=0 AND revision=6 AND allocation_domain=93')" = 1
 
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1 AND revision=2')" = 0
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=3 AND revision=3 AND credit_proof IS NOT NULL')" = 1
