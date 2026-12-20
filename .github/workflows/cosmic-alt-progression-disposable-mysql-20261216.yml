@@ -47,9 +47,9 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "0df582f019ca67e399d093e4a44935b71bc8b181"
+                  assert pins["trustwriter"] == pins["core"] == "ffa4f83dcca6185c2a93d7201644c6f2489cba2e"
                   assert pins["earned"] == "308c33236b3f8cae78b887d3db552c44856dd186"
-                  assert pins["ip"] == "df6f50c9486633320cb2da464b7d384600ca9060"
+                  assert pins["ip"] == "c53dede9d2360f84cfa0988e89d5cbfaef7e665d"
               if "trustcheck" in pins:
                   assert pins["trustcheck"] == pins["ip"] == "c6b067b104d1e212366eb7303486b599b4540078"
               if "policycheck" in pins:
@@ -794,10 +794,16 @@ jobs:
               result = subprocess.run(args,cwd=e["directory"],text=True,capture_output=True,timeout=300)
               return relative,result.returncode,result.stdout,result.stderr
           if os.environ["TEST_MODE"] == "trustwriter":
-              relative,code,out,err=check("modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp")
-              print(out,err,sep="\n")
-              print("PASS" if code==0 else "FAIL","isolated forward confirmation callback syntax",flush=True)
-              raise SystemExit(code)
+              focused=["modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
+                  "modules/mod-character-services/src/CharacterServices.cpp"]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                  results=list(pool.map(check,focused))
+              for relative,code,out,err in results:
+                  print(out,err,sep="\n")
+                  print("PASS" if code==0 else "FAIL",relative,flush=True)
+              if any(code for _,code,_,_ in results): raise SystemExit(1)
+              print("PASS isolated displayed evidence and Vezrath callback syntax",flush=True)
+              raise SystemExit(0)
           if os.environ["TEST_MODE"] == "runtime":
               with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                   results=list(pool.map(check,sources))
