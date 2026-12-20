@@ -47,7 +47,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               print("mode=trustwriter" if "trustwriter" in pins else "mode=trust" if "trustcheck" in pins else "mode=policy" if "policycheck" in pins else "mode=backup" if "backupcheck" in pins else "mode=read" if "readcheck" in pins else "mode=origin" if "origincheck" in pins else "mode=natural" if "natural" in pins else "mode=migration" if "naxx" in pins else "mode=fence" if "fence" in pins else "mode=runtime", file=out)
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "3397a71735eda783717a326303b0369422c38cef"
+                  assert pins["trustwriter"] == pins["core"] == "6e76b9164d83db3f5af96a3f9da3ed682df3cabd"
                   assert pins["earned"] == "308c33236b3f8cae78b887d3db552c44856dd186"
                   assert pins["ip"] == "840984d49267b6fbaec1fa4ebc8f96e1400ec2ef"
               if "trustcheck" in pins:
@@ -293,6 +293,23 @@ jobs:
             (1,72101,72101,0,1,0,NULL,'synthetic-hold-account','synthetic',89),(2,72101,72101,0,1,0,NULL,'synthetic-hold-character','synthetic',89),
             (1,72102,72102,0,1,0,NULL,'synthetic-debit-account','synthetic',89),(2,72102,72102,0,1,0,NULL,'synthetic-debit-character','synthetic',89),
             (1,72103,72103,0,1,0,NULL,'synthetic-pay-account','synthetic',89),(2,72103,72103,0,1,0,NULL,'synthetic-pay-character','synthetic',89);
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
+            (72104,72104,'ForwardAlt',1,1,0,60,70000000,'',0,0),
+            (72105,72104,'ForwardWrath',1,1,0,70,100000000,'',0,0),
+            (72106,72104,'ForwardRef',1,1,0,70,100000000,'',0,0);
+          INSERT INTO character_settings(guid,source,data) VALUES
+            (72104,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),
+            (72105,'ip_paid_expansion','1 0 0 1 25000000 1799999999 0 0 '),
+            (72106,'ip_paid_expansion','1 0 0 1 25000000 1799999999 0 0 ');
+          INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72105,66013,1),(72106,66013,1);
+          INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES
+            (72105,72104,13,2,'synthetic-forward-wrath',1,90,0),(72106,72104,13,2,'synthetic-forward-reference',1,90,0);
+          INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision) VALUES (72104,1,72106,1);
+          INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES
+            (1,72104,72104,0,1,0,NULL,'synthetic-services-account','synthetic',89),
+            (2,72104,72104,0,1,0,NULL,'synthetic-alt','synthetic',89),
+            (2,72105,72104,0,1,0,NULL,'synthetic-wrath','synthetic',89),
+            (2,72106,72104,0,1,0,NULL,'synthetic-reference','synthetic',89);
           GRANT DELETE ON ip_trust_writer_harness.ip_alt_active_operation TO 'trustwriter'@'127.0.0.1';
           GRANT DELETE ON ip_trust_writer_harness.ip_alt_active_operation TO 'trustwriter'@'localhost';
           SQL
@@ -335,6 +352,9 @@ jobs:
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE guid IN (72101,72102) AND money=40000000')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE guid=72103 AND money=15000000')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_active_operation')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE (guid=72104 AND money=8500000) OR (guid=72105 AND money=25000000) OR (guid=72106 AND money=100000000)')" = 3
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_resolution WHERE operation_id BETWEEN 173001 AND 173005 AND outcome=1')" = 5
+
 
       - name: Focused DEV-04 earned reader standalone and real MySQL verification
         if: steps.pins.outputs.mode == 'read'
