@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "6a0e7f2f2502a8c1f3ffc883e65560a02c506a64"
+                  assert pins["trustwriter"] == pins["core"] == "eb0024e53873fb8e594d0f45a8e188b80910e69c"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "a5a7e75892f896be00b8cc22c047762d07be7e09"
               if "trustcheck" in pins:
@@ -513,6 +513,12 @@ jobs:
           timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --allocation-effect-pending
           timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-allocation-effect-pending
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=0 AND occurrence_sequence IS NULL AND attempt_id IS NULL')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 0
+          # Explicit isolated audited terminal disposition, after original
+          # effect and independent fresh-process inspection. No live caller.
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --dispose-allocation-effect-pending
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=2 AND recovery_at=203 AND occurrence_sequence IS NOT NULL AND attempt_id IS NOT NULL')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=0')" = 0
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 0
           # Separate lifecycle refusal cases. Preserve all retained intent rows
           # until the disposable hosted fixture is discarded by its owner.
