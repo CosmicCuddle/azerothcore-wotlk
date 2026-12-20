@@ -60,7 +60,7 @@ jobs:
               if "readcheck" in pins:
                   assert pins["readcheck"] == pins["earned"] == "e831c00f6232400650c4800dcd69fcd7c34e7959"
               if "origincheck" in pins:
-                  assert pins["origincheck"] == pins["earnedcore"] and pins["earnedcore"] in ("c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4", "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6")
+                  assert pins["origincheck"] == pins["earnedcore"] and pins["earnedcore"] in ("c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4", "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6", "13ccb06923b1b6c17879b9e0a7b84fc86e30f2ed")
               if "fence" in pins:
                   assert pins["core"] == "a014873a49bb95b51999cd8bba2e153ff48d51aa"
                   assert pins["fence"] == "d3e3e115c2af833749659c7479e28fb8a7f19ccc"
@@ -554,7 +554,10 @@ jobs:
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git -C earnedcore rev-parse HEAD)" = "$PIN_ORIGIN"
-          if [ "$PIN_ORIGIN" = 14f59505b97fb877ef03fd1a03fa1a6cf94e00e6 ]; then
+          if [ "$PIN_ORIGIN" = 13ccb06923b1b6c17879b9e0a7b84fc86e30f2ed ]; then
+            test "$(git -C earnedcore hash-object src/server/game/Entities/Player/AltProgressionNaturalOrigin.h)" = 025d6e00180ef3442f4eca4bd933aa02ffe44f23
+            test "$(git -C earnedcore hash-object tests/character_services/alt_natural_origin.cpp)" = 592818d5ea470cc7be55813648be1fccec19dab2
+          elif [ "$PIN_ORIGIN" = 14f59505b97fb877ef03fd1a03fa1a6cf94e00e6 ]; then
             test "$(git -C earnedcore hash-object tests/character_services/alt_natural_origin.cpp)" = 39290226765d02dc7c1249e0dedec541cdcaf1f7
             test "$(git -C earnedcore hash-object src/server/game/Entities/Player/AltProgressionNaturalOrigin.h)" = 348662981e0b2031e4cbf4fe192d6d845611da70
             test "$(git -C earnedcore hash-object src/server/game/Handlers/QuestHandler.cpp)" = 48fa48ae3dd2ed4b86fa8b01bf007d133cf7bad2
@@ -829,17 +832,17 @@ jobs:
               assert os.environ["TEST_MODE"] == "runtime"
               raise SystemExit(0)
           assert subprocess.check_output(["git","-C",str(delegate),"rev-parse","HEAD"],text=True).strip() == os.environ["PIN_ORIGIN"]
-          assert os.environ["PIN_ORIGIN"] in ("c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4", "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52", "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6")
+          assert os.environ["PIN_ORIGIN"] in ("c9a6a0f1d6a80179d4b6bb06e66e022bd1cb73b4", "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52", "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6", "13ccb06923b1b6c17879b9e0a7b84fc86e30f2ed")
           overlay = [
-              ("src/server/game/Entities/Player/AltProgressionNaturalOrigin.h", None, "348662981e0b2031e4cbf4fe192d6d845611da70" if os.environ["PIN_ORIGIN"] == "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6" else "2c3a9fc1377cb9367de84e8591db85e5fc0432ca" if os.environ["PIN_ORIGIN"] == "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52" else "9905b1fdac17f21c9472f6ece3784fb9d94dec63"),
+              ("src/server/game/Entities/Player/AltProgressionNaturalOrigin.h", None, "025d6e00180ef3442f4eca4bd933aa02ffe44f23" if os.environ["PIN_ORIGIN"] == "13ccb06923b1b6c17879b9e0a7b84fc86e30f2ed" else "348662981e0b2031e4cbf4fe192d6d845611da70" if os.environ["PIN_ORIGIN"] == "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6" else "2c3a9fc1377cb9367de84e8591db85e5fc0432ca" if os.environ["PIN_ORIGIN"] == "b405ae28bfc5e1f7578c67aaf24cb31f799fbb52" else "9905b1fdac17f21c9472f6ece3784fb9d94dec63"),
               ("src/server/game/Entities/Player/Player.h", "5b1aa2f0432e493ce66963a45e062aed35af9cce", "4e88a3b86c3f2697a90c50213eb28c5a7ebfefe7"),
-              ("src/server/game/Entities/Player/PlayerQuest.cpp", "c2d7c4599231c33fd83a29a0fa15f134d955e0f2", "a21dcade4232140b4561cb84688e1053b6d6e35c"),
-              ("src/server/game/Handlers/QuestHandler.cpp", "ed9699a93e9d6b0ca31b515ae76788911eba6196", "48fa48ae3dd2ed4b86fa8b01bf007d133cf7bad2" if os.environ["PIN_ORIGIN"] == "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6" else "4c309356c97958eb92bc0dfc25a560bbe2248feb"),
+              ("src/server/game/Entities/Player/PlayerQuest.cpp", "c2d7c4599231c33fd83a29a0fa15f134d955e0f2", "b7515b495bba813ca778204bbf7be4596820fd1a" if os.environ["PIN_ORIGIN"] == "13ccb06923b1b6c17879b9e0a7b84fc86e30f2ed" else "a21dcade4232140b4561cb84688e1053b6d6e35c"),
+              ("src/server/game/Handlers/QuestHandler.cpp", "ed9699a93e9d6b0ca31b515ae76788911eba6196", "a65ac2d0dd157145652b36e0fe90f392d9c564a3" if os.environ["PIN_ORIGIN"] == "13ccb06923b1b6c17879b9e0a7b84fc86e30f2ed" else "48fa48ae3dd2ed4b86fa8b01bf007d133cf7bad2" if os.environ["PIN_ORIGIN"] == "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6" else "4c309356c97958eb92bc0dfc25a560bbe2248feb"),
               ("src/server/game/Scripting/ScriptDefines/PlayerScript.cpp", "745197d9969091a00e3ed77f95b1e05bee921bfe", "7dd0ed196df93bc8963ea7b1ff2c3562a7a3ea56"),
               ("src/server/game/Scripting/ScriptDefines/PlayerScript.h", "0ae0bf094cb6ccdf052c40e735d8a0fef52b97c0", "b16dbc8dec9448bdb9913e01a4ec8d23e4129ff4"),
               ("src/server/game/Scripting/ScriptMgr.h", "8d8dc1a49a1199a3f4cbbbcee02b44ed8420372e", "f7564ecfabd597db24646214d4cd8393584ba07b"),
               ("src/server/scripts/Commands/cs_quest.cpp", "8f70636651739aae571bf589f82e60809621c1d1", "df7928d99326290f03330a4663cb09a80b942df5"),
-              ("src/server/game/Entities/Player/KillRewarder.cpp", "c840379533b99ae5ff0a6c4f852e0cd5757c1123", "d18f41865e425c0e3cb6e98faae3c9dd640bc834"),
+              ("src/server/game/Entities/Player/KillRewarder.cpp", "c840379533b99ae5ff0a6c4f852e0cd5757c1123", "f678827d86c5cfc8f8dd23207db84be6e24a0b78" if os.environ["PIN_ORIGIN"] == "13ccb06923b1b6c17879b9e0a7b84fc86e30f2ed" else "d18f41865e425c0e3cb6e98faae3c9dd640bc834"),
               ("src/server/game/Entities/Unit/Unit.cpp", "2005ef0f2fac16f488a9fbf797e577e6ae1d3623", "6ce0dcede5e2af6d7b8c57979c599254ebc87997"),
               ("src/server/scripts/Commands/cs_misc.cpp", "4c292ba7c4780b456485c99fa5385ed3d6eb5b83", "d3888b9a15814abf875f269748f353419d2f9d6e"),
           ]
@@ -857,7 +860,7 @@ jobs:
               "modules/mod-individual-progression/src/IndividualProgressionPlayer.cpp",
               "modules/mod-character-services/src/CharacterServices.cpp",
           ]
-          if os.environ["PIN_ORIGIN"] == "14f59505b97fb877ef03fd1a03fa1a6cf94e00e6" and os.environ["TEST_MODE"] == "origin":
+          if os.environ["PIN_ORIGIN"] in ("14f59505b97fb877ef03fd1a03fa1a6cf94e00e6", "13ccb06923b1b6c17879b9e0a7b84fc86e30f2ed") and os.environ["TEST_MODE"] == "origin":
               # Only changed accept path and direct observation/header consumers.
               origin_sources = [
                   "src/server/game/Handlers/QuestHandler.cpp",
