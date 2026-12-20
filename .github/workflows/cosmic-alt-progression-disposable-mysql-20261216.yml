@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "47912731e644b67998488f1faff2e6501da90375"
+                  assert pins["trustwriter"] == pins["core"] == "ae115b903289086dd5d4d29fcb3cded664150ad4"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "fb8b1a7bbdd5f2a09010534f06f6675c8ce1f5ba"
               if "trustcheck" in pins:
@@ -377,6 +377,7 @@ jobs:
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=3 AND revision=2 AND invalidate_audit=0x666978747572652D6E61746976652D7265736574 AND character_guid IN (72002,72003)')" = 2
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72003 AND account_id=43 AND state=1 AND revision=8 AND natural_revision=0')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72003')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72003 AND state=3 AND revision=2 AND credit_proof IS NULL AND credited_at IS NULL AND invalidate_audit=0x666978747572652d7465726d696e616c2d6e6f6e637265646974')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=0 AND scope_id=1 AND state=0 AND revision=6 AND allocation_domain=93')" = 1
 
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1 AND revision=2')" = 0
