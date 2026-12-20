@@ -823,6 +823,48 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryRe
 }
 
 template <class T>
+typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryCompleteTrustedOccurrenceOnce(
+    Acore::AltProgressionTrustedSave::RegisteredOccurrenceCompletion const& request,CharacterWriteToken questOwner)
+{
+    using Result=ExclusiveIdleResult;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    {
+        (void)request; (void)questOwner;
+        return Result::Unavailable;
+    }
+    else
+    {
+        auto plan=Acore::AltProgressionTrustedSave::BuildRegisteredOccurrenceCompletion(request);
+        if (!plan) return Result::Unavailable;
+        auto const& c=request.completed;
+        bool const quest=c.start.kind==1;
+        if (quest)
+        {
+            auto const& p=request.recipients.front().start;
+            if (!questOwner.guid || !questOwner.epoch || questOwner.guid!=p.guid || questOwner.epoch!=p.epoch)
+                return Result::Unavailable;
+        }
+        else if (questOwner.guid || questOwner.epoch) return Result::Unavailable;
+        auto transaction=BeginTransaction();
+        transaction->Append(plan->statement);
+        TrustedOccurrenceHold hold{c.start.domain,c.sequence,questOwner.epoch,questOwner.guid,
+            c.start.requestKey,c.start.canonicalStart};
+        for (auto const& r:request.recipients)
+            hold.originalRecipients.push_back({r.start.guid,r.start.epoch});
+        // Boss completion is shared: do not require leavers to retain an
+        // attached token. The exact durable original partition and reviewed
+        // native producer must prove the event; no individual grant here.
+        return ExclusiveIdleCore(plan->precondition,transaction,plan->committedProof,
+            [this,quest,questOwner,&hold] { return (!quest || _characterFence.OwnsLoad(questOwner)) &&
+                !_characterFence.RawSensitive() && PrepareTrustedOccurrenceWrite(hold); },
+            [this,&hold](Result outcome) {
+                if (outcome==Result::Uncertain)
+                    _trustedOccurrenceHolds.push_back(std::move(hold));
+            });
+    }
+}
+
+template <class T>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryCreditTrustedRecipientOnce(
     CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientCredit const& request)
 {

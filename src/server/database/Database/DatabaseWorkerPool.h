@@ -50,7 +50,7 @@ class ProducerConsumerQueue;
 class SQLOperation;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
-namespace Acore::AltProgressionTrustedSave { struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; }
+namespace Acore::AltProgressionTrustedSave { struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; }
 
 template <class T>
 class DatabaseWorkerPool
@@ -312,6 +312,13 @@ public:
     // uncertain registration; exact readback and reviewed recovery required.
     [[nodiscard]] ExclusiveIdleResult TryRegisterTrustedRecipientOnce(CharacterWriteToken token,
         Acore::AltProgressionTrustedSave::RecipientStart const& request);
+    // Shared boss completion has no single controlling recipient. Quest
+    // completion requires its sole original attached owner. Canonical
+    // native completion and complete registration proof remain mandatory
+    // before any actual gameplay caller can use this isolated candidate.
+    [[nodiscard]] ExclusiveIdleResult TryCompleteTrustedOccurrenceOnce(
+        Acore::AltProgressionTrustedSave::RegisteredOccurrenceCompletion const& request,
+        CharacterWriteToken questOwner = {});
     // Isolated recipient-credit recording, no native producer caller.
     // Requires the exact attached original owner and a completed occurrence.
     [[nodiscard]] ExclusiveIdleResult TryCreditTrustedRecipientOnce(CharacterWriteToken token,
@@ -411,6 +418,7 @@ private:
         uint64 domain,sequence,epoch;
         uint32 guid;
         std::string requestKey,canonicalStart;
+        std::vector<CharacterWriteToken> originalRecipients{};
     };
     std::vector<TrustedOccurrenceHold> _trustedOccurrenceHolds;
     [[nodiscard]] bool PrepareTrustedOccurrenceWrite(TrustedOccurrenceHold const& hold);

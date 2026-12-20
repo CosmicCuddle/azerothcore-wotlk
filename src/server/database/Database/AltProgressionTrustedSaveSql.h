@@ -240,6 +240,51 @@ namespace Acore::AltProgressionTrustedSave
             " AND attempt_id>0 AND "+RecipientGate(s)+" AND "+
             Exists("sequence_id="+Number(s.sequence)+" AND "+ExactStart(s.occurrence)+Started());
     }
+    struct RegisteredCompletionRecipient
+    {
+        RecipientStart start;
+        U64 attempt=0;
+    };
+    struct RegisteredOccurrenceCompletion
+    {
+        OccurrenceCompletion completed;
+        std::vector<RegisteredCompletionRecipient> recipients;
+    };
+    // Exact durable registration partition, NOT native participation or
+    // completion attestation. Include all original recipients, including
+    // those who left; individual terminal credit is determined separately.
+    inline std::optional<Step> BuildRegisteredOccurrenceCompletion(RegisteredOccurrenceCompletion const& x)
+    {
+        auto const& c=x.completed; auto const& s=c.start;
+        if (!BuildOccurrenceCompletion(c) || x.recipients.empty() ||
+            x.recipients.size()>40 || (s.kind==1 && x.recipients.size()!=1)) return std::nullopt;
+        auto scope="allocation_domain="+Number(s.domain)+" AND occurrence_sequence="+Number(c.sequence);
+        auto gate=Realm(s)+" AND (SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE "+
+            scope+")="+Number(x.recipients.size());
+        std::vector<U64> attempts;
+        std::vector<U32> owners;
+        for (auto const& r:x.recipients)
+        {
+            auto const& p=r.start;
+            if (!Valid(p) || !r.attempt || p.sequence!=c.sequence ||
+                ExactStart(p.occurrence)!=ExactStart(s) || c.completedAt<p.startedAt) return std::nullopt;
+            for (auto id:attempts) if (id==r.attempt) return std::nullopt;
+            for (auto id:owners) if (id==p.guid) return std::nullopt;
+            attempts.push_back(r.attempt); owners.push_back(p.guid);
+            gate+=" AND "+RecipientGate(p)+" AND "+AttemptExists("attempt_id="+Number(r.attempt)+
+                " AND "+ExactRecipientStart(p)+RecipientStarted())+
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(p.guid)+")";
+        }
+        auto identity="sequence_id="+Number(c.sequence)+" AND "+ExactStart(s);
+        auto pre=gate+" AND "+Exists(identity+Started());
+        auto statement="UPDATE ip_alt_trusted_occurrence SET state=1,revision=2,terminal_at="+
+            Number(c.completedAt)+",completion_proof="+Binary(c.exactProof)+
+            " WHERE "+identity+Started()+" AND "+gate;
+        auto post=gate+" AND "+Exists(identity+" AND state=1 AND revision=2 AND terminal_at="+
+            Number(c.completedAt)+" AND BINARY completion_proof="+Binary(c.exactProof)+" AND invalidate_audit IS NULL");
+        return Step{pre,statement,post};
+    }
+
     // Read-only inspection of the ORIGINAL registration identity after
     // a lost acknowledgement. No result authorises retry, credit, a new
     // allocation, admission, clearing a hold, or renewed trust.

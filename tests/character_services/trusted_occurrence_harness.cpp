@@ -122,7 +122,26 @@ static void Test()
     auto ca=T::BuildRecipientCredit(creditA);
     assert(ca && Submit(*ca)==R::PreconditionRejected); // occurrence not complete
     auto complete=T::BuildOccurrenceCompletion(done);
-    assert(complete && Submit(*complete)==R::VerifiedCommit);
+    {
+        T::RegisteredOccurrenceCompletion shared{done,{{a,aid},{b,bid},{noCredit,thirdId}}};
+        auto exact=T::BuildRegisteredOccurrenceCompletion(shared);
+        assert(complete && exact && Predicate(exact->precondition));
+        auto omitted=shared; omitted.recipients.pop_back();
+        auto incomplete=T::BuildRegisteredOccurrenceCompletion(omitted);
+        assert(incomplete && CharacterDatabase.TryCompleteTrustedOccurrenceOnce(omitted)==R::PreconditionRejected &&
+            Submit(*incomplete,true)==R::Uncertain);
+        auto stale=shared; ++stale.recipients.back().start.epoch;
+        assert(CharacterDatabase.TryCompleteTrustedOccurrenceOnce(stale)==R::PreconditionRejected);
+        auto duplicated=shared; duplicated.recipients.push_back(duplicated.recipients.front());
+        assert(!T::BuildRegisteredOccurrenceCompletion(duplicated));
+        assert(CharacterDatabase.TryCompleteTrustedOccurrenceOnce(shared,{a.guid,a.epoch})==R::Unavailable);
+        // No active player token is needed for a shared completion.
+        // Each exact original pending recipient remains unchanged.
+        assert(CharacterDatabase.TryCompleteTrustedOccurrenceOnce(shared)==R::VerifiedCommit &&
+            Predicate(exact->committedProof) &&
+            CharacterDatabase.TryCompleteTrustedOccurrenceOnce(shared)==R::PreconditionRejected);
+        std::puts("PASS shared typed completion exact original registration partition and replay; no individual credit");
+    }
     assert(Submit(*complete)==R::PreconditionRejected && Predicate(complete->committedProof));
     assert(Submit(*plan)==R::PreconditionRejected && !Lookup(s));
     auto staleCredit=creditA; staleCredit.start.accountRevision=4;
@@ -215,7 +234,13 @@ static void Test()
         auto attachedCredit=T::BuildRecipientCredit(qcredit,true);
         assert(attachedCredit && !Predicate(attachedCredit->precondition));
         assert(CharacterDatabase.TryCreditTrustedRecipientOnce(questOwner.token,qcredit)==R::PreconditionRejected);
-        assert(Submit(*qcp)==R::VerifiedCommit && Predicate(attachedCredit->precondition));
+        T::RegisteredOccurrenceCompletion questCompletion{qdone,{{qb,qaid}}};
+        assert(CharacterDatabase.TryCompleteTrustedOccurrenceOnce(questCompletion)==R::Unavailable);
+        assert(CharacterDatabase.TryCompleteTrustedOccurrenceOnce(questCompletion,oldOwner.token)==R::Unavailable);
+        assert(CharacterDatabase.TryCompleteTrustedOccurrenceOnce(questCompletion,questOwner.token)==R::VerifiedCommit &&
+            Predicate(attachedCredit->precondition));
+        assert(CharacterDatabase.TryCompleteTrustedOccurrenceOnce(questCompletion,questOwner.token)==R::PreconditionRejected);
+        std::puts("PASS quest typed completion requires exact attached original owner");
         auto staleCredit=qcredit; staleCredit.start.epoch=oldOwner.token.epoch;
         assert(CharacterDatabase.TryCreditTrustedRecipientOnce(oldOwner.token,staleCredit)==R::Unavailable);
         auto foreignCreditOwner=CharacterDatabase.AdmitCharacterLoad(72003);
@@ -981,6 +1006,11 @@ static void TestAbandonedOccurrenceRecovery()
     {
         T::RecipientCredit heldCredit{recipient,{start,id,201,"fixture-held-completion"},attempt,202,"fixture-held-credit"};
         assert(T::BuildRecipientCredit(heldCredit,true));
+        T::RegisteredOccurrenceCompletion heldCompletion{heldCredit.completed,{{recipient,attempt}}};
+        auto heldPlan=T::BuildRegisteredOccurrenceCompletion(heldCompletion);
+        assert(heldPlan && Predicate(heldPlan->precondition));
+        assert(CharacterDatabase.TryCompleteTrustedOccurrenceOnce(heldCompletion)==R::Unavailable);
+
         // The held occurrence is refused at authorization, before even
         // checking the not-yet-completed durable occurrence predicate.
         assert(CharacterDatabase.TryCreditTrustedRecipientOnce(owner.token,heldCredit)==R::Unavailable);
