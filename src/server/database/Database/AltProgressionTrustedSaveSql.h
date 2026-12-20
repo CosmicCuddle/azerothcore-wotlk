@@ -670,7 +670,7 @@ namespace Acore::AltProgressionTrustedSave
         bool sourceAlreadyPersisted=false;
     };
     inline std::optional<SettlementPlan> BuildRecipientSettlementImpl(Settlement const& x,
-        bool nativeRewardRows,bool sourceAlreadyPersisted)
+        bool nativeRewardRows,bool sourceAlreadyPersisted,std::string* durableDataProof=nullptr)
     {
         auto const& c=x.credit; auto const& s=c.start; auto const& o=s.occurrence;
         auto pending=BuildRecipientCredit(c);
@@ -772,8 +772,12 @@ namespace Acore::AltProgressionTrustedSave
             Number(o.eventId)+" AND origin_version=1 AND BINARY origin_key="+key+" AND observed_at="+
             Number(c.creditedAt)+" AND attempt_id="+Number(c.attempt)+" AND allocation_domain="+
             Number(o.domain)+" AND occurrence_sequence="+Number(s.sequence)+")";
-        auto post=RecipientGate(s)+" AND "+PersistedSource(s)+" AND "+completed+" AND "+ScopeNatural(s,next)+
-            " AND "+head(next)+" AND "+settled+" AND "+events(ordinal)+" AND "+exactEvent;
+        // Immutable effect evidence is reused for offline reconciliation;
+        // the active-gate proof remains mandatory for live acknowledgement.
+        auto dataProof=PersistedSource(s)+" AND "+completed+" AND "+head(next)+" AND "+
+            settled+" AND "+events(ordinal)+" AND "+exactEvent;
+        if (durableDataProof) *durableDataProof=dataProof;
+        auto post=RecipientGate(s)+" AND "+ScopeNatural(s,next)+" AND "+dataProof;
         if (nativeRewardRows)
         {
             auto noPurchase=" AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(s.guid)+")";
@@ -808,10 +812,8 @@ namespace Acore::AltProgressionTrustedSave
     {
         Step prepare, finish;
     };
-    inline std::optional<DurableSettlementIntentPlan> BuildDurableSettlementIntent(NativeSourceMarkerSave const& x)
+    inline std::optional<std::string> SettlementIntentPayload(NativeSourceMarkerSave const& x)
     {
-        auto effect=BuildNativeSourceMarkerSettlement(x);
-        if (!effect) return std::nullopt;
         auto const& v=x.settlement; auto const& c=v.credit;
         auto const& s=c.start; auto const& o=s.occurrence;
         std::string payload="IPSI1";
@@ -831,12 +833,20 @@ namespace Acore::AltProgressionTrustedSave
         number(v.naturalRevision); number(v.previousHeadRevision); number(v.settledAt);
         number(v.previousEvents); number(x.sourceAlreadyPersisted?1:0);
         if (payload.size()>16384) return std::nullopt;
+        return payload;
+    }
+    inline std::optional<DurableSettlementIntentPlan> BuildDurableSettlementIntent(NativeSourceMarkerSave const& x)
+    {
+        auto effect=BuildNativeSourceMarkerSettlement(x);
+        auto payload=SettlementIntentPayload(x);
+        if (!effect || !payload) return std::nullopt;
+        auto const& c=x.settlement.credit; auto const& s=c.start; auto const& o=s.occurrence;
         auto table=std::string("ip_alt_settlement_intent");
         auto key="allocation_domain="+Number(o.domain)+" AND attempt_id="+Number(c.attempt);
         auto exact=key+" AND occurrence_sequence="+Number(s.sequence)+" AND character_guid="+Number(s.guid)+
             " AND account_id="+Number(s.account)+" AND preparation_epoch="+Number(s.epoch)+
             " AND BINARY request_key="+Binary(o.requestKey)+" AND BINARY canonical_start="+Binary(o.canonicalStart)+
-            " AND BINARY intent_payload="+Binary(payload);
+            " AND BINARY intent_payload="+Binary(*payload);
         auto exists=[&](std::string const& where){return "EXISTS (SELECT 1 FROM "+table+" WHERE "+where+")";};
         auto before=effect->precondition+" AND NOT "+exists(key);
         auto pending=exists(exact+" AND state=0");
@@ -846,7 +856,7 @@ namespace Acore::AltProgressionTrustedSave
             "request_key,canonical_start,intent_payload,state) SELECT CASE WHEN ("+before+") THEN "+
             Number(o.domain)+" ELSE 0 END,"+Number(c.attempt)+","+Number(s.sequence)+","+Number(s.guid)+","+
             Number(s.account)+","+Number(s.epoch)+","+Binary(o.requestKey)+","+Binary(o.canonicalStart)+","+
-            Binary(payload)+",0";
+            Binary(*payload)+",0";
         auto finish=effect->committedProof+" AND "+pending;
         auto update="UPDATE "+table+" SET state=1 WHERE "+exact+" AND state=0 AND "+effect->committedProof;
         return DurableSettlementIntentPlan{{before,insert,pending},

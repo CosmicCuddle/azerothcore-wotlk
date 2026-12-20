@@ -322,4 +322,104 @@ namespace Acore::AltProgressionTrustedSave
             Number(x.attempt)+" AND recovery_at="+Number(x.at)+" AND BINARY recovery_audit="+Binary(x.audit);
         return SettlementPlan{pre,both+" AND "+intentExists(retained),{invalidate,abort,finish}};
     }
+
+    // IPSI1 is the original immutable write-ahead payload, not a new
+    // settlement request. Reject noncanonical, truncated, and trailing data.
+    inline std::optional<NativeSourceMarkerSave> DecodeSettlementIntent(std::string_view bytes)
+    {
+        if (bytes.size()>16384 || bytes.substr(0,5)!="IPSI1") return std::nullopt;
+        auto original=bytes; bytes.remove_prefix(5);
+        auto parse=[](std::string_view v,U64& n)
+        {
+            if (v.empty() || (v.size()>1 && v.front()=='0')) return false;
+            auto r=std::from_chars(v.data(),v.data()+v.size(),n);
+            return r.ec==std::errc{} && r.ptr==v.data()+v.size();
+        };
+        auto take=[&](std::string& value,std::size_t limit)
+        {
+            auto colon=bytes.find(':'); U64 n=0;
+            if (colon==std::string_view::npos || !parse(bytes.substr(0,colon),n) ||
+                n>limit || n>bytes.size()-colon-1) return false;
+            bytes.remove_prefix(colon+1);
+            value=std::string(bytes.substr(0,static_cast<std::size_t>(n)));
+            bytes.remove_prefix(static_cast<std::size_t>(n)); return true;
+        };
+        auto number=[&](auto& n)
+        {
+            std::string raw; U64 value=0;
+            using N=std::decay_t<decltype(n)>;
+            if (!take(raw,20) || !parse(raw,value) || value>std::numeric_limits<N>::max()) return false;
+            n=static_cast<N>(value);return true;
+        };
+        NativeSourceMarkerSave x;
+        auto& v=x.settlement; auto& c=v.credit;auto& s=c.start;auto& o=s.occurrence;
+        U8 source=0;
+        if (!number(o.domain) || !number(o.realmRevision) || !number(o.startedAt) ||
+            !number(o.policyVersion) || !number(o.eventId) || !number(o.route) || !number(o.stage) ||
+            !number(o.kind) || !take(o.requestKey,128) || !take(o.canonicalStart,1024) ||
+            !number(s.sequence) || !number(s.generation) || !number(s.generationRevision) ||
+            !number(s.commissionedAt) || !number(s.epoch) || !number(s.accountRevision) ||
+            !number(s.characterRevision) || !number(s.startedAt) || !number(s.guid) || !number(s.account) ||
+            !number(s.baselineVersion) || !take(s.baseline,2048) || !take(s.commissionAudit,128) ||
+            !take(s.freshStart,2048) || !number(c.completed.completedAt) || !take(c.completed.exactProof,2048) ||
+            !number(c.attempt) || !number(c.creditedAt) || !take(c.exactCredit,2048) ||
+            !number(v.naturalRevision) || !number(v.previousHeadRevision) || !number(v.settledAt) ||
+            !number(v.previousEvents) || !number(source) || source>1 || !bytes.empty()) return std::nullopt;
+        c.completed.start=o;c.completed.sequence=s.sequence;x.sourceAlreadyPersisted=source==1;
+        if (!BuildNativeSourceMarkerSettlement(x)) return std::nullopt;
+        auto encoded=SettlementIntentPayload(x);
+        return encoded && *encoded==original?std::optional<NativeSourceMarkerSave>{std::move(x)}:std::nullopt;
+    }
+
+    struct SettlementRecoveryConfirmed
+    {
+        ScopeSnapshot realm,account,character;
+        GenerationSnapshot generation;
+        std::string originalPayload;
+        U64 at=0;
+        std::string audit;
+    };
+
+    // Offline explicit audited disposition of an ALREADY committed effect.
+    // It neither runs the settlement again nor reconstructs original ACK.
+    // Exact current head/reward/event/attempt/completion evidence must match
+    // the retained payload. Partial/missing/revoked/advanced/changed effects
+    // remain blocked. External writer exclusion and operator authorization
+    // are separate mandatory prerequisites; no live caller.
+    inline std::optional<Step> BuildSettlementRecoveryConfirmed(SettlementRecoveryConfirmed const& x)
+    {
+        auto decoded=DecodeSettlementIntent(x.originalPayload);
+        if (!decoded || x.audit.empty() || x.audit.size()>128) return std::nullopt;
+        auto const& v=decoded->settlement;auto const& credit=v.credit;auto const& s=credit.start;auto const& o=s.occurrence;
+        auto const& r=x.realm;auto const& a=x.account;auto const& c=x.character;auto const& g=x.generation;
+        if (!Valid(r) || r.kind!=0 || r.state!=0 || !r.domain || *r.domain!=o.domain ||
+            r.revision<=o.realmRevision || !Valid(a) || a.kind!=1 || a.id!=s.account ||
+            a.state!=1 || a.revision!=s.accountRevision || !SuspendedOwner(c,g) ||
+            c.id!=s.guid || c.account!=s.account || c.revision<=s.characterRevision ||
+            c.naturalRevision!=v.naturalRevision+1 || g.id!=s.generation || g.state!=1 ||
+            g.revision!=s.generationRevision || g.policy!=o.policyVersion ||
+            g.baselineVersion!=s.baselineVersion || g.baseline!=s.baseline ||
+            g.commissionAudit!=s.commissionAudit || g.commissionedAt!=s.commissionedAt ||
+            x.at<r.changedAt || x.at<a.changedAt || x.at<c.changedAt || x.at<v.settledAt)
+            return std::nullopt;
+        std::string dataProof;
+        if (!BuildRecipientSettlementImpl(v,true,decoded->sourceAlreadyPersisted,&dataProof) || dataProof.empty())
+            return std::nullopt;
+        auto exact="allocation_domain="+Number(o.domain)+" AND attempt_id="+Number(credit.attempt)+
+            " AND occurrence_sequence="+Number(s.sequence)+" AND character_guid="+Number(s.guid)+
+            " AND account_id="+Number(s.account)+" AND preparation_epoch="+Number(s.epoch)+
+            " AND BINARY request_key="+Binary(o.requestKey)+" AND BINARY canonical_start="+Binary(o.canonicalStart)+
+            " AND BINARY intent_payload="+Binary(x.originalPayload);
+        auto exists=[](std::string const& w){return "EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE "+w+")";};
+        auto gate=ScopeExists(r)+" AND "+ScopeExists(a)+" AND "+ScopeExists(c)+
+            " AND EXISTS (SELECT 1 FROM ip_alt_trust_generation WHERE "+ExactOpenGeneration(g)+")"+
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid="+Number(s.guid)+" AND account="+Number(s.account)+" AND deleteDate IS NULL)"+
+            " AND NOT EXISTS (SELECT 1 FROM characters WHERE online<>0)"+
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation) AND "+dataProof;
+        auto pending=exact+" AND state=0 AND recovery_at IS NULL AND recovery_audit IS NULL";
+        auto terminal=exact+" AND state=2 AND recovery_at="+Number(x.at)+" AND BINARY recovery_audit="+Binary(x.audit);
+        auto sql="UPDATE ip_alt_settlement_intent SET state=2,recovery_at="+Number(x.at)+
+            ",recovery_audit="+Binary(x.audit)+" WHERE "+pending+" AND "+gate;
+        return Step{gate+" AND "+exists(pending),sql,gate+" AND "+exists(terminal)};
+    }
 }

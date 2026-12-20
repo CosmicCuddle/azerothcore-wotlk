@@ -1620,6 +1620,7 @@ int main(int argc,char** argv)
     bool const inspectPending=argc==3 && std::string_view(argv[2])=="--inspect-suspended-intent";
     bool const failFinalization=argc==3 && std::string_view(argv[2])=="--fail-finalization";
     bool const inspectFailed=argc==3 && std::string_view(argv[2])=="--inspect-failed-finalization";
+    bool const recoverSettlement=argc==3 && std::string_view(argv[2])=="--recover-committed-settlement";
     bool const failPrepare=argc==3 && std::string_view(argv[2])=="--fail-prepare";
     bool const earlierSource=argc==3 && std::string_view(argv[2])=="--earlier-source";
     bool const allocationPending=argc==3 && std::string_view(argv[2])=="--allocation-pending";
@@ -1629,7 +1630,7 @@ int main(int argc,char** argv)
     bool const disposeEffect=argc==3 && std::string_view(argv[2])=="--dispose-allocation-effect-pending";
     bool const lifecycleAllocation=argc==3 && std::string_view(argv[2])=="--lifecycle-allocation";
     bool const lifecycleSettlement=argc==3 && std::string_view(argv[2])=="--lifecycle-settlement";
-    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !failPrepare && !earlierSource && !allocationPending && !inspectAllocation && !allocationEffect && !inspectEffect && !disposeEffect && !lifecycleAllocation && !lifecycleSettlement) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !recoverSettlement && !failPrepare && !earlierSource && !allocationPending && !inspectAllocation && !allocationEffect && !inspectEffect && !disposeEffect && !lifecycleAllocation && !lifecycleSettlement) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
@@ -1732,6 +1733,69 @@ int main(int argc,char** argv)
         std::puts("PASS retained allocation inventory original payload, missing occurrence and transferred malformed record; no clearance");
         assert(!IndividualProgressionForwardOffer::CaptureBound(query,176003,72104,72104,1,1,false));
         std::puts("PASS retained allocation blocks drained startup and domain rotation in current/fresh process; no clearance");
+        CharacterDatabase.Close(); MySQL::Library_End(); return 0;
+    }
+    if (recoverSettlement)
+    {
+        auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+        auto raw=query("SELECT intent_payload FROM ip_alt_settlement_intent WHERE state=0");
+        assert(raw && raw->GetRowCount()==1 && !raw->Fetch()[0].IsNull());
+        auto payload=raw->Fetch()[0].Get<std::string>();
+        auto original=T::DecodeSettlementIntent(payload);
+        assert(original && T::SettlementIntentPayload(*original)==payload);
+        for (std::size_t n=0;n<payload.size();++n)
+            assert(!T::DecodeSettlementIntent(std::string_view(payload).substr(0,n)));
+        assert(!T::DecodeSettlementIntent(payload+"x"));
+        auto bad=payload; bad.insert(5,"0");assert(!T::DecodeSettlementIntent(bad));
+        auto const& s=original->settlement.credit.start;
+        assert(s.guid==72002 && s.account==42);
+        T::ScopeSnapshot realm{0,1,1,0,4,0,89,91,"fixture-domain","synthetic"};
+        T::ScopeSnapshot account{1,1,42,42,5,0,89,std::nullopt,"fixture-account","synthetic"};
+        T::ScopeSnapshot character{2,1,72002,42,7,3,89,std::nullopt,"fixture-b","synthetic"};
+        T::GenerationSnapshot generation{102,1,90,72002,42,1,1,1,s.baseline,s.commissionAudit,std::nullopt,std::nullopt};
+        T::SettlementRecoveryConfirmed recovery{realm,account,character,generation,payload,203,"fixture-confirmed-settlement"};
+        assert(!T::BuildSettlementRecoveryConfirmed(recovery));
+        auto suspend=[](T::ScopeSnapshot& x,T::U64 at,std::string const& audit)
+        {
+            auto plan=T::BuildScopeSuspension({x,at,audit,"synthetic"});
+            assert(plan && Submit(*plan)==R::VerifiedCommit);
+            x.state=0;++x.revision;x.changedAt=at;x.audit=audit;
+        };
+        suspend(realm,201,"fixture-settlement-realm-pause");
+        suspend(character,202,"fixture-settlement-character-pause");
+        recovery.realm=realm;recovery.character=character;
+        auto plan=T::BuildSettlementRecoveryConfirmed(recovery);
+        assert(plan && Predicate(plan->precondition));
+        auto wrong=recovery;wrong.originalPayload+="x";assert(!T::BuildSettlementRecoveryConfirmed(wrong));
+        // An exact valid payload with changed credit cannot match original.
+        auto altered=*original;altered.settlement.credit.exactCredit+="x";
+        wrong=recovery;wrong.originalPayload=*T::SettlementIntentPayload(altered);
+        auto stale=T::BuildSettlementRecoveryConfirmed(wrong);
+        assert(stale && Submit(*stale)==R::PreconditionRejected);
+        // An actual changed source row prevents reconciliation. Restore
+        // only this deliberately injected disposable fixture drift.
+        T::Step drift{
+            "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=1)",
+            "UPDATE character_queststatus_rewarded SET active=0 WHERE guid=72002 AND quest=8743 AND active=1",
+            "EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=0)"};
+        assert(Submit(drift)==R::VerifiedCommit && Submit(*plan)==R::PreconditionRejected);
+        assert(Submit({drift.committedProof,"UPDATE character_queststatus_rewarded SET active=1 WHERE guid=72002 AND quest=8743 AND active=0",drift.precondition})==R::VerifiedCommit);
+        assert(Predicate(plan->precondition));
+        assert(Submit(*plan)==R::VerifiedCommit && Predicate(plan->committedProof) &&
+            Submit(*plan)==R::PreconditionRejected);
+        auto inventory=T::InspectPendingSettlements(query);
+        assert(inventory.available && inventory.rows.empty());
+        auto view=T::InspectStartupRecovery(query);
+        // A separate credited attempt on A may still need resolution.
+        assert(view.state==T::StartupRecoveryState::SuspendedUnresolved &&
+            !view.pendingSettlementIntents && view.creditedAttempts==1);
+        assert(Predicate("(SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=2 AND recovery_at=203"
+            " AND BINARY recovery_audit='fixture-confirmed-settlement')=1"
+            " AND (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"
+            " AND (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=3 AND revoked=0)=1"
+            " AND (SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004) AND active=1)=2"
+            " AND (SELECT COUNT(*) FROM characters WHERE money=1000)=2"));
+        std::puts("PASS audited already committed settlement recovery; exact effect, drift refusal, no replay or original acknowledgement");
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
     if (inspectFailed)
