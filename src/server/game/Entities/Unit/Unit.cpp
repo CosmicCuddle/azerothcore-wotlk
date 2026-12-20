@@ -13663,6 +13663,8 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
     // find player: owner of controlled `this` or `this` itself maybe
     Player* player = killer ? killer->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
     Creature* creature = victim->ToCreature();
+    Acore::AltProgressionNaturalOrigin::CthunDeathScope cthunCredit(
+        creature && creature->GetEntry()==15727 ? victim : nullptr);
 
     bool isRewardAllowed = true;
     if (creature)
@@ -13761,7 +13763,18 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
             }
         }
 
-        player->RewardPlayerAndGroupAtKill(victim, false);
+        {
+            namespace N=Acore::AltProgressionNaturalOrigin;
+            Player* actor=killer ? killer->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+            auto* actorSession=actor ? actor->GetSession() : nullptr;
+            bool const privileged=actor && (actor->IsGameMaster() ||
+                (actorSession && actorSession->GetSecurity()!=SEC_PLAYER));
+            bool const normal=actorSession && !actorSession->IsHeadless() && !privileged;
+            // Context covers exactly this native reward call. It describes
+            // immediate credit only, not canonical encounter history.
+            N::RewardScope origin(victim,player,normal,privileged);
+            player->RewardPlayerAndGroupAtKill(victim, false);
+        }
     }
 
     // Do KILL and KILLED procs. KILL proc is called only for the unit who landed the killing blow (and its owner - for pets and totems) regardless of who tapped the victim
@@ -13898,6 +13911,15 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
         {
             ai->JustDied(killer);
         }
+
+        if (auto const* credits=cthunCredit.Completed())
+            for (auto const& row:*credits)
+                if (Player* recipient=ObjectAccessor::GetPlayer(*creature,ObjectGuid(row.rawGuid)))
+                    if (recipient->IsInWorld() && recipient->GetGUID().GetCounter()==row.credit.guid &&
+                        recipient->GetSession() && recipient->GetSession()->GetAccountId()==row.credit.account &&
+                        !recipient->GetSession()->IsHeadless() && recipient->GetSession()->GetSecurity()==SEC_PLAYER &&
+                        !recipient->IsGameMaster())
+                        sScriptMgr->OnPlayerAltNaturalOriginObservation(recipient,row.credit);
 
         if (TempSummon* summon = creature->ToTempSummon())
         {
