@@ -118,4 +118,30 @@ int main()
     assert(!IsOrdinaryPathCandidate(acceptance) && !MayCertify(acceptance));
     changed=completed; changed.credit=acceptance;
     assert(!PendingShapeMatches(trust,attempt,changed,1));
+    // Source-reviewed Nokhor route: exact zero-to-one actual objective delta,
+    // scoped recipient/victim match; still an observation, not certification.
+    int recipient=0, stranger=0;
+    assert(IsNokhorCredit(108744,15818,15818,0,0,1,1));
+    assert(!IsNokhorCredit(108744,15818,999,0,0,1,1));
+    assert(!IsNokhorCredit(108744,15818,15818,1,0,1,1));
+    assert(!IsNokhorCredit(108744,15818,15818,0,1,2,2));
+    {
+        QuestCreditScope scope(&recipient,55,Path::RewardedCreatureKill);
+        QuestCreditScope::Record(&stranger,55,108744,15818,15818,0,0,1,1);
+        QuestCreditScope::Record(&recipient,56,108744,15818,15818,0,0,1,1);
+        assert(!scope.Facts());
+        {
+            QuestCreditScope inner(&recipient,55,Path::AdministrativeKill);
+            QuestCreditScope::Record(&recipient,55,108744,15818,15818,0,0,1,1);
+            assert(!inner.Facts() && !scope.Facts());
+        }
+        QuestCreditScope::Record(&recipient,55,108744,15818,15818,0,0,1,1);
+        assert(scope.Facts() && scope.Facts()->currentCount==1);
+    }
+    auto credit=q;
+    credit.path=Path::RewardedQuestKillCredit;
+    credit.milestoneId=108744;
+    credit.sourceEntry=15818;
+    credit.questKill=QuestKillFacts{15818,0,0,1,1};
+    assert(!IsOrdinaryPathCandidate(credit) && !MayCertify(credit));
 }

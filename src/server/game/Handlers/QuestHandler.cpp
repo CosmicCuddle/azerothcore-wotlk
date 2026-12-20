@@ -176,6 +176,7 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& recvData)
                 accepted={N::Path::ClientQuestAccept,N::Kind::Quest,_player->GetGUID().GetCounter(),
                     GetAccountId(),questId,object->GetGUID().GetRawValue(),
                     _player->GetMapId(),_player->GetInstanceId(),true,false,{}};
+                accepted.sourceEntry=object->GetEntry();
                 auto& facts=accepted.questAccept.emplace();
                 facts.priorStatusAbsent=_player->GetQuestStatus(questId)==QUEST_STATUS_NONE;
                 facts.priorLogAbsent=_player->FindQuestSlot(questId)>=MAX_QUEST_LOG_SIZE;

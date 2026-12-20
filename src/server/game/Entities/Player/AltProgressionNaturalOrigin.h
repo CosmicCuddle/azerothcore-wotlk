@@ -11,7 +11,7 @@ namespace Acore::AltProgressionNaturalOrigin
 {
     enum class Path : std::uint8_t
     {
-        Unknown, ClientQuestTurnIn, AdministrativeQuestReward, RewardedCreatureKill, AdministrativeKill, ClientQuestAccept
+        Unknown, ClientQuestTurnIn, AdministrativeQuestReward, RewardedCreatureKill, AdministrativeKill, ClientQuestAccept, RewardedQuestKillCredit
     };
     enum class Kind : std::uint8_t { Quest, Encounter };
     // Raw facts at the validated manual accept boundary. They are not a
@@ -27,6 +27,48 @@ namespace Acore::AltProgressionNaturalOrigin
         std::array<std::uint32_t,4> requiredNpcOrGoCounts{},npcOrGoCreditAfter{};
         bool reputationObjective=false,moneyObjective=false,sourceSpell=false;
     };
+    struct QuestKillFacts
+    {
+        std::uint32_t creatureEntry=0;
+        std::uint8_t objectiveIndex=0;
+        std::uint32_t previousCount=0,currentCount=0,requiredCount=0;
+    };
+    // Only the source-reviewed representative route, not a global rule.
+    constexpr bool IsNokhorCredit(std::uint32_t quest,std::uint32_t entry,
+        std::uint32_t actualEntry,std::uint8_t objective,std::uint32_t before,
+        std::uint32_t after,std::uint32_t required)
+    {
+        return quest==108744 && entry==15818 && actualEntry==15818 &&
+            objective==0 && before==0 && after==1 && required==1;
+    }
+    // Bounded correlation of the exact direct native credit call. No
+    // assertion of fresh attempt, canonical spawn or intervention history.
+    class QuestCreditScope
+    {
+        inline static thread_local QuestCreditScope* current=nullptr;
+        QuestCreditScope* const previous=current;
+        void const* const recipient;
+        std::uint64_t const victimGuid;
+        bool const ordinary;
+        std::optional<QuestKillFacts> facts;
+    public:
+        QuestCreditScope(void const* r,std::uint64_t v,Path path)
+            :recipient(r),victimGuid(v),ordinary(path==Path::RewardedCreatureKill)
+        { current=this; }
+        ~QuestCreditScope() { current=previous; }
+        QuestCreditScope(QuestCreditScope const&)=delete;
+        QuestCreditScope& operator=(QuestCreditScope const&)=delete;
+        static void Record(void const* r,std::uint64_t v,std::uint32_t quest,
+            std::uint32_t entry,std::uint32_t actualEntry,std::uint8_t objective,
+            std::uint32_t before,std::uint32_t after,std::uint32_t required)
+        {
+            if (current && current->ordinary && r && v && current->recipient==r &&
+                current->victimGuid==v && !current->facts &&
+                IsNokhorCredit(quest,entry,actualEntry,objective,before,after,required))
+                current->facts=QuestKillFacts{actualEntry,objective,before,after,required};
+        }
+        std::optional<QuestKillFacts> Facts() const { return facts; }
+    };
     struct Observation
     {
         Path path=Path::Unknown;
@@ -36,6 +78,8 @@ namespace Acore::AltProgressionNaturalOrigin
         std::uint32_t map=0,instance=0;
         bool normalRecipient=false,recipientEligible=false;
         std::optional<QuestAcceptFacts> questAccept{};
+        std::uint32_t sourceEntry=0;
+        std::optional<QuestKillFacts> questKill{};
     };
     constexpr bool IsQuestMilestone(std::uint32_t id)
     {

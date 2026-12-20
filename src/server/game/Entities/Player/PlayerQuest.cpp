@@ -704,6 +704,7 @@ void Player::RewardQuestWithOrigin(Quest const* quest, uint32 reward, Object* qu
             GetSession()?GetSession()->GetAccountId():0,quest_id,
             questGiver?questGiver->GetGUID().GetRawValue():0,GetMapId(),GetInstanceId(),
             GetSession() && !GetSession()->IsHeadless() && GetSession()->GetSecurity()==SEC_PLAYER && !IsGameMaster(),false};
+        observation.sourceEntry=questGiver?questGiver->GetEntry():0;
     }
 
     for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
@@ -2091,6 +2092,12 @@ void Player::KilledMonsterCredit(uint32 entry, ObjectGuid guid)
                         if (curkillcount < reqkillcount)
                         {
                             q_status.CreatureOrGOCount[j] = curkillcount + addkillcount;
+                            // Raw actual counter increment for the bounded
+                            // reviewed quest route; no behavior/authority change.
+                            if (questid==108744 && guid)
+                                Acore::AltProgressionNaturalOrigin::QuestCreditScope::Record(
+                                    this,guid.GetRawValue(),questid,entry,real_entry,j,
+                                    curkillcount,q_status.CreatureOrGOCount[j],reqkillcount);
 
                             m_QuestStatusSave[questid] = true;
 

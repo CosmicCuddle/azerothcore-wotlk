@@ -203,9 +203,27 @@ void KillRewarder::_RewardKillCredit(Player* player)
     if (!_group || player->IsAlive() || !player->GetCorpse())
         if (Creature* target = _victim->ToCreature())
         {
-            player->KilledMonster(target->GetCreatureTemplate(), target->GetGUID());
-            player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE_TYPE, target->GetCreatureType(), 1, target);
             namespace N=Acore::AltProgressionNaturalOrigin;
+            auto const path=N::RewardScope::Match(_victim,_killer);
+            std::optional<N::QuestKillFacts> questCredit;
+            {
+                N::QuestCreditScope creditScope(player,target->GetGUID().GetRawValue(),path);
+                player->KilledMonster(target->GetCreatureTemplate(), target->GetGUID());
+                questCredit=creditScope.Facts();
+            }
+            if (questCredit && target->GetEntry()==15818 && target->GetMapId()==1 && !target->GetInstanceId())
+            {
+                auto* session=player->GetSession();
+                N::Observation observation{N::Path::RewardedQuestKillCredit,N::Kind::Quest,
+                    player->GetGUID().GetCounter(),session?session->GetAccountId():0,108744,
+                    target->GetGUID().GetRawValue(),target->GetMapId(),target->GetInstanceId(),
+                    session && !session->IsHeadless() && session->GetSecurity()==SEC_PLAYER && !player->IsGameMaster(),
+                    player->IsAtLootRewardDistance(target)};
+                observation.sourceEntry=target->GetEntry();
+                observation.questKill=questCredit;
+                sScriptMgr->OnPlayerAltNaturalOriginObservation(player,observation);
+            }
+            player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE_TYPE, target->GetCreatureType(), 1, target);
             if (N::IsBossMilestone(target->GetEntry()))
             {
                 auto* session=player->GetSession();
