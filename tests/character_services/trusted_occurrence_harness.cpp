@@ -2,6 +2,7 @@
 #include "AltProgressionTrustedSaveSql.h"
 #include "IndividualProgressionForwardCommissionSql.h"
 #include "IndividualProgressionForwardReadSql.h"
+#include "IndividualProgressionForwardAssertionSql.h"
 #include "DatabaseEnv.h"
 #include "QueryResult.h"
 #include "Field.h"
@@ -201,6 +202,20 @@ static void Test()
     assert(gate!=missingGateRows.end());
     missingGateRows.erase(gate);
     assert(!S::Decode(72001,42,1,1,std::move(missingGateRows)));
+    namespace A=IndividualProgressionForwardAssertion;
+    auto exactBefore=A::Build(72001,42,1,1,*before);
+    assert(exactBefore && Predicate(*exactBefore));
+    assert(!A::Build(72001,43,1,1,*before));
+    auto changedBytes=*before;
+    auto creditRow=std::find_if(changedBytes.rows.begin(),changedBytes.rows.end(),[](auto const& row)
+    {return row[0] && *row[0]=="5" && row[20] && !row[20]->empty();});
+    assert(creditRow!=changedBytes.rows.end());
+    creditRow->at(20)->back()=creditRow->at(20)->back()=='0'?'1':'0';
+    auto different=A::Build(72001,42,1,1,changedBytes);
+    assert(different && !Predicate(*different));
+    auto duplicate=*before;
+    duplicate.rows.insert(duplicate.rows.begin(),duplicate.rows.front());
+    assert(!A::Build(72001,42,1,1,duplicate));
     // Suspend A before a hypothetical administrative intervention.
     T::ScopeSnapshot scopeA{2,1,72001,42,6,1,89,std::nullopt,"fixture-a","synthetic"};
     T::ScopeSnapshot scopeB{2,1,72002,42,7,3,89,std::nullopt,"fixture-b","synthetic"};
@@ -211,6 +226,7 @@ static void Test()
     auto sp=T::BuildScopeSuspension(suspend);
     assert(sp && Submit(*sp)==R::VerifiedCommit && Submit(*sp)==R::PreconditionRejected);
     assert(!Predicate(T::RecipientGate(a)) && Predicate(T::RecipientGate(b)));
+    assert(!Predicate(*exactBefore));
     assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72001 AND state=1)=1"));
     assert(SubmitSettlement(*sa)==R::PreconditionRejected);
 
@@ -270,6 +286,9 @@ static void Test()
     assert(after->evidence.characters[1].heads[0].natural.revoked &&
         after->evidence.characters[1].heads[0].events.size()==2 &&
         after->evidence.characters[1].legacy->revision==9);
+    auto exactAfter=A::Build(72001,42,1,1,*after);
+    assert(exactAfter && Predicate(*exactAfter) && !Predicate(*exactBefore));
+    std::puts("PASS exact forward snapshot predicate, binary proof mutation, duplicate refusal and stale gate/history refusal");
     std::puts("PASS real six-table ResultSet, independent binary evidence, shared occurrence, retained revoked history, stale snapshot and missing gate refusal");
     std::fflush(stdout);
     // Commission an exact clean baseline, while keeping the character
@@ -320,6 +339,8 @@ static void Test()
     assert(fresh && fresh->evidence.characters[0].generations.size()==2 &&
         fresh->evidence.characters[0].scope.state==0 && fresh->evidence.characters[0].heads.empty());
     assert(fresh->evidence.characters[0].generations.back().baseline==*C::Encode(baseline));
+    auto exactFresh=A::Build(72001,42,1,1,*fresh);
+    assert(exactFresh && Predicate(*exactFresh) && !Predicate(*exactAfter));
     std::puts("PASS exact clean-start commissioning, stale/active objective refusal, rollback and replay refusal, scope remains suspended; synthetic only");
 }
 int main(int argc,char** argv)
