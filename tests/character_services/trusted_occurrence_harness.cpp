@@ -1168,6 +1168,47 @@ static void TestNokhorRouteRead()
     assert(Submit(cleanup)==R::VerifiedCommit && Predicate(*exactActive));
     assert(Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=72003) AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=72003)"));
     std::puts("PASS exact eight-quest Nokhor prerequisite input capture and reward/objective drift refusal; no certification");
+
+    assert(!N::ReadyForFreshAcceptance(*current) && !N::Encode(*current));
+    T::Step prerequisites{
+        "NOT EXISTS (SELECT 1 FROM character_queststatus_rewarded WHERE guid=72003 AND quest IN (8743,108746,108747))",
+        "INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72003,8743,1),(72003,108746,1),(72003,108747,1)",
+        "(SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid=72003 AND quest IN (8743,108746,108747) AND active=1)=3"};
+    assert(Submit(prerequisites)==R::VerifiedCommit);
+    auto route=N::Capture(query,72003,43,103);
+    assert(route && N::ReadyForFreshAcceptance(*route));
+    auto encoded=N::Encode(*route);
+    assert(encoded);
+    T::OccurrenceStart start{91,4,195,1,108744,77,5,1,"fixture-nokhor-bound","fixture-nokhor-native-shape"};
+    T::RecipientStart recipient{start,0,103,1,90,0,5,8,195,72003,43,1,
+        std::string("\0base\xFF",6),"fixture-c",*encoded};
+    namespace F=Acore::CharacterWriteOrdering::Fence;
+    auto owner=CharacterDatabase.AdmitCharacterLoad(recipient.guid);
+    assert(owner.Allowed());recipient.epoch=owner.token.epoch;
+    assert(!T::BuildQuestAllocation(recipient));
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient)==R::Unavailable);
+    auto altered=recipient; altered.freshStart+="x";
+    assert(!T::BuildQuestAllocation(altered,&*route));
+    auto plan=T::BuildQuestAllocation(recipient,&*route);
+    assert(plan && Predicate(plan->precondition));
+    assert(Submit(objective)==R::VerifiedCommit);
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route)==R::PreconditionRejected && !Lookup(start));
+    // Even if the outer check were bypassed by a fixture, the second
+    // statement repeats the exact route and rolls the allocation back.
+    assert(SubmitSettlement(*plan,false,true)==R::Uncertain && !Lookup(start));
+    T::Step removeObjective{objective.committedProof,
+        "DELETE FROM character_queststatus WHERE guid=72003 AND quest=108850",objective.precondition};
+    assert(Submit(removeObjective)==R::VerifiedCommit);
+    assert(CharacterDatabase.TryAllocateTrustedQuestOnce(owner.token,recipient,&*route)==R::VerifiedCommit);
+    recipient.sequence=Lookup(start);
+    auto attempt=RecipientId(recipient);
+    assert(recipient.sequence && attempt);
+    T::NormalOccurrenceAbort abort{start,recipient.sequence,196,"fixture-nokhor-cleanup",{{recipient,attempt}}};
+    auto abandon=T::BuildNormalOccurrenceAbort(abort);
+    assert(abandon && SubmitSettlement(*abandon)==R::VerifiedCommit);
+    assert(CharacterDatabase.ReleaseCharacterLoad(owner.token)==F::ReleaseResult::Released);
+    assert(Predicate("NOT EXISTS (SELECT 1 FROM ip_alt_natural_event WHERE character_guid=72003) AND NOT EXISTS (SELECT 1 FROM ip_alt_natural_authority WHERE character_guid=72003)"));
+    std::puts("PASS exact typed Nokhor route allocation rejects missing and stale prerequisite binding; verified synthetic allocation and abort; no authority");
 }
 
 static void TestAbandonedOccurrenceRecovery()
@@ -1336,7 +1377,7 @@ static void TestRestoreDomainRotation()
     oldStart.domain=93; oldStart.realmRevision=6;
     auto newAllocation=T::BuildOccurrenceAllocation(oldStart);
     assert(newAllocation && Submit(*newAllocation)==R::PreconditionRejected); // still suspended
-    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE allocation_domain=91)=4"
+    assert(Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE allocation_domain=91)=5"
         " AND (SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE allocation_domain=93)=0"
         " AND (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"
         " AND (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=4 AND revoked=1)=1"));

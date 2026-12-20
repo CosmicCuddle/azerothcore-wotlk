@@ -668,12 +668,12 @@ template <typename Authorize, typename Record>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::ExclusiveIdleCore(
     std::string_view precondition,SQLTransaction<T> const& transaction,std::string_view committedProof,
     Authorize&& authorize,Record&& record,
-    Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan const* durable)
+    Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan const* durable,bool requireAcknowledgement)
 {
     using Result=ExclusiveIdleResult;
     if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
     {
-        (void)precondition; (void)transaction; (void)committedProof; (void)authorize; (void)record; (void)durable;
+        (void)precondition; (void)transaction; (void)committedProof; (void)authorize; (void)record; (void)durable; (void)requireAcknowledgement;
         return Result::Unavailable;
     }
     else
@@ -789,7 +789,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
             // The durable native settlement lane requires BOTH original
             // commit acknowledgement and exact proof. A lost ack never
             // advances the intent, even if the effect may have committed.
-            outcome=(!durable || acknowledged) && read(committedProof)==1 ?
+            outcome=(!(durable || requireAcknowledgement) || acknowledged) && read(committedProof)==1 ?
                 Result::VerifiedCommit : Result::Uncertain;
             if (durable && outcome==Result::VerifiedCommit)
             {
@@ -879,19 +879,20 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
 
 template <class T>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAllocateTrustedQuestOnce(
-    CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientStart const& request)
+    CharacterWriteToken token,Acore::AltProgressionTrustedSave::RecipientStart const& request,
+    IndividualProgressionNokhorRouteRead::Preimage const* nokhor)
 {
     using Result=ExclusiveIdleResult;
     if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
     {
-        (void)token; (void)request;
+        (void)token; (void)request; (void)nokhor;
         return Result::Unavailable;
     }
     else
     {
         if (!token.guid || !token.epoch || token.guid!=request.guid || token.epoch!=request.epoch)
             return Result::Unavailable;
-        auto plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request);
+        auto plan=Acore::AltProgressionTrustedSave::BuildQuestAllocation(request,nokhor);
         if (!plan) return Result::Unavailable;
         auto transaction=BeginTransaction();
         for (auto const& sql:plan->statements) transaction->Append(sql);
@@ -903,7 +904,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TryAl
             [this,&hold](Result outcome) {
                 if (outcome==Result::Uncertain)
                     _trustedOccurrenceHolds.push_back(std::move(hold));
-            });
+            },nullptr,nokhor!=nullptr);
     }
 }
 

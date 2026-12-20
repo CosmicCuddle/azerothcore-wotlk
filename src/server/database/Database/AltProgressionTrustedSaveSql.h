@@ -3,6 +3,7 @@
 // Requires trusted canonical start/completion proof from DEV-04, audited
 // allocation domain, exact current scope and a protected publication boundary.
 #pragma once
+#include "AltProgressionNokhorRouteRead.h"
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -385,16 +386,34 @@ namespace Acore::AltProgressionTrustedSave
     // both rows atomically; no ownerless occurrence or later registration.
     // sequence==0 means the server has not yet allocated a sequence.
     // No native provenance attestation is inferred from these SQL shapes.
-    inline std::optional<SettlementPlan> BuildQuestAllocation(RecipientStart const& request)
+    inline std::optional<SettlementPlan> BuildQuestAllocation(RecipientStart const& request,
+        IndividualProgressionNokhorRouteRead::Preimage const* nokhor=nullptr)
     {
         if (request.sequence || request.occurrence.kind!=1) return std::nullopt;
+        // No unbound allocation of this route through the generic entry.
+        // The existing fresh_start field stores the exact typed preimage.
+        // No free-form SQL or separate authority store.
+        namespace N=IndividualProgressionNokhorRouteRead;
+        bool const isNokhor=request.occurrence.eventId==108744;
+        if (isNokhor!=(nokhor!=nullptr)) return std::nullopt;
+        std::string routeGate;
+        if (nokhor)
+        {
+            auto encoded=N::Encode(*nokhor);
+            auto exact=N::Exact(*nokhor);
+            if (request.occurrence.stage!=5 || nokhor->guid!=request.guid ||
+                nokhor->account!=request.account || nokhor->generation!=request.generation ||
+                !encoded || !exact || request.freshStart!=*encoded)
+                return std::nullopt;
+            routeGate=" AND "+*exact;
+        }
         auto shape=request; shape.sequence=1; // validate shape, never persist this placeholder
         if (!Valid(shape)) return std::nullopt;
         auto const& o=request.occurrence;
         auto allocation=BuildOccurrenceAllocation(o);
         if (!allocation) return std::nullopt;
         auto gate=RecipientGate(request)+
-            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(request.guid)+")";
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid="+Number(request.guid)+")"+routeGate;
         auto occurrence=ExactStart(o)+Started()+" AND sequence_id>0";
         auto sequence="(SELECT sequence_id FROM ip_alt_trusted_occurrence WHERE "+occurrence+")";
         auto partition="allocation_domain="+Number(o.domain)+" AND occurrence_sequence="+sequence;
