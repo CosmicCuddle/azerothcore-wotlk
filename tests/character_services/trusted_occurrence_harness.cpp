@@ -669,6 +669,55 @@ static void TestSupplementalOfferInputs()
     std::puts("PASS supplemental offer receipt/preference/level/objective/inactive reward drift refusal; synthetic only");
 }
 
+// Synthetic stopped-realm recovery after all payment tests. The existing
+// completed shared occurrence and revoked natural history must survive.
+static void TestAbandonedOccurrenceRecovery()
+{
+    T::ScopeSnapshot realm{0,1,1,0,4,0,89,91,"fixture-domain","synthetic"};
+    T::ScopeSnapshot character{2,1,72002,42,7,4,89,std::nullopt,"fixture-b","synthetic"};
+    T::OccurrenceStart start{91,4,200,1,351019,77,7,0,"fixture-abandoned","fixture-abandoned-start"};
+    auto allocation=T::BuildOccurrenceAllocation(start);
+    assert(allocation && Submit(*allocation)==R::VerifiedCommit);
+    auto id=Lookup(start); assert(id);
+    T::RecipientStart recipient{start,id,102,1,90,201,5,7,200,72002,42,1,
+        std::string("\0base\xFF",6),"fixture-b","fixture-abandoned-recipient"};
+    auto allocate=T::BuildRecipientAllocation(recipient);
+    assert(allocate && Submit(*allocate)==R::VerifiedCommit);
+    auto attempt=RecipientId(recipient); assert(attempt);
+    T::OccurrenceInvalidation abandon{realm,start,id,203,"fixture-abandon"};
+    assert(!T::BuildOccurrenceInvalidation(abandon)); // active realm is never sufficient
+    auto pause=T::BuildScopeSuspension({realm,201,"fixture-restore-pause","fixture-stopped-realm"});
+    assert(pause && Submit(*pause)==R::VerifiedCommit);
+    realm.state=0; ++realm.revision; realm.changedAt=201;
+    realm.audit="fixture-restore-pause"; realm.reason="fixture-stopped-realm";
+    abandon.realm=realm;
+    auto stale=abandon; ++stale.realm.revision;
+    auto invalid=T::BuildOccurrenceInvalidation(stale);
+    assert(invalid && Submit(*invalid)==R::PreconditionRejected && Submit(*invalid,true)==R::Uncertain);
+    auto plan=T::BuildOccurrenceInvalidation(abandon);
+    assert(plan && Submit(*plan)==R::PreconditionRejected && Submit(*plan,true)==R::Uncertain);
+    auto pending="EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE attempt_id="+T::Number(attempt)+" AND state=0)";
+    assert(Predicate(pending) && !Predicate(plan->committedProof));
+    auto pauseCharacter=T::BuildScopeSuspension({character,202,"fixture-restore-char","fixture-stopped-realm"});
+    assert(pauseCharacter && Submit(*pauseCharacter)==R::VerifiedCommit);
+    character.state=0; ++character.revision; character.changedAt=202;
+    character.audit="fixture-restore-char"; character.reason="fixture-stopped-realm";
+    T::GenerationSnapshot gen{102,1,90,72002,42,1,1,1,recipient.baseline,recipient.commissionAudit,
+        std::nullopt,std::nullopt};
+    auto cancel=T::BuildAttemptInvalidation({character,gen,recipient,attempt,203,std::nullopt,"fixture-abandon-recipient"});
+    assert(cancel && Submit(*cancel)==R::VerifiedCommit && Predicate(cancel->committedProof));
+    assert(Submit(*plan)==R::VerifiedCommit && Predicate(plan->committedProof) &&
+        Submit(*plan)==R::PreconditionRejected);
+    auto finish=T::BuildOccurrenceCompletion({start,id,204,"must-not-complete"});
+    assert(finish && Submit(*finish)==R::PreconditionRejected && Submit(*finish,true)==R::Uncertain);
+    assert(Predicate(plan->committedProof) && Predicate(T::ScopeExists(realm)) &&
+        Predicate("(SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=1 AND revision=2)=2"
+            " AND (SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002)=2"
+            " AND (SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=4 AND revoked=1)=1"
+            " AND (SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0)=1"));
+    std::puts("PASS stopped-realm abandoned occurrence invalidation after exact recipient disposition; no resume or authority grant");
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
@@ -681,5 +730,6 @@ int main(int argc,char** argv)
     TestForwardPayment();
     TestForwardAllServices();
     TestSupplementalOfferInputs();
+    TestAbandonedOccurrenceRecovery();
     CharacterDatabase.Close(); MySQL::Library_End(); return 0;
 }

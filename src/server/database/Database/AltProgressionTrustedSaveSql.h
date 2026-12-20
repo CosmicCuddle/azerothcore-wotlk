@@ -434,6 +434,39 @@ namespace Acore::AltProgressionTrustedSave
             " WHERE "+ExactScope(s);
         return Step{ScopeExists(s),statement,ScopeExists(after)};
     }
+    struct OccurrenceInvalidation
+    {
+        ScopeSnapshot realm;
+        OccurrenceStart start;
+        U64 sequence=0,at=0;
+        std::string audit;
+    };
+    // Stopped-realm recovery candidate. Never convert an unfinished
+    // occurrence to a completion or alter a completed occurrence. Resolve
+    // every recipient first, then invalidate the exact abandoned start.
+    // External exclusive writer control and operator authorization are
+    // separate obligations; a suspended database gate is not proof of them.
+    inline std::optional<Step> BuildOccurrenceInvalidation(OccurrenceInvalidation const& x)
+    {
+        auto const& r=x.realm; auto const& s=x.start;
+        if (!Valid(r) || r.kind!=0 || r.state!=0 || !Valid(s) || !x.sequence ||
+            !r.domain || *r.domain!=s.domain || r.revision<=s.realmRevision ||
+            x.at<r.changedAt || x.at<s.startedAt || x.audit.empty() || x.audit.size()>128)
+            return std::nullopt;
+        auto identity="sequence_id="+Number(x.sequence)+" AND "+ExactStart(s);
+        // No pending, credited or settled recipient can be silently lost.
+        // All recipients of an abandoned start must already be invalidated.
+        auto drained="NOT EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE allocation_domain="+
+            Number(s.domain)+" AND occurrence_sequence="+Number(x.sequence)+" AND state<>3)";
+        auto gate=ScopeExists(r)+" AND "+drained;
+        auto pre=gate+" AND "+Exists(identity+Started());
+        auto sql="UPDATE ip_alt_trusted_occurrence SET state=2,revision=2,terminal_at="+
+            Number(x.at)+",invalidate_audit="+Binary(x.audit)+" WHERE "+identity+Started()+" AND "+gate;
+        auto post=gate+" AND "+Exists(identity+" AND state=2 AND revision=2 AND terminal_at="+Number(x.at)+
+            " AND completion_proof IS NULL AND BINARY invalidate_audit="+Binary(x.audit));
+        return Step{pre,sql,post};
+    }
+
     struct NaturalRevocation
     {
         ScopeSnapshot character;
