@@ -351,6 +351,11 @@ static void Test()
     T::Step inactiveRewardCleanup{inactive.committedProof,"DELETE FROM character_queststatus_rewarded WHERE guid=72002 AND quest=8743 AND active=0",inactive.precondition};
     assert(Submit(inactiveRewardCleanup)==R::VerifiedCommit && Predicate(native->precondition));
     T::NativeSourceMarkerSave typed{qsettle,false};
+    auto durableSettlement=T::BuildDurableSettlementIntent(typed);
+    assert(durableSettlement && Predicate(durableSettlement->prepare.precondition));
+    auto changedIntent=typed; ++changedIntent.settlement.settledAt;
+    auto changedDurable=T::BuildDurableSettlementIntent(changedIntent);
+    assert(changedDurable && changedDurable->prepare.statement!=durableSettlement->prepare.statement);
     auto oldTyped=typed; oldTyped.settlement.credit.start.epoch=oldOwner.token.epoch;
     assert(CharacterDatabase.TrySettleTrustedRecipientOnce(oldOwner.token,oldTyped)==R::Unavailable);
     assert(CharacterDatabase.TrySettleTrustedRecipientOnce(oldOwner.token,typed)==R::Unavailable);
@@ -369,6 +374,9 @@ static void Test()
     assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::VerifiedCommit &&
         CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::PreconditionRejected &&
         Predicate(native->committedProof));
+    assert(Predicate(durableSettlement->finish.committedProof) && !Predicate(durableSettlement->prepare.precondition) &&
+        !Predicate(changedDurable->finish.committedProof));
+    std::puts("PASS durable exact settlement intent prepared before effect and finalized on verified commit; no replacement");
     assert(CharacterDatabase.ReleaseCharacterLoad(questOwner.token)==OwnerFence::ReleaseResult::Released);
     assert(CharacterDatabase.TrySettleTrustedRecipientOnce(questOwner.token,typed)==R::Unavailable);
     std::puts("PASS typed attached settlement executor exact original owner, stale/foreign/released refusal, purchase exclusion and replay");
@@ -1216,21 +1224,35 @@ static void TestRestoreDomainRotation()
 int main(int argc,char** argv)
 {
     bool const inspectOnly=argc==3 && std::string_view(argv[2])=="--inspect-suspended-drained";
-    if ((argc!=2 && !inspectOnly) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    bool const inspectPending=argc==3 && std::string_view(argv[2])=="--inspect-suspended-intent";
+    if ((argc!=2 && !inspectOnly && !inspectPending) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
     CharacterDatabase.SetConnectionInfo(argv[1],1,1);
     if (CharacterDatabase.Open()) {MySQL::Library_End(); return 2;}
-    if (inspectOnly)
+    if (inspectOnly || inspectPending)
     {
         // A separate executable invocation has no previous in-process hold
         // or load epoch. Inspect retained state, never authorize activation.
         auto view=T::InspectStartupRecovery([](std::string const& sql){return CharacterDatabase.Query(sql);});
-        assert(view.state==T::StartupRecoveryState::SuspendedDrained &&
-            view.domain==93 && view.realmRevision==6 && !view.startedOccurrences &&
+        assert(view.domain==93 && view.realmRevision==6 && !view.startedOccurrences &&
             !view.startedAttempts && !view.creditedAttempts && !view.activePurchases && !view.onlineCharacters);
-        std::puts("PASS fresh process durable suspended recovery inventory; no reconstructed owner or automatic activation");
+        if (inspectPending)
+        {
+            assert(view.state==T::StartupRecoveryState::SuspendedUnresolved && view.pendingSettlementIntents==1);
+            T::ScopeSnapshot realm{0,0,1,0,6,0,205,93,"fixture-domain-93","fixture-restore-domain"};
+            auto rotate=T::BuildRestoreDomainRotation({realm,94,206,"fixture-domain-94","fixture-restore-domain"});
+            assert(rotate && Predicate(T::ScopeExists(realm)) && !Predicate(rotate->precondition));
+            assert(Submit(*rotate)==R::PreconditionRejected);
+            assert(Predicate("(SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0)=1"));
+            std::puts("PASS fresh process simulated retained terminal settlement intent blocks drained status and domain rotation; no auto-clear");
+        }
+        else
+        {
+            assert(view.state==T::StartupRecoveryState::SuspendedDrained && !view.pendingSettlementIntents);
+            std::puts("PASS fresh process durable suspended recovery inventory; no reconstructed owner or automatic activation");
+        }
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
     Test();

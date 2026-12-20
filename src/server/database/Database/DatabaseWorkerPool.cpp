@@ -667,12 +667,13 @@ template <class T>
 template <typename Authorize, typename Record>
 typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::ExclusiveIdleCore(
     std::string_view precondition,SQLTransaction<T> const& transaction,std::string_view committedProof,
-    Authorize&& authorize,Record&& record)
+    Authorize&& authorize,Record&& record,
+    Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan const* durable)
 {
     using Result=ExclusiveIdleResult;
     if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
     {
-        (void)precondition; (void)transaction; (void)committedProof; (void)authorize; (void)record;
+        (void)precondition; (void)transaction; (void)committedProof; (void)authorize; (void)record; (void)durable;
         return Result::Unavailable;
     }
     else
@@ -685,6 +686,16 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
         for (auto const& element:transaction->m_queries)
             if (element.type!=SQL_ELEMENT_RAW)
                 return Result::Unavailable;
+        // Construct the two separate internal intent transactions before
+        // taking the existing submission gate; no new pool submission.
+        SQLTransaction<T> prepareIntent,finishIntent;
+        if (durable)
+        {
+            prepareIntent=BeginTransaction();
+            prepareIntent->Append(durable->prepare.statement);
+            finishIntent=BeginTransaction();
+            finishIntent->Append(durable->finish.statement);
+        }
         // Pool lifecycle (open/close) is externally serialized, as for
         // all existing pool operations. Never hold a gate while waiting
         // for queued work or a synchronous connection to finish.
@@ -741,6 +752,31 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
             record(Result::PreconditionRejected);
             return Result::PreconditionRejected;
         }
+        if (durable)
+        {
+            // Before the effect, require a newly persisted, exact pending
+            // intent. A pre-existing intent is not permission to retry.
+            try
+            {
+                if (read(durable->prepare.precondition)!=1)
+                    return Result::Unavailable;
+            }
+            catch (...) { return Result::Unavailable; }
+            try
+            {
+                (void)connection->ExecuteTransactionOnce(prepareIntent);
+                if (read(durable->prepare.committedProof)!=1)
+                {
+                    record(Result::Uncertain);
+                    return Result::Uncertain;
+                }
+            }
+            catch (...)
+            {
+                record(Result::Uncertain);
+                return Result::Uncertain;
+            }
+        }
         // Even a false acknowledgement may hide a committed operation.
         // Never retry or infer rejection from missing acknowledgement.
         Result outcome=Result::Uncertain;
@@ -748,6 +784,19 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
         {
             (void)connection->ExecuteTransactionOnce(transaction);
             outcome=read(committedProof)==1 ? Result::VerifiedCommit : Result::Uncertain;
+            if (durable && outcome==Result::VerifiedCommit)
+            {
+                // Only this original execution may finalize the retained
+                // intent after positive durable effect readback. Failure
+                // remains uncertain, never retry or authorize a restart.
+                outcome=Result::Uncertain;
+                if (read(durable->finish.precondition)==1)
+                {
+                    (void)connection->ExecuteTransactionOnce(finishIntent);
+                    if (read(durable->finish.committedProof)==1)
+                        outcome=Result::VerifiedCommit;
+                }
+            }
         }
         catch (...) { outcome=Result::Uncertain; }
         record(outcome);
@@ -1039,7 +1088,8 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TrySe
         if (!token.guid || !token.epoch || token.guid!=original.guid || token.epoch!=original.epoch)
             return Result::Unavailable;
         auto plan=Acore::AltProgressionTrustedSave::BuildNativeSourceMarkerSettlement(request);
-        if (!plan) return Result::Unavailable;
+        auto durable=Acore::AltProgressionTrustedSave::BuildDurableSettlementIntent(request);
+        if (!plan || !durable) return Result::Unavailable;
         auto transaction=BeginTransaction();
         for (auto const& statement:plan->statements) transaction->Append(statement);
         TrustedOccurrenceHold hold{original.occurrence.domain,original.sequence,token.epoch,token.guid,
@@ -1053,7 +1103,7 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::TrySe
             [this,&hold](Result outcome) {
                 if (outcome==Result::Uncertain)
                     _trustedOccurrenceHolds.push_back(std::move(hold));
-            });
+            },&*durable);
     }
 }
 

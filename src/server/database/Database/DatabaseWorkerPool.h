@@ -50,7 +50,7 @@ class ProducerConsumerQueue;
 class SQLOperation;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
-namespace Acore::AltProgressionTrustedSave { struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
+namespace Acore::AltProgressionTrustedSave { struct DurableSettlementIntentPlan; struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
 
 template <class T>
 class DatabaseWorkerPool
@@ -412,7 +412,8 @@ private:
 
     template <typename Authorize, typename Record>
     ExclusiveIdleResult ExclusiveIdleCore(std::string_view precondition, SQLTransaction<T> const& transaction,
-        std::string_view committedProof, Authorize&& authorize, Record&& record);
+        std::string_view committedProof, Authorize&& authorize, Record&& record,
+        Acore::AltProgressionTrustedSave::DurableSettlementIntentPlan const* durable = nullptr);
 
     //! Gets a free connection in the synchronous connection pool.
     //! Caller MUST call t->Unlock() after touching the MySQL context to prevent deadlocks.

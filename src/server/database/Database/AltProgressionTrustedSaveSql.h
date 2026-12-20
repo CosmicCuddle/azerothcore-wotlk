@@ -595,6 +595,58 @@ namespace Acore::AltProgressionTrustedSave
         return BuildRecipientSettlementImpl(x.settlement,true,x.sourceAlreadyPersisted);
     }
 
+    // A retained write-ahead record for one terminal settlement. The payload
+    // is a versioned, length-delimited encoding of typed inputs, never SQL.
+    // No entitlement is stored here. No restart or readback may finalize it.
+    struct DurableSettlementIntentPlan
+    {
+        Step prepare, finish;
+    };
+    inline std::optional<DurableSettlementIntentPlan> BuildDurableSettlementIntent(NativeSourceMarkerSave const& x)
+    {
+        auto effect=BuildNativeSourceMarkerSettlement(x);
+        if (!effect) return std::nullopt;
+        auto const& v=x.settlement; auto const& c=v.credit;
+        auto const& s=c.start; auto const& o=s.occurrence;
+        std::string payload="IPSI1";
+        auto field=[&](std::string_view bytes)
+        {
+            payload+=Number(bytes.size()); payload+=':'; payload.append(bytes);
+        };
+        auto number=[&](U64 n) {field(Number(n));};
+        for (auto n: {o.domain,o.realmRevision,o.startedAt,U64(o.policyVersion),U64(o.eventId),U64(o.route),
+            U64(o.stage),U64(o.kind)}) number(n);
+        field(o.requestKey); field(o.canonicalStart);
+        for (auto n: {s.sequence,s.generation,s.generationRevision,s.commissionedAt,s.epoch,s.accountRevision,
+            s.characterRevision,s.startedAt,U64(s.guid),U64(s.account),U64(s.baselineVersion)}) number(n);
+        field(s.baseline); field(s.commissionAudit); field(s.freshStart);
+        number(c.completed.completedAt); field(c.completed.exactProof);
+        number(c.attempt); number(c.creditedAt); field(c.exactCredit);
+        number(v.naturalRevision); number(v.previousHeadRevision); number(v.settledAt);
+        number(v.previousEvents); number(x.sourceAlreadyPersisted?1:0);
+        if (payload.size()>16384) return std::nullopt;
+        auto table=std::string("ip_alt_settlement_intent");
+        auto key="allocation_domain="+Number(o.domain)+" AND attempt_id="+Number(c.attempt);
+        auto exact=key+" AND occurrence_sequence="+Number(s.sequence)+" AND character_guid="+Number(s.guid)+
+            " AND account_id="+Number(s.account)+" AND preparation_epoch="+Number(s.epoch)+
+            " AND BINARY request_key="+Binary(o.requestKey)+" AND BINARY canonical_start="+Binary(o.canonicalStart)+
+            " AND BINARY intent_payload="+Binary(payload);
+        auto exists=[&](std::string const& where){return "EXISTS (SELECT 1 FROM "+table+" WHERE "+where+")";};
+        auto before=effect->precondition+" AND NOT "+exists(key);
+        auto pending=exists(exact+" AND state=0");
+        auto verified=exists(exact+" AND state=1");
+        auto insert="INSERT INTO "+table+
+            "(allocation_domain,attempt_id,occurrence_sequence,character_guid,account_id,preparation_epoch,"
+            "request_key,canonical_start,intent_payload,state) SELECT CASE WHEN ("+before+") THEN "+
+            Number(o.domain)+" ELSE 0 END,"+Number(c.attempt)+","+Number(s.sequence)+","+Number(s.guid)+","+
+            Number(s.account)+","+Number(s.epoch)+","+Binary(o.requestKey)+","+Binary(o.canonicalStart)+","+
+            Binary(payload)+",0";
+        auto finish=effect->committedProof+" AND "+pending;
+        auto update="UPDATE "+table+" SET state=1 WHERE "+exact+" AND state=0 AND "+effect->committedProof;
+        return DurableSettlementIntentPlan{{before,insert,pending},
+            {finish,update,verified+" AND "+effect->committedProof}};
+    }
+
     struct ScopeSnapshot
     {
         U8 kind=0,state=0;
@@ -857,7 +909,7 @@ namespace Acore::AltProgressionTrustedSave
     {
         StartupRecoveryState state=StartupRecoveryState::Unavailable;
         U64 domain=0,realmRevision=0,startedOccurrences=0,startedAttempts=0,
-            creditedAttempts=0,activePurchases=0,onlineCharacters=0;
+            creditedAttempts=0,activePurchases=0,onlineCharacters=0,pendingSettlementIntents=0;
     };
     template<class Query> StartupRecoveryReadback InspectStartupRecovery(Query&& query)
     {
@@ -867,24 +919,26 @@ namespace Acore::AltProgressionTrustedSave
             "(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=0),"
             "(SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1),"
             "(SELECT COUNT(*) FROM ip_alt_active_operation),"
-            "(SELECT COUNT(*) FROM characters WHERE online<>0)"
+            "(SELECT COUNT(*) FROM characters WHERE online<>0),"
+            "(SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0)"
             " FROM ip_alt_trust_scope WHERE scope_kind=0 AND scope_id=1 AND account_id=0"
             " AND natural_revision=0 AND changed_at>0 AND OCTET_LENGTH(audit_id) BETWEEN 1 AND 128"
             " AND OCTET_LENGTH(reason) BETWEEN 1 AND 256"));
-        if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=8) return {};
+        if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=9) return {};
         auto* f=row->Fetch();
         if (!f) return {};
-        for (unsigned i=0;i<8;++i) if (f[i].IsNull()) return {};
+        for (unsigned i=0;i<9;++i) if (f[i].IsNull()) return {};
         auto state=f[0].template Get<U64>();
         StartupRecoveryReadback out;
         out.domain=f[1].template Get<U64>(); out.realmRevision=f[2].template Get<U64>();
         out.startedOccurrences=f[3].template Get<U64>(); out.startedAttempts=f[4].template Get<U64>();
         out.creditedAttempts=f[5].template Get<U64>(); out.activePurchases=f[6].template Get<U64>();
         out.onlineCharacters=f[7].template Get<U64>();
+        out.pendingSettlementIntents=f[8].template Get<U64>();
         if (state>1 || !out.domain || !out.realmRevision) return {};
         if (state==1) out.state=StartupRecoveryState::ActiveRealmRequiresSuspension;
         else if (out.startedOccurrences || out.startedAttempts || out.creditedAttempts ||
-            out.activePurchases || out.onlineCharacters)
+            out.activePurchases || out.onlineCharacters || out.pendingSettlementIntents)
             out.state=StartupRecoveryState::SuspendedUnresolved;
         else out.state=StartupRecoveryState::SuspendedDrained;
         return out;
@@ -917,7 +971,8 @@ namespace Acore::AltProgressionTrustedSave
         auto ready="NOT EXISTS (SELECT 1 FROM ip_alt_trusted_occurrence WHERE state=0 OR allocation_domain="+
             Number(x.reservedDomain)+") AND NOT EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE state IN (0,1))"
             " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation)"
-            " AND NOT EXISTS (SELECT 1 FROM characters WHERE online<>0)";
+            " AND NOT EXISTS (SELECT 1 FROM characters WHERE online<>0)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state=0)";
         auto sql="UPDATE ip_alt_trust_scope SET allocation_domain="+Number(x.reservedDomain)+
             ",revision="+Number(after.revision)+",changed_at="+Number(x.at)+
             ",audit_id="+Binary(x.audit)+",reason="+Binary(x.reason)+
