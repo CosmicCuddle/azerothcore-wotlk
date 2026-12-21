@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/Mod-Naxxramas-Core
-          ref: ddcc53c356401e73f4f0e0a72d7023159ccf9947
+          ref: 160f80061cc28605bd56c179685bf48453cc498e
           path: naxx
           persist-credentials: false
       - name: Verify exact source and execute rollback-only fixture
@@ -47,9 +47,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C core rev-parse HEAD)" = 7bffa98e490133252ffa2b052cfe9effc1812bb7
-          test "$(git -C naxx rev-parse HEAD)" = ddcc53c356401e73f4f0e0a72d7023159ccf9947
+          test "$(git -C naxx rev-parse HEAD)" = 160f80061cc28605bd56c179685bf48453cc498e
           test "$(git -C core hash-object data/sql/base/db_world/item_template.sql)" = a5f561ba1928c4b1d15a18effb73e348f64573ce
           test "$(git -C core hash-object data/sql/base/db_world/spell_script_names.sql)" = e93f9e13d5ab2c98b134c5c632fa1f6f688afa15
-          test "$(git -C naxx hash-object tests/rfc/test_boss_mysql.py)" = b40b458e2d526f8546ab98f3dc891955007879ed
+          test "$(git -C naxx hash-object tests/rfc/test_boss_mysql.py)" = 0ac28990267216c3cf19839f17e0f86ded633414
           python3 -m py_compile naxx/tests/rfc/test_boss_mysql.py
           python3 naxx/tests/rfc/test_boss_mysql.py core naxx
