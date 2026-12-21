@@ -1,0 +1,75 @@
+{
+  "scope": "review-only; no startup authorization",
+  "core": "f6ad537ae65b24fce5e20827356181b870cfcb6b",
+  "ip": "0fc398c3a349230bde5e261f1e9ae79cdb77d7d1",
+  "cs": "16784aef1d209d168d611310235b5d2c5320ad55",
+  "pb": "92ee44fea1d9ad9cfe53ed5c40ea829529d9b531",
+  "naxx_schema": "3ce4f4c8392c351fd796892527e28bd6f12187bd",
+  "schema_blob": "68ed653a1989f321add0eb2ab577a2c232fde500",
+  "build": {
+    "run": 50769965636,
+    "job": 156669951406,
+    "sha256": "6d51d2c9de935d753343c6d0f7f8f452bb88b55099defed02ff3096c0402e03c",
+    "compiler": "clang-18",
+    "parallel": 8,
+    "macros": [
+      "COSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1",
+      "COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1"
+    ],
+    "optimization": "O1",
+    "sidecar": "stub"
+  },
+  "data": {
+    "url": "https://github.com/wowgaming/client-data/releases/download/v20.0/Data.zip",
+    "sha256": "a3d4df635ae6c2c8f08052c32a79e0f806955150ad36b014a823dd08a32a4610",
+    "reference": "Challenge Stage4 hosted startup 50697615956; not owner's custom assets"
+  },
+  "startup": {
+    "bind": "127.0.0.1",
+    "port": 18085,
+    "schemas": [
+      "acore_auth",
+      "acore_world",
+      "acore_characters",
+      "acore_playerbots"
+    ],
+    "world": {
+      "BindIP": "127.0.0.1",
+      "WorldServerPort": 18085,
+      "MaxPlayerLevel": 60,
+      "EnablePlayerSettings": 1,
+      "CharacterDatabase.WorkerThreads": 1,
+      "Updates.EnableDatabases": 0,
+      "Updates.AutoSetup": 0,
+      "Cluster.Enabled": 0,
+      "Ra.Enable": 0,
+      "SOAP.Enabled": 0,
+      "Console.Enable": 0,
+      "CosmicAltProgression.ExperimentalLoginSnapshot": 0,
+      "CosmicAltProgression.ExperimentalWriteOwnership": 0,
+      "CosmicAltProgression.ExperimentalControlledRelogPayments": 0,
+      "CosmicAltProgression.ExperimentalVezrathPurchases": 0
+    },
+    "ip": {
+      "IndividualProgression.Enable": 1,
+      "IndividualProgression.PaidExpansion.Enable": 0,
+      "IndividualProgression.PersonalXPAwardCap.Enable": 0
+    },
+    "cs": {
+      "CharacterServices.Enable": 1,
+      "CharacterServices.AltProgression.Enable": 0,
+      "CharacterServices.ProgressionTier.Enable": 0,
+      "CharacterServices.NameChange.Enable": 0,
+      "CharacterServices.AppearanceChange.Enable": 0,
+      "CharacterServices.RaceChange.Enable": 0,
+      "CharacterServices.FactionChange.Enable": 0
+    },
+    "pb": {
+      "Playerbots.Enabled": 1,
+      "Playerbots.RandomBotAutologin": 0,
+      "Playerbots.MinRandomBots": 0,
+      "Playerbots.MaxRandomBots": 0,
+      "Playerbots.RandomBotAccountCount": 0
+    }
+  }
+}
