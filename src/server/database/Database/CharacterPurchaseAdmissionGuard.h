@@ -50,13 +50,39 @@ namespace Acore::CharacterWriteOrdering
     // protected purchase or reference history (Coordination #61).
     // Read-only preflight, not a writer lock or permission to transfer an
     // attached character. Caller must own the offline lease and recheck
-    // durable admission. The complete 21-table release candidate includes
-    // natural authority and event history. A missing/incomplete schema
-    // refuses experimental transfers; do not silently drop history.
+    // durable admission. The 27-table release candidate also retains
+    // commissioned scopes, generations, attempts and write-ahead intents.
+    // Any protected history, including terminal or orphaned intent rows,
+    // requires explicit review. Missing/incomplete schema refuses transfer.
     // The legacy (experiment disabled) transfer path remains unchanged.
     inline bool MayTransferWithoutProtectedHistory(uint32 guid,uint32 account)
     {
         if (!guid || !account || !MayLoadWithoutPendingPurchase(guid,true))
+            return false;
+        // Read-only metadata check: a partially applied candidate is not
+        // evidence that absent history is safe. Keep the legacy path separate.
+        auto schema=CharacterDatabase.Query(
+            "SELECT COUNT(*),COALESCE(SUM(TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME IN ("
+            "'ip_alt_reference','ip_alt_operation','ip_alt_active_operation','ip_alt_resolution','ip_alt_travel',"
+            "'ip_alt_purchased_milestone','ip_alt_legacy_authorization','ip_alt_event_observation',"
+            "'ip_alt_trust_scope','ip_alt_trust_generation','ip_alt_trusted_occurrence','ip_alt_trusted_attempt',"
+            "'ip_alt_natural_authority','ip_alt_natural_event','ip_alt_allocation_intent','ip_alt_settlement_intent',"
+            "'cosmic_character_owner_epoch','cosmic_character_owner_active','cosmic_character_owner_release',"
+            "'cosmic_character_money_save','cosmic_character_money_save_check','cosmic_character_full_save',"
+            "'cosmic_character_reference_change','ip_alt_managed_assertion','ip_alt_managed_reserved_fence',"
+            "'ip_alt_managed_cancel','ip_alt_managed_effect')),0)"
+            " FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND LOWER(TABLE_NAME) IN ("
+            "'ip_alt_reference','ip_alt_operation','ip_alt_active_operation','ip_alt_resolution','ip_alt_travel',"
+            "'ip_alt_purchased_milestone','ip_alt_legacy_authorization','ip_alt_event_observation',"
+            "'ip_alt_trust_scope','ip_alt_trust_generation','ip_alt_trusted_occurrence','ip_alt_trusted_attempt',"
+            "'ip_alt_natural_authority','ip_alt_natural_event','ip_alt_allocation_intent','ip_alt_settlement_intent',"
+            "'cosmic_character_owner_epoch','cosmic_character_owner_active','cosmic_character_owner_release',"
+            "'cosmic_character_money_save','cosmic_character_money_save_check','cosmic_character_full_save',"
+            "'cosmic_character_reference_change','ip_alt_managed_assertion','ip_alt_managed_reserved_fence',"
+            "'ip_alt_managed_cancel','ip_alt_managed_effect')");
+        if (!schema || schema->GetRowCount()!=1 || schema->GetFieldCount()!=2 ||
+            schema->Fetch()[0].IsNull() || schema->Fetch()[1].IsNull() ||
+            schema->Fetch()[0].Get<uint64>()!=27 || schema->Fetch()[1].Get<uint64>()!=27)
             return false;
         auto clean=CharacterDatabase.Query(
             "SELECT IF(EXISTS(SELECT 1 FROM characters WHERE guid={} AND account={} AND online=0 AND deleteDate IS NULL)"
@@ -67,9 +93,14 @@ namespace Acore::CharacterWriteOrdering
             " AND NOT EXISTS(SELECT 1 FROM ip_alt_natural_authority WHERE character_guid={})"
             " AND NOT EXISTS(SELECT 1 FROM ip_alt_natural_event WHERE character_guid={})"
             " AND NOT EXISTS(SELECT 1 FROM cosmic_character_owner_epoch WHERE guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_trust_generation WHERE character_guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_trusted_attempt WHERE character_guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_allocation_intent WHERE character_guid={})"
+            " AND NOT EXISTS(SELECT 1 FROM ip_alt_settlement_intent WHERE character_guid={})"
             " AND NOT EXISTS(SELECT 1 FROM character_settings WHERE guid={} AND source='ip_paid_expansion'"
-            " AND BINARY data<>BINARY '0 0 0 1 0 0 0 0 '),1,0)",
-            guid,account,guid,guid,guid,guid,guid,guid,guid,guid,guid,guid);
+            " AND (data IS NULL OR BINARY data<>BINARY '0 0 0 1 0 0 0 0 ')),1,0)",
+            guid,account,guid,guid,guid,guid,guid,guid,guid,guid,guid,guid,guid,guid,guid,guid,guid);
         return clean && clean->GetRowCount()==1 && !clean->Fetch()[0].IsNull() &&
             clean->Fetch()[0].Get<uint32>()==1;
     }

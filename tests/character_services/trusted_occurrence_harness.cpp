@@ -1,6 +1,7 @@
 // CosmicCuddle: synthetic occurrence allocation/completion, no gameplay.
 #include "AltProgressionTrustedSaveSql.h"
 #include "AltProgressionSettlementRecoveryRead.h"
+#include "CharacterPurchaseAdmissionGuard.h"
 #include "../../src/server/game/Entities/Player/AltProgressionRewardSettlement.h"
 #include "IndividualProgressionForwardCommissionSql.h"
 #include "IndividualProgressionNokhorRouteReadSql.h"
@@ -1559,6 +1560,53 @@ static void TestRestoreDomainRotation()
 static void TestLifecyclePending(bool settlement)
 {
     namespace C=IndividualProgressionForwardCommission;
+    namespace W=Acore::CharacterWriteOrdering;
+    // Test the actual read-only transfer guard on fresh GUIDs, not existing
+    // characters already denied by unrelated legacy or generation history.
+    auto fixtureWrite=[](std::string const& sql,std::string const& proof)
+    {
+        assert(Submit(T::Step{"1",sql,proof})==R::VerifiedCommit);
+    };
+    fixtureWrite("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES"
+        " (72201,72201,'TransferA',1,1,0,60,1000,'',0,0),"
+        " (72202,72202,'TransferB',1,1,0,60,1000,'',0,0),"
+        " (72203,72203,'TransferC',1,1,0,60,1000,'',0,0),"
+        " (72204,72204,'TransferD',1,1,0,60,1000,'',0,0)",
+        "(SELECT COUNT(*) FROM characters WHERE guid BETWEEN 72201 AND 72204)=4");
+    for (uint32 guid=72201;guid<=72204;++guid)
+        assert(W::MayTransferWithoutProtectedHistory(guid,guid));
+    assert(!W::MayTransferWithoutProtectedHistory(72201,72202));
+    fixtureWrite("INSERT INTO character_settings(guid,source,data) VALUES (72201,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),(72202,'ip_paid_expansion',NULL)",
+        "(SELECT COUNT(*) FROM character_settings WHERE guid IN (72201,72202))=2");
+    assert(W::MayTransferWithoutProtectedHistory(72201,72201) && !W::MayTransferWithoutProtectedHistory(72202,72202));
+    fixtureWrite("INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at)"
+        " VALUES (2,72203,72203,0,1,0,NULL,'transfer-scope','synthetic',89)",
+        "EXISTS(SELECT 1 FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72203)");
+    assert(!W::MayTransferWithoutProtectedHistory(72203,72203));
+    // Exact affected character, deliberately different historical account
+    // and no matching attempt. Neither pending nor audited terminal history
+    // may be interpreted as a clean character merely because no head exists.
+    T::Step transferIntent=settlement?T::Step{"1",
+        "INSERT INTO ip_alt_settlement_intent(allocation_domain,attempt_id,occurrence_sequence,character_guid,account_id,preparation_epoch,request_key,canonical_start,intent_payload,state)"
+        " VALUES (91,999992,999992,72204,72203,987,'fixture-transfer-settlement','fixture-transfer-start','fixture-only',0)",
+        "EXISTS(SELECT 1 FROM ip_alt_settlement_intent WHERE character_guid=72204 AND state=0)"
+    }:T::Step{"1",
+        "INSERT INTO ip_alt_allocation_intent(allocation_domain,request_key,canonical_start,character_guid,account_id,preparation_epoch,intent_payload,state)"
+        " VALUES (91,'fixture-transfer-allocation','fixture-transfer-start',72204,72203,987,'fixture-only',0)",
+        "EXISTS(SELECT 1 FROM ip_alt_allocation_intent WHERE character_guid=72204 AND state=0)"};
+    assert(Submit(transferIntent)==R::VerifiedCommit);
+    assert(!W::MayTransferWithoutProtectedHistory(72204,72204) &&
+        W::MayTransferWithoutProtectedHistory(72201,72201));
+    auto transferTable=settlement?"ip_alt_settlement_intent":"ip_alt_allocation_intent";
+    fixtureWrite(std::string("UPDATE ")+transferTable+
+        " SET state=2,recovery_at=109,recovery_audit='fixture-transfer-terminal'"+
+        (settlement?"":",occurrence_sequence=999992,attempt_id=999992")+" WHERE character_guid=72204 AND state=0",
+        std::string("EXISTS(SELECT 1 FROM ")+transferTable+" WHERE character_guid=72204 AND state=2)");
+    assert(!W::MayTransferWithoutProtectedHistory(72204,72204) &&
+        W::MayTransferWithoutProtectedHistory(72201,72201) &&
+        Predicate("(SELECT COUNT(*) FROM characters WHERE guid BETWEEN 72201 AND 72204 AND account=guid AND money=1000 AND online=0)=4"));
+    std::puts(settlement?"PASS transfer guard retains settlement history, null receipt and commissioned scope refusal":
+        "PASS transfer guard retains allocation history, null receipt and commissioned scope refusal");
     T::ScopeSnapshot realm{0,1,1,0,4,0,89,91,"fixture-domain","synthetic"};
     T::ScopeSnapshot acct{1,1,42,42,5,0,89,std::nullopt,"fixture-account","synthetic"};
     T::ScopeSnapshot a{2,1,72001,42,6,1,89,std::nullopt,"fixture-a","synthetic"};
