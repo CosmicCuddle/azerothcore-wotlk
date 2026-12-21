@@ -89,6 +89,13 @@ void ScriptMgr::ValidateSpellAtCastSpellResult(Player* player, Unit* mover, Spel
     CALL_ENABLED_HOOKS(MiscScript, MISCHOOK_VALIDATE_SPELL_AT_CAST_SPELL_RESULT, script->ValidateSpellAtCastSpellResult(player, mover, spell, oldSpellId, spellId));
 }
 
+void ScriptMgr::BuildCreatureDeathLootPlans(Creature const* source, Player const* owner, uint32 lootId,
+    uint16 lootMode, std::vector<Acore::LootPolicy::CreatureDeathLootPlan>& offers)
+{
+    CALL_ENABLED_HOOKS(MiscScript, MISCHOOK_BUILD_CREATURE_DEATH_LOOT_PLANS,
+        script->BuildCreatureDeathLootPlans(source, owner, lootId, lootMode, offers));
+}
+
 void ScriptMgr::OnAfterLootTemplateProcess(Loot* loot, LootTemplate const* tab, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError, uint16 lootMode)
 {
     CALL_ENABLED_HOOKS(MiscScript, MISCHOOK_ON_AFTER_LOOT_TEMPLATE_PROCESS, script->OnAfterLootTemplateProcess(loot, tab, store, lootOwner, personal, noEmptyError, lootMode));
