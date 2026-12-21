@@ -1,0 +1,38 @@
+# Character Services & Alt Progression — functional acceptance ledger
+Owner: CosmicCuddle | DEV-01 | Checkpoint 144 | 2026-12-21
+
+This is the working acceptance ledger for the original v3.9 planner pp. 83, 85–88 and subsequent approved decisions in Coordination #61 (particularly 7875613361, 7876441987 and 7890180014). It is not a new specification or an execution authorization. Preserve the full rolling handover and earlier failed results. No production changes.
+
+## Exact candidate baseline
+- Core: `25925f4e6945ff433e2cb6115a5c2a7577dd1e54`
+- IP: `0fc398c3a349230bde5e261f1e9ae79cdb77d7d1`
+- Services: `16784aef1d209d168d611310235b5d2c5320ad55`
+- Playerbots: `92ee44fea1d9ad9cfe53ed5c40ea829529d9b531`
+- Naxxramas schema review: `3ce4f4c8392c351fd796892527e28bd6f12187bd`
+- Last matching focused suite: [50867592559](https://github.com/CosmicCuddle/azerothcore-wotlk/actions/runs/50867592559); native syntax, real disposable MySQL and policy assertions, not running client sessions.
+- Current full link/startup/shutdown/four-schema recovery: [50871353905](https://github.com/CosmicCuddle/azerothcore-wotlk/actions/runs/50871353905), IN PROGRESS. Do not restart or duplicate.
+
+## I01–I09: required actual acceptance, all remain OPEN
+Historical test results apply only to their exact source tuple; do not label a gameplay gate PASS from compilation, test harness data, or a successful empty realm startup.
+
+| ID | Required result | Existing partial evidence | Remaining acceptance |
+|---|---|---|---|
+| I01 | Fresh alt without verified eligible reference receives no purchase or travel offer; other characters unchanged | Current focused suite: stale/foreign or pending evidence and purchase binding refused; independent unaffected account retained. | Actual fresh-alt login and Vezrath interaction, positive genuine qualifying reference and no-main negative. |
+| I02 | Sequential 0→7 3150g; complete 3622g 50s; 2→7 bundle 3220g; 6→7 single 1000g; no generic raw8 | Historical tariff/policy tests; current synthetic confirmation/settlement and all-five service fixtures. | Actual menu price and receipt for each legal transition, verified reference ceiling, no partial markers or cross-character grant. |
+| I03 | Automatic/manual/unlink/reference deletion do not alter paid stages, taxi knowledge or another character; stale quote refused | Current synthetic offer receipt/preference/level/objective drift and exact owner checks; earlier reference policy tests. | Actual menu selection, deletion/relink, stale quote and relog/restart. |
+| I04 | 50g once for five approved viewer-only flight masters; faction preserved, taxi nodes never taught, unrelated NPCs unchanged | Historical travel policy and synthetic protected travel purchase; Vezrath callback syntax. | Observe five NPCs with proper faction and discovery, before/after taxi mask, visibility and relog. |
+| I05 | E1 purchased or earned raw7 eligible for paid TBC; 2500g once, still raw7 until 10259 reward gives raw8. E2 earned raw13, 7500g once, effective13 not raw14; no account-wide grant | Synthetic service transactions, exact native marker/source persistence, receipt/authority guards and reviewed IP consumer. | Positive native quest and raid producer, installed conditions, actual earned/purchased route and paid/unpaid world access. Neither 10259 alone nor raw GM markers certify earned reference. |
+| I06 | Insufficient funds, cancel, repeat, disconnect, DB failure, subsequent saves and exact gold/receipt/stage consistency | Current real disposable MySQL rollback, sticky intent, original owner/epoch, retained settlement and allocation recovery, stale confirmation, terminal domain collision, no replay. | Running session fault injection, restart, exact native dirty-state and independent postimage; authenticated offline operator executor and writer exclusion. |
+| I07 | 59/69 oversized XP awards respect individual caps; quest gold, rest/RaF, pet XP, trial, ordinary XP lock, paid pending and confirmed | Historical [50490153511](https://github.com/CosmicCuddle/azerothcore-wotlk/actions/runs/50490153511) economy syntax/arithmetic tests, no I07 gameplay proof. | Actual award paths at both boundaries and economic parity; keep production global60 until separate approved policy. |
+| I08 | Preserve both reviewed exceptional legacy characters, existing access, race/GM/excluded/bot identity, attunements and four legacy identity services | Exact 27-table fresh preflight [50692961759](https://github.com/CosmicCuddle/azerothcore-wotlk/actions/runs/50692961759); current transfer/history protections; earlier default-off startup. | Installed revision inventory, repeat read-only audit, actual copy of legacy cases with individual approved dispositions, upgrade migration and all regression checks. No inferred receipt or reset. |
+| I09 | Exact-head build, running sessions, relog/restart, coherent backup restore and disable-sales rollback | Earlier linked default-off startup on Core05a321b; [50870455072](https://github.com/CosmicCuddle/azerothcore-wotlk/actions/runs/50870455072) updated-auth1356-row equivalence and negative controls PASS; external domain fixture PASS in current suite. | Current full hosted run outcome; real installed-version staging/backup restore, actual gameplay and disable-sales rehearsal, explicit owner release. |
+
+## Dependency order from this checkpoint
+1. Finish the existing full rehearsal once; inspect actual stage and logs. No speculative rebuild or blanket schema normalization.
+2. Keep native representative quest/raid certification blocked until the existing bounded nine-SELECT source evidence request and positive acquisition/participation/terminal recipient proof can be reconciled. See `docs/alt-progression-native-source-evidence-review-20261221.md`. Do not broaden instrumentation or replace the representative route merely to claim progress. MayCertify remains false. Static source matches and immediate kill observations are not eligibility evidence.
+3. Operational recovery: current Linux external registry candidate and typed disposition builders are not an authenticated executor. Before real use, verify operator environment, independent retained digest storage, writer exclusion/grants, exact deployed tuple and scoped incident authorization. Preserve unresolved intent and reserve identity before rotation; no replay, automatic retry or reopen. If registry append is uncertain, retain both independently held prior digest and incident record; require independent inspection/new reviewed decision. Never derive trusted digest from a restored registry. No new database mutator until those prerequisites can be established.
+4. Use one coherent, separately authorized staging acceptance session for I01–I09 on exact source/config and an isolated restored copy, not the live realm; save expected/actual result, exact tuple, logs, unresolved state and rollback outcome for each ID. Stop at any entitlement loss, unexpected debit or unqualified authority. No duplicate manual evidence request; combine necessary read-only inputs when genuinely needed.
+5. Release remains blocked: no production build, updater registration, commissioning/backfill, config enablement, stable merge, installation or deployment. All eight owner gameplay approvals remain in force; no new gameplay policy is inferred.
+
+## Accounting
+All nine actual gameplay acceptance gates remain open; partial implementation evidence is substantial but is not a measured completion percentage. The next checkpoint must distinguish the running full test from actual new source work. No need to invent additional tests while the build runs or count commits as acceptance.
