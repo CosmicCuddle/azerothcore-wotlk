@@ -29,10 +29,10 @@ jobs:
           ref: 05a321b17853b0f64bc18e7b818eacd6b4a7c372
           path: core
           persist-credentials: false
-      - name: Reproduce updated authentication dump comparison without server build
+      - name: Verify narrow auth schema equivalence and negative controls without server build
         env:
           CSA_AUTH_DIAGNOSTIC: '1'
         run: |
           set -euo pipefail
-          python3 -m py_compile control/tests/character_services/ci_disposable_auth_restore_diagnostic.py
+          python3 -m py_compile control/tests/character_services/csa_auth_restore_equivalence.py control/tests/character_services/ci_disposable_auth_restore_diagnostic.py control/tests/character_services/ci_disposable_database_set_restore.py
           python3 control/tests/character_services/ci_disposable_auth_restore_diagnostic.py

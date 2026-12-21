@@ -7,6 +7,7 @@ import pathlib
 import secrets
 import subprocess
 import tempfile
+from csa_auth_restore_equivalence import canonical_lines, verified_metadata
 
 def main():
     assert __debug__
@@ -127,12 +128,31 @@ def main():
             for line in list(difflib.unified_diff(a.splitlines(), b.splitlines(), n=0))[:10]:
                 print(line[:500], flush=True)
     print("Differing SHOW CREATE tables:", differing, flush=True)
-    assert old_rows == new_rows, "Updated-auth row mismatch"
+    assert len(old_rows) == len(new_rows) == 1356 and old_rows == new_rows, "Updated-auth row mismatch"
     assert dump(src) == original, "Updated-auth source changed"
     # This is diagnostic completion, not recovery acceptance. A structural
     # mismatch remains explicitly failed regardless of matching row data.
-    assert original == restored and old_ddl == new_ddl and not differing, "Updated-auth structural/raw mismatch; inspect diagnostic"
-    print("PASS updated-auth SQL reproduction; does NOT establish full imported realm recovery", flush=True)
+    # Strict exception only for the two proven MySQL spelling differences.
+    assert set(differing) == {"account", "uptime"}, "Unexpected structural differences"
+    assert verified_metadata(query, src, dst), "Effective auth metadata differs"
+    assert list(canonical_lines(old_ddl)) == list(canonical_lines(new_ddl)), "Other DDL differences"
+    print("PASS 1356-row updated auth restore: exact data, independently verified effective charset/collation, only two reviewed DDL spelling differences", flush=True)
+    # Real clone-only negative controls. Never alter the source.
+    query("ALTER TABLE account MODIFY locale varchar(4) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'enGB'", dst)
+    assert not verified_metadata(query, src, dst), "Changed default accepted"
+    query("ALTER TABLE account MODIFY locale varchar(4) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'enUS'", dst)
+    assert not verified_metadata(query, src, dst), "Changed collation accepted"
+    query("ALTER TABLE account MODIFY locale varchar(4) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'enUS'", dst)
+    assert verified_metadata(query, src, dst)
+    query("ALTER TABLE uptime ADD COLUMN fixture_extra INT NULL", dst)
+    changed_ddl, changed_rows = split(dump(dst, True))
+    assert list(canonical_lines(old_ddl)) != list(canonical_lines(changed_ddl)), "Unrelated DDL change accepted"
+    query("ALTER TABLE uptime DROP COLUMN fixture_extra", dst)
+    query("UPDATE account SET locale='enGB' WHERE id=801", dst)
+    changed_ddl, changed_rows = split(dump(dst, True))
+    assert changed_rows != old_rows, "Changed data accepted"
+    assert dump(src) == original, "Source changed during negative controls"
+    print("PASS clone-only default, collation, unrelated schema and data changes refused; source unchanged; no full realm recovery claim", flush=True)
 
 if __name__ == "__main__":
     main()

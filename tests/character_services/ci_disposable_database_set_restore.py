@@ -11,6 +11,7 @@ import secrets
 import socket
 import subprocess
 import tempfile
+from csa_auth_restore_equivalence import canonical_lines, verified_metadata
 
 def rehearse(pins, workspace, realm, schemas, source_user, root, env, sql):
     assert __debug__ and os.environ.get("GITHUB_ACTIONS")=="true"
@@ -108,13 +109,14 @@ def rehearse(pins, workspace, realm, schemas, source_user, root, env, sql):
         assert path.stat().st_size>1000
         return digest(path)
     def logical_equal(source, clone, tmp):
-        # A raw dump mismatch may be row-order only, especially for tables
-        # without a primary key. Never normalize DDL or values. Re-dump each
-        # side with one INSERT per row; compare every non-INSERT byte and
-        # the sorted multiset of complete INSERT lines, retaining duplicates.
-        # No row content is emitted in diagnostics.
+        # Exact structure and complete sorted row multiset. Only the auth
+        # pair permits the two observed DDL spellings, after independently
+        # verifying effective metadata on both sides. Other schemas remain
+        # byte-exact for every non-INSERT line. No data normalization.
         assert source in schemas and clone in clones
         fingerprints=[]
+        auth_pair = source==auth and clone==clones[0]
+        allow_auth = auth_pair and verified_metadata(admin, source, clone)
         for label,name in (("source",source),("clone",clone)):
             single=tmp/(label+"-single.sql")
             structure=tmp/(label+"-structure.sql")
@@ -133,14 +135,29 @@ def rehearse(pins, workspace, realm, schemas, source_user, root, env, sql):
                         ddl.write(line)
             with ordered.open("xb") as f:
                 subprocess.run(["sort","--temporary-directory="+str(tmp),str(rows)],stdout=f,stderr=subprocess.PIPE,check=True,timeout=1200,env=dict(env,LC_ALL="C"))
-            fingerprints.append((digest(structure),count,digest(ordered)))
+            canonical = None
+            if allow_auth:
+                # Stream exact DDL, preserving all unrelated bytes.
+                try:
+                    h=hashlib.sha256()
+                    with structure.open("rb") as ddl:
+                        for line in canonical_lines(ddl):
+                            h.update(line)
+                    canonical=h.hexdigest()
+                except ValueError:
+                    canonical=None
+            fingerprints.append((digest(structure),count,digest(ordered),canonical))
             for path in (single,structure,rows,ordered):
                 path.unlink()
         left,right=fingerprints
         print("Restore comparison "+source+": exact non-INSERT bytes="+str(left[0]==right[0])+
               ", row counts="+str(left[1])+"/"+str(right[1])+
               ", complete sorted INSERT multiset="+str(left[2]==right[2]),flush=True)
-        return left==right
+        exact = left[:3]==right[:3]
+        equivalent = (allow_auth and left[3] is not None and left[3]==right[3] and left[1:3]==right[1:3])
+        if not exact and equivalent:
+            print("PASS two reviewed auth charset declaration spellings; exact effective metadata and all other DDL/data",flush=True)
+        return exact or equivalent
     pw=secrets.token_hex(24)
     print("::add-mask::"+pw,flush=True)
     cloneuser="csa_restore_ci"
@@ -179,10 +196,10 @@ def rehearse(pins, workspace, realm, schemas, source_user, root, env, sql):
             else:
                 print("Raw dump digest differs: "+source+"; checking exact structure and row multiset",flush=True)
                 assert logical_equal(source,clone,tmp),"Logical restore differs: "+source
-                manifest[source]["clone_comparison"]="exact non-INSERT bytes and full INSERT multiset"
+                manifest[source]["clone_comparison"]="verified structure (auth-only reviewed spelling exception if needed) and full INSERT multiset"
             roundtrip.unlink()
         proof(clones)
-        print("PASS all four synthetic schemas restored to empty restricted clones; exact table inventory, raw or logical content equality and cross-schema fixture relations",flush=True)
+        print("PASS all four synthetic schemas restored to empty restricted clones; exact table inventory, raw or verified structural/content equality and cross-schema fixture relations",flush=True)
         # Negative control, clone only. No production or source mutation.
         subprocess.run(cmd+[clones[2],"-e","UPDATE characters SET money=39999999 WHERE guid=24001"],check=True,env=local)
         changed=tmp/"changed.sql"
