@@ -21,6 +21,7 @@
 #include "ByteBuffer.h"
 #include "ConditionMgr.h"
 #include "LootGroupPreimage.h"
+#include "CreatureDeathLootOverflow.h"
 #include "ObjectGuid.h"
 #include "RefMgr.h"
 #include "SharedDefines.h"
@@ -363,6 +364,7 @@ struct Loot
         quest_items.clear();
         gold = 0;
         unlootedCount = 0;
+        _deathLootOverflow.Reset();
         roundRobinPlayer.Clear();
         i_LootValidatorRefMgr.clearReferences();
         loot_type = LOOT_NONE;
@@ -391,6 +393,7 @@ struct Loot
     void FillNotNormalLootFor(Player* player);
 
 private:
+    Acore::LootPolicy::CreatureDeathLootOverflow _deathLootOverflow;
     QuestItemList* FillFFALoot(Player* player);
     QuestItemList* FillQuestLoot(Player* player);
     QuestItemList* FillNonQuestNonFFAConditionalLoot(Player* player);
