@@ -1,5 +1,5 @@
 {
-  "scope": "review-only; no startup authorization",
+  "scope": "hosted disposable startup only; owner continuation recorded in #61 comment 7909276184",
   "core": "f6ad537ae65b24fce5e20827356181b870cfcb6b",
   "ip": "0fc398c3a349230bde5e261f1e9ae79cdb77d7d1",
   "cs": "16784aef1d209d168d611310235b5d2c5320ad55",

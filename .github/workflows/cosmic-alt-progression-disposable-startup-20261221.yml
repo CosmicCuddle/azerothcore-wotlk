@@ -1,0 +1,183 @@
+# CosmicCuddle — owner-approved disposable startup only, 2026-12-21.
+# Coordination #61 comment 7909276184. Never install, deploy or activate.
+name: Cosmic Alt Progression - disposable realm startup
+on:
+  push:
+    branches:
+      - test/alt-progression-disposable-mysql-20261216
+    paths:
+      - .github/workflows/cosmic-alt-progression-disposable-startup-20261221.yml
+permissions:
+  contents: read
+jobs:
+  isolated-worldserver:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      PIN_CORE: f6ad537ae65b24fce5e20827356181b870cfcb6b
+      PIN_IP: 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
+      PIN_CS: 16784aef1d209d168d611310235b5d2c5320ad55
+      PIN_PB: 92ee44fea1d9ad9cfe53ed5c40ea829529d9b531
+    steps:
+      - name: Verify hosted-only scope before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/alt-progression-disposable-mysql-20261216
+      - name: Checkout startup control files
+        uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+      - name: Checkout exact Naxx schema review (not a runtime module)
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/Mod-Naxxramas-Core
+          ref: 3ce4f4c8392c351fd796892527e28bd6f12187bd
+          path: naxx
+          persist-credentials: false
+      - name: Checkout exact Core
+        uses: actions/checkout@v4
+        with:
+          ref: f6ad537ae65b24fce5e20827356181b870cfcb6b
+          path: core
+          persist-credentials: false
+      - name: Checkout exact Individual Progression
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
+          path: ip
+          persist-credentials: false
+      - name: Checkout exact Character Services
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: 16784aef1d209d168d611310235b5d2c5320ad55
+          path: cs
+          persist-credentials: false
+      - name: Checkout exact Playerbots
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: 92ee44fea1d9ad9cfe53ed5c40ea829529d9b531
+          path: pb
+          persist-credentials: false
+      - name: Verify immutable source revisions and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = "$PIN_CORE"
+          test "$(git -C ip rev-parse HEAD)" = "$PIN_IP"
+          test "$(git -C cs rev-parse HEAD)" = "$PIN_CS"
+          test "$(git -C pb rev-parse HEAD)" = "$PIN_PB"
+          test "$(git -C naxx rev-parse HEAD)" = 3ce4f4c8392c351fd796892527e28bd6f12187bd
+          test "$(git -C naxx hash-object docs/alt-progression-schema-review/character_schema_candidate.sql)" = 68ed653a1989f321add0eb2ab577a2c232fde500
+          for repo in core ip cs pb; do
+            test -z "$(git -C "$repo" status --porcelain)"
+          done
+          test "$(git -C ip hash-object src/IndividualProgressionEarnedAuthority.h)" = 7e3e1ccebd1560460b260cdecb33f980adfe2993
+          test "$(git -C ip hash-object src/IndividualProgressionForwardBaseline.h)" = 234b2575a0e289fd23bca186377da7d89fde35b3
+          test "$(git -C ip hash-object src/IndividualProgressionForwardEvidence.h)" = cb850630a11606b6cf748b292e4633926684808d
+          test "$(git -C ip hash-object src/IndividualProgressionForwardReadSql.h)" = 57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9
+          codec=core/src/server/game/Entities/Player/AltProgressionCodec
+          cmp "$codec/IndividualProgressionForwardBaseline.h" ip/src/IndividualProgressionForwardBaseline.h
+          cmp "$codec/IndividualProgressionReceiptPolicy.h" ip/src/IndividualProgressionReceiptPolicy.h
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build make gcc g++ clang-18 lld-18 binutils file libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+          clang++-18 --version
+          free -h
+          df -h "$RUNNER_TEMP"
+      - name: Configure fresh combined worldserver build (no installation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          for pair in ip:mod-individual-progression cs:mod-character-services pb:mod-playerbots; do
+            src="${pair%%:*}"
+            dst="$GITHUB_WORKSPACE/core/modules/${pair#*:}"
+            test ! -e "$dst"
+            cp -a "$GITHUB_WORKSPACE/$src" "$dst"
+            test "$(git -C "$dst" rev-parse HEAD)" = "$(git -C "$GITHUB_WORKSPACE/$src" rev-parse HEAD)"
+          done
+          build="$RUNNER_TEMP/csa-isolated-worldserver-link"
+          test ! -e "$build"
+          test ! -e "$RUNNER_TEMP/csa-never-install"
+          # Both macros must be consistent in every C++ translation unit:
+          # Player layout is conditional. Runtime activation remains false.
+          # O1 and lld reduce hosted-runner resource pressure; not production tuning.
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$build" -G Ninja \
+            -DAPPS_BUILD=world-only -DSCRIPTS=static -DMODULES=static -DTOOLS_BUILD=db-only \
+            -DBUILD_TESTING=OFF -DCOSMIC_ALT_PROGRESSION_TESTS=OFF \
+            -DNOPCH=OFF -DUSE_COREPCH=ON -DUSE_SCRIPTPCH=ON \
+            -DUSE_REAL_LIBSIDECAR=OFF -DCMAKE_BUILD_TYPE=Release \
+            '-DCMAKE_CXX_FLAGS=-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1 -DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1' \
+            '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' \
+            '-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=/usr/bin/ld.lld-18' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/csa-never-install" \
+            -DCONF_DIR="$RUNNER_TEMP/csa-disposable-realm/etc"
+          python3 - <<'PY'
+          import json, os, pathlib, shlex
+          root = pathlib.Path(os.environ["GITHUB_WORKSPACE"], "core").resolve()
+          build = pathlib.Path(os.environ["RUNNER_TEMP"], "csa-isolated-worldserver-link").resolve()
+          entries = json.loads((build/"compile_commands.json").read_text())
+          files = set()
+          for entry in entries:
+              f = pathlib.Path(entry["file"]).resolve()
+              if f.suffix not in (".cpp", ".cc", ".cxx", ".C", ".c++"):
+                  continue
+              args = entry.get("arguments") or shlex.split(entry["command"])
+              assert "-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1" in args, str(f)
+              assert "-DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1" in args, str(f)
+              assert pathlib.Path(entry["directory"]).resolve().is_relative_to(build)
+              files.add(f)
+          for rel in (
+              "src/server/game/Entities/Player/PlayerStorage.cpp",
+              "src/server/game/Handlers/QuestHandler.cpp",
+              "src/server/game/Entities/Player/KillRewarder.cpp",
+              "src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_cthun.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
+              "modules/mod-character-services/src/CharacterServices.cpp",
+              "modules/mod-playerbots/src/Bot/PlayerbotMgr.cpp",
+              "modules/mod-playerbots/src/Ai/Base/Actions/HireAction.cpp",
+          ):
+              assert (root/rel).resolve() in files, rel
+          print(f"PASS consistent experimental compile definitions across {len(files)} C++ sources and exact matched module entrypoints")
+          PY
+      - name: Compile and link complete worldserver and dbimport -j8
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          build="$RUNNER_TEMP/csa-isolated-worldserver-link"
+          cmake --build "$build" --target worldserver dbimport -j8
+          mapfile -t binaries < <(find "$build" -type f -name worldserver -perm -u+x)
+          test "${#binaries[@]}" = 1
+          binary="${binaries[0]}"
+          file "$binary"
+          readelf -h "$binary"
+          sha256sum "$binary"
+          test ! -e "$RUNNER_TEMP/csa-never-install"
+          echo "PASS matched worldserver and dbimport link; no installation"
+      - name: Fetch pinned public baseline client data
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test ! -e "$RUNNER_TEMP/csa-disposable-realm"
+          test ! -e "$RUNNER_TEMP/csa-baseline-data.zip"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/csa-baseline-data.zip" https://github.com/wowgaming/client-data/releases/download/v20.0/Data.zip
+          echo "a3d4df635ae6c2c8f08052c32a79e0f806955150ad36b014a823dd08a32a4610  $RUNNER_TEMP/csa-baseline-data.zip" | sha256sum --check
+      - name: Fresh loopback-only schema bootstrap and disabled-feature realm startup
+        env:
+          CSA_DISPOSABLE_STARTUP: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/control/tests/character_services/ci_disposable_worldserver_startup.py"
