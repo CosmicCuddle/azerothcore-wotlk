@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <vector>
@@ -35,6 +36,8 @@ bool IsDisjointLootClosure(std::vector<ClosureRow> const& root,
                     return false;
                 continue;
             }
+            if (row.reference == std::numeric_limits<std::int32_t>::min())
+                return false; // native reference processing cannot safely take abs(INT_MIN)
             auto const id = static_cast<std::uint32_t>(row.reference < 0 ? -std::int64_t(row.reference) : row.reference);
             if (active.count(id))
                 return false;
