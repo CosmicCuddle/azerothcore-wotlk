@@ -24,6 +24,10 @@
 #include "Player.h"
 #include "RBAC.h"
 #include "ReputationMgr.h"
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+#include "AltProgressionNokhorRouteRead.h"
+#include "WorldSession.h"
+#endif
 
 using namespace Acore::ChatCommands;
 
@@ -49,6 +53,21 @@ public:
         return commandTable;
     }
 
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    // Both connected and offline GM mutation paths must refuse before
+    // quest, item, reputation, money, mail or other changes are made.
+    // Controlled offline administration requires the separate audited
+    // suspension/review procedure; this is not that executor.
+    static bool RefuseProtectedRouteMutation(ChatHandler* handler, uint32 quest)
+    {
+        if (!IndividualProgressionNokhorRouteRead::BlocksAdministrativeQuestMutation(
+            WorldSession::ProtectedWriteOwnershipEnabled(),quest))
+            return false;
+        handler->SendSysMessage("Protected progression quest mutation refused: use the audited maintenance procedure.");
+        return true;
+    }
+#endif
+
     static bool HandleQuestAdd(ChatHandler* handler, Quest const* quest, Optional<PlayerIdentifier> playerTarget)
     {
         if (!playerTarget)
@@ -63,6 +82,10 @@ public:
         }
 
         uint32 entry = quest->GetQuestId();
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        if (RefuseProtectedRouteMutation(handler,entry))
+            return false;
+#endif
 
         // check item starting quest (it can work incorrectly if added without item in inventory)
         ItemTemplateContainer const* itc = sObjectMgr->GetItemTemplateStore();
@@ -142,6 +165,10 @@ public:
         }
 
         uint32 entry = quest->GetQuestId();
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        if (RefuseProtectedRouteMutation(handler,entry))
+            return false;
+#endif
 
         if (!quest)
         {
@@ -232,6 +259,10 @@ public:
         }
 
         uint32 entry = quest->GetQuestId();
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        if (RefuseProtectedRouteMutation(handler,entry))
+            return false;
+#endif
 
         if (Player* player = playerTarget->GetConnectedPlayer())
         {
@@ -498,6 +529,10 @@ public:
         }
 
         uint32 entry = quest->GetQuestId();
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        if (RefuseProtectedRouteMutation(handler,entry))
+            return false;
+#endif
 
         if (Player* player = playerTarget->GetConnectedPlayer())
         {

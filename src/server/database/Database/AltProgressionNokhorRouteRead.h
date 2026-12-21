@@ -25,6 +25,17 @@ namespace IndividualProgressionNokhorRouteRead
     using U32=std::uint32_t;
     using U64=std::uint64_t;
     inline constexpr std::array<U32,8> Quests{8743,108743,108744,108745,108746,108747,108850,108855};
+    // Narrow administrative exclusion for the representative route only.
+    // Protected writer mode is latched at startup; do not infer that
+    // switching it off suspends/revokes previously commissioned evidence.
+    // No mutation, certification or authority change is performed here.
+    constexpr bool BlocksAdministrativeQuestMutation(bool protectedMode,U32 quest)
+    {
+        if (!protectedMode) return false;
+        for (auto routeQuest:Quests)
+            if (routeQuest==quest) return true;
+        return false;
+    }
     inline constexpr std::array<char const*,14> ObjectiveColumns{
         "status","explored","timer","mobcount1","mobcount2","mobcount3","mobcount4",
         "itemcount1","itemcount2","itemcount3","itemcount4","itemcount5","itemcount6","playercount"};

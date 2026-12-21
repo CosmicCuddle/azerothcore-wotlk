@@ -53,6 +53,17 @@ int main()
     decoded=Decode(Fixture(changed),1,b.guid,b.account);
     assert(decoded && !NoPriorTrackedReward(*decoded,108744));
     namespace N=IndividualProgressionNokhorRouteRead;
+    // Administrative command preflight uses the same exact route list.
+    for (auto quest:N::Quests)
+    {
+        assert(N::BlocksAdministrativeQuestMutation(true,quest));
+        assert(!N::BlocksAdministrativeQuestMutation(false,quest));
+    }
+    for (auto quest:{0u,1u,10259u,66007u,108742u,108748u,108851u,108854u,108856u})
+    {
+        assert(!N::BlocksAdministrativeQuestMutation(true,quest));
+        assert(!N::BlocksAdministrativeQuestMutation(false,quest));
+    }
     namespace G=Acore::AltProgressionNokhorCommission;
     N::PreAccept original;
     original.domain=91; original.realmRevision=4; original.accountRevision=5;
