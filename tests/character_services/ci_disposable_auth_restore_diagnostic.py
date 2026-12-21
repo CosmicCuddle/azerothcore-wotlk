@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded baseline-auth diagnostic only; no server, owner data or release proof."""
+"""Bounded updated-auth diagnostic only; no server, owner data or release proof."""
 import difflib
 import hashlib
 import os
@@ -37,10 +37,35 @@ def main():
     query("CREATE DATABASE "+src+" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE DATABASE "+dst+" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
     files = sorted((core / "data/sql/base/db_auth").glob("*.sql"))
     assert len(files) == 22
-    # Exact pinned base files only; not dbimport updates or live startup.
+    # Exact pinned base files before pending update reproduction; no live startup.
     for file in files:
         with file.open("rb") as f:
             subprocess.run(root + ["--default-character-set=utf8mb4", src], stdin=f, check=True, capture_output=True, timeout=120, env=env)
+    # Reproduce the eight unapplied auth updates on the exact baseline.
+    # Seven of the 15 files are already recorded in the baseline ledger.
+    updates = sorted((core / "data/sql/updates/db_auth").glob("*.sql"))
+    assert len(updates) == 15
+    recorded = set(query("SELECT name FROM updates", src).splitlines())
+    pending = [file for file in updates if file.name not in recorded]
+    assert [file.name for file in pending] == [
+        "2026_07_15_00.sql","2026_07_18_00.sql","2026_07_18_01.sql",
+        "2026_07_19_00.sql","2026_07_22_00.sql","2026_08_16_00.sql",
+        "2026_09_27_00.sql","2026_10_15_00.sql"]
+    for file in pending:
+        raw = file.read_bytes()
+        with file.open("rb") as f:
+            subprocess.run(root + ["--default-character-set=utf8mb4", src],
+                stdin=f, check=True, capture_output=True, timeout=120, env=env)
+        # Deterministic synthetic ledger values; not the real dbimport timing.
+        query("INSERT INTO updates(name,hash,state,timestamp,speed) VALUES ('"+
+            file.name+"','"+hashlib.sha1(raw).hexdigest().upper()+"','RELEASED','2026-12-21 00:00:00',0)", src)
+    assert query("SELECT COUNT(*) FROM updates",src).strip()=="24"
+    assert query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='uptime' AND COLUMN_NAME IN ('EndTime','ShutdownType','ExitCode','ShutdownReason')",src).strip()=="4"
+    assert query("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='account' AND COLUMN_NAME='locale'",src).strip()=="varchar"
+    # Reproduce the additional startup/shutdown uptime row using the exact
+    # pinned LoginDatabase prepared-statement column lists. No game process.
+    query("INSERT INTO uptime (realmid,starttime,uptime,revision) VALUES (1,1797811200,0,'CSA synthetic imported auth'); UPDATE uptime SET uptime=60,maxplayers=0,EndTime=1797811260,ShutdownType=1,ExitCode=0,ShutdownReason='' WHERE realmid=1 AND starttime=1797811200",src)
+    print("Applied eight pending pinned auth updates and synthetic clean-shutdown uptime row",flush=True)
     query("INSERT INTO account(id,username,salt,verifier,locked,online) VALUES (801,'CSA_BACKUP_FIXTURE',UNHEX(REPEAT('11',32)),UNHEX(REPEAT('22',32)),1,0); INSERT INTO realmcharacters(realmid,acctid,numchars) VALUES (1,801,2)", src)
     query("UPDATE realmlist SET name='CSA Disposable CI',address='127.0.0.1',localAddress='127.0.0.1',port=18085 WHERE id=1", src)
     def inventory(name):
@@ -78,7 +103,7 @@ def main():
     restored = dump(dst)
     old_ddl, old_rows = split(dump(src, True))
     new_ddl, new_rows = split(dump(dst, True))
-    print("BASELINE ONLY: raw equality", original == restored, "non-INSERT equality", old_ddl == new_ddl, "row count", len(old_rows), len(new_rows), "row equality", old_rows == new_rows, flush=True)
+    print("UPDATED AUTH ONLY: raw equality", original == restored, "non-INSERT equality", old_ddl == new_ddl, "row count", len(old_rows), len(new_rows), "row equality", old_rows == new_rows, flush=True)
     # Only synthetic pinned baseline structural dump lines (not row data,
     # passwords or actual owner schemas) are reported, with a fixed bound.
     if old_ddl != new_ddl:
@@ -102,12 +127,12 @@ def main():
             for line in list(difflib.unified_diff(a.splitlines(), b.splitlines(), n=0))[:10]:
                 print(line[:500], flush=True)
     print("Differing SHOW CREATE tables:", differing, flush=True)
-    assert old_rows == new_rows, "Baseline row mismatch"
-    assert dump(src) == original, "Baseline source changed"
+    assert old_rows == new_rows, "Updated-auth row mismatch"
+    assert dump(src) == original, "Updated-auth source changed"
     # This is diagnostic completion, not recovery acceptance. A structural
     # mismatch remains explicitly failed regardless of matching row data.
-    assert original == restored and old_ddl == new_ddl and not differing, "Baseline structural/raw mismatch; inspect diagnostic"
-    print("PASS baseline-only auth comparison; does NOT establish full imported realm recovery", flush=True)
+    assert original == restored and old_ddl == new_ddl and not differing, "Updated-auth structural/raw mismatch; inspect diagnostic"
+    print("PASS updated-auth SQL reproduction; does NOT establish full imported realm recovery", flush=True)
 
 if __name__ == "__main__":
     main()

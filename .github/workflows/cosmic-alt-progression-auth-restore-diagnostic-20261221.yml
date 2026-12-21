@@ -1,4 +1,4 @@
-# CosmicCuddle — bounded synthetic auth restore diagnosis, no server build or launch.
+# CosmicCuddle — bounded updated synthetic auth restore diagnosis, no server build or launch.
 name: Cosmic Alt Progression - auth restore diagnostic
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
           ref: 05a321b17853b0f64bc18e7b818eacd6b4a7c372
           path: core
           persist-credentials: false
-      - name: Reproduce authentication dump comparison on baseline only
+      - name: Reproduce updated authentication dump comparison without server build
         env:
           CSA_AUTH_DIAGNOSTIC: '1'
         run: |
