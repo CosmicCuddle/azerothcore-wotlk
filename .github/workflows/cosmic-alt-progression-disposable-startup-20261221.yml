@@ -1,5 +1,6 @@
 # CosmicCuddle — owner-approved disposable startup only, 2026-12-21.
 # Coordination #61 comment 7909276184. Never install, deploy or activate.
+# Fresh fixture correction: disable AddClass account creation as well as autologin.
 name: Cosmic Alt Progression - disposable realm startup
 on:
   push:

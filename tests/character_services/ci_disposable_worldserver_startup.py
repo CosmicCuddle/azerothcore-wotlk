@@ -154,6 +154,7 @@ def assert_empty():
     assert all(r.split("\t")[1:]==["BASE TABLE","InnoDB"] for r in listed)
     for name in (*names,"characters","character_settings","character_queststatus","character_queststatus_rewarded"):
         assert sql("SELECT COUNT(*) FROM "+name,chars)=="0",name
+    assert sql("SELECT COUNT(*) FROM account WHERE LOWER(username) LIKE 'rndbot%'",schemas[0])=="0","unexpected random/AddClass account"
 assert_empty()
 print("PASS exact 27-table preflight, fresh schema and empty protected state",flush=True)
 assert sql("SELECT COUNT(*) FROM realmlist WHERE id=1",schemas[0])=="1"
@@ -177,7 +178,11 @@ assert set(pins["startup"]["world"][k] for k in ("CosmicAltProgression.Experimen
 assert pins["startup"]["world"]["BindIP"]=="127.0.0.1" and pins["startup"]["world"]["WorldServerPort"]==18085
 assert pins["startup"]["ip"]["IndividualProgression.PaidExpansion.Enable"]==0
 assert pins["startup"]["cs"]["CharacterServices.AltProgression.Enable"]==0
-assert pins["startup"]["pb"]["Playerbots.RandomBotAutologin"]==0
+# RandomBotAccountCount=0 is automatic sizing, not zero generated accounts.
+# The AddClass pool must ALSO be zero in this deliberately empty fixture.
+for key in ("RandomBotAutologin","MinRandomBots","MaxRandomBots","RandomBotAccountCount","AddClassAccountPoolSize","AddClassCommand","DeleteRandomBotAccounts","DeleteRandomBotGuilds"):
+    assert pins["startup"]["pb"]["Playerbots."+key]==0,key
+assert sql("SELECT COUNT(*) FROM account WHERE LOWER(username) LIKE 'rndbot%'",schemas[0])=="0"
 assert not (temp/"csa-never-install").exists()
 # No authserver, client or login; only a local TCP readiness probe.
 with socket.socket() as s:

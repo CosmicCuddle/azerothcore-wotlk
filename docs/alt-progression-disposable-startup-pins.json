@@ -69,7 +69,11 @@
       "Playerbots.RandomBotAutologin": 0,
       "Playerbots.MinRandomBots": 0,
       "Playerbots.MaxRandomBots": 0,
-      "Playerbots.RandomBotAccountCount": 0
+      "Playerbots.RandomBotAccountCount": 0,
+      "Playerbots.AddClassAccountPoolSize": 0,
+      "Playerbots.AddClassCommand": 0,
+      "Playerbots.DeleteRandomBotAccounts": 0,
+      "Playerbots.DeleteRandomBotGuilds": 0
     }
   }
 }
