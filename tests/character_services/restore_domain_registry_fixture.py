@@ -86,6 +86,56 @@ def main():
     refuse(lambda: reserve(registry, 91, 94, "fixture-domain-93"))
     with registry.open(encoding="utf-8") as stream:
         assert read_records(stream) == {91: "fixture-original", 92: "fixture-after-backup", 93: "fixture-domain-93"}
+    # Exercise the actual candidate module in a separate private fixture.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("csa_domain_registry",
+        Path(__file__).resolve().parents[2] / "tools/character_services/csa_restore_domain_registry.py")
+    operational = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(operational)
+    candidate_file = root / "candidate.jsonl"
+    initial = b'{"domain":91,"audit":"fixture-original"}\n{"domain":92,"audit":"fixture-after-backup"}\n'
+    with candidate_file.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(initial)
+        stream.flush()
+        os.fsync(stream.fileno())
+    old_hash = operational.digest(initial)
+    assert operational.transaction(candidate_file, old_hash) == {"latest":92,"sha256":old_hash}
+    reserve_new = lambda expected, restored, candidate, audit: operational.transaction(
+        candidate_file, expected, restored=restored, candidate=candidate, audit=audit)
+    refuse(lambda: reserve_new("0"*64, 91, 93, "wrong-head"))
+    refuse(lambda: reserve_new(old_hash, 90, 93, "unknown"))
+    refuse(lambda: reserve_new(old_hash, 91, 92, "reuse"))
+    refuse(lambda: reserve_new(old_hash, 91, 93, "fixture-original"))
+    refuse(lambda: reserve_new(old_hash, 91, 93, "invalid\nrecord"))
+    assert candidate_file.read_bytes() == initial
+    result = reserve_new(old_hash, 91, 93, "candidate-93")
+    assert result["latest"] == 93 and result["sha256"] != old_hash
+    assert operational.transaction(candidate_file, result["sha256"]) == result
+    refuse(lambda: reserve_new(old_hash, 91, 94, "stale-external-head"))
+    refuse(lambda: reserve_new(result["sha256"], 91, 93, "repeat"))
+    refuse(lambda: reserve_new(result["sha256"], 91, 94, "candidate-93"))
+    alias = root / "alias.jsonl"
+    alias.symlink_to(candidate_file)
+    refuse(lambda: operational.transaction(alias, result["sha256"]))
+    hard = root / "hard.jsonl"
+    os.link(candidate_file, hard)
+    refuse(lambda: operational.transaction(candidate_file, result["sha256"]))
+    hard.unlink()
+    candidate_file.chmod(0o644)
+    refuse(lambda: operational.transaction(candidate_file, result["sha256"]))
+    candidate_file.chmod(0o600)
+    with candidate_file.open("rb") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+        refuse(lambda: reserve_new(result["sha256"], 91, 94, "locked"))
+    refuse(lambda: operational.parse(b'{"domain":91,"domain":92,"audit":"duplicate"}\n'))
+    refuse(lambda: operational.parse(b'{"domain":91,"audit":"torn"}'))
+    # Simulated rollback of the independent register itself: a separately
+    # retained head digest must reject the older file before a new append.
+    candidate_file.write_bytes(initial)
+    refuse(lambda: reserve_new(result["sha256"], 91, 94, "rolled-back-register"))
+    assert candidate_file.read_bytes() == initial
+    print("PASS candidate external registry: strict head, file identity, permissions, locks, malformed and rollback refusal", file=sys.stderr)
     print("PASS independent durable synthetic domain register: restored old DB cannot reuse reserved domain", file=sys.stderr)
     print(93)
     return 0
