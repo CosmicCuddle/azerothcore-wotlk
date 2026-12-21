@@ -497,7 +497,8 @@ void Loot::AddItem(LootStoreItem const& item)
     std::vector<LootItem>& lootItems = item.needs_quest ? quest_items : items;
     uint32 limit = item.needs_quest ? MAX_NR_QUEST_ITEMS : MAX_NR_LOOT_ITEMS;
 
-    for (uint32 i = 0; i < stacks && lootItems.size() < limit; ++i)
+    uint32 inserted = 0;
+    for (; inserted < stacks && lootItems.size() < limit; ++inserted)
     {
         LootItem generatedLoot(item);
         generatedLoot.count = std::min(count, proto->GetMaxStackSize());
@@ -541,6 +542,7 @@ void Loot::AddItem(LootStoreItem const& item)
         if (!item.needs_quest && item.conditions.empty() && !proto->HasFlag(ITEM_FLAG_MULTI_DROP))
             ++unlootedCount;
     }
+    _deathLootOverflow.Record(item.needs_quest, stacks, inserted);
 }
 
 // Calls processor of corresponding LootTemplate (which handles everything including references)
@@ -566,6 +568,7 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
 
     // Only the reward-authorized creature-death call site may offer a plan.
     // All checks precede mutation; rejected or absent offers retain the original processor.
+    _deathLootOverflow.Reset();
     uint8 replacedGroup = 0;
     if (creatureDeath && &store == &LootTemplates_Creature && lootSource)
     {
@@ -599,6 +602,8 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
                 if (plan.secondary)
                     AddItem(LootStoreItem(plan.secondary, 0, 100.0f, false, lootMode, 0, 1, 1));
                 replacedGroup = plan.replacedGroup;
+                // Count only subsequent ordinary stacks refused by the native cap.
+                _deathLootOverflow.Begin();
             }
         }
     }
@@ -607,6 +612,10 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
     tab->Process(*this, store, lootMode, lootOwner, 0, true, replacedGroup);
 
     sScriptMgr->OnAfterLootTemplateProcess(this, tab, store, lootOwner, personal, noEmptyError, lootMode);
+
+    // One aggregate diagnostic per planned generation, never one per refused stack.
+    if (uint32 lostStacks = _deathLootOverflow.Finish())
+        LOG_WARN("loot", "Creature death loot plan: loot template {} omitted {} ordinary stacks at the native capacity limit.", lootId, lostStacks);
 
     // Setting access rights for group loot case
     Group* group = lootOwner->GetGroup();
