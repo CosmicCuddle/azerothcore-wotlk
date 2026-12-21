@@ -49,7 +49,7 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "3b24ed49dff3592516503975e785056ee53d6098"
+                  assert pins["trustwriter"] == pins["core"] == "25925f4e6945ff433e2cb6115a5c2a7577dd1e54"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "0fc398c3a349230bde5e261f1e9ae79cdb77d7d1"
               if "trustcheck" in pins:
@@ -405,10 +405,18 @@ jobs:
           }
           seed_trust_writer
           CONN="127.0.0.1;$port;trustwriter;trustwriter;ip_trust_writer_harness"
-          export COSMIC_TEST_RESTORE_DOMAIN="$(python3 core/tests/character_services/restore_domain_registry_fixture.py)"
+          reservation="$(python3 core/tests/character_services/restore_domain_registry_fixture.py)"
+          IFS='|' read -r COSMIC_TEST_RESTORE_DOMAIN COSMIC_TEST_RESTORE_AUDIT <<< "$reservation"
+          export COSMIC_TEST_RESTORE_DOMAIN COSMIC_TEST_RESTORE_AUDIT
           test "$COSMIC_TEST_RESTORE_DOMAIN" = 93
+          test "$COSMIC_TEST_RESTORE_AUDIT" = fixture-domain-93
           timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN"
           timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-suspended-drained
+          # Synthetic orphaned terminal settlement on a proposed next domain.
+          # Retain it until the entire disposable fixture is discarded.
+          mysql_root ip_trust_writer_harness -e "INSERT INTO ip_alt_settlement_intent (allocation_domain,attempt_id,occurrence_sequence,character_guid,account_id,preparation_epoch,request_key,canonical_start,intent_payload,state,recovery_at,recovery_audit) VALUES (94,987654,987654,72002,42,1,'fixture-domain-collision','fixture-orphan','synthetic',2,206,'fixture-terminal-domain-collision')"
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-rotation-collision
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE allocation_domain=94 AND state=2')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=1 AND character_guid=72002 AND allocation_domain=91')" = 1
           test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0')" = 0
           # Simulate retained pre-finalization intent after a committed terminal effect; disposable fixture only.
