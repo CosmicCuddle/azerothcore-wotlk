@@ -21,6 +21,7 @@
 #include "ByteBuffer.h"
 #include "ConditionMgr.h"
 #include "LootGroupPreimage.h"
+#include "LootReferenceClosure.h"
 #include "CreatureDeathLootOverflow.h"
 #include "ObjectGuid.h"
 #include "RefMgr.h"
@@ -259,6 +260,9 @@ public:
     // Inspect an exact, unconditional, single-count group without changing its loot.
     [[nodiscard]] bool MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
         std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected) const;
+    // Inspect all reachable ordinary, quest and reference entries conservatively.
+    // The caller must validate any excluded root group against its exact preimage.
+    [[nodiscard]] bool HasDisjointLootClosure(LootIdSet const& forbidden, uint8 excludedRootGroup = 0) const;
     void CopyConditions(ConditionList conditions);
     bool CopyConditions(LootItem* li, uint32 conditionLootId = 0) const;
 
@@ -274,6 +278,7 @@ public:
     [[nodiscard]] bool isReference(uint32 id) const;
 
 private:
+    bool CollectClosureRows(uint8 excludedGroup, std::vector<Acore::LootPolicy::ClosureRow>& rows) const;
     LootStoreItemList Entries;                          // not grouped only
     LootGroups        Groups;                           // groups have own (optimised) processing, grouped entries go there
 
