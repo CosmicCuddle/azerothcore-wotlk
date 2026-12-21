@@ -240,3 +240,8 @@ assert proc.returncode==0,proc.returncode
 assert_empty()
 assert not (temp/"csa-never-install").exists()
 print("PASS disposable CSA realm stopped cleanly; no real characters, gameplay, activation, install or deployment",flush=True)
+# No server process is running here; the recovery rehearsal never starts
+# a populated realm. The helper only accepts this exact hosted fixture.
+from ci_disposable_database_set_restore import rehearse
+rehearse(pins, workspace, realm, schemas, user, root, env, sql)
+

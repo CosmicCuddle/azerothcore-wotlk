@@ -1,6 +1,7 @@
 # CosmicCuddle — owner-approved disposable startup only, 2026-12-21.
 # Coordination #61 comment 7909276184. Never install, deploy or activate.
 # Fresh fixture correction: disable AddClass account creation as well as autologin.
+# Recheck successor Core and rehearse full four-schema restore after clean shutdown.
 name: Cosmic Alt Progression - disposable realm startup
 on:
   push:
@@ -14,9 +15,9 @@ jobs:
   isolated-worldserver:
     if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
     runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    timeout-minutes: 350
     env:
-      PIN_CORE: f6ad537ae65b24fce5e20827356181b870cfcb6b
+      PIN_CORE: 05a321b17853b0f64bc18e7b818eacd6b4a7c372
       PIN_IP: 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
       PIN_CS: 16784aef1d209d168d611310235b5d2c5320ad55
       PIN_PB: 92ee44fea1d9ad9cfe53ed5c40ea829529d9b531
@@ -43,7 +44,7 @@ jobs:
       - name: Checkout exact Core
         uses: actions/checkout@v4
         with:
-          ref: f6ad537ae65b24fce5e20827356181b870cfcb6b
+          ref: 05a321b17853b0f64bc18e7b818eacd6b4a7c372
           path: core
           persist-credentials: false
       - name: Checkout exact Individual Progression
@@ -175,7 +176,7 @@ jobs:
           test ! -e "$RUNNER_TEMP/csa-baseline-data.zip"
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/csa-baseline-data.zip" https://github.com/wowgaming/client-data/releases/download/v20.0/Data.zip
           echo "a3d4df635ae6c2c8f08052c32a79e0f806955150ad36b014a823dd08a32a4610  $RUNNER_TEMP/csa-baseline-data.zip" | sha256sum --check
-      - name: Fresh loopback-only schema bootstrap and disabled-feature realm startup
+      - name: Fresh loopback-only startup, shutdown and four-schema restore
         env:
           CSA_DISPOSABLE_STARTUP: '1'
         shell: bash

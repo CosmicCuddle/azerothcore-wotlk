@@ -1,6 +1,6 @@
 {
   "scope": "hosted disposable startup only; owner continuation recorded in #61 comment 7909276184",
-  "core": "f6ad537ae65b24fce5e20827356181b870cfcb6b",
+  "core": "05a321b17853b0f64bc18e7b818eacd6b4a7c372",
   "ip": "0fc398c3a349230bde5e261f1e9ae79cdb77d7d1",
   "cs": "16784aef1d209d168d611310235b5d2c5320ad55",
   "pb": "92ee44fea1d9ad9cfe53ed5c40ea829529d9b531",
@@ -74,6 +74,30 @@
       "Playerbots.AddClassCommand": 0,
       "Playerbots.DeleteRandomBotAccounts": 0,
       "Playerbots.DeleteRandomBotGuilds": 0
+    }
+  },
+  "restore": {
+    "mode": "after clean hosted shutdown only",
+    "fixture_blob": "e1d8b90628ce2b5a6360c709a49b3c7b7d32afcd",
+    "source_schemas": [
+      "acore_auth",
+      "acore_world",
+      "acore_characters",
+      "acore_playerbots"
+    ],
+    "clone_schemas": [
+      "csa_restore_auth",
+      "csa_restore_world",
+      "csa_restore_characters",
+      "csa_restore_playerbots"
+    ],
+    "prior_startup": {
+      "run": 50791005370,
+      "core": "f6ad537ae65b24fce5e20827356181b870cfcb6b"
+    },
+    "prior_31_table_backup": {
+      "run": 50695440287,
+      "core": "f6ad537ae65b24fce5e20827356181b870cfcb6b"
     }
   }
 }
