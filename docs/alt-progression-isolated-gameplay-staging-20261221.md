@@ -1,0 +1,33 @@
+# CSA isolated playable staging — entry and acceptance plan
+Owner: CosmicCuddle | DEV-01 | 2026-12-21
+Owner approved isolated gameplay testing in the active Part 13 conversation. No production build, access, deployment, stable merge, live DB/config changes, paid infrastructure, public exposure or production commissioning implied.
+
+## Exact candidate to stage
+- Core b77cfac95f5fb10cfd863636cdd9c2b3f5ebae5a
+- IP 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
+- CS e152c2b02b0b4edb15943215d74aa870deee6ecc
+- PB 92ee44fea1d9ad9cfe53ed5c40ea829529d9b531
+- Naxx schema review 3ce4f4c8392c351fd796892527e28bd6f12187bd, candidate blob 68ed653a1989f321add0eb2ab577a2c232fde500 (27 tables, outside updater).
+- Latest focused matched PASS [50911816134](https://github.com/CosmicCuddle/azerothcore-wotlk/actions/runs/50911816134); no full linked successor. Prior full startup [50871353905](https://github.com/CosmicCuddle/azerothcore-wotlk/actions/runs/50871353905) was earlier Core/CS, no reusable artifacts, no authserver or client, world restore mismatch. Do not rerun or repurpose the hosted startup fixture on another host; its host guards and default-off scope remain unchanged.
+- Source gate ledger: [I01–I09](alt-progression-release-gates-20261221.md). All actual gameplay gates remain OPEN.
+
+## Entry gate: choose isolated environment
+Preferred: an existing separate local PC or private VM with a 3.3.5a client able to reach it, independent fresh Linux/MySQL 8.0 environment and sufficient measured CPU, RAM and disk for build, four schemas, client-derived map/DBC data and backups. No assumption that an existing VM is available. No external hosting, paid infrastructure, port forwarding, owner credentials, production host/DB or production account data. Keep database listener local to the isolated host, restrict client traffic to the test network, no public realm; ensure unique config, processes, ports, database instance and credentials, no path or connection back to production. Verify actual host access, resource availability, snapshot/rollback and owner-approved client data provenance before launch. Need owner to identify available isolated machine/VM; do not request production credentials. Hosted GitHub runners are temporary and not suitable as a persistent client-accessible realm. No tunnel or exposure of the existing hosted fixture.
+
+## Staging sequence (not executed)
+A. Provision verified isolated host only. Pin source, build authserver + worldserver + dbimport consistently with both experimental compile definitions already reviewed; include IP/CS/PB; record all actual installed modules, binary hashes, map/DBC version. Fresh four databases and synthetic test accounts only. Verify no live connection, import baseline and candidate schema only after preflight; preserve a pristine isolated snapshot. Fresh import does not validate upgrade of production.
+B. Start auth and world with protected, paid passage, personal XP and Alt Progression flags off. Connect a real 3.3.5a client with a synthetic normal account and create two characters. Record native login, logout/relogin, Vezrath spawn and interaction, ordinary save and identity-service regressions using test-only configuration and gold. Never grant earned authority through GM commands or inserted quest rows. No production access.
+C. Review exact installed world predicates against the existing nine SELECT evidence file on the isolated world DB. Verify candidate commissioning and writer exclusion before any protected-mode test; keep sales off until preconditions proven. For baseline candidate with no qualifying reference, test I01 refusal; no charge, no receipt, no markers, no other-character effects. Use synthetic test accounts for negative tests; any seeded eligibility is labelled synthetic, not natural provenance. Do not bypass commissioning, admission or retained holds. Positive natural provenance remains blocked pending implemented positive acquisition/participation/intervention exclusion. If unavailable, mark dependent positive purchases BLOCKED rather than fabricate eligible reference.
+D. When actual reviewed positive eligibility is available, run I02–I06 in order: tariff and ceiling, auto/manual/unlink, five flight master viewer exceptions, TBC/Wrath prerequisites and controlled relog, cancel/insufficient/repeat/disconnect/ordinary save. Record exact pre/post balance, paid receipt, raw/effective stages, reference preference, taxi mask and unaffected character. Stop on unexpected charge, lost entitlement, contradictory receipt, uncertain intent or eligibility drift. No automatic replay/refund.
+E. I07 personal XP/economy at 59/69 with isolated level policy only; I08 legacy cases and all other modules with separately authorized sanitized installed-equivalent copy; I09 coherent database-set restore, operational recovery/rollback and exact linked/runtime proof. Previous world comparator restriction persists; do not bypass it. No production migration or restoration. Fresh synthetic cases cannot establish legacy upgrade/actual installed parity.
+
+## First real client session record
+Status NOT RUN. Host: unassigned. Test account: synthetic only. Build/config hashes: pending. Test client access: unverified.
+- S01: actual authentication + login/logout (normal player, no bots/GM); observe persisted character state.
+- S02: Vezrath baseline identity menu; preserve existing enabled services and valid prices, no unexpected payment. Test stale menu after master switch disable with isolated config change only; verify no debit or flag. Restore original isolated config after test.
+- S03: fresh-alt no verified reference (only after protected mode entry preflight); no purchasable tier/travel service, no debit or marker, unrelated character unchanged.
+- S04: naturally earned reference positive route: BLOCKED until native positive acquisition and intervention exclusion are implemented and verified. No fabricated provenance.
+For each: exact tuple/config, test ID, private synthetic character IDs, expected/actual, pre/post read-only evidence, PASS/FAIL/BLOCKED, cleanup/snapshot. No claims of actual gameplay before recorded client session. No new release percentage.
+
+## Stop conditions
+No isolated host, insufficient resources, production endpoint, unexpected writer or credentials, failed preflight, unavailable positive eligibility, uncertain transaction, unverified restore or inappropriate access: stop affected gate. Preserve incident evidence. No live changes, stable merge, automatic recovery or deployment. Owner approval for gameplay testing does not authorize broader actions.
