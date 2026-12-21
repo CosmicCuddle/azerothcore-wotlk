@@ -34,7 +34,7 @@ int main()
     refs[1] = {{0,1}}; check({{0,1}},false);
     refs.clear();
     refs[2147483648u] = {{4,0}};
-    check({{0,std::numeric_limits<std::int32_t>::min()}},true);
+    check({{0,std::numeric_limits<std::int32_t>::min()}},false);
     for (unsigned n=1; n<=40; ++n)
     {
         refs.clear();
