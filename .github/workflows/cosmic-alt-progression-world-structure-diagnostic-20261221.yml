@@ -1,0 +1,38 @@
+# CosmicCuddle — SQL-only isolated Core world structure diagnostic.
+name: Cosmic Alt Progression - world structure diagnostic
+on:
+  push:
+    branches:
+      - test/alt-progression-disposable-mysql-20261216
+    paths:
+      - .github/workflows/cosmic-alt-progression-world-structure-diagnostic-20261221.yml
+permissions:
+  contents: read
+jobs:
+  world-structure:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Verify hosted-only scope
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/alt-progression-disposable-mysql-20261216
+      - uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 25925f4e6945ff433e2cb6115a5c2a7577dd1e54
+          path: core
+          persist-credentials: false
+      - name: Reproduce Core world DDL only (no worldserver or dbimport compilation)
+        env:
+          CSA_WORLD_STRUCTURE_DIAGNOSTIC: '1'
+        run: |
+          set -euo pipefail
+          python3 -m py_compile control/tests/character_services/ci_disposable_world_structure_diagnostic.py
+          python3 control/tests/character_services/ci_disposable_world_structure_diagnostic.py
