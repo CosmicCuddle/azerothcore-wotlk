@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Bounded baseline-auth diagnostic only; no server, owner data or release proof."""
+import difflib
+import hashlib
+import os
+import pathlib
+import secrets
+import subprocess
+import tempfile
+
+def main():
+    assert __debug__
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert os.environ.get("GITHUB_REPOSITORY") == "CosmicCuddle/azerothcore-wotlk"
+    assert os.environ.get("GITHUB_REF") == "refs/heads/test/alt-progression-disposable-mysql-20261216"
+    assert os.environ.get("CSA_AUTH_DIAGNOSTIC") == "1"
+    workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+    assert pathlib.Path(__file__).resolve() == workspace / "control/tests/character_services/ci_disposable_auth_restore_diagnostic.py"
+    core = workspace / "core"
+    assert subprocess.check_output(["git", "-C", str(core), "rev-parse", "HEAD"], text=True).strip() == "05a321b17853b0f64bc18e7b818eacd6b4a7c372"
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AC_", "MYSQL_"))}
+    subprocess.run(["sudo", "systemctl", "start", "mysql"], check=True)
+    root = ["sudo", "mysql", "--no-defaults", "--protocol=socket", "--socket=/var/run/mysqld/mysqld.sock", "-uroot"]
+    if subprocess.run(root + ["-N", "-e", "SELECT 1"], capture_output=True, env=env).returncode:
+        root = ["env", "MYSQL_PWD=root", "mysql", "--no-defaults", "--protocol=socket", "--socket=/var/run/mysqld/mysqld.sock", "-uroot"]
+    src, dst = "csa_auth_diag_source", "csa_auth_diag_clone"
+    def query(q, schema=None):
+        assert schema in (None, src, dst)
+        args = root + ["--batch", "--skip-column-names", "--default-character-set=utf8mb4"]
+        return subprocess.run(args + ([schema] if schema else []), input=q, text=True, check=True, capture_output=True, timeout=120, env=env).stdout
+    assert query("SELECT SUBSTRING_INDEX(VERSION(),'.',2)").strip() == "8.0"
+    assert query("SELECT @@bind_address").strip() == "127.0.0.1"
+    assert query("SELECT @@port").strip() == "3306"
+    assert not query("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE LOWER(SCHEMA_NAME) IN ('csa_auth_diag_source','csa_auth_diag_clone')").strip()
+    assert not query("SELECT User FROM mysql.user WHERE User='csa_auth_diag_clone'").strip()
+    query("CREATE DATABASE "+src+" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; CREATE DATABASE "+dst+" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+    files = sorted((core / "data/sql/base/db_auth").glob("*.sql"))
+    assert len(files) == 22
+    # Exact pinned base files only; not dbimport updates or live startup.
+    for file in files:
+        with file.open("rb") as f:
+            subprocess.run(root + ["--default-character-set=utf8mb4", src], stdin=f, check=True, capture_output=True, timeout=120, env=env)
+    query("INSERT INTO account(id,username,salt,verifier,locked,online) VALUES (801,'CSA_BACKUP_FIXTURE',UNHEX(REPEAT('11',32)),UNHEX(REPEAT('22',32)),1,0); INSERT INTO realmcharacters(realmid,acctid,numchars) VALUES (1,801,2)", src)
+    query("UPDATE realmlist SET name='CSA Disposable CI',address='127.0.0.1',localAddress='127.0.0.1',port=18085 WHERE id=1", src)
+    def inventory(name):
+        return query("SELECT TABLE_NAME,TABLE_TYPE,ENGINE,TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME", name)
+    assert len(inventory(src).splitlines()) == 22
+    assert not inventory(dst)
+    assert not query("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()", src).strip()
+    assert not query("SELECT ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()", src).strip()
+    assert not query("SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE()", src).strip()
+    assert not query("SELECT TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_SCHEMA IS NOT NULL AND REFERENCED_TABLE_SCHEMA<>TABLE_SCHEMA", src).strip()
+    dumpcmd = root[:]
+    dumpcmd[dumpcmd.index("mysql")] = "mysqldump"
+    opts = ["--single-transaction","--skip-lock-tables","--skip-comments","--skip-dump-date","--hex-blob","--order-by-primary","--set-gtid-purged=OFF","--no-tablespaces","--skip-add-drop-table","--skip-add-locks","--skip-disable-keys","--default-character-set=utf8mb4"]
+    def dump(name, single=False):
+        assert name in (src, dst)
+        return subprocess.run(dumpcmd + opts + (["--skip-extended-insert"] if single else []) + [name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=120, env=env).stdout
+    def split(data):
+        ddl, rows = [], []
+        for line in data.splitlines(keepends=True):
+            if line.startswith(b"INSERT INTO "):
+                assert line.endswith(b";\n")
+                rows.append(line)
+            else:
+                ddl.append(line)
+        return ddl, sorted(rows)
+    original = dump(src)
+    password = secrets.token_hex(24)
+    print("::add-mask::"+password, flush=True)
+    query("CREATE USER 'csa_auth_diag_clone'@'127.0.0.1' IDENTIFIED BY '"+password+"'; GRANT ALL PRIVILEGES ON "+dst+".* TO 'csa_auth_diag_clone'@'127.0.0.1'")
+    cmd = ["mysql","--no-defaults","--protocol=tcp","--host=127.0.0.1","--port=3306","--user=csa_auth_diag_clone","--default-character-set=utf8mb4"]
+    local = dict(env, MYSQL_PWD=password)
+    assert subprocess.run(cmd+[src,"-e","SELECT 1"], capture_output=True, env=local).returncode != 0
+    subprocess.run(cmd+[dst], input=original, capture_output=True, check=True, timeout=120, env=local)
+    assert inventory(src) == inventory(dst)
+    restored = dump(dst)
+    old_ddl, old_rows = split(dump(src, True))
+    new_ddl, new_rows = split(dump(dst, True))
+    print("BASELINE ONLY: raw equality", original == restored, "non-INSERT equality", old_ddl == new_ddl, "row count", len(old_rows), len(new_rows), "row equality", old_rows == new_rows, flush=True)
+    # Only synthetic pinned baseline structural dump lines (not row data,
+    # passwords or actual owner schemas) are reported, with a fixed bound.
+    if old_ddl != new_ddl:
+        delta = list(difflib.unified_diff(
+            [l.decode("utf-8", "backslashreplace").rstrip("\n") for l in old_ddl],
+            [l.decode("utf-8", "backslashreplace").rstrip("\n") for l in new_ddl],
+            fromfile="source-non-insert", tofile="clone-non-insert", n=2))
+        print("Non-INSERT delta, first 80 lines:", flush=True)
+        for line in delta[:80]:
+            print(line[:500], flush=True)
+        print("Total delta lines:", len(delta), flush=True)
+    tables = [line.split("\t")[0] for line in inventory(src).splitlines()]
+    differing = []
+    for table in tables:
+        assert table.replace("_", "").isalnum()
+        a = query("SHOW CREATE TABLE "+table, src)
+        b = query("SHOW CREATE TABLE "+table, dst)
+        if a != b:
+            differing.append(table)
+            print("SHOW CREATE mismatch:", table, flush=True)
+            for line in list(difflib.unified_diff(a.splitlines(), b.splitlines(), n=0))[:10]:
+                print(line[:500], flush=True)
+    print("Differing SHOW CREATE tables:", differing, flush=True)
+    assert old_rows == new_rows, "Baseline row mismatch"
+    assert dump(src) == original, "Baseline source changed"
+    # This is diagnostic completion, not recovery acceptance. A structural
+    # mismatch remains explicitly failed regardless of matching row data.
+    assert original == restored and old_ddl == new_ddl and not differing, "Baseline structural/raw mismatch; inspect diagnostic"
+    print("PASS baseline-only auth comparison; does NOT establish full imported realm recovery", flush=True)
+
+if __name__ == "__main__":
+    main()
