@@ -20,6 +20,7 @@
 
 #include "ByteBuffer.h"
 #include "ConditionMgr.h"
+#include "LootGroupPreimage.h"
 #include "ObjectGuid.h"
 #include "RefMgr.h"
 #include "SharedDefines.h"
@@ -254,6 +255,9 @@ public:
     void AddEntry(LootStoreItem* item);
     // Rolls for every item in the template and adds the rolled items the the loot
     void Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId = 0, bool isTopLevel = true) const;
+    // Inspect an exact, unconditional, single-count group without changing its loot.
+    [[nodiscard]] bool MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
+        std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected) const;
     void CopyConditions(ConditionList conditions);
     bool CopyConditions(LootItem* li, uint32 conditionLootId = 0) const;
 
