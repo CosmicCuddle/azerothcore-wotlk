@@ -1227,7 +1227,8 @@ namespace Acore::AltProgressionTrustedSave
             Number(x.reservedDomain)+") AND NOT EXISTS (SELECT 1 FROM ip_alt_trusted_attempt WHERE state IN (0,1))"
             " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation)"
             " AND NOT EXISTS (SELECT 1 FROM characters WHERE online<>0)"
-            " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state=0)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state=0 OR allocation_domain="+
+            Number(x.reservedDomain)+")"
             " AND NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE state=0 OR allocation_domain="+
             Number(x.reservedDomain)+")";
         auto sql="UPDATE ip_alt_trust_scope SET allocation_domain="+Number(x.reservedDomain)+

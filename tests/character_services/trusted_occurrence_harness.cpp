@@ -1510,6 +1510,7 @@ static void TestRestoreDomainRotation()
     // The external fixture has retained domain92 even though the restored
     // DB has domain91. The independently fsynced new reservation is 93.
     assert(Env("COSMIC_TEST_RESTORE_DOMAIN","93"));
+    assert(Env("COSMIC_TEST_RESTORE_AUDIT","fixture-domain-93"));
     T::ScopeSnapshot realm{0,0,1,0,5,0,201,91,"fixture-restore-pause","fixture-stopped-realm"};
     T::RestoreDomainRotation rotate{realm,93,205,"fixture-domain-93","fixture-restore-domain"};
     auto old=rotate; old.reservedDomain=91;
@@ -1666,6 +1667,7 @@ int main(int argc,char** argv)
 {
     bool const inspectOnly=argc==3 && std::string_view(argv[2])=="--inspect-suspended-drained";
     bool const inspectPending=argc==3 && std::string_view(argv[2])=="--inspect-suspended-intent";
+    bool const inspectCollision=argc==3 && std::string_view(argv[2])=="--inspect-rotation-collision";
     bool const failFinalization=argc==3 && std::string_view(argv[2])=="--fail-finalization";
     bool const inspectFailed=argc==3 && std::string_view(argv[2])=="--inspect-failed-finalization";
     bool const recoverSettlement=argc==3 && std::string_view(argv[2])=="--recover-committed-settlement";
@@ -1678,7 +1680,7 @@ int main(int argc,char** argv)
     bool const disposeEffect=argc==3 && std::string_view(argv[2])=="--dispose-allocation-effect-pending";
     bool const lifecycleAllocation=argc==3 && std::string_view(argv[2])=="--lifecycle-allocation";
     bool const lifecycleSettlement=argc==3 && std::string_view(argv[2])=="--lifecycle-settlement";
-    if ((argc!=2 && !inspectOnly && !inspectPending && !failFinalization && !inspectFailed && !recoverSettlement && !failPrepare && !earlierSource && !allocationPending && !inspectAllocation && !allocationEffect && !inspectEffect && !disposeEffect && !lifecycleAllocation && !lifecycleSettlement) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+    if ((argc!=2 && !inspectOnly && !inspectPending && !inspectCollision && !failFinalization && !inspectFailed && !recoverSettlement && !failPrepare && !earlierSource && !allocationPending && !inspectAllocation && !allocationEffect && !inspectEffect && !disposeEffect && !lifecycleAllocation && !lifecycleSettlement) || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216") || !Safe(argv[1])) return 2;
     MySQL::Library_Init();
@@ -1872,6 +1874,27 @@ int main(int argc,char** argv)
         assert(independent && independent->Bind(query,174104,72104,72104,false));
         std::puts("PASS fresh process pending settlement blocks affected purchase evidence without revoking unrelated evidence");
         std::puts("PASS new process observes actual failed finalization with committed effect and unresolved durable intent; no reconstructed owner or clearance");
+        CharacterDatabase.Close(); MySQL::Library_End(); return 0;
+    }
+    if (inspectCollision)
+    {
+        auto query=[](std::string const& sql){return CharacterDatabase.Query(sql);};
+        auto view=T::InspectStartupRecovery(query);
+        assert(view.state==T::StartupRecoveryState::SuspendedDrained &&
+            view.domain==93 && view.realmRevision==6 && !view.pendingSettlementIntents);
+        T::ScopeSnapshot realm{0,0,1,0,6,0,205,93,"fixture-domain-93","fixture-restore-domain"};
+        // This synthetic orphaned terminal intent has no occurrence FK.
+        // A drained inventory is NOT proof a proposed domain was never used.
+        assert(Predicate("(SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE allocation_domain=94 AND state=2 AND recovery_at=206 AND BINARY recovery_audit='fixture-terminal-domain-collision')=1"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_trusted_occurrence WHERE allocation_domain=94)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE allocation_domain=94)"));
+        auto rotate=T::BuildRestoreDomainRotation({realm,94,207,"fixture-domain-94","fixture-restore-domain"});
+        assert(rotate && Predicate(T::ScopeExists(realm)) && !Predicate(rotate->precondition));
+        assert(Submit(*rotate)==R::PreconditionRejected && Submit(*rotate,true)==R::Uncertain);
+        assert(Predicate(T::ScopeExists(realm)+" AND (SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE allocation_domain=94 AND state=2)=1"));
+        auto unused=T::BuildRestoreDomainRotation({realm,95,207,"fixture-domain-95","fixture-restore-domain"});
+        assert(unused && Predicate(unused->precondition)); // no reservation or mutation
+        std::puts("PASS terminal settlement orphan blocks reuse of proposed domain; exact retained record and scope unchanged");
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
     if (inspectOnly || inspectPending)

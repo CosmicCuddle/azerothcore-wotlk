@@ -109,12 +109,12 @@ def main():
     refuse(lambda: reserve_new(old_hash, 91, 93, "fixture-original"))
     refuse(lambda: reserve_new(old_hash, 91, 93, "invalid\nrecord"))
     assert candidate_file.read_bytes() == initial
-    result = reserve_new(old_hash, 91, 93, "candidate-93")
+    result = reserve_new(old_hash, 91, 93, "fixture-domain-93")
     assert result["latest"] == 93 and result["sha256"] != old_hash
     assert operational.transaction(candidate_file, result["sha256"]) == result
     refuse(lambda: reserve_new(old_hash, 91, 94, "stale-external-head"))
     refuse(lambda: reserve_new(result["sha256"], 91, 93, "repeat"))
-    refuse(lambda: reserve_new(result["sha256"], 91, 94, "candidate-93"))
+    refuse(lambda: reserve_new(result["sha256"], 91, 94, "fixture-domain-93"))
     alias = root / "alias.jsonl"
     alias.symlink_to(candidate_file)
     refuse(lambda: operational.transaction(alias, result["sha256"]))
@@ -132,12 +132,21 @@ def main():
     refuse(lambda: operational.parse(b'{"domain":91,"audit":"torn"}'))
     # Simulated rollback of the independent register itself: a separately
     # retained head digest must reject the older file before a new append.
-    candidate_file.write_bytes(initial)
-    refuse(lambda: reserve_new(result["sha256"], 91, 94, "rolled-back-register"))
-    assert candidate_file.read_bytes() == initial
+    rollback = root / "rolled-back.jsonl"
+    with rollback.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(initial)
+    refuse(lambda: operational.transaction(rollback, result["sha256"],
+        restored=91, candidate=94, audit="rolled-back-register"))
+    assert rollback.read_bytes() == initial
+    # Bind the actual candidate's durable reservation, not the old prototype
+    # or a hardcoded success value, to the synthetic database rotation.
+    verified = operational.transaction(candidate_file, result["sha256"])
+    rows = operational.parse(candidate_file.read_bytes())
+    assert verified == result and rows[verified["latest"]] == "fixture-domain-93"
     print("PASS candidate external registry: strict head, file identity, permissions, locks, malformed and rollback refusal", file=sys.stderr)
     print("PASS independent durable synthetic domain register: restored old DB cannot reuse reserved domain", file=sys.stderr)
-    print(93)
+    print(str(verified["latest"]) + "|" + rows[verified["latest"]])
     return 0
 
 if __name__ == "__main__":
