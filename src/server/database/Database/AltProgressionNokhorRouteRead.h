@@ -71,7 +71,13 @@ namespace IndividualProgressionNokhorRouteRead
     inline bool ReadyForFreshAcceptance(Preimage const& p)
     {
         if (!Valid(p)) return false;
-        return (p.quests[0].reward==2 || p.quests[1].reward==2) &&
+        // The original gong (8743) is a separate route. The alternative
+        // gong (108743) requires either war effort reward (108850/108855)
+        // in the reviewed IP aq_gate_quest.sql. Missing recorded evidence
+        // cannot support a fresh candidate. This is not acquisition proof.
+        bool const gong = p.quests[0].reward==2 ||
+            (p.quests[1].reward==2 && (p.quests[6].reward==2 || p.quests[7].reward==2));
+        return gong &&
             p.quests[2].reward==0 && !p.quests[2].objective &&
             p.quests[3].reward==2 && p.quests[4].reward==2 && p.quests[5].reward==2;
     }

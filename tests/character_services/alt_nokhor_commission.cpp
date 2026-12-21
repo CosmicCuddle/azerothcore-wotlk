@@ -76,6 +76,24 @@ int main()
     original.route.quests[4].reward=2;
     original.route.quests[5].reward=2;
     assert(G::ValidPreAccept(original,b.guid,b.account,987));
+    // Original gong is sufficient without the alternative war-effort path.
+    // Alternative gong alone is insufficient recorded prerequisite evidence.
+    auto alternative=original.route;
+    alternative.quests[0].reward=0;
+    alternative.quests[1].reward=2;
+    assert(!N::ReadyForFreshAcceptance(alternative) && !N::Encode(alternative));
+    alternative.quests[6].reward=1;
+    assert(!N::ReadyForFreshAcceptance(alternative));
+    alternative.quests[6].reward=2;
+    assert(N::ReadyForFreshAcceptance(alternative) && N::Encode(alternative));
+    alternative.quests[6].reward=0;
+    alternative.quests[7].reward=2;
+    assert(N::ReadyForFreshAcceptance(alternative) && N::Encode(alternative));
+    alternative.quests[7].reward=1;
+    assert(!N::ReadyForFreshAcceptance(alternative));
+    alternative.quests[0].reward=2;
+    assert(N::ReadyForFreshAcceptance(alternative));
+
     assert(!G::ValidPreAccept(original,b.guid+1,b.account,987));
     assert(!G::ValidPreAccept(original,b.guid,b.account+1,987));
     assert(!G::ValidPreAccept(original,b.guid,b.account,988));
