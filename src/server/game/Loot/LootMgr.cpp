@@ -110,6 +110,11 @@ public:
     void CheckLootRefs(LootStore const& lootstore, uint32 Id, LootIdSet* ref_set) const;
     LootStoreItemList* GetExplicitlyChancedItemList() { return &ExplicitlyChanced; }
     LootStoreItemList* GetEqualChancedItemList() { return &EqualChanced; }
+    bool MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
+        std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected) const
+    {
+        return Acore::LootPolicy::MatchesExactPlainGroup(ExplicitlyChanced, EqualChanced, groupId, lootMode, expected);
+    }
     void CopyConditions(ConditionList conditions);
 private:
     LootStoreItemList ExplicitlyChanced;                // Entries with chances defined in DB
@@ -1661,6 +1666,14 @@ bool LootTemplate::CopyConditions(LootItem* li, uint32 conditionLootId) const
     }
 
     return false;
+}
+
+bool LootTemplate::MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
+    std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected) const
+{
+    if (!groupId || groupId > Groups.size() || !Groups[groupId - 1])
+        return false;
+    return Groups[groupId - 1]->MatchesExactPlainGroup(groupId, lootMode, expected);
 }
 
 // Rolls for every item in the template and adds the rolled items the the loot
