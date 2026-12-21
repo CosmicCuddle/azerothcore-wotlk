@@ -51,6 +51,9 @@
 #include "Transport.h"
 #include "WeatherMgr.h"
 #include "WorldSessionMgr.h"
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+#include "WorldSession.h"
+#endif
 
 /// @todo: this import is not necessary for compilation and marked as unused by the IDE
 //  however, for some reasons removing it would cause a damn linking issue
@@ -1161,6 +1164,19 @@ public:
         return true;
     }
 
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    static bool RefuseProtectedCreatureDamage(ChatHandler* handler,Unit* target)
+    {
+        auto* creature=target->ToCreature();
+        if (!creature || !Acore::AltProgressionNaturalOrigin::BlocksAdministrativeCreatureDamage(
+            WorldSession::ProtectedWriteOwnershipEnabled(),creature->GetMapId(),
+            creature->GetEntry(),creature->GetOriginalEntry()))
+            return false;
+        handler->SendSysMessage("Protected progression creature intervention refused: use the audited maintenance procedure.");
+        return true;
+    }
+#endif
+
     static bool HandleDieCommand(ChatHandler* handler)
     {
         Unit* target = handler->getSelectedUnit();
@@ -1181,6 +1197,10 @@ public:
 
         if (target->IsAlive())
         {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+            if (RefuseProtectedCreatureDamage(handler,target))
+                return false;
+#endif
             Acore::AltProgressionNaturalOrigin::AdministrativeKillScope origin;
             if (sWorld->getBoolConfig(CONFIG_DIE_COMMAND_MODE))
             {
@@ -3253,6 +3273,10 @@ public:
 
         if (!target->IsAlive() || !damage)
             return true;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        if (RefuseProtectedCreatureDamage(handler,target))
+            return false;
+#endif
 
         if (target->IsCreature() && handler->GetSession()->GetSecurity() == SEC_CONSOLE) // pussywizard
             target->ToCreature()->LowerPlayerDamageReq(target->GetMaxHealth());
@@ -3262,6 +3286,9 @@ public:
                 if (damage <= 100)
                     damage = target->CountPctFromMaxHealth(damage);
 
+        // Administrative direct damage is never an ordinary earned kill,
+        // including when the command is issued by a GM in player mode.
+        Acore::AltProgressionNaturalOrigin::AdministrativeKillScope origin;
         Unit::DealDamage(handler->GetSession()->GetPlayer(), target, damage, nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false, true);
 
         if (target != handler->GetSession()->GetPlayer())

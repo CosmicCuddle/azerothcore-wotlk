@@ -15,6 +15,27 @@ namespace Acore::AltProgressionNaturalOrigin
         Unknown, ClientQuestTurnIn, AdministrativeQuestReward, RewardedCreatureKill, AdministrativeKill, ClientQuestAccept, RewardedQuestKillCredit, CthunTerminalCredit, ClientQuestBeforeSave
     };
     enum class Kind : std::uint8_t { Quest, Encounter };
+    // Reviewed representative sources only: IP aq_war.sql (Nokhor),
+    // temple_of_ahnqiraj.h (C'Thun eye/body and DATA_CTHUN).
+    // Direct administrative interventions are refused in protected mode;
+    // not proof of all spell/script/instance or external writer exclusion.
+    constexpr bool BlocksAdministrativeCreatureDamage(bool protectedMode,
+        std::uint32_t map,std::uint32_t entry,std::uint32_t originalEntry)
+    {
+        if (!protectedMode) return false;
+        auto protectedEntry=[map](std::uint32_t e)
+        {
+            return (map==1 && e==15818) ||
+                (map==531 && (e==15589 || e==15727));
+        };
+        return protectedEntry(entry) || protectedEntry(originalEntry);
+    }
+    constexpr bool BlocksAdministrativeEncounterState(bool protectedMode,
+        std::uint32_t map,std::uint32_t encounter)
+    {
+        // InstanceScript boss index, NOT DBC encounter credit ID 717.
+        return protectedMode && map==531 && encounter==8;
+    }
     // Raw facts at the validated manual accept boundary. They are not a
     // commissioned baseline or evidence of subsequent item acquisition.
     struct QuestAcceptFacts

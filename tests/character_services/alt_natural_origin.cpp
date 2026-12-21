@@ -4,6 +4,22 @@
 using namespace Acore::AltProgressionNaturalOrigin;
 int main()
 {
+    assert(BlocksAdministrativeCreatureDamage(true,1,15818,15818));
+    assert(BlocksAdministrativeCreatureDamage(true,1,123,15818));
+    assert(BlocksAdministrativeCreatureDamage(true,1,15818,123));
+    assert(BlocksAdministrativeCreatureDamage(true,531,15589,15589));
+    assert(BlocksAdministrativeCreatureDamage(true,531,15727,15727));
+    assert(BlocksAdministrativeCreatureDamage(true,531,123,15727));
+    assert(!BlocksAdministrativeCreatureDamage(false,531,15727,15727));
+    assert(!BlocksAdministrativeCreatureDamage(false,1,15818,15818));
+    assert(!BlocksAdministrativeCreatureDamage(true,531,15818,15818));
+    assert(!BlocksAdministrativeCreatureDamage(true,1,15727,15727));
+    assert(!BlocksAdministrativeCreatureDamage(true,531,15517,15517));
+    assert(BlocksAdministrativeEncounterState(true,531,8));
+    assert(!BlocksAdministrativeEncounterState(false,531,8));
+    assert(!BlocksAdministrativeEncounterState(true,531,7));
+    assert(!BlocksAdministrativeEncounterState(true,531,717));
+    assert(!BlocksAdministrativeEncounterState(true,533,8));
     Observation q{Path::ClientQuestTurnIn,Kind::Quest,10,42,8743,123,1,0,true,true};
     assert(IsOrdinaryPathCandidate(q) && !MayCertify(q));
     for (auto path : {Path::Unknown,Path::AdministrativeQuestReward,Path::AdministrativeKill,Path::RewardedCreatureKill,Path::ClientQuestBeforeSave})

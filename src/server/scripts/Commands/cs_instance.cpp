@@ -27,6 +27,10 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "RBAC.h"
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+#include "AltProgressionNaturalOrigin.h"
+#include "WorldSession.h"
+#endif
 
 using namespace Acore::ChatCommands;
 
@@ -221,6 +225,14 @@ public:
             return false;
         }
 
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        if (Acore::AltProgressionNaturalOrigin::BlocksAdministrativeEncounterState(
+            WorldSession::ProtectedWriteOwnershipEnabled(),map->GetId(),encounterId))
+        {
+            handler->SendSysMessage("Protected progression encounter intervention refused: use the audited maintenance procedure.");
+            return false;
+        }
+#endif
         map->GetInstanceScript()->SetBossState(encounterId, EncounterState(state));
         std::string stateName = InstanceScript::GetBossStateName(state);
         std::string bossName = GetBossName(GetEncounterNames(map), encounterId);
