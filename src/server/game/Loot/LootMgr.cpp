@@ -93,6 +93,20 @@ private:
     uint16 _lootMode;
 };
 
+namespace
+{
+bool AppendClosureRows(LootStoreItemList const& entries, std::vector<Acore::LootPolicy::ClosureRow>& rows)
+{
+    for (auto const* entry : entries)
+    {
+        if (!entry || rows.size() >= 4096)
+            return false;
+        rows.push_back({entry->itemid, entry->reference});
+    }
+    return true;
+}
+}
+
 class LootTemplate::LootGroup                               // A set of loot definitions for items (refs are not allowed)
 {
 public:
@@ -112,6 +126,10 @@ public:
     void CheckLootRefs(LootStore const& lootstore, uint32 Id, LootIdSet* ref_set) const;
     LootStoreItemList* GetExplicitlyChancedItemList() { return &ExplicitlyChanced; }
     LootStoreItemList* GetEqualChancedItemList() { return &EqualChanced; }
+    bool CollectClosureRows(std::vector<Acore::LootPolicy::ClosureRow>& rows) const
+    {
+        return AppendClosureRows(ExplicitlyChanced, rows) && AppendClosureRows(EqualChanced, rows);
+    }
     bool MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
         std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected) const
     {
@@ -1724,6 +1742,35 @@ bool LootTemplate::MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
     if (!groupId || groupId > Groups.size() || !Groups[groupId - 1])
         return false;
     return Groups[groupId - 1]->MatchesExactPlainGroup(groupId, lootMode, expected);
+}
+
+bool LootTemplate::CollectClosureRows(uint8 excludedGroup, std::vector<Acore::LootPolicy::ClosureRow>& rows) const
+{
+    if (excludedGroup && (excludedGroup > Groups.size() || !Groups[excludedGroup - 1]))
+        return false;
+    if (!AppendClosureRows(Entries, rows))
+        return false;
+    for (std::size_t i = 0; i < Groups.size(); ++i)
+        if (Groups[i] && i + 1 != excludedGroup && !Groups[i]->CollectClosureRows(rows))
+            return false;
+    return true;
+}
+
+bool LootTemplate::HasDisjointLootClosure(LootIdSet const& forbidden, uint8 excludedRootGroup) const
+{
+    using Rows = std::vector<Acore::LootPolicy::ClosureRow>;
+    Rows root;
+    if (!CollectClosureRows(excludedRootGroup, root))
+        return false;
+    auto lookup = [](uint32 id) -> std::optional<Rows>
+    {
+        LootTemplate const* ref = LootTemplates_Reference.GetLootFor(id);
+        Rows rows;
+        if (!ref || !ref->CollectClosureRows(0, rows))
+            return std::nullopt;
+        return rows;
+    };
+    return Acore::LootPolicy::IsDisjointLootClosure(root, forbidden, lookup);
 }
 
 // Rolls for every item in the template and adds the rolled items the the loot
