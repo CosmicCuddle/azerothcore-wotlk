@@ -1,0 +1,55 @@
+# CosmicCuddle — isolated native SQL fixture only; no worldserver or installed database.
+name: Cosmic RFC - native MySQL fixture
+on:
+  push:
+    branches:
+      - test/rfc-native-compile-20261221
+    paths:
+      - .github/workflows/cosmic-rfc-native-mysql-20261221.yml
+permissions:
+  contents: read
+jobs:
+  native-mysql:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/rfc-native-compile-20261221'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: rfc_disposable_fixture_only
+        options: >-
+          --health-cmd="mysqladmin ping --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - name: Verify hosted-only scope
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/rfc-native-compile-20261221
+      - uses: actions/checkout@v4
+        with:
+          ref: 7bffa98e490133252ffa2b052cfe9effc1812bb7
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/Mod-Naxxramas-Core
+          ref: ddcc53c356401e73f4f0e0a72d7023159ccf9947
+          path: naxx
+          persist-credentials: false
+      - name: Verify exact source and execute rollback-only fixture
+        env:
+          RFC_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test "$(git -C core rev-parse HEAD)" = 7bffa98e490133252ffa2b052cfe9effc1812bb7
+          test "$(git -C naxx rev-parse HEAD)" = ddcc53c356401e73f4f0e0a72d7023159ccf9947
+          test "$(git -C core hash-object data/sql/base/db_world/item_template.sql)" = a5f561ba1928c4b1d15a18effb73e348f64573ce
+          test "$(git -C core hash-object data/sql/base/db_world/spell_script_names.sql)" = e93f9e13d5ab2c98b134c5c632fa1f6f688afa15
+          test "$(git -C naxx hash-object tests/rfc/test_boss_mysql.py)" = b40b458e2d526f8546ab98f3dc891955007879ed
+          python3 -m py_compile naxx/tests/rfc/test_boss_mysql.py
+          python3 naxx/tests/rfc/test_boss_mysql.py core naxx
