@@ -1,0 +1,114 @@
+# CosmicCuddle — isolated RFC native object compile only.
+name: Cosmic RFC - focused native compilation
+on:
+  push:
+    branches:
+      - test/rfc-native-compile-20261221
+    paths:
+      - .github/workflows/cosmic-rfc-native-compile-20261221.yml
+permissions:
+  contents: read
+jobs:
+  focused-compile:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/rfc-native-compile-20261221'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PIN_CORE: 7bffa98e490133252ffa2b052cfe9effc1812bb7
+      PIN_NAXX: c85503e5cabf4267f5b98f180d13e431aa84cd42
+      PIN_IP: 40b101f750152edbd8d21a5a7ff19a7454baeb3a
+      PIN_PB: ea603b2b4ee6b8be19637c925cc2274aa1ab773d
+    steps:
+      - name: Guard isolated hosted runner
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/rfc-native-compile-20261221
+      - uses: actions/checkout@v4
+        with:
+          ref: 7bffa98e490133252ffa2b052cfe9effc1812bb7
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/Mod-Naxxramas-Core
+          ref: c85503e5cabf4267f5b98f180d13e431aa84cd42
+          path: naxx
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 40b101f750152edbd8d21a5a7ff19a7454baeb3a
+          path: ip
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: ea603b2b4ee6b8be19637c925cc2274aa1ab773d
+          path: pb
+          persist-credentials: false
+      - name: Verify immutable checkouts and inactive loader
+        run: |
+          set -euo pipefail
+          for pair in core:PIN_CORE naxx:PIN_NAXX ip:PIN_IP pb:PIN_PB; do
+            repo="${pair%%:*}"
+            pin="${pair#*:}"
+            test "$(git -C "$repo" rev-parse HEAD)" = "${!pin}"
+            test -z "$(git -C "$repo" status --porcelain)"
+          done
+          test "$(git -C naxx hash-object src/NaxxramasCore_loader.cpp)" = d69f1fb9a2b3874901a3a954ec700c67ddfe5070
+          test "$(git -C naxx hash-object src/rfc/RfcBossLootBuildProbe.cpp)" = 18ded839d532c8321b39f4754d8cbc204256872a
+          test "$(git -C naxx hash-object src/rfc/RfcBossLootProvider.h)" = 4726a0c197406144ee39d6208231744fed72654a
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+      - name: Configure pinned module set
+        run: |
+          set -euo pipefail
+          for pair in naxx:mod-naxxramas-core ip:mod-individual-progression pb:mod-playerbots; do
+            src="${pair%%:*}"
+            dst="core/modules/${pair#*:}"
+            test ! -e "$dst"
+            cp -a "$src" "$dst"
+            test "$(git -C "$dst" rev-parse HEAD)" = "$(git -C "$src" rev-parse HEAD)"
+          done
+          build="$RUNNER_TEMP/rfc-native-compile"
+          test ! -e "$build"
+          export CC=clang-18 CXX=clang++-18
+          cmake -S core -B "$build" -G Ninja \
+            -DAPPS_BUILD=world-only -DSCRIPTS=static -DMODULES=static -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DUSE_REAL_LIBSIDECAR=OFF \
+            -DCMAKE_BUILD_TYPE=Release '-DCMAKE_CXX_FLAGS_RELEASE=-O0 -DNDEBUG' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/rfc-never-install"
+      - name: Compile exact native object targets without linking or running
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, shlex, subprocess
+          root = pathlib.Path(os.environ["GITHUB_WORKSPACE"], "core").resolve()
+          build = pathlib.Path(os.environ["RUNNER_TEMP"], "rfc-native-compile").resolve()
+          entries = json.loads((build/"compile_commands.json").read_text())
+          targets = []
+          for rel in (
+              "src/server/game/Loot/LootMgr.cpp",
+              "src/server/game/Scripting/ScriptDefines/MiscScript.cpp",
+              "src/server/game/Entities/Unit/Unit.cpp",
+              "modules/mod-naxxramas-core/src/rfc/RfcBossLootBuildProbe.cpp",
+              "modules/mod-naxxramas-core/src/NaxxramasCore_loader.cpp",
+          ):
+              source = (root/rel).resolve()
+              matches = [e for e in entries if (pathlib.Path(e["directory"])/e["file"]).resolve() == source]
+              assert len(matches) == 1, (rel, len(matches))
+              e = matches[0]
+              assert pathlib.Path(e["directory"]).resolve() == build
+              args = e.get("arguments") or shlex.split(e["command"])
+              output = (build/args[args.index("-o")+1]).resolve()
+              assert output.is_relative_to(build) and output.suffix == ".o", output
+              targets.append(str(output.relative_to(build)))
+              print("RFC native object target:", targets[-1], flush=True)
+          subprocess.run(["ninja", "-C", str(build), "-j2", *targets], check=True)
+          assert all((build/t).is_file() for t in targets)
+          assert not pathlib.Path(os.environ["RUNNER_TEMP"], "rfc-never-install").exists()
+          print("RFC_NATIVE_OBJECTS_PASS count=5; no worldserver link, execution, registration, database or deployment")
+          PY
