@@ -107,6 +107,40 @@ def rehearse(pins, workspace, realm, schemas, source_user, root, env, sql):
         path.chmod(0o600)
         assert path.stat().st_size>1000
         return digest(path)
+    def logical_equal(source, clone, tmp):
+        # A raw dump mismatch may be row-order only, especially for tables
+        # without a primary key. Never normalize DDL or values. Re-dump each
+        # side with one INSERT per row; compare every non-INSERT byte and
+        # the sorted multiset of complete INSERT lines, retaining duplicates.
+        # No row content is emitted in diagnostics.
+        assert source in schemas and clone in clones
+        fingerprints=[]
+        for label,name in (("source",source),("clone",clone)):
+            single=tmp/(label+"-single.sql")
+            structure=tmp/(label+"-structure.sql")
+            rows=tmp/(label+"-rows.sql")
+            ordered=tmp/(label+"-ordered.sql")
+            with single.open("xb") as f:
+                subprocess.run(rootdump+opts+["--skip-extended-insert",name],stdout=f,stderr=subprocess.PIPE,check=True,timeout=1200,env=env)
+            count=0
+            with single.open("rb") as f, structure.open("xb") as ddl, rows.open("xb") as data:
+                for line in f:
+                    if line.startswith(b"INSERT INTO `"):
+                        assert line.endswith(b";\n"), "Unsupported multi-line INSERT; stop"
+                        data.write(line)
+                        count+=1
+                    else:
+                        ddl.write(line)
+            with ordered.open("xb") as f:
+                subprocess.run(["sort","--temporary-directory="+str(tmp),str(rows)],stdout=f,stderr=subprocess.PIPE,check=True,timeout=1200,env=dict(env,LC_ALL="C"))
+            fingerprints.append((digest(structure),count,digest(ordered)))
+            for path in (single,structure,rows,ordered):
+                path.unlink()
+        left,right=fingerprints
+        print("Restore comparison "+source+": exact non-INSERT bytes="+str(left[0]==right[0])+
+              ", row counts="+str(left[1])+"/"+str(right[1])+
+              ", complete sorted INSERT multiset="+str(left[2]==right[2]),flush=True)
+        return left==right
     pw=secrets.token_hex(24)
     print("::add-mask::"+pw,flush=True)
     cloneuser="csa_restore_ci"
@@ -139,15 +173,22 @@ def rehearse(pins, workspace, realm, schemas, source_user, root, env, sql):
                 subprocess.run(cmd+[clone],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,check=True,timeout=1200,env=local)
             assert inventory(clone)==inventory(source)
             roundtrip=tmp/"roundtrip.sql"
-            assert dump(clone,roundtrip)==manifest[source]["sha256"],"Exact dump differs: "+source
+            restored_hash=dump(clone,roundtrip)
+            if restored_hash==manifest[source]["sha256"]:
+                manifest[source]["clone_comparison"]="exact dump bytes"
+            else:
+                print("Raw dump digest differs: "+source+"; checking exact structure and row multiset",flush=True)
+                assert logical_equal(source,clone,tmp),"Logical restore differs: "+source
+                manifest[source]["clone_comparison"]="exact non-INSERT bytes and full INSERT multiset"
             roundtrip.unlink()
         proof(clones)
-        print("PASS all four synthetic schemas restored to empty restricted clones; exact table inventory, dump bytes and cross-schema fixture relations",flush=True)
+        print("PASS all four synthetic schemas restored to empty restricted clones; exact table inventory, raw or logical content equality and cross-schema fixture relations",flush=True)
         # Negative control, clone only. No production or source mutation.
         subprocess.run(cmd+[clones[2],"-e","UPDATE characters SET money=39999999 WHERE guid=24001"],check=True,env=local)
         changed=tmp/"changed.sql"
         assert dump(clones[2],changed)!=manifest[chars]["sha256"]
         changed.unlink()
+        assert not logical_equal(chars,clones[2],tmp),"Logical comparison missed clone mutation"
         for source in schemas:
             check=tmp/"source-check.sql"
             assert dump(source,check)==manifest[source]["sha256"],"Source changed: "+source
