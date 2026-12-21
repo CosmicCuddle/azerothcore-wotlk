@@ -1,7 +1,8 @@
 # CosmicCuddle — owner-approved disposable startup only, 2026-12-21.
 # Coordination #61 comment 7909276184. Never install, deploy or activate.
 # Fresh fixture correction: disable AddClass account creation as well as autologin.
-# Retry restore once: diagnose raw digest mismatch with exact structure and complete sorted INSERT multiset.
+# Resume once after exact auth mismatch reproduced and bounded comparator passed run 50870455072.
+# Latest combined Core includes the reviewed native administrative and retained-domain guards.
 name: Cosmic Alt Progression - disposable realm startup
 on:
   push:
@@ -17,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
-      PIN_CORE: 05a321b17853b0f64bc18e7b818eacd6b4a7c372
+      PIN_CORE: 25925f4e6945ff433e2cb6115a5c2a7577dd1e54
       PIN_IP: 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
       PIN_CS: 16784aef1d209d168d611310235b5d2c5320ad55
       PIN_PB: 92ee44fea1d9ad9cfe53ed5c40ea829529d9b531
@@ -44,7 +45,7 @@ jobs:
       - name: Checkout exact Core
         uses: actions/checkout@v4
         with:
-          ref: 05a321b17853b0f64bc18e7b818eacd6b4a7c372
+          ref: 25925f4e6945ff433e2cb6115a5c2a7577dd1e54
           path: core
           persist-credentials: false
       - name: Checkout exact Individual Progression

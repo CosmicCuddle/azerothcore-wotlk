@@ -1,15 +1,12 @@
 {
   "scope": "hosted disposable startup only; owner continuation recorded in #61 comment 7909276184",
-  "core": "05a321b17853b0f64bc18e7b818eacd6b4a7c372",
+  "core": "25925f4e6945ff433e2cb6115a5c2a7577dd1e54",
   "ip": "0fc398c3a349230bde5e261f1e9ae79cdb77d7d1",
   "cs": "16784aef1d209d168d611310235b5d2c5320ad55",
   "pb": "92ee44fea1d9ad9cfe53ed5c40ea829529d9b531",
   "naxx_schema": "3ce4f4c8392c351fd796892527e28bd6f12187bd",
   "schema_blob": "68ed653a1989f321add0eb2ab577a2c232fde500",
   "build": {
-    "run": 50769965636,
-    "job": 156669951406,
-    "sha256": "6d51d2c9de935d753343c6d0f7f8f452bb88b55099defed02ff3096c0402e03c",
     "compiler": "clang-18",
     "parallel": 8,
     "macros": [
@@ -17,7 +14,13 @@
       "COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1"
     ],
     "optimization": "O1",
-    "sidecar": "stub"
+    "sidecar": "stub",
+    "prior_link_evidence": {
+      "run": 50769965636,
+      "job": 156669951406,
+      "sha256": "6d51d2c9de935d753343c6d0f7f8f452bb88b55099defed02ff3096c0402e03c",
+      "note": "Historical reference only; not a build of the newly pinned Core."
+    }
   },
   "data": {
     "url": "https://github.com/wowgaming/client-data/releases/download/v20.0/Data.zip",
@@ -98,6 +101,11 @@
     "prior_31_table_backup": {
       "run": 50695440287,
       "core": "f6ad537ae65b24fce5e20827356181b870cfcb6b"
+    },
+    "auth_equivalence": {
+      "verified_run": 50870455072,
+      "control": "22b0c17edff879540dc35540cd7bc43b2c8c9680",
+      "scope": "Two exact auth column charset declaration spellings only; effective metadata and all other DDL and rows exact."
     }
   }
 }
