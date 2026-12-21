@@ -17,6 +17,8 @@
 
 #include "LootMgr.h"
 #include "Containers.h"
+#include "Creature.h"
+#include "CreatureDeathLootPlan.h"
 #include "DisableMgr.h"
 #include "Group.h"
 #include "ItemEnchantmentMgr.h"
@@ -542,7 +544,7 @@ void Loot::AddItem(LootStoreItem const& item)
 }
 
 // Calls processor of corresponding LootTemplate (which handles everything including references)
-bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError, uint16 lootMode /*= LOOT_MODE_DEFAULT*/, WorldObject* lootSource /*= nullptr*/)
+bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError, uint16 lootMode /*= LOOT_MODE_DEFAULT*/, WorldObject* lootSource /*= nullptr*/, bool creatureDeath /*= false*/)
 {
     // Must be provided
     if (!lootOwner)
@@ -562,8 +564,47 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
     items.reserve(MAX_NR_LOOT_ITEMS);
     quest_items.reserve(MAX_NR_QUEST_ITEMS);
 
-    // Initial group is 0, top level set to True
-    tab->Process(*this, store, lootMode, lootOwner, 0, true);          // Processing is done there, callback via Loot::AddItem()
+    // Only the reward-authorized creature-death call site may offer a plan.
+    // All checks precede mutation; rejected or absent offers retain the original processor.
+    uint8 replacedGroup = 0;
+    if (creatureDeath && &store == &LootTemplates_Creature && lootSource)
+    {
+        Creature* creature = lootSource->ToCreature();
+        if (creature && Acore::LootPolicy::EligibleCreatureDeathSource(creatureDeath, true, personal,
+            lootMode == LOOT_MODE_DEFAULT && creature->GetLootMode() == lootMode,
+            this == &creature->loot && creature->GetCreatureTemplate()->lootid == lootId &&
+                sourceWorldObjectGUID == creature->GetGUID(),
+            creature->GetSpawnId() != 0, creature->IsSummon(), creature->IsPet(),
+            items.empty() && quest_items.empty() && gold == 0 && unlootedCount == 0))
+        {
+            std::vector<Acore::LootPolicy::CreatureDeathLootPlan> offers;
+            sScriptMgr->BuildCreatureDeathLootPlans(creature, lootOwner, lootId, lootMode, offers);
+            auto checkItem = [](uint32 id)
+            {
+                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
+                return proto && (proto->Class == ITEM_CLASS_WEAPON || proto->Class == ITEM_CLASS_ARMOR) &&
+                    (proto->Quality == ITEM_QUALITY_UNCOMMON || proto->Quality == ITEM_QUALITY_RARE) &&
+                    proto->Bonding == BIND_WHEN_PICKED_UP && proto->GetMaxStackSize() == 1 &&
+                    !proto->StartQuest && !proto->HasFlag(ITEM_FLAG_MULTI_DROP) &&
+                    !sDisableMgr->IsDisabledFor(DISABLE_TYPE_LOOT, id, nullptr);
+            };
+            auto checkGroup = [&](uint8 group, std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected)
+            {
+                return tab->MatchesExactPlainGroup(group, lootMode, expected);
+            };
+            if (Acore::LootPolicy::ValidateCreatureDeathLootPlan(offers, checkItem, checkGroup))
+            {
+                auto const& plan = offers.front();
+                AddItem(LootStoreItem(plan.primary, 0, 100.0f, false, lootMode, 0, 1, 1));
+                if (plan.secondary)
+                    AddItem(LootStoreItem(plan.secondary, 0, 100.0f, false, lootMode, 0, 1, 1));
+                replacedGroup = plan.replacedGroup;
+            }
+        }
+    }
+
+    // Dedicated items take capacity first; native incidental and quest rolls follow.
+    tab->Process(*this, store, lootMode, lootOwner, 0, true, replacedGroup);
 
     sScriptMgr->OnAfterLootTemplateProcess(this, tab, store, lootOwner, personal, noEmptyError, lootMode);
 
@@ -1677,7 +1718,7 @@ bool LootTemplate::MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
 }
 
 // Rolls for every item in the template and adds the rolled items the the loot
-void LootTemplate::Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId, bool isTopLevel) const
+void LootTemplate::Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId, bool isTopLevel, uint8 replacedTopLevelGroup) const
 {
     bool rate = store.IsRatesAllowed();
 
@@ -1734,6 +1775,9 @@ void LootTemplate::Process(Loot& loot, LootStore const& store, uint16 lootMode, 
     for (LootGroups::const_iterator i = Groups.begin(); i != Groups.end(); ++i)
         if (LootGroup* group = *i)
         {
+            if (isTopLevel && replacedTopLevelGroup &&
+                replacedTopLevelGroup <= Groups.size() && i == Groups.begin() + (replacedTopLevelGroup - 1))
+                continue;
             // Rate.Drop.Item.GroupAmount is only in effect for the top loot template level
             if (isTopLevel)
             {
