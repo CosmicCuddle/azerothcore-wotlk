@@ -258,9 +258,9 @@ jobs:
           out="$RUNNER_TEMP/csa-dynbuff-regressions"
           mkdir "$out"
           for compiler in g++ clang++-18; do
-            for name in amount_context attempt aura_policy encounter ip_config_route login_identity nearby_coordinator policy progression retirement roles scheduling; do
+            for name in amount_context attempt aura_policy encounter ip_config_route nearby_coordinator policy progression retirement roles scheduling; do
               test="dynamic_pass_by_buff_${name}_test"
-              "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic -UNDEBUG "$GITHUB_WORKSPACE/pb/tests/$test.cpp" -o "$out/$test"
+              "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic -UNDEBUG -pthread "$GITHUB_WORKSPACE/pb/tests/$test.cpp" -o "$out/$test"
               timeout 60 "$out/$test"
               echo "PASS $test $compiler"
             done
@@ -1065,6 +1065,35 @@ jobs:
                   print("PASS" if code==0 else "FAIL",relative,flush=True)
               if any(code for _,code,_,_ in results): raise SystemExit(1)
               print("PASS isolated native origin, player save, Vezrath and enabled Dynamic Pass-by Buffing syntax",flush=True)
+              # Identity fixture requires actual Core ObjectGuid definitions, not a substitute.
+              # Compile the real translation unit with configured flags, discard unrelated
+              # unreferenced functions at link time; do not link or start worldserver.
+              guid = root/"src/server/game/Entities/Object/ObjectGuid.cpp"
+              fixture = root/"modules/mod-playerbots/tests/dynamic_pass_by_buff_login_identity_test.cpp"
+              matches = [e for e in entries if pathlib.Path(e["file"]).resolve() == guid.resolve()]
+              assert len(matches) == 1
+              entry = matches[0]
+              flags = entry.get("arguments") or shlex.split(entry["command"])
+              assert pathlib.Path(flags[0]).name == "clang++-18"
+              assert flags.count("-c") == 1 and flags.count("-o") == 1
+              output = flags.index("-o")
+              del flags[output:output+2]
+              flags.remove("-c")
+              indices = [i for i, flag in enumerate(flags) if pathlib.Path(flag).resolve() == guid.resolve()]
+              assert len(indices) == 1
+              del flags[indices[0]]
+              assert pathlib.Path(entry["directory"]).resolve().is_relative_to(build)
+              flags.extend(["-UNDEBUG", "-ffunction-sections", "-fdata-sections",
+                            "-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1",
+                            "-DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1"])
+              obj = build/"dynbuff-real-objectguid.o"
+              testobj = build/"dynbuff-login-identity.o"
+              binary = build/"dynbuff-login-identity"
+              subprocess.run(flags+["-c",str(guid),"-o",str(obj)],cwd=entry["directory"],check=True,timeout=300)
+              subprocess.run(flags+["-c",str(fixture),"-o",str(testobj)],cwd=entry["directory"],check=True,timeout=300)
+              subprocess.run([flags[0],"-pthread","-Wl,--gc-sections",str(obj),str(testobj),"-o",str(binary)],check=True,timeout=120)
+              subprocess.run([str(binary)],check=True,timeout=60)
+              print("PASS dynamic_pass_by_buff_login_identity_test clang++-18 with actual Core ObjectGuid",flush=True)
               raise SystemExit(0)
           if os.environ["TEST_MODE"] == "runtime":
               with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
