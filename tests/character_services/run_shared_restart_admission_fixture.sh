@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 7d91cea2f2e7147e148c7d3cff3899e738c679c4
+test "$(git -C core rev-parse HEAD)" = 7183b2d2d69471e546b24e6ed86572c267bfaec6
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -322,3 +322,37 @@ test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent i JOIN naxx_challen
 test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 62 AND 67 AND revision=1')" = 6
 test "$(mysql_root -N -B -e "SELECT COUNT(*) FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO=1644 AND MESSAGE_TEXT='fixture generated intent second insert failure'")" != 0
 echo 'PASS independent original generated key binding, second INSERT failure rollback and unchanged prior records/item/money'
+
+# Generated reservation through existing coordinator; no debit/release.
+mysql_root "$db" <<'SQL'
+INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
+    VALUES (68,33,'BoundKey',1000,'',0,1),(69,34,'BlockedKey',1000,'',0,1);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+    VALUES (928,1234,68,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'bound coordinator'),
+           (929,1234,69,17,1,'0 0 0 0 0',8,'1 2 3',1,99,'stale coordinator');
+INSERT INTO character_inventory VALUES (68,0,15,928),(69,0,15,929);
+INSERT INTO naxx_challenge_run VALUES (68,3,1),(69,3,1);
+INSERT INTO naxx_challenge_rule(guid,rule_id,handler_version,xp_multiplier_bits,disable_level,item_reward_amount)
+    VALUES (68,'cost-of-living',1,0,0,0),(69,'cost-of-living',1,0,0,0);
+INSERT INTO naxx_challenge_cost_profile VALUES (68,'cost-of-living',4,4,4,4,4,4,4),(69,'cost-of-living',4,4,4,4,4,4,4);
+SQL
+bound_old_state() {
+    snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid<68 ORDER BY guid'
+    snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE guid<68 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_intent WHERE guid<68 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_receipt ORDER BY attempt_id'
+}
+bound_old="$(bound_old_state)"
+bound_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+bound_items="$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
+bound_money="$(snapshot 'SELECT guid,money FROM characters ORDER BY guid')"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --generated-coordinator || { diagnostic; exit 1; }
+test "$bound_old" = "$(bound_old_state)"
+test "$bound_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+test "$bound_items" = "$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
+test "$bound_money" = "$(snapshot 'SELECT guid,money FROM characters ORDER BY guid')"
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid>=68')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE guid>=68')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent i JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id JOIN cosmic_character_owner_active a ON a.guid=i.guid AND a.account_id=i.account_id AND a.epoch=i.epoch AND a.revision=i.prior_revision WHERE i.guid=68 AND j.guid=i.guid AND j.service_kind=4 AND j.offer_id=0 AND j.quantity=1 AND j.npc_guid=i.npc_guid AND j.copper=i.cost AND j.balance_before=i.before_money AND j.prepared_at=i.prepared_at AND j.resolution=0 AND j.open_guid=i.guid')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid IN (68,69) AND revision=1')" = 2
+echo 'PASS independent generated coordinator identity, exact unchanged effects and retained original owner holds'
