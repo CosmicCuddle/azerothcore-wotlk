@@ -95,6 +95,24 @@ static void Test(C& c,uint32 guid,uint32 account,uint32 item,uint64 attempt,
         mismatched=p; ++mismatched.cost;
         assert(!c.MatchesHeldRepairFixture(mismatched,attached));
         std::puts("PASS native original attachment, positive async ack, independent exact receipt and held delivery");
+        assert(!c.ClaimRepairFixtureReconciliation(p,other));
+        assert(!c.ClaimRepairFixtureReconciliation(mismatched,attached));
+        assert(c.ClaimRepairFixtureReconciliation(p,attached));
+        assert(c.Status(guid)==C::State::RepairFixtureReconciling);
+        assert(!c.ClaimRepairFixtureReconciliation(p,attached));
+        assert(!c.MatchesHeldRepairFixture(p,attached));
+        assert(!c.FinishRepairFixtureReconciliationHeld(p,other,true));
+        assert(!c.FinishRepairFixtureReconciliationHeld(mismatched,attached,true));
+        assert(c.MatchesRepairFixtureReconciliation(p,attached));
+        assert(!c.BeginMoneySave(key,attempt+9000) && !c.BeginPurchase(key,attempt+10000));
+        // This synthetic bool checks the coordinator's one-shot state
+        // machine only; no actual Player field or stat has been changed.
+        assert(c.FinishRepairFixtureReconciliationHeld(p,attached,true));
+        assert(c.Status(guid)==C::State::RepairFixtureReconciledHeld);
+        assert(!c.ClaimRepairFixtureReconciliation(p,attached));
+        assert(!c.FinishRepairFixtureReconciliationHeld(p,attached,true));
+        assert(Predicate(S::Proof(p)));
+        std::puts("PASS synthetic one-shot reconciliation claim and retained hold, not actual Player reconciliation");
     }
     else
     {

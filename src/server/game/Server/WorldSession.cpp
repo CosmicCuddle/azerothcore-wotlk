@@ -40,6 +40,7 @@
 #include "Guild.h"
 #include "GuildMgr.h"
 #include "Hyperlinks.h"
+#include "Item.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "Metric.h"
