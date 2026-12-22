@@ -14,8 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      PIN_CORE: 3f63508df99b60ecb5bfa747014f0dd646f879f2
-      PIN_NAXX: 0886725d728a4f00bc3e553034b5925165e51a2b
+      PIN_CORE: 61a6392b2ee49459f79671d5554cb80ac02e263e
+      PIN_NAXX: 6d93d1366d27fb4cf3e311d8aa04b716a8c46016
       PIN_IP: 40b101f750152edbd8d21a5a7ff19a7454baeb3a
       PIN_PB: ea603b2b4ee6b8be19637c925cc2274aa1ab773d
     steps:
@@ -27,13 +27,13 @@ jobs:
           test "$GITHUB_REF" = refs/heads/test/rfc-native-compile-20261221
       - uses: actions/checkout@v4
         with:
-          ref: 3f63508df99b60ecb5bfa747014f0dd646f879f2
+          ref: 61a6392b2ee49459f79671d5554cb80ac02e263e
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/Mod-Naxxramas-Core
-          ref: 0886725d728a4f00bc3e553034b5925165e51a2b
+          ref: 6d93d1366d27fb4cf3e311d8aa04b716a8c46016
           path: naxx
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -62,10 +62,13 @@ jobs:
           test "$(git -C naxx hash-object docs/rfc/stage3/set-procs.fixture.sql)" = 9eda960727515aa2ae20e0402d9810483705596b
           test "$(git -C core hash-object src/server/game/Loot/CreatureDeathLootPlan.h)" = 90380ebb0e436ff53b7496e3be0686d952cc6b0e
           test "$(git -C core hash-object src/server/game/Loot/LootMgr.h)" = 5b857df5a7e55e9955b9e6b59e8f611a5f61e343
-          test "$(git -C core hash-object src/server/game/Loot/LootMgr.cpp)" = 3b9e6e25f5a53bfbbf768a0d7dc5f2d990b59734
+          test "$(git -C core hash-object src/server/game/Loot/LootMgr.cpp)" = 689fb65d234fbfef957fb781f4a4f5553fe0045b
           test "$(git -C core hash-object tests/rfc/creature_death_fixed_rates_test.cpp)" = 4033ccc7b4a9b872875817958438e46569433238
-          test "$(git -C naxx hash-object src/rfc/RfcSetLootProvider.cpp)" = a01798909bc6e3230de7e75b9550df7a712b7704
+          test "$(git -C naxx hash-object src/rfc/RfcSetLootProvider.cpp)" = 9a9e466df8f541a557a478ff14c35bcf4ec371cd
           test "$(git -C naxx hash-object src/rfc/RfcBossLootStartup.cpp)" = c26c52a2b7c747ea5a4c7e8c920baebbd2de3640
+          test "$(git -C core hash-object src/server/game/Scripting/ScriptDefines/MiscScript.h)" = 6b1363efc1c7ba79f3af6ae699a2f22638baa2e1
+          test "$(git -C core hash-object src/server/game/Scripting/ScriptDefines/MiscScript.cpp)" = 36e22b2dd961e399dd563de431c126c0c9751194
+          test "$(git -C core hash-object src/server/game/Scripting/ScriptMgr.h)" = 57c42efa825833d757a4e21170aef9835db13c28
           for name in creature_death_loot_plan_test creature_death_fixed_rates_test; do
             g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Icore/src/server/game/Loot "core/tests/rfc/$name.cpp" -o "$RUNNER_TEMP/$name"
             "$RUNNER_TEMP/$name"
@@ -104,6 +107,7 @@ jobs:
           targets = []
           for rel in (
               "src/server/game/Loot/LootMgr.cpp",
+              "src/server/game/Scripting/ScriptDefines/MiscScript.cpp",
               "modules/mod-naxxramas-core/src/rfc/RfcSetLootProvider.cpp",
               "modules/mod-naxxramas-core/src/rfc/RfcBossLootStartup.cpp",
               "modules/mod-naxxramas-core/src/rfc/RfcSetProcs.cpp",
@@ -121,5 +125,5 @@ jobs:
           subprocess.run(["ninja", "-C", str(build), "-j2", *targets], check=True)
           assert all((build/t).is_file() for t in targets)
           assert not pathlib.Path(os.environ["RUNNER_TEMP"], "rfc-never-install").exists()
-          print("RFC_STAGE3_LOOT_NATIVE_OBJECT_PASS count=4; no worldserver link, execution, database or deployment")
+          print("RFC_STAGE3_LOOT_NATIVE_OBJECT_PASS count=5; no worldserver link, execution, database or deployment")
           PY
