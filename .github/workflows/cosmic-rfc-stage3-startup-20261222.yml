@@ -1,0 +1,128 @@
+# CosmicCuddle — single isolated integration run; no deployment or production data.
+name: Cosmic RFC - Stage 3 combined realm startup
+on:
+  push:
+    branches:
+      - test/rfc-native-compile-20261221
+    paths:
+      - .github/workflows/cosmic-rfc-stage3-startup-20261222.yml
+permissions:
+  contents: read
+jobs:
+  startup:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/rfc-native-compile-20261221'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Guard isolated hosted scope
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/rfc-native-compile-20261221
+      - uses: actions/checkout@v4
+        with:
+          ref: 61a6392b2ee49459f79671d5554cb80ac02e263e
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/Mod-Naxxramas-Core
+          ref: 7966d53afd7054e90b4aeaa249679cd467f5b513
+          path: core/modules/mod-naxxramas-core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 40b101f750152edbd8d21a5a7ff19a7454baeb3a
+          path: core/modules/mod-individual-progression
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: ea603b2b4ee6b8be19637c925cc2274aa1ab773d
+          path: core/modules/mod-playerbots
+          persist-credentials: false
+      - name: Verify exact revisions and prepare test-only source
+        run: |
+          set -euo pipefail
+          test "$(git -C core rev-parse HEAD)" = 61a6392b2ee49459f79671d5554cb80ac02e263e
+          naxx=core/modules/mod-naxxramas-core
+          test "$(git -C "$naxx" rev-parse HEAD)" = 7966d53afd7054e90b4aeaa249679cd467f5b513
+          test "$(git -C core/modules/mod-individual-progression rev-parse HEAD)" = 40b101f750152edbd8d21a5a7ff19a7454baeb3a
+          test "$(git -C core/modules/mod-playerbots rev-parse HEAD)" = ea603b2b4ee6b8be19637c925cc2274aa1ab773d
+          test "$(git -C "$naxx" hash-object src/rfc/RfcBossLootStartup.cpp)" = c26c52a2b7c747ea5a4c7e8c920baebbd2de3640
+          test "$(git -C "$naxx" hash-object tests/rfc/stage_disposable_dbc.py)" = 0addadb60df311e508e978024161abfb0f839a19
+          echo "bd2d85a3b023956ef58e214080b59b1fe4b167f8dd4ed0b685207dd772d7807f  $naxx/tests/rfc/boss_dbc_delta.json" | sha256sum --check
+          test "$(git -C "$naxx" hash-object tests/rfc/RfcSetLoadedFixture.cpp)" = f3884fb22600730b2b7e966d8e93baf7ce712ad0
+          test "$(git -C "$naxx" hash-object tests/rfc/stage_disposable_set_dbc.py)" = e49bfe147d58c63ed8234cf7317e26b5e6cae768
+          test "$(git -C "$naxx" hash-object tests/rfc/ci_set_realm_startup.py)" = 9f6b9294a84198f191f032a22b76c54d0f3e448f
+          echo "14fca626ba0592989cd5b8a67cc085cca32ba8093d8c7fa85eead03fd13ce77a  $naxx/tests/rfc/set_dbc_delta.json" | sha256sum --check
+          python3 -m py_compile "$naxx/tests/rfc/ci_set_realm_startup.py" "$naxx/tests/rfc/stage_disposable_set_dbc.py"
+          test ! -e "$naxx/src/rfc/RfcBossLoadedFixture.cpp"
+          cp "$naxx/tests/rfc/RfcBossLoadedFixture.cpp" "$naxx/src/rfc/"
+          test ! -e "$naxx/src/rfc/RfcSetLoadedFixture.cpp"
+          cp "$naxx/tests/rfc/RfcSetLoadedFixture.cpp" "$naxx/src/rfc/"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("core/modules/mod-naxxramas-core/src/rfc/RfcBossLootStartup.cpp")
+          s=p.read_text()
+          assert s.count("void AddRfcBossAreaSpellScripts();")==1
+          assert s.count("    AddRfcBossAreaSpellScripts();")==1
+          assert s.count("    AddRfcSetLootScripts(false);")==1
+          assert "new Naxxramas::Rfc::BossLootProvider(Naxxramas::Rfc::Activation{true, true});" in s
+          p.write_text(s.replace("void AddRfcBossAreaSpellScripts();","void AddRfcBossAreaSpellScripts();\nvoid AddRfcBossLoadedFixture();\nvoid AddRfcSetLoadedFixture();").replace("    AddRfcBossAreaSpellScripts();","    AddRfcBossAreaSpellScripts();\n    AddRfcBossLoadedFixture();\n    AddRfcSetLoadedFixture();").replace("    AddRfcSetLootScripts(false);","    AddRfcSetLootScripts(true);"))
+          PY
+      - name: Stage RFC content on pinned public baseline data
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p isolated-realm/data
+          curl --fail --location --retry 3 --output isolated-realm/Data.zip https://github.com/wowgaming/client-data/releases/download/v20.0/Data.zip
+          echo 'a3d4df635ae6c2c8f08052c32a79e0f806955150ad36b014a823dd08a32a4610  isolated-realm/Data.zip' | sha256sum --check
+          unzip -q isolated-realm/Data.zip -d isolated-realm/data
+          rm isolated-realm/Data.zip
+          naxx=core/modules/mod-naxxramas-core/tests/rfc
+          python3 "$naxx/stage_disposable_dbc.py" isolated-realm/data/dbc "$naxx/boss_dbc_delta.json" isolated-realm/staged-rfc
+          for f in Item ItemLimitCategory Spell SpellCategory; do
+            test -f "isolated-realm/staged-rfc/$f.dbc"
+            cp "isolated-realm/staged-rfc/$f.dbc" "isolated-realm/data/dbc/$f.dbc"
+          done
+          python3 "$naxx/stage_disposable_set_dbc.py" isolated-realm/data/dbc "$naxx/set_dbc_delta.json" isolated-realm/staged-sets
+          for f in Item Spell ItemSet; do
+            test -f "isolated-realm/staged-sets/$f.dbc"
+            cp "isolated-realm/staged-sets/$f.dbc" "isolated-realm/data/dbc/$f.dbc"
+          done
+          df -h
+      - name: Install standard hosted build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-18 lld-18 binutils file libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+      - name: Configure and build database importer first
+        run: |
+          set -euo pipefail
+          export CC=clang-18 CXX=clang++-18
+          cmake -S core -B full-build -G Ninja \
+            -DAPPS_BUILD=all -DTOOLS_BUILD=db-only -DSCRIPTS=static -DMODULES=static \
+            -DBUILD_TESTING=OFF -DNOPCH=OFF -DUSE_COREPCH=ON -DUSE_SCRIPTPCH=ON \
+            -DUSE_REAL_LIBSIDECAR=OFF -DCMAKE_BUILD_TYPE=Release \
+            '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' '-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=/usr/bin/ld.lld-18' \
+            -DCONF_DIR="$PWD/isolated-realm/etc" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/rfc-never-install"
+          cmake --build full-build --target dbimport -j4
+          test ! -e "$RUNNER_TEMP/rfc-never-install"
+      - name: Import and seed disposable database before worldserver build and native fixture
+        env:
+          NAXX_RFC_SET_STARTUP_FIXTURE: '1'
+        run: |
+          set -euo pipefail
+          sudo systemctl start mysql.service
+          python3 core/modules/mod-naxxramas-core/tests/rfc/ci_set_realm_startup.py
+      - name: Report isolated fixture failure
+        if: failure()
+        run: |
+          for log in isolated-realm/logs/dbimport.stdout isolated-realm/logs/worldserver.stdout; do
+            if test -f "$log"; then
+              echo "=== $log ==="
+              tail -n 60 "$log"
+            fi
+          done
