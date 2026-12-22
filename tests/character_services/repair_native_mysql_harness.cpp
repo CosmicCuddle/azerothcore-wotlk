@@ -3,6 +3,7 @@
 // intentionally retained when the disposable process exits.
 #include "ManagedCharacterCoordinator.h"
 #include "SharedServiceAdmissionFixtureSql.h"
+#include "SharedCharacterAdmissionFixture.h"
 #include "IndividualProgressionManagedPurchaseSql.h"
 #include "MySQLThreading.h"
 #include <cassert>
@@ -186,15 +187,45 @@ static void CrossAdmission(uint32 guid,uint32 account,uint32 item,uint64 attempt
     std::printf("PASS cross-service reservation order %d: Challenge=%d IP=%d; exact exclusive hold, unchanged money/item\n",order,int(r),int(p));
 }
 
+static void InspectRestartAdmission()
+{
+    using O=SharedAdmissionObservation;
+    assert(Predicate("(SELECT COUNT(*) FROM cosmic_character_owner_active)=6"
+        " AND (SELECT COUNT(*) FROM repair_fixture_receipt)=1"));
+    for (uint32 guid=42;guid<=47;++guid)
+    {
+        assert(InspectSharedAdmissionFixture(guid,guid-35)==O::MultipleHolds);
+        assert(!MayLoadWithoutSharedHoldFixture(guid,guid-35));
+    }
+    assert(InspectSharedAdmissionFixture(48,13)==O::Clear);
+    assert(MayLoadWithoutSharedHoldFixture(48,13));
+    assert(InspectSharedAdmissionFixture(48,99)==O::Unverified);
+    assert(!MayLoadWithoutSharedHoldFixture(48,99));
+    assert(InspectSharedAdmissionFixture(0,13)==O::Unverified);
+    assert(InspectSharedAdmissionFixture(49,14)==O::RetainedChallenge);
+    assert(InspectSharedAdmissionFixture(50,15)==O::RetainedOwner);
+    assert(!MayLoadWithoutSharedHoldFixture(49,14));
+    assert(!MayLoadWithoutSharedHoldFixture(50,15));
+    std::puts("PASS fresh process durable admission observation, exact account, no inherited ownership or automatic clearance");
+}
+
 int main(int argc,char** argv)
 {
-    if (argc!=2 || !Safe(argv[1]) ||
+    if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
     MySQL::Library_Init();
     CharacterDatabase.SetConnectionInfo(argv[1],2,1);
     if (CharacterDatabase.Open() || !CharacterDatabase.PrepareStatements()) return 2;
+    if (argc==3)
+    {
+        assert(Predicate("BINARY DATABASE()=BINARY 'cosmic_repair_native_proof'"
+            " AND CURRENT_USER() LIKE 'repairnative@%'"));
+        InspectRestartAdmission();
+        CharacterDatabase.Close(); MySQL::Library_End(); return 0;
+    }
     assert(Predicate("BINARY DATABASE()=BINARY 'cosmic_repair_native_proof'"
         " AND CURRENT_USER() LIKE 'repairnative@%'"
         " AND FIND_IN_SET('STRICT_ALL_TABLES',@@global.sql_mode)>0"
