@@ -5,6 +5,7 @@
 #include "SharedServiceAdmissionFixtureSql.h"
 #include "RepairIntentFixtureInspection.h"
 #include "GeneratedRepairReservationFixtureSql.h"
+#include "FrozenRepairQuoteFixtureSql.h"
 #include "SharedCharacterAdmissionFixture.h"
 #include "IndividualProgressionManagedPurchaseSql.h"
 #include "MySQLThreading.h"
@@ -612,11 +613,100 @@ static void GeneratedRepairCoordinatorCases()
     std::puts("PASS original coordinator operation binds generated durable attempt after async ack and exact readback; negative ack held; no effect or release");
 }
 
+static void FrozenRepairQuoteCases()
+{
+    using Q=FrozenRepairQuoteFixtureSql;
+    auto commit=[](CharacterDatabaseTransaction tx)
+    { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
+    for (uint32 guid=70;guid<=73;++guid)
+    {
+        uint32 account=guid-35;
+        DurableClaimKey key{guid,account,guid==70?"A1111111111111111111111111111112":
+            guid==71?"A2222222222222222222222222222223":
+            guid==72?"A3333333333333333333333333333334":"A4444444444444444444444444444445"};
+        assert(commit(ManagedCharacterAdmissionSql::BuildClaim(key,true)));
+        auto row=CharacterDatabase.Query("SELECT epoch FROM cosmic_character_owner_active WHERE guid={}",guid);
+        assert(row && row->GetRowCount()==1);
+        DurableCharacterFence f{key,row->Fetch()[0].Get<uint64>(),1};
+        FrozenRepairQuoteFixture q{{f,0,999,20,guid+860,1234,1000,250,0,100,15},
+            guid+7000,2,1,123,0,0,guid%2?3u:2u,1,guid%2?7u:0u,
+            {4,5,6,7,8,9,10},{}};
+        if (guid%2)
+            q.overrides={{1,123,456,2,"Reviewed trainer"},{2,124,457,4,"Reviewed vendor"}};
+        assert(Q::Valid(q));
+        auto invalid=q; invalid.schema=1;
+        assert(!Q::Valid(invalid));
+        invalid=q; invalid.quarters[0]=21;
+        assert(!Q::Valid(invalid));
+        if (guid%2)
+        {
+            invalid=q; invalid.overrides[0].reason="unsafe'quote";
+            assert(!Q::Valid(invalid));
+            invalid=q; std::swap(invalid.overrides[0],invalid.overrides[1]);
+            assert(!Q::Valid(invalid));
+            invalid=q; invalid.overrides.push_back(invalid.overrides.back());
+            assert(!Q::Valid(invalid));
+        }
+        assert(!Q::ReadBound(q,true));
+        bool const ack=commit(Q::Build(q));
+        assert(ack==(guid<72));
+        if (ack)
+        {
+            auto id=Q::ReadBound(q,ack);
+            assert(id && !Q::ReadBound(q,false));
+            assert(!commit(Q::Build(q)));
+            assert(Q::ReadBound(q,true)==id);
+            auto wrong=q; ++wrong.request;
+            assert(!Q::ReadBound(wrong,true));
+            wrong=q; ++wrong.attachmentGeneration;
+            assert(!Q::ReadBound(wrong,true));
+            wrong=q; ++wrong.npcEntry;
+            assert(!Q::ReadBound(wrong,true));
+            wrong=q; ++wrong.map;
+            assert(!Q::ReadBound(wrong,true));
+            wrong=q; ++wrong.instance;
+            assert(!Q::ReadBound(wrong,true));
+            wrong=q; ++wrong.activatedAt;
+            assert(!Q::ReadBound(wrong,true));
+            wrong=q; ++wrong.quarters[0];
+            assert(!Q::ReadBound(wrong,true));
+            if (guid==71)
+            {
+                wrong=q; ++wrong.classificationRevision;
+                assert(!Q::ReadBound(wrong,true));
+                wrong=q; wrong.overrides[0].reason="Different trainer";
+                assert(!Q::ReadBound(wrong,true));
+                wrong=q; wrong.overrides.pop_back();
+                assert(!Q::ReadBound(wrong,true));
+            }
+            // Simulate an external profile mutation on disposable data.
+            // Same acknowledged attempt is no longer a valid quote.
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append(Acore::StringFormat("UPDATE naxx_challenge_cost_profile SET repair_quarters=11 WHERE guid={}",guid));
+            assert(commit(std::move(tx)));
+            assert(!Q::ReadBound(q,true));
+            wrong=q; wrong.quarters[6]=11;
+            assert(!Q::ReadBound(wrong,true)); // new live profile differs from frozen bytes
+            assert(Predicate(Acore::StringFormat(
+                "EXISTS (SELECT 1 FROM repair_fixture_quote WHERE attempt_id={}) AND EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE attempt_id={} AND resolution=0)",*id,*id)));
+        }
+        else
+        {
+            assert(!Q::ReadBound(q,true));
+            assert(Predicate(Acore::StringFormat(
+                "NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={})"
+                " AND NOT EXISTS (SELECT 1 FROM repair_fixture_intent WHERE guid={}) AND {}",
+                guid,guid,ManagedCharacterAdmissionSql::Current(f))));
+        }
+    }
+    std::puts("PASS frozen exact schema2/schema3 pricing and request binding, stale profile rollback and changed live profile refusal; original holds retained");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -641,6 +731,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--shared-ordinary-save") SharedOrdinarySaveCases();
         else if (std::string_view(argv[2])=="--generated-attempt") GeneratedRepairAttemptCases();
         else if (std::string_view(argv[2])=="--generated-coordinator") GeneratedRepairCoordinatorCases();
+        else if (std::string_view(argv[2])=="--frozen-quote") FrozenRepairQuoteCases();
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
