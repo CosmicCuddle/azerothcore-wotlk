@@ -92,3 +92,7 @@ target_include_directories(alt_trusted_occurrence_harness PRIVATE "${CMAKE_SOURC
 if(DEFINED ALT_PROGRESSION_EARNED_SOURCE AND NOT "${ALT_PROGRESSION_EARNED_SOURCE}" STREQUAL "")
   target_include_directories(alt_trusted_occurrence_harness PRIVATE "${ALT_PROGRESSION_EARNED_SOURCE}/src")
 endif()
+
+# First isolated shared repair typed plan compile; no installation or auto-run.
+alt_progression_test(alt_repair_native_candidate
+  "${CMAKE_CURRENT_LIST_DIR}/repair_native_candidate.cpp" TRUE)

@@ -6,6 +6,7 @@
  */
 #pragma once
 #include "ManagedCharacterSaveSql.h"
+#include "ManagedRepairFixtureSql.h"
 #include "BoundLoginSnapshot.h"
 #include "ManagedSessionAttachment.h"
 #include "OrderedCharacterTransactionDispatcher.h"
@@ -17,7 +18,7 @@ namespace Acore::CharacterWriteOrdering
     public:
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
-            ReferenceSaving, ReferenceProof, ReferenceReady, PurchasePreparing, PurchaseWaiting, PurchaseProof,
+            ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
             PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
@@ -312,6 +313,51 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Isolated first repair candidate only. No NPC handler or module
+        // runtime caller. Reserve the SAME lane before immutable capture.
+        // Drain is a caller precondition, not a new coverage attestation.
+        std::optional<DurableCharacterFence> BeginRepairFixture(DurableClaimKey const& key,uint64 attempt,
+            ManagedSessionAttachment const& session,bool exclusiveDrainVerified)
+        {
+            if (!exclusiveDrainVerified || !ReadAttachedFence(key.guid,key.account,session)) return std::nullopt;
+            auto fence=BeginMoneySave(key,attempt);
+            if (fence) FindKey(key)->state=State::RepairFixturePreparing;
+            return fence;
+        }
+
+        bool SubmitRepairFixture(ManagedRepairFixture plan,ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            if (!e || e->state!=State::RepairFixturePreparing || !e->fence || !e->savePermit ||
+                !SameFence(*e->fence,plan.fence) || e->savePermit->operationId!=plan.attempt ||
+                !MatchesSessionAttachment(plan.fence,session) ||
+                !_leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,plan.attempt) ||
+                !ManagedRepairFixtureSql::Valid(plan)) return false;
+            auto permit=*e->savePermit;
+            try
+            {
+                auto tx=ManagedRepairFixtureSql::Build(plan);
+                e->repairFixture=std::move(plan);
+                e->savePermit.reset();
+                if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                { e->state=State::RepairFixtureSaving; return true; }
+            }
+            catch (...) { _dispatcher.AbandonPreparation(permit); e->savePermit.reset(); }
+            e->state=State::Blocked;
+            return false;
+        }
+
+        // This is a read-only held delivery check, NOT a success response
+        // to an NPC. No release method until actual native dirty/stat
+        // reconciliation and durable cross-feature admission are reviewed.
+        bool MatchesHeldRepairFixture(ManagedRepairFixture const& plan,ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            return e && e->state==State::RepairFixtureHeld && e->repairFixture && e->saveDelivery &&
+                e->fence && SameFence(*e->fence,plan.fence) && MatchesSessionAttachment(plan.fence,session) &&
+                ManagedRepairFixtureSql::Same(*e->repairFixture,plan);
+        }
+
         // Reserve the same ordered writer lane BEFORE invoking a serializer.
         // Full-save and money-only state/receipts are deliberately distinct.
         std::optional<DurableCharacterFence> BeginFullSave(DurableClaimKey const& key,uint64 saveId)
@@ -501,6 +547,7 @@ namespace Acore::CharacterWriteOrdering
             std::optional<ManagedMoneySave> save;
             std::optional<ManagedFullSave> fullSave;
             std::optional<ManagedReferenceChange> reference;
+            std::optional<ManagedRepairFixture> repairFixture;
             std::optional<Delivery> saveDelivery;
             std::optional<QueryCallback> proof;
             std::shared_ptr<std::optional<bool>> proofResult;
@@ -703,6 +750,22 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
                     e.state=e.saveDelivery?State::SaveReady:State::Blocked;
+                    return;
+                case State::RepairFixtureSaving:
+                    if (!request || !e.repairFixture) return;
+                    // Unlike generic recovery, this first proof requires
+                    // the ORIGINAL positive async acknowledgement.
+                    if (request->observation!=Observation::Acknowledged)
+                    { e.state=State::Blocked; return; }
+                    StartProof(e,ManagedRepairFixtureSql::ReadProof(*e.repairFixture),State::RepairFixtureProof);
+                    return;
+                case State::RepairFixtureProof:
+                    if (!request || !PollProof(e)) return;
+                    if (request->observation!=Observation::Acknowledged ||
+                        !_dispatcher.AcceptVerifiedOutcome(*request,ReconciledOutcome::VerifiedCommit))
+                    { e.state=State::Blocked; return; }
+                    e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
+                    e.state=e.saveDelivery?State::RepairFixtureHeld:State::Blocked;
                     return;
                 case State::FullSaving:
                     if (!request || !e.fullSave) return;
