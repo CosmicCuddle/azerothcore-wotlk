@@ -256,10 +256,14 @@ public:
     // Adds an entry to the group (at loading stage)
     void AddEntry(LootStoreItem* item);
     // Rolls for every item in the template and adds the rolled items the the loot
-    void Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId = 0, bool isTopLevel = true, uint8 replacedTopLevelGroup = 0) const;
+    void Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId = 0, bool isTopLevel = true, uint8 replacedTopLevelGroup = 0,
+        std::vector<LootStoreItem const*> const* fixedRateRows = nullptr) const;
     // Inspect an exact, unconditional, single-count group without changing its loot.
     [[nodiscard]] bool MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
         std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected) const;
+    // Resolve exact direct rows; reject duplicates in any other reachable row.
+    [[nodiscard]] bool FindFixedRateRows(uint16 lootMode, std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected,
+        std::vector<LootStoreItem const*>& matched) const;
     // Inspect all reachable ordinary, quest and reference entries conservatively.
     // The caller must validate any excluded root group against its exact preimage.
     [[nodiscard]] bool HasDisjointLootClosure(LootIdSet const& forbidden, uint8 excludedRootGroup = 0) const;
