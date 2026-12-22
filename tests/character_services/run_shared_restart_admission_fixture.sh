@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = f3f08f2c58664f84a21a87eb238773af88d6de53
+test "$(git -C core rev-parse HEAD)" = 74758ef8420ed36917c3055fded6bd18248fb86b
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -47,6 +47,12 @@ mysql_root "$db" < control/tests/character_services/shared_service_admission_fix
 for table in guild_member_withdraw gm_ticket; do
   mysql_root -e "GRANT DROP ON $db.$table TO 'repairnative'@'127.0.0.1','repairnative'@'localhost'"
 done
+# Capture only synthetic schema statement error metadata on failure.
+# No database password, SQL values or owner data in diagnostics.
+mysql_root -e "UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME IN ('events_statements_current','events_statements_history_long')"
+diagnostic() {
+  mysql_root -N -B -e "SELECT EVENT_NAME,MYSQL_ERRNO,RETURNED_SQLSTATE,MESSAGE_TEXT FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO<>0 ORDER BY TIMER_START DESC LIMIT 25" || true
+}
 snapshot() {
   mysql_root "$db" -N -B -e "$1"
 }
@@ -55,7 +61,7 @@ snapshot() {
 before_items="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
 before_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 before_attempts="$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE attempt_id<=102 ORDER BY attempt_id')"
-timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" || { diagnostic; exit 1; }
 test "$before_items" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
 test "$before_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 test "$before_attempts" = "$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE attempt_id<=102 ORDER BY attempt_id')"
@@ -108,7 +114,20 @@ test "$before_admission" = "$(admission_snapshot)"
 mysql_root "$db" -e 'RENAME TABLE naxx_challenge_payment_attempt TO naxx_payment_attempt_fixture_hidden'
 trap 'mysql_root "$db" -e "RENAME TABLE naxx_payment_attempt_fixture_hidden TO naxx_challenge_payment_attempt"' EXIT
 timeout 45 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --inspect-missing
+timeout 45 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --claim-missing || { diagnostic; exit 1; }
 mysql_root "$db" -e 'RENAME TABLE naxx_payment_attempt_fixture_hidden TO naxx_challenge_payment_attempt'
 trap - EXIT
 test "$before_admission" = "$(admission_snapshot)"
 echo 'PASS external durable hold/receipt snapshot unchanged across fresh observer and missing schema check'
+
+# Positive atomic claim intentionally retains one new owner. Never
+# change the preceding read-only observer's snapshot expectations.
+before_old_holds="$(snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid<>48 ORDER BY guid')"
+before_payments="$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
+before_ip="$(snapshot 'SELECT * FROM ip_alt_active_operation ORDER BY buyer_guid')"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --claim-restart || { diagnostic; exit 1; }
+test "$before_old_holds" = "$(snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid<>48 ORDER BY guid')"
+test "$before_payments" = "$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
+test "$before_ip" = "$(snapshot 'SELECT * FROM ip_alt_active_operation ORDER BY buyer_guid')"
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid=48 AND account_id=13 AND revision=1')" = 1
+echo 'PASS independent old hold snapshots and exactly one new atomic claim; no attachment'
