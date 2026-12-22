@@ -96,3 +96,7 @@ endif()
 # First isolated shared repair typed plan compile; no installation or auto-run.
 alt_progression_test(alt_repair_native_candidate
   "${CMAKE_CURRENT_LIST_DIR}/repair_native_candidate.cpp" TRUE)
+
+# Actual native connector/coordinator proof, explicitly run only in disposable CI.
+alt_progression_test(alt_repair_native_mysql_harness
+  "${CMAKE_CURRENT_LIST_DIR}/repair_native_mysql_harness.cpp" TRUE)

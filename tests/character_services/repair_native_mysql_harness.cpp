@@ -1,0 +1,145 @@
+// CosmicCuddle: isolated real connector + coordinator proof. No Player or NPC.
+// Never run against production. Original owner and Challenge holds are
+// intentionally retained when the disposable process exits.
+#include "ManagedCharacterCoordinator.h"
+#include "MySQLThreading.h"
+#include <cassert>
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <cstdio>
+#include <string_view>
+#include <thread>
+
+using namespace Acore::CharacterWriteOrdering;
+using C=ManagedCharacterCoordinator;
+using S=ManagedRepairFixtureSql;
+
+static bool Env(char const* key,std::string_view expected)
+{
+    auto* value=std::getenv(key);
+    return value && std::string_view(value)==expected;
+}
+static bool Safe(std::string_view conn)
+{
+    constexpr std::string_view prefix="127.0.0.1;",suffix=";repairnative;repairnative;cosmic_repair_native_proof";
+    if (!conn.starts_with(prefix) || !conn.ends_with(suffix) || conn.size()<=prefix.size()+suffix.size()) return false;
+    auto port=conn.substr(prefix.size(),conn.size()-prefix.size()-suffix.size());
+    unsigned n=0; auto parsed=std::from_chars(port.data(),port.data()+port.size(),n);
+    return parsed.ec==std::errc{} && parsed.ptr==port.data()+port.size() && n && n<=65535;
+}
+static bool Predicate(std::string const& sql)
+{
+    auto row=CharacterDatabase.Query("SELECT IF(({}),1,0)",sql);
+    return row && row->GetRowCount()==1 && !row->Fetch()[0].IsNull() && row->Fetch()[0].Get<uint32>()==1;
+}
+static C::Holder Holder(uint32 guid)
+{
+    auto holder=std::make_shared<CharacterDatabaseQueryHolder>();
+    holder->SetSize(1);
+    auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER);
+    stmt->SetData(0,guid);
+    assert(holder->SetPreparedQuery(0,stmt));
+    return holder;
+}
+static void Wait(C& c,uint32 guid,C::State target)
+{
+    auto end=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now()<end)
+    {
+        assert(c.Pump());
+        auto state=c.Status(guid);
+        if (state==target) return;
+        if (state==C::State::Blocked)
+        {
+            std::fprintf(stderr,"unexpected blocked state for fixture %u target %d\n",guid,int(target));
+            std::abort();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::fprintf(stderr,"timeout for fixture %u target %d\n",guid,int(target));
+    std::abort();
+}
+static void Test(C& c,uint32 guid,uint32 account,uint32 item,uint64 attempt,
+                 char const* token,bool commit,bool wrongPreimage)
+{
+    DurableClaimKey key{guid,account,token};
+    ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
+    ManagedSessionAttachment other{std::make_shared<ManagedSessionToken const>(),2};
+    auto attached=initial; ++attached.generation;
+    assert(c.BeginAdmission(key,attempt+1000,Holder(guid),true,initial));
+    Wait(c,guid,C::State::Ready);
+    assert(!c.TakeReadySnapshot(key,other));
+    assert(c.TakeReadySnapshot(key,initial));
+    assert(!c.ConfirmAttachment(key,true,true,initial));
+    assert(c.ConfirmAttachment(key,true,true,attached));
+    assert(!c.BeginRepairFixture(key,attempt,other,true));
+    assert(!c.BeginRepairFixture(key,attempt,attached,false));
+    auto f=c.BeginRepairFixture(key,attempt,attached,true);
+    assert(f && f->revision==1);
+    ManagedRepairFixture p{*f,attempt,999,20,item,1234,1000,250,
+        static_cast<uint16>(wrongPreimage?1:0),100,15};
+    auto mismatched=p; ++mismatched.attempt;
+    assert(!c.SubmitRepairFixture(mismatched,attached));
+    assert(!c.SubmitRepairFixture(p,other));
+    assert(!c.BeginMoneySave(key,attempt+2000) && !c.BeginPurchase(key,attempt+3000));
+    assert(!c.BeginRetirement(key,attempt+4000,true));
+    assert(!Predicate(S::Proof(p)));
+    assert(c.SubmitRepairFixture(p,attached));
+    Wait(c,guid,commit?C::State::RepairFixtureHeld:C::State::Blocked);
+    if (commit)
+    {
+        assert(Predicate(S::Proof(p)));
+        assert(c.MatchesHeldRepairFixture(p,attached));
+        assert(!c.MatchesHeldRepairFixture(p,other));
+        mismatched=p; ++mismatched.cost;
+        assert(!c.MatchesHeldRepairFixture(mismatched,attached));
+        std::puts("PASS native original attachment, positive async ack, independent exact receipt and held delivery");
+    }
+    else
+    {
+        assert(!Predicate(S::Proof(p)));
+        auto actual=p; actual.durability=0;
+        assert(Predicate(ManagedCharacterAdmissionSql::Current(*f)+" AND "+S::ExactImage(actual,false)+
+            " AND "+S::OpenAttempt(actual)+StringFormat(" AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",attempt)));
+        assert(!c.MatchesHeldRepairFixture(p,attached));
+        std::puts(wrongPreimage?"PASS native stale preimage blocked with exact unchanged effect":
+            "PASS native injected late item failure rolled back debit, revision and receipt; hold retained");
+    }
+    // Never retry an ambiguous effect, never release without reconciliation.
+    assert(!c.SubmitRepairFixture(p,attached));
+    assert(!c.BeginRepairFixture(key,attempt+5000,attached,true));
+    assert(!c.BeginMoneySave(key,attempt+6000) && !c.BeginPurchase(key,attempt+7000));
+    assert(!c.BeginRetirement(key,attempt+8000,true));
+    assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
+}
+int main(int argc,char** argv)
+{
+    if (argc!=2 || !Safe(argv[1]) ||
+        !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
+        !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
+        !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
+    MySQL::Library_Init();
+    CharacterDatabase.SetConnectionInfo(argv[1],2,1);
+    if (CharacterDatabase.Open() || !CharacterDatabase.PrepareStatements()) return 2;
+    assert(Predicate("BINARY DATABASE()=BINARY 'cosmic_repair_native_proof'"
+        " AND CURRENT_USER() LIKE 'repairnative@%'"
+        " AND FIND_IN_SET('STRICT_ALL_TABLES',@@global.sql_mode)>0"
+        " AND (SELECT COUNT(*) FROM characters WHERE guid IN (42,43,44) AND online=1 AND money=1000)=3"
+        " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_active)"
+        " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt)"
+        " AND (SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE resolution=0)=3"));
+    {
+        C c(97501);
+        Test(c,42,7,900,100,"11111111111111111111111111111111",true,false);
+        Test(c,43,8,901,101,"22222222222222222222222222222222",false,true);
+        Test(c,44,9,902,102,"33333333333333333333333333333333",false,false);
+        assert(Predicate("(SELECT COUNT(*) FROM repair_fixture_receipt)=1"
+            " AND (SELECT COUNT(*) FROM cosmic_character_owner_active)=3"
+            " AND (SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE resolution=0)=3"));
+        // All held states intentionally survive as durable evidence;
+        // no worldserver, no real Player or session recovered, no release.
+    }
+    CharacterDatabase.Close(); MySQL::Library_End();
+    std::puts("PASS real native coordinator fixture, with exclusive disposable writer assumption; no gameplay or release");
+}
