@@ -190,7 +190,7 @@ static void CrossAdmission(uint32 guid,uint32 account,uint32 item,uint64 attempt
 static void InspectRestartAdmission()
 {
     using O=SharedAdmissionObservation;
-    assert(Predicate("(SELECT COUNT(*) FROM cosmic_character_owner_active)=6"
+    assert(Predicate("(SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 42 AND 47)=6"
         " AND (SELECT COUNT(*) FROM repair_fixture_receipt)=1"));
     for (uint32 guid=42;guid<=47;++guid)
     {
@@ -206,13 +206,17 @@ static void InspectRestartAdmission()
     assert(InspectSharedAdmissionFixture(50,15)==O::RetainedOwner);
     assert(!MayLoadWithoutSharedHoldFixture(49,14));
     assert(!MayLoadWithoutSharedHoldFixture(50,15));
+    assert(InspectSharedAdmissionFixture(51,16)==O::RetainedPurchase);
+    assert(!MayLoadWithoutSharedHoldFixture(51,16));
+    assert(InspectSharedAdmissionFixture(52,17)==O::Clear);
+    assert(MayLoadWithoutSharedHoldFixture(52,17));
     std::puts("PASS fresh process durable admission observation, exact account, no inherited ownership or automatic clearance");
 }
 
 int main(int argc,char** argv)
 {
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -223,7 +227,13 @@ int main(int argc,char** argv)
     {
         assert(Predicate("BINARY DATABASE()=BINARY 'cosmic_repair_native_proof'"
             " AND CURRENT_USER() LIKE 'repairnative@%'"));
-        InspectRestartAdmission();
+        if (std::string_view(argv[2])=="--inspect-missing")
+        {
+            assert(InspectSharedAdmissionFixture(48,13)==SharedAdmissionObservation::Unverified);
+            assert(!MayLoadWithoutSharedHoldFixture(48,13));
+            std::puts("PASS absent expected Challenge table refuses even previously clear character");
+        }
+        else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
     assert(Predicate("BINARY DATABASE()=BINARY 'cosmic_repair_native_proof'"
