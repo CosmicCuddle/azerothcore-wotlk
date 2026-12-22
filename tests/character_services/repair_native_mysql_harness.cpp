@@ -101,7 +101,7 @@ static void Test(C& c,uint32 guid,uint32 account,uint32 item,uint64 attempt,
         assert(!Predicate(S::Proof(p)));
         auto actual=p; actual.durability=0;
         assert(Predicate(ManagedCharacterAdmissionSql::Current(*f)+" AND "+S::ExactImage(actual,false)+
-            " AND "+S::OpenAttempt(actual)+StringFormat(" AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",attempt)));
+            " AND "+S::OpenAttempt(actual)+Acore::StringFormat(" AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",attempt)));
         assert(!c.MatchesHeldRepairFixture(p,attached));
         std::puts(wrongPreimage?"PASS native stale preimage blocked with exact unchanged effect":
             "PASS native injected late item failure rolled back debit, revision and receipt; hold retained");
