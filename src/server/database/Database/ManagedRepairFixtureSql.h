@@ -18,14 +18,17 @@ namespace Acore::CharacterWriteOrdering
     class ManagedRepairFixtureSql
     {
     public:
-        static bool Valid(ManagedRepairFixture const& p)
+        static bool ValidPreimage(ManagedRepairFixture const& p)
         {
             return ManagedCharacterAdmissionSql::Valid(p.fence) &&
                 p.fence.revision < std::numeric_limits<uint64>::max() &&
-                p.attempt && p.npc && p.prepared && p.item && p.entry &&
+                p.npc && p.prepared && p.item && p.entry &&
                 p.slot<19 && p.cost && p.cost<=p.beforeMoney &&
                 p.beforeMoney<=2147483646u && p.durability<p.maximum;
         }
+
+        static bool Valid(ManagedRepairFixture const& p)
+        { return p.attempt && ValidPreimage(p); }
 
         static bool Same(ManagedRepairFixture const& a,ManagedRepairFixture const& b)
         {
@@ -57,7 +60,7 @@ namespace Acore::CharacterWriteOrdering
 
         static std::string ExactImage(ManagedRepairFixture const& p,bool after)
         {
-            Check(p);
+            if (!ValidPreimage(p)) throw std::invalid_argument("invalid repair preimage");
             auto guid=p.fence.key.guid;
             return StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={}"
                 " AND deleteDate IS NULL AND online=1 AND money={})"
@@ -74,7 +77,7 @@ namespace Acore::CharacterWriteOrdering
 
         static std::string ClearPurchase(ManagedRepairFixture const& p)
         {
-            Check(p);
+            if (!ValidPreimage(p)) throw std::invalid_argument("invalid repair preimage");
             return StringFormat("NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={})",p.fence.key.guid);
         }
 
