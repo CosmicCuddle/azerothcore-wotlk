@@ -49,7 +49,9 @@ jobs:
               if "forwardcheck" in pins:
                   assert pins["forwardcheck"] == pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
               if "trustwriter" in pins:
-                  assert pins["trustwriter"] == pins["core"] == "b77cfac95f5fb10cfd863636cdd9c2b3f5ebae5a"
+                  assert pins["trustwriter"] == pins["core"] == "527175e6a95668fe18000e3592c0c0606a7aec53"
+                  assert pins["pb"] == "01879fc14136eb7e922d80d90ce9cf7916038b7a"
+                  assert pins["cs"] == "e152c2b02b0b4edb15943215d74aa870deee6ecc"
                   assert pins["earned"] == "4f08bb303c0bd9b091fb26c47be769f61e3e32cf"
                   assert pins["ip"] == "0fc398c3a349230bde5e261f1e9ae79cdb77d7d1"
               if "trustcheck" in pins:
@@ -245,6 +247,27 @@ jobs:
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+      - name: Run exact combined Dynamic Pass-by Buffing policy and receipt regressions
+        if: steps.pins.outputs.mode == 'trustwriter'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = 527175e6a95668fe18000e3592c0c0606a7aec53
+          test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
+          out="$RUNNER_TEMP/csa-dynbuff-regressions"
+          mkdir "$out"
+          for compiler in g++ clang++-18; do
+            for name in amount_context attempt aura_policy encounter ip_config_route login_identity nearby_coordinator policy progression retirement roles scheduling; do
+              test="dynamic_pass_by_buff_${name}_test"
+              "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic -UNDEBUG "$GITHUB_WORKSPACE/pb/tests/$test.cpp" -o "$out/$test"
+              timeout 60 "$out/$test"
+              echo "PASS $test $compiler"
+            done
+            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic -UNDEBUG -pthread -I"$GITHUB_WORKSPACE/core/src/server/game/Spells" "$GITHUB_WORKSPACE/pb/tools/dynbuff-validation/receipt_isolated_test.cpp" -o "$out/receipt_isolated_test"
+            timeout 60 "$out/receipt_isolated_test"
+            echo "PASS receipt_isolated_test $compiler (test-only friends, not native casts)"
+          done
       - name: Verify six-table read adapter and corrected clean-start commissioning
         if: steps.pins.outputs.mode == 'trustwriter'
         shell: bash
@@ -952,11 +975,13 @@ jobs:
           cp -a "$GITHUB_WORKSPACE/pb" "$GITHUB_WORKSPACE/core/modules/mod-playerbots"
           export CC=clang-18 CXX=clang++-18
           script_mode=minimal-static
+          dynbuff=OFF
           if [ "$PIN_ORIGIN" = 0fc4f2c767c53df4aebfe65294d153a72813ec05 ] || [ "$TEST_MODE" = trustwriter ]; then script_mode=static; fi
+          if [ "$TEST_MODE" = trustwriter ]; then dynbuff=ON; fi
           cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/alt-runtime-syntax" \
             -DAPPS_BUILD=world-only -DSCRIPTS="$script_mode" -DMODULES=static -DTOOLS_BUILD=none \
             -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
-            -DCOSMIC_ALT_PROGRESSION_TESTS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+            -DCOSMIC_ALT_PROGRESSION_TESTS=OFF -DCOSMIC_DYNAMIC_PASS_BY_BUFF_BUILD="$dynbuff" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           python3 - <<'PY'
           import concurrent.futures, json, os, pathlib, shlex, subprocess
           root = pathlib.Path(os.environ["GITHUB_WORKSPACE"],"core").resolve()
@@ -1003,6 +1028,9 @@ jobs:
               if os.environ["TEST_MODE"] == "trustwriter":
                   args.extend(["-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1",
                       "-DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1"])
+                  if relative.startswith("modules/mod-playerbots/"):
+                      for macro in ("IP_STATIC_BRIDGE", "RUNTIME_VERIFIED", "UPGRADE_VERIFIED", "THORNS_CONTEXT_VERIFIED"):
+                          assert "-DCOSMIC_DYNAMIC_PASS_BY_BUFF_" + macro + "=1" in args, (relative, macro)
               assert pathlib.Path(e["directory"]).resolve().is_relative_to(build)
               print("SYNTAX CHECK",relative,flush=True)
               result = subprocess.run(args,cwd=e["directory"],text=True,capture_output=True,timeout=300)
@@ -1021,14 +1049,22 @@ jobs:
                   "src/server/scripts/Commands/cs_quest.cpp",
                   "src/server/scripts/Commands/cs_instance.cpp",
                   "src/server/scripts/Commands/cs_character.cpp",
-                  "src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_cthun.cpp"]
+                  "src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_cthun.cpp",
+                  "modules/mod-playerbots/src/Bot/PlayerbotMgr.cpp",
+                  "modules/mod-playerbots/src/Ai/Base/Actions/HireAction.cpp",
+                  "modules/mod-playerbots/src/Bot/Engine/Engine.cpp",
+                  "modules/mod-playerbots/src/Bot/PlayerbotAI.cpp",
+                  "modules/mod-playerbots/src/Bot/DynamicPassByBuffIPBridge.cpp",
+                  "modules/mod-playerbots/src/Script/Playerbots.cpp",
+                  "src/server/game/Entities/Object/Object.cpp",
+                  "src/server/game/Spells/Spell.cpp"]
               with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                   results=list(pool.map(check,focused))
               for relative,code,out,err in results:
                   print(out,err,sep="\n")
                   print("PASS" if code==0 else "FAIL",relative,flush=True)
               if any(code for _,code,_,_ in results): raise SystemExit(1)
-              print("PASS isolated native origin, player save, displayed evidence and Vezrath callback syntax",flush=True)
+              print("PASS isolated native origin, player save, Vezrath and enabled Dynamic Pass-by Buffing syntax",flush=True)
               raise SystemExit(0)
           if os.environ["TEST_MODE"] == "runtime":
               with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
