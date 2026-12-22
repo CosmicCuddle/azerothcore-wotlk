@@ -70,6 +70,15 @@ namespace Acore::CharacterWriteOrdering
             return result;
         }
 
+        static bool Same(FrozenRepairQuoteFixture const& a,FrozenRepairQuoteFixture const& b)
+        {
+            return Valid(a) && Valid(b) &&
+                ManagedRepairFixtureSql::Same(a.preimage,b.preimage) &&
+                a.request==b.request && a.attachmentGeneration==b.attachmentGeneration &&
+                a.activatedAt==b.activatedAt && a.npcEntry==b.npcEntry &&
+                a.map==b.map && a.instance==b.instance && ProfileImage(a)==ProfileImage(b);
+        }
+
         // Compare all original persisted pricing rows, not only revision.
         // Explicit stable-schema/exclusive writer prerequisite; no general
         // protection against external DDL or uncoordinated profile writes.
@@ -127,6 +136,9 @@ namespace Acore::CharacterWriteOrdering
             if (!originalAcknowledged || !Valid(q)) return std::nullopt;
             return GeneratedRepairReservationFixtureSql::DecodeBoundAttempt(CharacterDatabase.Query(BoundQuery(q)));
         }
+
+        static QueryCallback ReadBoundAsync(FrozenRepairQuoteFixture const& q)
+        { return CharacterDatabase.AsyncQuery(BoundQuery(q)); }
 
     private:
         static void Check(FrozenRepairQuoteFixture const& q)
