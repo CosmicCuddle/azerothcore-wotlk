@@ -774,11 +774,99 @@ static void FrozenRepairCoordinatorCases()
     std::puts("PASS same coordinator lane exact frozen quote and generated identity, downgrade/mismatch refused, stale profile held, no effect or release");
 }
 
+static void FrozenRepairEffectCases()
+{
+    using Q=FrozenRepairQuoteFixtureSql;
+    C c(97507);
+    auto commit=[](CharacterDatabaseTransaction tx)
+    { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
+    uint64 firstId=0;
+    for (uint32 guid=77;guid<=80;++guid)
+    {
+        uint32 account=guid-35;
+        uint64 operation=guid+9000;
+        DurableClaimKey key{guid,account,guid==77?"C1111111111111111111111111111112":
+            guid==78?"C2222222222222222222222222222223":
+            guid==79?"C3333333333333333333333333333334":"C4444444444444444444444444444445"};
+        ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
+        ManagedSessionAttachment other{std::make_shared<ManagedSessionToken const>(),2};
+        auto attached=initial; ++attached.generation;
+        assert(c.BeginAdmission(key,operation+1000,Holder(guid),true,initial));
+        Wait(c,guid,C::State::Ready);
+        assert(c.TakeReadySnapshot(key,initial));
+        assert(c.ConfirmAttachment(key,true,true,attached));
+        auto f=c.BeginFrozenRepairFixture(key,operation,attached,true);
+        assert(f && f->revision==1);
+        FrozenRepairQuoteFixture q{{*f,0,999,20,guid+860,1234,1000,250,0,100,15},
+            operation+100,attached.generation,1,123,0,0,2,1,0,
+            {4,5,6,7,8,9,10},{}};
+        assert(!c.DecideFrozenRepairFixture(q,operation,operation,attached,true));
+        assert(c.SubmitFrozenRepairFixture(q,operation,attached));
+        Wait(c,guid,C::State::FrozenRepairReservedHeld);
+        auto id=c.ReadFrozenRepairAttemptHeld(q,operation,attached);
+        assert(id && *id!=operation && Q::ReadBound(q,true)==id);
+        assert(!c.DecideFrozenRepairFixture(q,operation+1,*id,attached,true));
+        assert(!c.DecideFrozenRepairFixture(q,operation,operation,attached,true));
+        assert(!c.DecideFrozenRepairFixture(q,operation,*id,other,true));
+        auto wrong=q; ++wrong.request;
+        assert(!c.DecideFrozenRepairFixture(wrong,operation,*id,attached,true));
+        wrong=q; ++wrong.quarters[0];
+        assert(!c.DecideFrozenRepairFixture(wrong,operation,*id,attached,true));
+        if (firstId) assert(!c.DecideFrozenRepairFixture(q,operation,firstId,attached,true));
+        auto legacy=q.preimage; legacy.attempt=*id;
+        assert(!c.DecideReservedRepairFixture(legacy,attached,true));
+        assert(!c.MatchesFrozenRepairEffectHeld(q,operation,*id,attached));
+        if (guid==78)
+        {
+            assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,false));
+            assert(c.Status(guid)==C::State::Blocked);
+            assert(Q::ReadBound(q,true)==id);
+        }
+        else
+        {
+            if (guid==79)
+            {
+                auto tx=CharacterDatabase.BeginTransaction();
+                tx->Append("UPDATE naxx_challenge_cost_profile SET repair_quarters=11 WHERE guid=79");
+                assert(commit(std::move(tx)));
+                assert(!Q::ReadBound(q,true));
+            }
+            assert(c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
+            assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
+            Wait(c,guid,guid==77?C::State::FrozenRepairEffectHeld:C::State::Blocked);
+            if (guid==77)
+            {
+                firstId=*id;
+                assert(c.MatchesFrozenRepairEffectHeld(q,operation,*id,attached));
+                assert(Predicate(Q::EffectProof(q,*id)));
+                assert(!c.MatchesFrozenRepairEffectHeld(q,operation,*id,other));
+                assert(!c.MatchesFrozenRepairEffectHeld(q,operation+1,*id,attached));
+                assert(!commit(Q::BuildEffect(q,*id)));
+                assert(Predicate(Q::EffectProof(q,*id)));
+            }
+            else
+            {
+                assert(!c.MatchesFrozenRepairEffectHeld(q,operation,*id,attached));
+                assert(Predicate(S::Intent(legacy)+" AND "+S::ExactImage(legacy,false)+" AND "+
+                    ManagedCharacterAdmissionSql::Current(*f)+Acore::StringFormat(
+                    " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",*id)));
+                if (guid==80) assert(Q::ReadBound(q,true)==id);
+            }
+        }
+        assert(!c.ClaimRepairFixtureReconciliation(legacy,attached));
+        assert(!c.BeginMoneySave(key,operation+2000,true));
+        assert(!c.BeginPurchase(key,operation+3000));
+        assert(!c.BeginRetirement(key,operation+4000,true));
+        assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
+    }
+    std::puts("PASS canonical frozen effect same lane exact debit/durability/receipt, negative decision, stale profile and late failure rollback; no release");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -805,6 +893,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--generated-coordinator") GeneratedRepairCoordinatorCases();
         else if (std::string_view(argv[2])=="--frozen-quote") FrozenRepairQuoteCases();
         else if (std::string_view(argv[2])=="--frozen-coordinator") FrozenRepairCoordinatorCases();
+        else if (std::string_view(argv[2])=="--frozen-effect") FrozenRepairEffectCases();
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
