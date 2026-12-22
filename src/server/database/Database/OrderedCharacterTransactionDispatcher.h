@@ -24,10 +24,10 @@ namespace Acore::CharacterWriteOrdering
         Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
-    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim };
+    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
-    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect };
+    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified };
 
     struct RecoveryRequest
     {
@@ -162,6 +162,53 @@ namespace Acore::CharacterWriteOrdering
             _pending.at(permit->ticket).purchasePhase = PurchasePhase::Reservation;
             permit->purchasePhase = PurchasePhase::Reservation;
             return permit;
+        }
+
+        // One original lane for typed repair intent and effect. A repair
+        // phase cannot use generic purchase cancellation or settlement.
+        std::optional<PreparationPermit> TryReserveRepairPreparation(Key key,std::uint64_t operationId)
+        {
+            auto permit=TryReservePreparation({key},operationId);
+            if (!permit) return std::nullopt;
+            _pending.at(permit->ticket).purchasePhase=PurchasePhase::RepairReservation;
+            permit->purchasePhase=PurchasePhase::RepairReservation;
+            return permit;
+        }
+
+        std::optional<PreparationPermit> AdvanceRepairEffect(RecoveryRequest const& request)
+        {
+            if (!OnOwner() || _pumping || _order.State(request.ticket)!=Phase::Uncertain) return std::nullopt;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second)) return std::nullopt;
+            auto& entry=it->second;
+            if (entry.snapshot || entry.purchasePhase!=PurchasePhase::RepairReservation ||
+                entry.observation!=Observation::Acknowledged ||
+                entry.readbackVerified!=PurchasePhaseProof::RepairReservationVerified ||
+                !entry.generation || entry.generation==std::numeric_limits<std::uint64_t>::max() ||
+                !_order.ContinueUncertain(request.ticket)) return std::nullopt;
+            entry.readbackVerified.reset();
+            entry.purchasePhase=PurchasePhase::RepairEffect;
+            ++entry.generation;
+            entry.observation=Observation::Waiting;
+            entry.preparing=true;
+            return PreparationPermit{request.ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.purchasePhase};
+        }
+
+        // Positive original effect acknowledgement AND exact independent
+        // proof. This permits a held local delivery, NOT writer release.
+        bool AcceptVerifiedRepairHeld(RecoveryRequest const& request)
+        {
+            if (!OnOwner() || _pumping || _order.State(request.ticket)!=Phase::Uncertain) return false;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second)) return false;
+            auto& entry=it->second;
+            if (entry.snapshot || !entry.generation || entry.purchasePhase!=PurchasePhase::RepairEffect ||
+                entry.observation!=Observation::Acknowledged ||
+                entry.readbackVerified!=PurchasePhaseProof::RepairEffectVerified ||
+                !_order.Reconciled(request.ticket,ReconciledOutcome::VerifiedCommit)) return false;
+            entry.verified=ReconciledOutcome::VerifiedCommit;
+            entry.deliveryTaken=false;
+            return true;
         }
 
         // Admission claims cannot use ordinary write delivery to release the
@@ -537,7 +584,8 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             auto it = _pending.find(delivery.request.ticket);
             if (it == _pending.end() || !Matches(delivery.request,it->second) ||
-                it->second.snapshot || !it->second.deliveryTaken || it->second.verified != delivery.outcome)
+                it->second.snapshot || it->second.purchasePhase==PurchasePhase::RepairEffect ||
+                !it->second.deliveryTaken || it->second.verified != delivery.outcome)
                 return false;
             return FinishDelivery(delivery.request.ticket,it->second,ownerStateReconciled);
         }
@@ -635,6 +683,8 @@ namespace Acore::CharacterWriteOrdering
             switch (entry.purchasePhase)
             {
                 case PurchasePhase::AdmissionClaim: return !entry.snapshot && kind==PurchasePhaseProof::AdmissionClaimVerified;
+                case PurchasePhase::RepairReservation: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairReservationVerified;
+                case PurchasePhase::RepairEffect: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairEffectVerified;
                 case PurchasePhase::Reservation: return kind==PurchasePhaseProof::ReservationVerified || kind==PurchasePhaseProof::ReservationAbsentCandidate;
                 case PurchasePhase::ReservationCancellation: return kind==PurchasePhaseProof::ReservationCancelled ||
                     kind==PurchasePhaseProof::ReservationWonCancellationRace;
