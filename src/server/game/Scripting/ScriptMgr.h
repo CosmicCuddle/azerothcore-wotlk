@@ -731,6 +731,7 @@ public: /* MiscScript */
     void ValidateSpellAtCastSpellResult(Player* player, Unit* mover, Spell* spell, uint32 oldSpellId, uint32 spellId);
     void BuildCreatureDeathLootPlans(Creature const* source, Player const* owner, uint32 lootId,
         uint16 lootMode, std::vector<Acore::LootPolicy::CreatureDeathLootPlan>& offers);
+    bool CanRollCreatureFixedRateItem(uint32 itemId, bool authorizedRow);
     void OnAfterLootTemplateProcess(Loot* loot, LootTemplate const* tab, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError, uint16 lootMode);
     void OnInstanceSave(InstanceSave* instanceSave);
     void GetDialogStatus(Player* player, Object* questgiver);
