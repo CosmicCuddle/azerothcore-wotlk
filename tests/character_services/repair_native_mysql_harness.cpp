@@ -378,11 +378,98 @@ static void RepairIntentCoordinatorCases()
     std::puts("PASS same coordinator lane durable reservation, exact owner decision, held committed effect and negative decision without debit or release");
 }
 
+// Exercise existing native money/full-save routes, not a replacement
+// serializer. All participants are disposable and no lane is released.
+static void SharedOrdinarySaveCases()
+{
+    using M=ManagedCharacterSaveSql;
+    using F=ManagedFullSaveSql;
+    using A=SharedServiceAdmissionFixtureSql;
+    C c(97504);
+    auto commit=[](CharacterDatabaseTransaction tx)
+    { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
+    for (uint32 guid=58;guid<=61;++guid)
+    {
+        uint32 account=guid-35;
+        uint64 attempt=guid+200,saveId=guid+5000;
+        DurableClaimKey key{guid,account,guid==58?"D1111111111111111111111111111111":
+            guid==59?"D2222222222222222222222222222222":
+            guid==60?"D3333333333333333333333333333333":"D4444444444444444444444444444444"};
+        ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
+        auto attached=initial; ++attached.generation;
+        assert(c.BeginAdmission(key,attempt+1000,Holder(guid),true,initial));
+        Wait(c,guid,C::State::Ready);
+        assert(c.TakeReadySnapshot(key,initial));
+        assert(c.ConfirmAttachment(key,true,true,attached));
+        auto f=c.ReadAttachedFence(guid,account,attached);
+        assert(f && f->revision==1);
+        ManagedRepairFixture p{*f,attempt,999,20,guid+860,1234,1000,250,0,100,15};
+        bool const full=guid<=59,challengeFirst=(guid==58 || guid==60);
+        if (challengeFirst)
+            assert(commit(A::ReserveRepairWithIntent(p)));
+        if (full)
+        {
+            auto held=c.BeginFullSave(key,saveId,true);
+            assert(held && held->revision==1);
+            ManagedFullSave save{*held,saveId,1000,1000};
+            // Real native prepared full-row item update: change only
+            // durability in this exact fixture, all other values match.
+            assert(c.SubmitFullSave(save,[&](CharacterDatabaseTransaction const& tx)
+            {
+                auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_UPD_ITEM_INSTANCE);
+                stmt->SetData(0,uint32(1234)); stmt->SetData(1,guid);
+                stmt->SetData(2,uint32(17)); stmt->SetData(3,uint32(0));
+                stmt->SetData(4,uint32(1)); stmt->SetData(5,uint32(0));
+                stmt->SetData(6,std::string("0 0 0 0 0")); stmt->SetData(7,uint32(8));
+                stmt->SetData(8,std::string("1 2 3")); stmt->SetData(9,int16(0));
+                stmt->SetData(10,uint16(1)); stmt->SetData(11,uint32(99));
+                stmt->SetData(12,std::string("ordinary save")); stmt->SetData(13,p.item);
+                tx->Append(stmt);
+                return true;
+            }));
+            Wait(c,guid,challengeFirst?C::State::Blocked:C::State::FullSaveReady);
+            assert(!c.ConfirmFullSave(*f,saveId,1000,true));
+            assert(Predicate(Acore::StringFormat(
+                "EXISTS (SELECT 1 FROM item_instance WHERE guid={} AND owner_guid={} AND durability={})",
+                p.item,guid,challengeFirst?0:1)));
+            if (!challengeFirst) assert(Predicate(F::Proof(save,true)));
+        }
+        else
+        {
+            auto held=c.BeginMoneySave(key,saveId,true);
+            assert(held && held->revision==1);
+            ManagedMoneySave save{*held,saveId,1000,900};
+            assert(c.SubmitMoneySave(save));
+            Wait(c,guid,challengeFirst?C::State::Blocked:C::State::SaveReady);
+            assert(!c.ConfirmMoneySave(key,true));
+            if (!challengeFirst) assert(Predicate(M::Proof(save,MutationOutcome::VerifiedCommit,true)));
+        }
+        if (challengeFirst)
+        {
+            assert(Predicate(S::Intent(p)+" AND "+A::ReservedRepair(p)));
+            assert(Predicate(Acore::StringFormat(
+                "NOT EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE save_id={}) AND NOT EXISTS (SELECT 1 FROM cosmic_character_money_save WHERE save_id={})",saveId,saveId)));
+        }
+        else
+        {
+            // Save won the original revision, so the old repair plan
+            // cannot acquire the hold. Do not release or rebase here.
+            assert(!commit(A::ReserveRepairWithIntent(p)));
+            assert(Predicate(Acore::StringFormat(
+                "NOT EXISTS (SELECT 1 FROM repair_fixture_intent WHERE attempt_id={})",attempt)));
+        }
+        assert(!c.BeginRepairFixture(key,attempt+3000,attached,true,true));
+        assert(!c.BeginMoneySave(key,saveId+1000,true) && !c.BeginRetirement(key,saveId+2000,true));
+        assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
+    }
+    std::puts("PASS shared ordinary full-row item and money saves refuse retained Challenge holds; save-first stale repair refused; all lanes held");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -404,6 +491,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--intent-write") RepairIntentCases();
         else if (std::string_view(argv[2])=="--intent-observe") ObserveRepairIntentRestart();
         else if (std::string_view(argv[2])=="--intent-coordinator") RepairIntentCoordinatorCases();
+        else if (std::string_view(argv[2])=="--shared-ordinary-save") SharedOrdinarySaveCases();
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
