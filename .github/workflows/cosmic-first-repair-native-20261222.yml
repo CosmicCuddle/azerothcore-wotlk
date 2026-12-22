@@ -1,0 +1,50 @@
+name: Cosmic shared writer - native repair candidate compile
+on:
+  push:
+    branches: [test/alt-progression-disposable-mysql-20261216]
+    paths:
+      - .github/workflows/cosmic-first-repair-native-20261222.yml
+permissions:
+  contents: read
+jobs:
+  native-candidate:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6e4b57c0ae98450a2af47c9d62b9e6fb74c72ade
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
+          path: ip
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: e152c2b02b0b4edb15943215d74aa870deee6ecc
+          path: cs
+          persist-credentials: false
+      - name: Compile real native candidate, run typed checks only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = 6e4b57c0ae98450a2af47c9d62b9e6fb74c72ade
+          test "$(git -C ip rev-parse HEAD)" = 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
+          test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/repair-native-build" \
+            -DAPPS_BUILD=auth-only -DSCRIPTS=none -DMODULES=none -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
+            -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
+            -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs"
+          cmake --build "$RUNNER_TEMP/repair-native-build" --target alt_repair_native_candidate -j 4
+          timeout 30 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_candidate"
