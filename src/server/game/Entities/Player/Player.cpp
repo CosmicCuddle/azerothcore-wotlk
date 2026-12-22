@@ -16,6 +16,7 @@
  */
 
 #include "Player.h"
+#include "PersonalXPAwardCap.h"
 #include "AccountMgr.h"
 #include "AchievementMgr.h"
 #include "AreaDefines.h"
@@ -34,6 +35,8 @@
 #include "Channel.h"
 #include "CharacterCache.h"
 #include "CharacterDatabaseCleaner.h"
+#include "CharacterPurchaseAdmissionGuard.h"
+#include "TC9Sidecar.h"
 #include "Chat.h"
 #include "CombatLogPackets.h"
 #include "Common.h"
@@ -2428,7 +2431,7 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
     if ((zone == AREA_HELLFIRE_PENINSULA || zone == AREA_HELLFIRE_RAMPARTS || zone == AREA_MAGTHERIDONS_LAIR || zone == AREA_THE_BLOOD_FURNACE || zone == AREA_THE_SHATTERED_HALLS) && HasAnyAuras(32096 /*Thrallmar's Favor*/, 32098 /*Honor Hold's Favor*/))
         favored_exp_mult = 0.05f; // Thrallmar's Favor and Honor Hold's Favor
 
-    xp = uint32(xp * (1 + favored_exp_mult));
+    float const favoredAward = xp * (1 + favored_exp_mult);
     // Favored experience increase END
 
     // XP to money conversion processed in Player::RewardQuest
@@ -2439,6 +2442,17 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
         if (GetSession()->IsTrialAccount())
             maxLevel = std::min(maxLevel, trialLevelCap);
 
+    uint32 const originalMaxLevel = maxLevel;
+    maxLevel = sScriptMgr->GetPlayerXPAwardLevelCap(this, maxLevel);
+    bool const personalCapApplied = maxLevel < originalMaxLevel;
+    if (personalCapApplied)
+    {
+        level = GetLevel();
+        xp = Acore::PersonalXPAwardCap::ClampFavoredAward(favoredAward);
+    }
+    else
+        xp = uint32(favoredAward); // preserve legacy conversion
+
     if (level >= maxLevel)
         return;
 
@@ -2446,22 +2460,44 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
         xp = std::max(1u, xp / 2);
 
     uint32 bonus_xp = 0;
+    uint64 personalBonusXP = 0;
     bool recruitAFriend = GetsRecruitAFriendBonus(true);
 
     // RaF does NOT stack with rested experience
     if (recruitAFriend)
-        bonus_xp = 2 * xp; // xp + bonus_xp must add up to 3 * xp for RaF; calculation for quests done client-side
+    {
+        if (personalCapApplied)
+            personalBonusXP = Acore::PersonalXPAwardCap::RecruitBonus(xp);
+        else
+            bonus_xp = 2 * xp; // legacy RaF calculation
+    }
     else
+    {
         bonus_xp = victim ? GetXPRestBonus(xp) : 0; // XP resting bonus
+        personalBonusXP = bonus_xp;
+    }
 
     // hooks and multipliers can modify the xp with a zero or negative value
     // check again before sending invalid xp to the client
     if (xp < 1)
         return;
 
-    SendLogXPGain(xp, victim, bonus_xp, recruitAFriend, group_rate);
+    SendLogXPGain(xp, victim, personalCapApplied?
+        Acore::PersonalXPAwardCap::DisplayBonus(xp,personalBonusXP):bonus_xp,
+        recruitAFriend, group_rate);
 
     uint32 curXP = GetUInt32Value(PLAYER_XP);
+    if (personalCapApplied)
+    {
+        auto remaining = Acore::PersonalXPAwardCap::Apply(curXP,xp,personalBonusXP,maxLevel,
+            [this] { return GetLevel(); },
+            [this] { return GetUInt32Value(PLAYER_NEXT_LEVEL_XP); },
+            [this](uint32 target) { GiveLevel(static_cast<uint8>(target)); });
+        SetUInt32Value(PLAYER_XP, remaining);
+        return;
+    }
+
+    // Unreduced path retains the original legacy arithmetic and hooks.
     uint32 nextLvlXP = GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
     uint32 newXP = curXP + xp + bonus_xp;
 
@@ -3817,9 +3853,6 @@ void Player::_SaveSpellCooldowns(CharacterDatabaseTransaction trans, bool logout
     uint32 curMSTime = GameTime::GetGameTimeMS().count();
     uint32 infTime = curMSTime + infinityCooldownDelayCheck;
 
-    bool first_round = true;
-    std::ostringstream ss;
-
     // remove outdated and save active
     for (SpellCooldowns::iterator itr = m_spellCooldowns.begin(); itr != m_spellCooldowns.end();)
     {
@@ -3834,25 +3867,20 @@ void Player::_SaveSpellCooldowns(CharacterDatabaseTransaction trans, bool logout
             m_spellCooldowns.erase(itr++);
         else if (itr->second.end <= infTime && (logout || itr->second.end > (curMSTime + 5 * MINUTE * IN_MILLISECONDS)))             // not save locked cooldowns, it will be reset or set at reload
         {
-            if (first_round)
-            {
-                ss << "INSERT INTO character_spell_cooldown (guid, spell, category, item, time, needSend) VALUES ";
-                first_round = false;
-            }
-            // next new/changed record prefix
-            else
-                ss << ',';
-
             uint64 cooldown = uint64(((itr->second.end - curMSTime) / IN_MILLISECONDS) + curTime);
-            ss << '(' << GetGUID().GetCounter() << ',' << itr->first << ',' << itr->second.category << "," << itr->second.itemid << ',' << cooldown << ',' << (itr->second.needSendToClient ? '1' : '0') << ')';
+            stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHAR_SPELL_COOLDOWN);
+            stmt->SetData(0, GetGUID().GetCounter());
+            stmt->SetData(1, itr->first);
+            stmt->SetData(2, itr->second.category);
+            stmt->SetData(3, itr->second.itemid);
+            stmt->SetData(4, cooldown);
+            stmt->SetData(5, uint8(itr->second.needSendToClient ? 1 : 0));
+            trans->Append(stmt);
             ++itr;
         }
         else
             ++itr;
     }
-    // if something changed execute
-    if (!first_round)
-        trans->Append(ss.str().c_str());
 }
 
 uint32 Player::resetTalentsCost() const
@@ -4093,6 +4121,33 @@ bool Player::HasActiveSpell(uint32 spell) const
  */
 void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool updateRealmChars, bool deleteFinally)
 {
+    (void)TryDeleteFromDB(lowGuid,accountId,updateRealmChars,deleteFinally);
+}
+
+bool Player::TryDeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool updateRealmChars, bool deleteFinally,
+    std::function<void()> const& beforeDelete)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    bool const experimental=WorldSession::ProtectedWriteOwnershipEnabled();
+    if (!W::MayLoadWithoutPendingPurchase(lowGuid,experimental))
+    {
+        LOG_WARN("entities.player","Character deletion refused: retained purchase or unavailable admission for {}",lowGuid);
+        return false;
+    }
+    std::unique_ptr<W::CharacterLoadLease> writeLease;
+    if (experimental)
+    {
+        auto guid=ObjectGuid::Create<HighGuid::Player>(lowGuid);
+        if (sToCloud9Sidecar->ClusterModeEnabled() || !CharacterDatabase.HasSingleAsyncConnection() ||
+            ObjectAccessor::FindConnectedPlayer(guid) ||
+            sWorldSessionMgr->FindOfflineSessionForCharacterGUID(lowGuid) ||
+            (accountId && sWorldSessionMgr->BlocksLegacyCharacterAdmission(accountId,lowGuid)))
+            return false;
+        writeLease=W::CharacterLoadLease::Acquire(lowGuid);
+        if (!writeLease || !W::MayLoadWithoutPendingPurchase(lowGuid,true))
+            return false;
+    }
+
     // for not existed account avoid update realm
     if (!accountId)
         updateRealmChars = false;
@@ -4106,6 +4161,12 @@ void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool up
     // we set it to mode CHAR_DELETE_REMOVE
     if (deleteFinally || sCharacterCache->GetCharacterLevelByGuid(playerGuid) < charDelete_minLvl)
         charDelete_method = CHAR_DELETE_REMOVE;
+
+    if (charDelete_method!=CHAR_DELETE_REMOVE && charDelete_method!=CHAR_DELETE_UNLINK)
+        return false;
+    // Client success hooks and calendar removal must not run on a
+    // retained/refused character. Preserve their order before deletion.
+    if (beforeDelete) beforeDelete();
 
     if (uint32 guildId = sCharacterCache->GetCharacterGuildIdByGuid(playerGuid))
         if (Guild* guild = sGuildMgr->GetGuildById(guildId))
@@ -4417,7 +4478,10 @@ void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool up
 
                 sScriptMgr->OnPlayerDeleteFromDB(trans, lowGuid);
 
-                CharacterDatabase.CommitTransaction(trans);
+                if (writeLease)
+                    CharacterDatabase.CommitCharacterTransaction(trans,{writeLease->Token()});
+                else
+                    CharacterDatabase.CommitTransaction(trans);
                 break;
             }
         // The character gets unlinked from the account, the name gets freed up and appears as deleted ingame
@@ -4426,13 +4490,15 @@ void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool up
                 stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_DELETE_INFO);
 
                 stmt->SetData(0, lowGuid);
+                if (writeLease)
+                    stmt->BindCharacterWriteToken(writeLease->Token());
 
                 CharacterDatabase.Execute(stmt);
                 break;
             }
         default:
             LOG_ERROR("entities.player", "Player::DeleteFromDB: Unsupported delete method: {}.", charDelete_method);
-            return;
+            return false;
     }
 
     if (CharacterCacheEntry const* cache = sCharacterCache->GetCharacterCacheByGuid(playerGuid))
@@ -4445,6 +4511,7 @@ void Player::DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool up
     {
         sWorld->UpdateRealmCharCount(accountId);
     }
+    return true;
 }
 
 /**
@@ -15276,6 +15343,12 @@ void Player::SetMap(Map* map)
     m_mapRef.link(map, this);
 }
 
+void Player::BindCharacterWriteToken(CharacterDatabasePreparedStatement* stmt) const
+{
+    if (stmt && _characterWriteLease)
+        stmt->BindCharacterWriteToken(_characterWriteLease->Token());
+}
+
 void Player::_SaveCharacter(bool create, CharacterDatabaseTransaction trans)
 {
     CharacterDatabasePreparedStatement* stmt = nullptr;
@@ -15549,6 +15622,7 @@ void Player::_SaveCharacter(bool create, CharacterDatabaseTransaction trans)
         stmt->SetData(index++, GetGUID().GetRawValue());
     }
 
+    BindCharacterWriteToken(stmt);
     trans->Append(stmt);
 }
 

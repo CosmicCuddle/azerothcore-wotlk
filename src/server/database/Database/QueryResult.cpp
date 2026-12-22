@@ -279,6 +279,7 @@ PreparedResultSet::PreparedResultSet(MySQLStmt* stmt, MySQLResult* result, uint6
     {
         LOG_WARN("sql.sql", "{}:mysql_stmt_store_result, cannot bind result from MySQL server. Error: {}", __FUNCTION__, mysql_stmt_error(m_stmt));
         delete[] m_rBind;
+        m_rBind = nullptr; // destructor must not revisit freed bind storage
         delete[] m_isNull;
         delete[] m_length;
         return;
@@ -371,10 +372,11 @@ PreparedResultSet::PreparedResultSet(MySQLStmt* stmt, MySQLResult* result, uint6
         m_rowPosition++;
     }
 
+    bool const allRows = m_rowPosition == m_rowCount && !m_truncatedFetch;
     m_rowPosition = 0;
 
     /// All data is buffered, let go of mysql c api structures
-    mysql_stmt_free_result(m_stmt);
+    m_fullyBuffered = mysql_stmt_free_result(m_stmt) == 0 && allRows;
 }
 
 PreparedResultSet::~PreparedResultSet()
@@ -400,6 +402,8 @@ bool PreparedResultSet::_NextRow()
         return false;
 
     int retval = mysql_stmt_fetch(m_stmt);
+    if (retval == MYSQL_DATA_TRUNCATED)
+        m_truncatedFetch = true;
     return retval == 0 || retval == MYSQL_DATA_TRUNCATED;
 }
 
@@ -419,7 +423,10 @@ Field const& PreparedResultSet::operator[](std::size_t index) const
 void PreparedResultSet::CleanUp()
 {
     if (m_metadataResult)
+    {
         mysql_free_result(m_metadataResult);
+        m_metadataResult = nullptr; // CleanUp can also run during construction failure
+    }
 
     if (m_rBind)
     {

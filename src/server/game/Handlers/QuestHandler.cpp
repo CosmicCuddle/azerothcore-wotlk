@@ -19,6 +19,10 @@
 #include "BattlegroundAV.h"
 #include "Chat.h"
 #include "GameObjectAI.h"
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+#include "Creature.h"
+#include "GameTime.h"
+#endif
 #include "Group.h"
 #include "Language.h"
 #include "Log.h"
@@ -163,7 +167,110 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& recvData)
 
         if (_player->CanAddQuest(quest, true))
         {
+            namespace N=Acore::AltProgressionNaturalOrigin;
+            N::Observation accepted;
+            // NPC/gameobject manual accept only, after the native checks.
+            // Other accept paths remain unchanged and unqualified.
+            bool const observe=N::IsQuestMilestone(questId) &&
+                (object->IsCreature() || object->IsGameObject()) &&
+                !IsHeadless() && GetSecurity()==SEC_PLAYER && !_player->IsGameMaster();
+            if (observe)
+            {
+                static_assert(QUEST_ITEM_OBJECTIVES_COUNT==6 && QUEST_OBJECTIVES_COUNT==4);
+                accepted={N::Path::ClientQuestAccept,N::Kind::Quest,_player->GetGUID().GetCounter(),
+                    GetAccountId(),questId,object->GetGUID().GetRawValue(),
+                    _player->GetMapId(),_player->GetInstanceId(),true,false,{}};
+                accepted.sourceEntry=object->GetEntry();
+                auto& facts=accepted.questAccept.emplace();
+                facts.priorStatusAbsent=_player->GetQuestStatus(questId)==QUEST_STATUS_NONE;
+                facts.priorLogAbsent=_player->FindQuestSlot(questId)>=MAX_QUEST_LOG_SIZE;
+                facts.priorRewardAbsent=!_player->GetQuestRewardStatus(questId);
+                facts.priorObjectiveRowAbsent=_player->getQuestStatusMap().count(questId)==0;
+                for (std::size_t i=0;i<facts.requiredItemIds.size();++i)
+                {
+                    facts.requiredItemIds[i]=quest->RequiredItemId[i];
+                    facts.requiredItemCounts[i]=quest->RequiredItemCount[i];
+                    if (facts.requiredItemIds[i])
+                        facts.itemsOwnedBefore[i]=_player->GetItemCount(facts.requiredItemIds[i],true);
+                }
+                for (std::size_t i=0;i<facts.requiredNpcOrGo.size();++i)
+                {
+                    facts.requiredNpcOrGo[i]=quest->RequiredNpcOrGo[i];
+                    facts.requiredNpcOrGoCounts[i]=quest->RequiredNpcOrGoCount[i];
+                }
+                facts.reputationObjective=quest->GetRepObjectiveFaction() || quest->GetRepObjectiveFaction2();
+                facts.moneyObjective=quest->GetRewOrReqMoney(_player->GetLevel())<0;
+                facts.sourceSpell=quest->GetSrcSpell()!=0;
+            }
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+            namespace NR=IndividualProgressionNokhorRouteRead;
+            auto captureGiver=[](Object* source)->std::optional<NR::GiverBinding>
+            {
+                auto* creature=source?source->ToCreature():nullptr;
+                auto const* data=creature?creature->GetCreatureData():nullptr;
+                if (!data || !creature->GetSpawnId() || data->spawnId!=creature->GetSpawnId() ||
+                    data->mapid!=creature->GetMapId() || creature->GetInstanceId()) return std::nullopt;
+                NR::GiverBinding g{creature->GetGUID().GetRawValue(),creature->GetSpawnId(),
+                    creature->GetEntry(),creature->GetOriginalEntry(),data->id,creature->GetMapId(),
+                    creature->GetZoneId(),data->phaseMask,data->spawnMask,data->dbData,creature->IsSummon()};
+                return NR::ValidGiver(g)?std::optional<NR::GiverBinding>{g}:std::nullopt;
+            };
+            std::optional<NR::PreAccept> originalNokhor;
+            if (observe && questId==108744 && accepted.sourceEntry==15693 &&
+                accepted.questAccept->priorStatusAbsent && accepted.questAccept->priorLogAbsent &&
+                accepted.questAccept->priorRewardAbsent && accepted.questAccept->priorObjectiveRowAbsent)
+            {
+                auto giver=captureGiver(object);
+                auto at=GameTime::GetGameTime().count();
+                if (giver && at>0)
+                {
+                    originalNokhor=_player->CaptureAltNokhorPreAccept();
+                    if (originalNokhor)
+                    {
+                        originalNokhor->giver=std::move(giver);
+                        originalNokhor->acceptedAt=static_cast<NR::U64>(at);
+                    }
+                }
+            }
+#endif
             _player->AddQuestAndCheckCompletion(quest, object);
+            if (observe)
+            {
+                auto& facts=*accepted.questAccept;
+                auto const& statuses=_player->getQuestStatusMap();
+                auto const it=statuses.find(questId);
+                facts.objectiveRowAfter=it!=statuses.end();
+                facts.activeIncompleteAfter=_player->FindQuestSlot(questId)<MAX_QUEST_LOG_SIZE &&
+                    _player->GetQuestStatus(questId)==QUEST_STATUS_INCOMPLETE;
+                if (facts.objectiveRowAfter)
+                {
+                    auto const& state=it->second;
+                    facts.exploredAfter=state.Explored;
+                    facts.playerCreditAfter=state.PlayerCount;
+                    for (std::size_t i=0;i<facts.itemCreditAfter.size();++i)
+                        facts.itemCreditAfter[i]=state.ItemCount[i];
+                    for (std::size_t i=0;i<facts.npcOrGoCreditAfter.size();++i)
+                        facts.npcOrGoCreditAfter[i]=state.CreatureOrGOCount[i];
+                }
+                // Report only actual acceptance facts; never equate zero
+                // counters or ordinary acceptance with trusted provenance.
+                // This path is not an ordinary completion candidate.
+                if (facts.objectiveRowAfter && facts.activeIncompleteAfter)
+                {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+                    if (questId==108744)
+                    {
+                        // Resolve the original giver again; do not dereference
+                        // a possibly despawned object after native callbacks.
+                        auto giver=captureGiver(ObjectAccessor::GetObjectByTypeMask(*_player,guid,TYPEMASK_UNIT));
+                        if (!giver || !originalNokhor || !originalNokhor->giver ||
+                            !(*giver==*originalNokhor->giver)) originalNokhor.reset();
+                        _player->ObserveAltNokhorAccept(accepted,std::move(originalNokhor));
+                    }
+#endif
+                    sScriptMgr->OnPlayerAltNaturalOriginObservation(_player,accepted);
+                }
+            }
 
             if (quest->HasFlag(QUEST_FLAGS_PARTY_ACCEPT))
             {
@@ -281,7 +388,12 @@ void WorldSession::HandleQuestgiverChooseRewardOpcode(WorldPacket& recvData)
         }
         if (_player->CanRewardQuest(quest, reward, true))
         {
-            _player->RewardQuest(quest, reward, object);
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+            _player->RewardQuestFromValidatedClient(quest,reward,object);
+#else
+            _player->RewardQuestWithOrigin(quest, reward, object, true, false,
+                Acore::AltProgressionNaturalOrigin::Path::ClientQuestTurnIn);
+#endif
 
             // Special dialog status update (client does not query this)
             if (!quest->GetQuestMethod())

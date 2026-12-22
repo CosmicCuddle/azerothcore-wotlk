@@ -18,6 +18,7 @@
 #ifndef SCRIPT_OBJECT_PLAYER_SCRIPT_H_
 #define SCRIPT_OBJECT_PLAYER_SCRIPT_H_
 
+#include "AltProgressionNaturalOrigin.h"
 #include "ScriptObject.h"
 #include "SharedDefines.h"
 #include "DBCStructure.h"
@@ -38,6 +39,8 @@ namespace WorldPackets::NPC
 }
 
 struct ReputationRewardContext;
+
+#define COSMIC_PLAYER_PRE_QUEST_REWARD_API_VERSION 1
 
 enum PlayerHook
 {
@@ -248,7 +251,11 @@ enum PlayerHook
     PLAYERHOOK_ON_MODIFY_TRAINER_OFFER,
     PLAYERHOOK_CAN_RESET_LEARNED_SPELL,
     PLAYERHOOK_ON_CALCULATE_ADDITIONAL_FERAL_WEAPON_AP,
+    PLAYERHOOK_ON_GET_XP_AWARD_LEVEL_CAP,
     PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD,
+    PLAYERHOOK_ON_CAN_REWARD_QUEST,
+    PLAYERHOOK_ON_PERSONAL_CAP_QUEST_MONEY,
+    PLAYERHOOK_ON_ALT_NATURAL_ORIGIN_OBSERVATION,
     PLAYERHOOK_END
 };
 
@@ -275,6 +282,9 @@ public:
 
     // Called when a player completes a quest
     virtual void OnPlayerCompleteQuest(Player* /*player*/, Quest const* /*quest_id*/) { }
+
+    // Diagnostic only; no progression/reward modification or certification.
+    virtual void OnPlayerAltNaturalOriginObservation(Player* /*player*/, Acore::AltProgressionNaturalOrigin::Observation const& /*observation*/) { }
 
     // Called when a player kills another player
     virtual void OnPlayerPVPKill(Player* /*killer*/, Player* /*killed*/) { }
@@ -513,6 +523,9 @@ public:
 
     // After completed a quest
     [[nodiscard]] virtual bool OnPlayerBeforeQuestComplete(Player* /*player*/, uint32 /*quest_id*/) { return true; }
+
+    // Pure preflight: may run twice (eligibility and actual reward). No state changes.
+    [[nodiscard]] virtual bool OnPlayerCanRewardQuest(Player* /*player*/, Quest const* /*quest*/, bool /*notify*/) { return true; }
 
     // Called after computing the XP reward value for a quest
     virtual void OnPlayerQuestComputeXP(Player* /*player*/, Quest const* /*quest*/, uint32& /*xpValue*/) { }
@@ -1013,6 +1026,14 @@ public:
      * @param spellId The id of the trainer spell that was bought
      */
     virtual void OnPlayerAfterTrainSpell(Player* /*player*/, Creature* /*trainer*/, uint32 /*spellId*/) {}
+
+    // Narrow XP-award ceiling only. Return the input to preserve ordinary behavior.
+    virtual uint32 GetPlayerXPAwardLevelCap(Player* /*player*/, uint32 maxLevel) { return maxLevel; }
+
+    // Only called on the ordinary XP reward branch, before the award.
+    // Never add a second personal compensation to native max-level money.
+#define COSMIC_PERSONAL_CAP_QUEST_MONEY_API_VERSION 1
+    virtual uint32 GetPlayerPersonalCapQuestMoney(Player* /*player*/, Quest const* /*quest*/) { return 0; }
 };
 
 #endif

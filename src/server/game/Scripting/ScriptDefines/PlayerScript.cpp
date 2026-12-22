@@ -42,6 +42,11 @@ void ScriptMgr::OnPlayerCompleteQuest(Player* player, Quest const* quest)
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_PLAYER_COMPLETE_QUEST, script->OnPlayerCompleteQuest(player, quest));
 }
 
+void ScriptMgr::OnPlayerAltNaturalOriginObservation(Player* player, Acore::AltProgressionNaturalOrigin::Observation const& observation)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_ALT_NATURAL_ORIGIN_OBSERVATION, script->OnPlayerAltNaturalOriginObservation(player, observation));
+}
+
 void ScriptMgr::OnPlayerSendInitialPacketsBeforeAddToMap(Player* player, WorldPacket& data)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_SEND_INITIAL_PACKETS_BEFORE_ADD_TO_MAP, script->OnPlayerSendInitialPacketsBeforeAddToMap(player, data));
@@ -125,6 +130,26 @@ bool ScriptMgr::OnPlayerCanLearnTalent(Player* player, TalentEntry const* talent
 void ScriptMgr::OnPlayerAfterSpecSlotChanged(Player* player, uint8 newSlot)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_AFTER_SPEC_SLOT_CHANGED, script->OnPlayerAfterSpecSlotChanged(player, newSlot));
+}
+
+bool ScriptMgr::InspectPlayerMoneyChangeHooks(std::vector<std::string>& names) const
+{
+    names.clear();
+    auto const& hooks = ScriptRegistry<PlayerScript>::EnabledHooks;
+    if (hooks.size() <= PLAYERHOOK_ON_MONEY_CHANGED)
+        return false;
+    auto const& registered = hooks[PLAYERHOOK_ON_MONEY_CHANGED];
+    names.reserve(registered.size());
+    for (auto const* script : registered)
+    {
+        if (!script || script->GetName().empty())
+        {
+            names.clear();
+            return false;
+        }
+        names.push_back(script->GetName());
+    }
+    return true;
 }
 
 void ScriptMgr::OnPlayerMoneyChanged(Player* player, int32& amount)
@@ -528,6 +553,11 @@ void ScriptMgr::OnPlayerBeforeInitTalentForLevel(Player* player, uint8& level, u
 bool ScriptMgr::OnPlayerBeforeQuestComplete(Player* player, uint32 quest_id)
 {
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_BEFORE_QUEST_COMPLETE, !script->OnPlayerBeforeQuestComplete(player, quest_id));
+}
+
+bool ScriptMgr::OnPlayerCanRewardQuest(Player* player, Quest const* quest, bool notify)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_CAN_REWARD_QUEST, !script->OnPlayerCanRewardQuest(player, quest, notify));
 }
 
 void ScriptMgr::OnPlayerQuestComputeXP(Player* player, Quest const* quest, uint32& xpValue)
@@ -1010,6 +1040,22 @@ void ScriptMgr::OnPlayerBeforeGetLevelForXPGain(Player const* player, uint8& lev
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_BEFORE_GET_LEVEL_FOR_XP_GAIN, script->OnPlayerBeforeGetLevelForXPGain(player, level));
     level = std::clamp(level, uint8(1), uint8(sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL)));
+}
+
+uint32 ScriptMgr::GetPlayerXPAwardLevelCap(Player* player, uint32 maxLevel)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GET_XP_AWARD_LEVEL_CAP,
+        maxLevel = std::min(maxLevel, script->GetPlayerXPAwardLevelCap(player, maxLevel)));
+    return maxLevel;
+}
+
+uint32 ScriptMgr::GetPlayerPersonalCapQuestMoney(Player* player, Quest const* quest)
+{
+    uint32 copper=0;
+    // A single compensation, not a sum of independently calculated awards.
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_PERSONAL_CAP_QUEST_MONEY,
+        copper=std::max(copper,script->GetPlayerPersonalCapQuestMoney(player,quest)));
+    return copper;
 }
 
 void ScriptMgr::OnPlayerAfterTakeItemFromMail(Player* player, Item* item, uint32 count)

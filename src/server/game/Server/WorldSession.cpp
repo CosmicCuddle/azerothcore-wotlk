@@ -21,6 +21,13 @@
 
 #include "TC9Sidecar.h"
 #include "WorldSession.h"
+#include "WorldSessionMgr.h"
+#include "CharacterOwnerCallbackContext.h"
+#include "ManagedCharacterCoordinator.h"
+#include "ExclusiveReferencePreference.h"
+#include "CharacterPurchaseAdmissionGuard.h"
+#include "Config.h"
+#include <limits>
 #include "AccountMgr.h"
 #include "BattlegroundMgr.h"
 #include "BanMgr.h"
@@ -385,6 +392,37 @@ void WorldSession::LogUnprocessedTail(WorldPacket* packet)
 /// Update the WorldSession (triggered by World update)
 bool WorldSession::Update(uint32 diff, PacketFilter& updater)
 {
+    return UpdateInternal(diff, updater, false);
+}
+
+bool WorldSession::UpdateFromWorldManager(uint32 diff, PacketFilter& updater)
+{
+    return UpdateInternal(diff, updater, true);
+}
+
+bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager)
+{
+    // Mask any enclosing callback context during nested session updates.
+    Acore::CharacterWriteOrdering::OwnerCallbackContext::Scope suppress(nullptr,nullptr,0);
+    // A detached controlled-relog buyer with a closed socket has no Player
+    // to move to the offline-session pool. Keep this session in the manager
+    // until its exact final-save future terminates. Do not run other packet
+    // handlers, script callbacks or purchase delivery on an abandoned socket.
+    // Unknown submission outcome: keep the exact account guard even
+    // after the socket closes. Do not process packets or other callbacks.
+    if (fromWorldManager && updater.ProcessUnsafe() && !GetPlayer() &&
+        _controlledRelogSave.phase==ControlledRelogPhase::Quarantined)
+    {
+        if (m_Socket && !m_Socket->IsOpen())
+            m_Socket = nullptr;
+        return true;
+    }
+    if (fromWorldManager && updater.ProcessUnsafe() && !GetPlayer() &&
+        IsSocketClosed() && _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave)
+    {
+        PollControlledRelogSave(); // closed socket cancels delivery, never authorizes debit
+        return _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave;
+    }
     ///- Before we process anything:
     /// If necessary, kick the player because the client didn't send anything for too long
     /// (or they've been idling in character select)
@@ -590,7 +628,18 @@ bool WorldSession::Update(uint32 diff, PacketFilter& updater)
         }
     }
 
-    ProcessQueryCallbacks();
+    ProcessQueryCallbacksInternal(fromWorldManager && updater.ProcessUnsafe());
+
+    // Delivery may have entered quarantine and closed the socket in THIS
+    // update. Do not reach session hooks or the ordinary no-socket removal
+    // path: the manager must retain the exact account guard until recovery.
+    if (fromWorldManager && updater.ProcessUnsafe() && !GetPlayer() &&
+        _controlledRelogSave.phase==ControlledRelogPhase::Quarantined)
+    {
+        if (m_Socket && !m_Socket->IsOpen())
+            m_Socket = nullptr;
+        return true;
+    }
 
     //check if we are safe to proceed with logout
     //logout procedure should happen only in World::UpdateSessions() method!!!
@@ -618,6 +667,12 @@ bool WorldSession::Update(uint32 diff, PacketFilter& updater)
 
         if (!m_Socket)
         {
+            // The socket may have closed during this very update. Retain
+            // the manager-owned session and its admission guard until the
+            // final save completes; the next tick takes the cancellation path.
+            if (fromWorldManager && !GetPlayer() &&
+                _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave)
+                return true;
             return false;                                       //Will remove this session from the world session map
         }
     }
@@ -691,6 +746,9 @@ void WorldSession::SendPlayTimeWarning(PlayTimeFlag flag, int32 playTimeRemainin
 /// %Log the player out
 void WorldSession::LogoutPlayer(bool save, bool redirecting)
 {
+    if (_loginSubmissionOwner.Cancel())
+        m_playerLoading = false;
+    // Cancellation invalidates delivery, not the SQL worker task.
     // finish pending transfers before starting the logout
     while (_player && _player->IsBeingTeleportedFar())
         HandleMoveWorldportAck();
@@ -813,7 +871,21 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
                 _player->SetUInt32Value(PLAYER_FIELD_BUYBACK_PRICE_1 + eslot, 0);
                 _player->SetUInt32Value(PLAYER_FIELD_BUYBACK_TIMESTAMP_1 + eslot, 0);
             }
-            _player->SaveToDB(false, true);
+            if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !redirecting &&
+                _controlledRelogSave.guid==_player->GetGUID().GetCounter() &&
+                _controlledRelogSave.account==GetAccountId())
+            {
+                // Same ordinary full-save preparation and retry semantics,
+                // but retain the acknowledgement of this exact transaction.
+                auto tx=CharacterDatabase.BeginTransaction();
+                auto prepared=_player->PrepareFullSaveTransaction(tx,false,true);
+                auto ack=CharacterDatabase.AsyncCommitTransaction(tx);
+                _controlledRelogSave.finalSave.emplace(std::move(ack.m_future));
+                if (prepared==Player::FullSavePreparation::DeferredTeleport)
+                    _controlledRelogSave.revalidate=nullptr;
+            }
+            else
+                _player->SaveToDB(false, true);
         }
 
         ///- Leave all channels before player delete...
@@ -859,6 +931,9 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
         {
             _map->RemovePlayerFromMap(_player, true);
             _map->AfterPlayerUnlinkFromMap();
+            if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching &&
+                _controlledRelogSave.guid==playerGuid.GetCounter())
+                _controlledRelogSave.removedFromMap=true;
         }
 
         SetPlayer(nullptr); // pointer already deleted
@@ -873,7 +948,19 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
         {
             CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_ACCOUNT_ONLINE);
             stmt->SetData(0, GetAccountId());
-            CharacterDatabase.Execute(stmt);
+            if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching &&
+                _controlledRelogSave.guid==playerGuid.GetCounter() &&
+                _controlledRelogSave.account==GetAccountId())
+            {
+                // This is the existing post-cleanup offline write, not a
+                // substitute for the preceding full character save.
+                auto tx=CharacterDatabase.BeginTransaction();
+                tx->Append(stmt);
+                auto ack=CharacterDatabase.AsyncCommitTransaction(tx);
+                _controlledRelogSave.offlineSave.emplace(std::move(ack.m_future));
+            }
+            else
+                CharacterDatabase.Execute(stmt);
         }
     }
 
@@ -881,6 +968,18 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
     m_playerSave = false;
     m_playerRecentlyLogout = true;
     SetLogoutStartTime(0);
+    if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching)
+    {
+        // Even a structurally invalid handoff must retain submitted
+        // futures until terminal. Missing/vetoed offline marking cannot
+        // authorize payment, but must not discard the earlier save.
+        if (!save || redirecting || GetPlayer() || !_controlledRelogSave.removedFromMap ||
+            !_controlledRelogSave.finalSave || !_controlledRelogSave.finalSave->valid() ||
+            !_controlledRelogSave.offlineSave || !_controlledRelogSave.offlineSave->valid() ||
+            _altOwnerAttachmentGeneration!=_controlledRelogSave.generation+1)
+            _controlledRelogSave.revalidate=nullptr;
+        _controlledRelogSave.phase=ControlledRelogPhase::WaitingSave;
+    }
 }
 
 /// Kick a player out of the World
@@ -1412,6 +1511,24 @@ void WorldSession::SendAddonsInfo()
 
 void WorldSession::SetPlayer(Player* player)
 {
+    if (_player != player)
+    {
+        if (_altOwnerAttachmentGeneration != std::numeric_limits<uint64>::max())
+            ++_altOwnerAttachmentGeneration;
+        _managedReferencePreviewPending=false;
+        _exclusiveReferenceChoice={};
+        _defaultReferenceChecked=false;
+        ClearControlledRelogOffer();
+        _controlledQuoteEpoch=0;
+        if (!(_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !player))
+            CancelControlledRelogSave();
+        _managedReferenceWriterCoverage.store(false);
+        _managedReferenceBlockedReported=false;
+        // The coordinator retains the durable operation for recovery.
+        // Never treat a detached session as successful delivery.
+        _submittedManagedReferenceChange.reset();
+        _preparedManagedReferenceChange.reset();
+    }
     _player = player;
 
     // set m_GUID that can be used while player loggined and later until m_playerRecentlyLogout not reset
@@ -1419,11 +1536,868 @@ void WorldSession::SetPlayer(Player* player)
         m_GUIDLow = _player->GetGUID().GetCounter();
 }
 
+bool WorldSession::IsAltProgressionOwnerCallback(Player const* player) const
+{
+    // Check exact current attachment, not merely a thread id or callback.
+    // Offline/headless, transfer, loading and closing states require their
+    // own explicit recovery path; never enable a purchase there.
+    return player && GetPlayer() == player &&
+        _altOwnerAttachmentGeneration != std::numeric_limits<uint64>::max() &&
+        Acore::CharacterWriteOrdering::OwnerCallbackContext::Matches(this, player, _altOwnerAttachmentGeneration) &&
+        player->GetSession() == this && !IsSocketClosed() && !IsHeadless() &&
+        !IsKicked() && !PlayerLoading() && !PlayerLogout() && player->IsInWorld() &&
+        !player->IsBeingTeleportedNear() && !player->IsBeingTeleportedFar();
+}
+
+bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+    Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
+    bool exclusiveDrainVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    if (ProtectedWriteOwnershipEnabled() ||
+        sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
+        !exclusiveDrainVerified || !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
+        !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+        GetPlayer() || PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
+        !holder || key.account!=GetAccountId() || holder->GetAccountId()!=key.account ||
+        !holder->GetGuid().IsPlayer() || holder->GetGuid().GetCounter()!=key.guid)
+        return false;
+    if (!_managedSessionToken) _managedSessionToken=std::make_shared<W::ManagedSessionToken const>();
+    if (!_loginSubmissionOwner.Begin(holder->_submission,W::LoginReadMode::ExperimentalSnapshot)) return false;
+    if (!coordinator.BeginAdmission(key,operation,holder,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
+    {
+        _loginSubmissionOwner.Cancel();
+        return false;
+    }
+    m_playerLoading=true;
+    return true;
+}
+
+bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+    Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered,
+    bool exclusiveReferenceWritersVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    if (ProtectedWriteOwnershipEnabled() ||
+        sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
+        !initializationWritersCovered || !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+        !_managedSessionToken || GetPlayer() || !PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
+        key.account!=GetAccountId() || !_loginSubmissionOwner.HasPending())
+        return false;
+    auto holder=std::dynamic_pointer_cast<LoginQueryHolder>(coordinator.TakeReadySnapshot(key,
+        W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}));
+    if (!holder || holder->GetAccountId()!=key.account || holder->GetGuid().GetCounter()!=key.guid) return false;
+    // The normal handler consumes the exact previously bound holder. Its
+    // initialization side effects MUST be covered before calling this.
+    HandlePlayerLoginFromDB(*holder);
+    auto* player=GetPlayer();
+    if (!player || player->GetSession()!=this || player->GetGUID().GetCounter()!=key.guid ||
+        PlayerLoading() || IsKicked() || IsSocketClosed() || !player->HasPaidExpansionSnapshotLoad()) return false;
+    if (!coordinator.ConfirmAttachment(key,true,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
+        return false;
+    // This is a separate ongoing writer-coverage attestation from the
+    // genuine admission authority. Its default is false; neither startup
+    // snapshot success nor ordinary login proves it.
+    _managedReferenceWriterCoverage.store(exclusiveReferenceWritersVerified);
+    return true;
+}
+
+bool WorldSession::MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+    Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,Player const* player) const
+{
+    return sWorldSessionMgr->GetManagedCharacterCoordinator()==&coordinator &&
+        _managedSessionToken && IsAltProgressionOwnerCallback(player) &&
+        coordinator.MatchesSessionAttachment(fence,{_managedSessionToken,_altOwnerAttachmentGeneration});
+}
+
+bool WorldSession::SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,uint32 expectedPersistedMoney,bool exclusiveWriterAndMoneyHoldVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveWriterAndMoneyHoldVerified || !coordinator || !saveId ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player) ||
+        !coordinator->MatchesAttachedFence(fence)) return false;
+    auto reserved=coordinator->BeginMoneySave(fence.key,saveId);
+    if (!reserved) return false;
+    W::ManagedMoneySave captured{};
+    // After reservation, a failed capture/submission retains the lane.
+    // False is never permission to retry through the ordinary save path.
+    if (!player->CaptureManagedMoneySave(*coordinator,*reserved,saveId,expectedPersistedMoney,captured))
+        return false;
+    return coordinator->SubmitMoneySave(std::move(captured));
+}
+
+bool WorldSession::CompleteManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,bool exclusiveWriterAndMoneyHoldVerified)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveWriterAndMoneyHoldVerified || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player) ||
+        !coordinator->MatchesMoneySaveDelivery(fence,saveId,player->GetMoney())) return false;
+    // Only exact proven SQL commit and matching live balance permit release.
+    // No dirty flag is cleared, and changed money remains held for recovery.
+    return coordinator->ConfirmMoneySave(fence.key,true);
+}
+
+bool WorldSession::SubmitManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,uint32 expectedPersistedMoney,bool allWritersAndOwnerStateHeld)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    // Pet saves are independent transactions. This candidate does not claim
+    // their coverage, and must not be used as a general or final save yet.
+    if (!allWritersAndOwnerStateHeld || !coordinator || !saveId ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player) ||
+        !coordinator->MatchesAttachedFence(fence) || player->GetPet()) return false;
+    auto reserved=coordinator->BeginFullSave(fence.key,saveId);
+    if (!reserved) return false;
+    Acore::CharacterWriteOrdering::ManagedFullSave captured{*reserved,saveId,expectedPersistedMoney,player->GetMoney()};
+    // A malformed or foreign-account record stays untouched. No evidence
+    // is claimed for it; unrelated character state can still be saved.
+    (void)player->CaptureAltProgressionObservations(captured.bossObservation,captured.questObservation);
+    return coordinator->SubmitFullSave(std::move(captured),[player](CharacterDatabaseTransaction const& tx)
+    {
+        return player->PrepareFullSaveTransaction(tx,false,false,Player::QuestSaveDirtyHandling::RetainPending)
+            ==Player::FullSavePreparation::CharacterTransactionPrepared;
+    });
+}
+
+bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!allOwnerStateAndIndependentWritersRecovered || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player)) return false;
+    // The real external hold must cover ALL live-state changes from
+    // preparation through this acknowledgement. The coordinator checks
+    // the exact save identity, attached fence, durable proof and balance.
+    // A failed or uncertain save never consumes the retained quest state.
+    if (!coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true))
+        return false;
+
+    // Match the legacy serializer's consumption rules. Weekly/monthly
+    // serializers skip an empty set, so do not clear their pending flag
+    // in that case. Other full-save serializers still need separate
+    // recovery coverage; this is not a general rollback mechanism.
+    player->m_QuestStatusSave.clear();
+    player->m_RewardedQuestsSave.clear();
+    player->m_DailyQuestChanged = false;
+    player->m_SeasonalQuestChanged = false;
+    if (!player->m_weeklyquests.empty())
+        player->m_WeeklyQuestChanged = false;
+    if (!player->m_monthlyquests.empty())
+        player->m_MonthlyQuestChanged = false;
+    player->m_additionalSaveTimer = 0;
+    player->m_additionalSaveMask = 0;
+    return true;
+}
+
+void WorldSession::ClearControlledRelogOffer()
+{
+    _controlledRelogOffer.Clear();
+    _controlledOfferReview={};
+    _controlledConfirmation.reset();
+    _controlledQuoteIdentity.reset();
+    _controlledQuoteAllocationAttempted=false;
+}
+
+uint32 WorldSession::StageControlledRelogOffer(ObjectGuid npc,uint8 service,ControlledOfferReview review)
+{
+    ClearControlledRelogOffer();
+    auto* player=GetPlayer();
+    if (!player || !review || !player->IsInWorld() || IsSocketClosed() || IsKicked() ||
+        IsHeadless() || PlayerLoading() || IsLoggingOut() || HasControlledRelogSavePending() ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false))
+        return 0;
+    auto token=_controlledRelogOffer.Stage(_altOwnerAttachmentGeneration,
+        player->GetGUID().GetCounter(),GetAccountId(),npc.GetRawValue(),service,
+        std::chrono::steady_clock::now());
+    if (token) _controlledOfferReview=std::move(review);
+    return token;
+}
+
+bool WorldSession::ConfirmControlledRelogOffer(ObjectGuid npc,uint8 service,uint32 token)
+{
+    auto* player=GetPlayer();
+    if (!player || !_controlledOfferReview || HasControlledRelogSavePending() ||
+        !_controlledRelogOffer.Confirm(token,_altOwnerAttachmentGeneration,
+            player->GetGUID().GetCounter(),GetAccountId(),npc.GetRawValue(),service,
+            std::chrono::steady_clock::now()))
+    {
+        ClearControlledRelogOffer(); return false;
+    }
+    return true;
+}
+
+void WorldSession::PollControlledRelogOffer()
+{
+    if (!_controlledRelogOffer.Confirmed()) return;
+    auto* player=GetPlayer();
+    auto npc=ObjectGuid(_controlledRelogOffer.Npc());
+    auto review=std::move(_controlledOfferReview);
+    if (!IsAltProgressionOwnerCallback(player) || HasControlledRelogSavePending() ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) ||
+        !review || !player->GetNPCIfCanInteractWith(npc,UNIT_NPC_FLAG_GOSSIP))
+    {
+        ClearControlledRelogOffer();
+        if (player) player->SendSystemMessage("Passage offer expired or changed. No gold was charged.");
+        return;
+    }
+    auto confirmed=_controlledRelogOffer.TakeConfirmed(_altOwnerAttachmentGeneration,
+        player->GetGUID().GetCounter(),GetAccountId(),npc.GetRawValue(),std::chrono::steady_clock::now());
+    ClearControlledRelogOffer();
+    if (!confirmed)
+    {
+        player->SendSystemMessage("Passage offer expired or changed. No gold was charged.");
+        return;
+    }
+    // Scoped to this synchronous owner callback. No raw Player pointer
+    // retained, no reuse after return or exception.
+    _controlledConfirmation=*confirmed;
+    try { review(player); }
+    catch (...)
+    {
+        // Only a queued relog can have been created by this callback;
+        // payment cannot execute until the subsequent manager poll.
+        CancelControlledRelogSave();
+        LOG_ERROR("server","Controlled relog offer callback failed for account {}",GetAccountId());
+        if (GetPlayer()==player)
+            player->SendSystemMessage("Passage offer could not be processed. No gold was charged.");
+    }
+    ClearControlledRelogOffer();
+}
+
+std::optional<WorldSession::ControlledQuoteIdentity> WorldSession::AllocateControlledQuoteIdentity(Player* player,uint8 service)
+{
+    if (!_controlledConfirmation || _controlledQuoteAllocationAttempted ||
+        !IsAltProgressionOwnerCallback(player) || HasControlledRelogSavePending() ||
+        !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false))
+        return std::nullopt;
+    auto const confirmed=*_controlledConfirmation;
+    if (confirmed.service!=service || confirmed.generation!=_altOwnerAttachmentGeneration ||
+        confirmed.guid!=player->GetGUID().GetCounter() || confirmed.account!=GetAccountId())
+        return std::nullopt;
+    _controlledQuoteAllocationAttempted=true;
+    // UUID_SHORT gives a server-issued candidate, not a durable claim.
+    // The existing immutable operation PK and reservation assertions are
+    // the final uniqueness authority; restored DB/server clocks may
+    // cause collisions. Refuse known collisions, never retry a payment.
+    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT(),UUID_SHORT()");
+    if (!ids || ids->GetRowCount()!=1 || ids->Fetch()[0].IsNull() || ids->Fetch()[1].IsNull())
+        return std::nullopt;
+    uint64 const operation=ids->Fetch()[0].Get<uint64>();
+    uint64 const epoch=_controlledQuoteEpoch?_controlledQuoteEpoch:ids->Fetch()[1].Get<uint64>();
+    if (!operation || !epoch || operation==epoch) return std::nullopt;
+    auto available=CharacterDatabase.Query(
+        "SELECT IF(NOT EXISTS (SELECT 1 FROM ip_alt_operation WHERE operation_id={})"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_managed_assertion WHERE operation_id={}),1,0)",operation,operation);
+    if (!available || available->GetRowCount()!=1 || available->Fetch()[0].IsNull() ||
+        available->Fetch()[0].Get<uint32>()!=1) return std::nullopt;
+    _controlledQuoteEpoch=epoch;
+    _controlledQuoteIdentity=ControlledQuoteIdentity{operation,epoch,confirmed.sequence,
+        confirmed.guid,confirmed.account,service};
+    return _controlledQuoteIdentity;
+}
+
+bool WorldSession::MatchesControlledQuoteIdentity(Player const* player,ControlledQuoteIdentity const& id) const
+{
+    if (!_controlledConfirmation || !_controlledQuoteIdentity ||
+        !IsAltProgressionOwnerCallback(player)) return false;
+    auto const& expected=*_controlledQuoteIdentity;
+    return _controlledConfirmation->generation==_altOwnerAttachmentGeneration &&
+        expected.guid==player->GetGUID().GetCounter() && expected.account==GetAccountId() &&
+        id.operationId==expected.operationId && id.sessionEpoch==expected.sessionEpoch &&
+        id.stateVersion==expected.stateVersion && id.guid==expected.guid &&
+        id.account==expected.account && id.service==expected.service;
+}
+
+bool WorldSession::HasControlledRelogSavePending() const
+{
+    return _controlledRelogSave.phase!=ControlledRelogPhase::None;
+}
+
+void WorldSession::CancelControlledRelogSave()
+{
+    // Do not let a generic cancellation release an unknown submission.
+    if (_controlledRelogSave.phase==ControlledRelogPhase::Quarantined) return;
+    // Cancellation is not cancellation of already submitted DB work.
+    if (_controlledRelogSave.phase==ControlledRelogPhase::WaitingSave &&
+        ((_controlledRelogSave.finalSave && _controlledRelogSave.finalSave->valid()) ||
+         (_controlledRelogSave.offlineSave && _controlledRelogSave.offlineSave->valid())))
+    {
+        _controlledRelogSave.revalidate=nullptr;
+        return;
+    }
+    _controlledRelogSave={};
+}
+
+namespace
+{
+    // Set once in World::LoadConfigSettings before sessions are admitted.
+    std::optional<bool> ProtectedWriteOwnershipAtStartup;
+}
+
+void WorldSession::InitializeProtectedWriteOwnership(bool requested)
+{
+    if (ProtectedWriteOwnershipAtStartup.has_value())
+    {
+        if (*ProtectedWriteOwnershipAtStartup!=requested)
+            LOG_WARN("server.loading","ExperimentalWriteOwnership is startup-only; restart required to change its value");
+        return;
+    }
+    ProtectedWriteOwnershipAtStartup=requested;
+}
+
+bool WorldSession::ProtectedWriteOwnershipEnabled()
+{
+    return ProtectedWriteOwnershipAtStartup.value_or(false);
+}
+
+bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRevalidate revalidate,
+    ControlledRelogDeliver deliver)
+{
+    auto* player=GetPlayer();
+    if (!operationId || !revalidate || !player || HasControlledRelogSavePending() ||
+        (deliver && (!ProtectedWriteOwnershipEnabled() ||
+            !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalVezrathPurchases",false) ||
+            !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false) ||
+            !player->_characterWriteLease ||
+            player->_characterWriteLease->Token().guid!=player->GetGUID().GetCounter() ||
+            !player->_characterWriteLease->Token().epoch ||
+            !_controlledQuoteIdentity || _controlledQuoteIdentity->operationId!=operationId ||
+            !MatchesControlledQuoteIdentity(player,*_controlledQuoteIdentity))) ||
+        _exclusiveReferenceChoice.eligible || _managedReferencePreviewPending ||
+        _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
+        CanRequestManagedReferenceChoice() ||
+        !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) ||
+        !CharacterDatabase.HasSingleAsyncConnection() || sToCloud9Sidecar->ClusterModeEnabled() ||
+        !player->HasPaidExpansionSnapshotLoad() || IsHeadless() || IsKicked() || IsSocketClosed() ||
+        PlayerLoading() || IsLoggingOut() || GetSecurity()!=SEC_PLAYER || player->IsGameMaster() ||
+        player->HasAtLoginFlag(AT_LOGIN_RENAME) || player->HasAtLoginFlag(AT_LOGIN_CUSTOMIZE) ||
+        player->HasAtLoginFlag(AT_LOGIN_CHANGE_RACE) || player->HasAtLoginFlag(AT_LOGIN_CHANGE_FACTION) ||
+        _altOwnerAttachmentGeneration>=std::numeric_limits<uint64>::max()-1)
+        return false;
+    _controlledRelogSave.phase=ControlledRelogPhase::Queued;
+    _controlledRelogSave.operation=operationId;
+    _controlledRelogSave.generation=_altOwnerAttachmentGeneration;
+    _controlledRelogSave.guid=player->GetGUID().GetCounter();
+    _controlledRelogSave.account=GetAccountId();
+    _controlledRelogSave.revalidate=std::move(revalidate);
+    if (deliver)
+    {
+        _controlledRelogSave.confirmation=_controlledConfirmation;
+        _controlledRelogSave.writeToken=player->_characterWriteLease->Token();
+    }
+    _controlledRelogSave.deliver=std::move(deliver);
+    _controlledQuoteIdentity.reset();
+    return true;
+}
+
+void WorldSession::PollControlledRelogSave()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto& request=_controlledRelogSave;
+    if (request.phase==ControlledRelogPhase::None || request.phase==ControlledRelogPhase::Quarantined) return;
+    auto refuse=[this]
+    {
+        if (auto* p=GetPlayer())
+            p->SendSystemMessage("Controlled relog unavailable. No purchase was submitted.");
+        else if (_controlledRelogSave.deliver &&
+            _controlledRelogSave.generation+1==_altOwnerAttachmentGeneration &&
+            GetAccountId()==_controlledRelogSave.account)
+            _controlledRelogNotice.Stage(_controlledRelogSave.operation,_altOwnerAttachmentGeneration,
+                _controlledRelogSave.guid,_controlledRelogSave.account,W::ControlledRelogNotice::Outcome::Refused);
+        CancelControlledRelogSave();
+    };
+    bool allowed=!IsSocketClosed() && !IsKicked() && !IsHeadless() &&
+        (!request.deliver || (ProtectedWriteOwnershipEnabled() &&
+            sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalVezrathPurchases",false) &&
+            sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false))) &&
+        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) &&
+        sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) &&
+        CharacterDatabase.HasSingleAsyncConnection() && !sToCloud9Sidecar->ClusterModeEnabled();
+    if (!allowed)
+    {
+        if (request.phase!=ControlledRelogPhase::WaitingSave) { refuse(); return; }
+        // Cancellation while waiting does not release the admission guard
+        // before the ordinary save result has arrived.
+        request.revalidate=nullptr;
+    }
+    if (request.phase==ControlledRelogPhase::Queued)
+    {
+        auto* player=GetPlayer();
+        if (request.generation!=_altOwnerAttachmentGeneration ||
+            !IsAltProgressionOwnerCallback(player) || IsLoggingOut() ||
+            player->GetGUID().GetCounter()!=request.guid || GetAccountId()!=request.account ||
+            !player->IsAlive() || player->IsInCombat() || player->IsInFlight() ||
+            player->HasAtLoginFlag(AT_LOGIN_RENAME) || player->HasAtLoginFlag(AT_LOGIN_CUSTOMIZE) ||
+            player->HasAtLoginFlag(AT_LOGIN_CHANGE_RACE) || player->HasAtLoginFlag(AT_LOGIN_CHANGE_FACTION) ||
+            player->GetTradeData() || player->GetLootGUID() || player->duel ||
+            player->HasAura(9454) || player->GetVehicle() || !player->FindMap() ||
+            player->m_movementInfo.HasMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR) ||
+            sWorldSessionMgr->FindSession(request.account)!=this ||
+            sWorldSessionMgr->FindOfflineSession(request.account) ||
+            sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid) ||
+            !W::MayLoadWithoutPendingPurchase(request.guid,true) ||
+            !request.revalidate)
+        {
+            refuse(); return;
+        }
+        // The consumed paid offer is still bound to the exact NPC and
+        // original expiry until logout begins. Non-payment save requests
+        // retain their existing behavior and do not require an NPC offer.
+        auto confirmedHere=[&]()
+        {
+            return !request.deliver || (request.confirmation && request.writeToken &&
+                player->_characterWriteLease &&
+                request.writeToken->guid==player->_characterWriteLease->Token().guid &&
+                request.writeToken->epoch==player->_characterWriteLease->Token().epoch &&
+                request.confirmation->MatchesBeforeDetach(_altOwnerAttachmentGeneration,
+                    player->GetGUID().GetCounter(),GetAccountId(),request.confirmation->npc,
+                    std::chrono::steady_clock::now()) &&
+                player->GetNPCIfCanInteractWith(ObjectGuid(request.confirmation->npc),UNIT_NPC_FLAG_GOSSIP));
+        };
+        bool valid=false;
+        try
+        {
+            valid=confirmedHere() && request.revalidate(player,request.operation) && confirmedHere();
+        }
+        catch (...)
+        {
+            LOG_ERROR("server.worldserver","Controlled relog pre-detach validation failed for operation {}",request.operation);
+        }
+        if (!valid)
+        {
+            refuse(); return;
+        }
+        request.phase=ControlledRelogPhase::Detaching;
+        WorldPackets::Character::LogoutResponse response;
+        response.LogoutResult=0;
+        response.Instant=true;
+        SendPacket(response.Write());
+        // Use the actual normal logout, not a synthetic online flag.
+        LogoutPlayer(true);
+        return;
+    }
+    if (request.phase==ControlledRelogPhase::WaitingSave)
+    {
+        auto pending=[](std::optional<TransactionFuture> const& future)
+        {
+            return future && future->valid() &&
+                future->wait_for(std::chrono::seconds(0))!=std::future_status::ready;
+        };
+        if (pending(request.finalSave) || pending(request.offlineSave))
+            return;
+        auto consume=[](std::optional<TransactionFuture>& future)
+        {
+            bool success=false;
+            if (future && future->valid())
+                try { success=future->get(); } catch (...) { success=false; }
+            future.reset();
+            return success;
+        };
+        bool saved=consume(request.finalSave);
+        bool markedOffline=consume(request.offlineSave);
+        if (!saved || !markedOffline || !request.revalidate || GetPlayer() || PlayerLoading() || PlayerLogout() ||
+            request.generation+1!=_altOwnerAttachmentGeneration ||
+            !request.removedFromMap || GetAccountId()!=request.account ||
+            !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+            sWorldSessionMgr->FindSession(request.account)!=this ||
+            sWorldSessionMgr->FindOfflineSession(request.account) ||
+            sWorldSessionMgr->FindOfflineSessionForCharacterGUID(request.guid) ||
+            ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(request.guid)) ||
+            sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid))
+        {
+            refuse(); return;
+        }
+        // A positive UPDATE acknowledgement alone can match zero rows.
+        // Require the exact nondeleted owner and persisted offline flag.
+        auto offline=CharacterDatabase.Query(
+            "SELECT COUNT(*) FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL AND online=0",
+            request.guid,request.account);
+        if (!offline || offline->GetRowCount()!=1 || offline->Fetch()[0].IsNull() ||
+            offline->Fetch()[0].Get<uint64>()!=1)
+        {
+            refuse(); return;
+        }
+        request.phase=ControlledRelogPhase::Ready;
+        request.readyUntil=std::chrono::steady_clock::now()+std::chrono::seconds(15);
+    }
+    if (request.phase!=ControlledRelogPhase::Ready) return;
+    if (std::chrono::steady_clock::now()>=request.readyUntil)
+    {
+        refuse(); return;
+    }
+    if (!request.deliver) return;
+    if (!HasVerifiedControlledRelogSave(request.operation,request.guid,request.account) ||
+        sWorldSessionMgr->FindSession(request.account)!=this ||
+        sWorldSessionMgr->FindOfflineSession(request.account) ||
+        sWorldSessionMgr->FindOfflineSessionForCharacterGUID(request.guid) ||
+        ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(request.guid)) ||
+        sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid))
+    {
+        refuse(); return;
+    }
+    // One synchronous manager-owned delivery attempt. Never replay a
+    // callback after submission, exception, timeout or loss of socket.
+    auto deliver=std::move(request.deliver);
+    auto const operation=request.operation;
+    auto const guid=request.guid,account=request.account;
+    auto outcome=ControlledRelogDelivery::Uncertain;
+    try { outcome=deliver(*this,operation,guid,account); } catch (...) { }
+    if (outcome==ControlledRelogDelivery::Uncertain)
+    {
+        request.phase=ControlledRelogPhase::Quarantined;
+        request.revalidate=nullptr;
+        LOG_ERROR("server.worldserver","Controlled relog operation {} character {}: uncertain outcome; account held for recovery",operation,guid);
+        KickPlayer("Controlled relog purchase requires recovery");
+        return;
+    }
+    if (outcome==ControlledRelogDelivery::Retained)
+    {
+        LOG_WARN("server.worldserver","Controlled relog operation {} character {}: durable unpaid reservation retained",operation,guid);
+        KickPlayer("Controlled relog reservation requires recovery");
+    }
+    else if (outcome==ControlledRelogDelivery::Settled || outcome==ControlledRelogDelivery::Refused)
+    {
+        _controlledRelogNotice.Stage(operation,_altOwnerAttachmentGeneration,guid,account,
+            outcome==ControlledRelogDelivery::Settled?W::ControlledRelogNotice::Outcome::Settled:
+                W::ControlledRelogNotice::Outcome::Refused);
+    }
+    CancelControlledRelogSave();
+}
+
+void WorldSession::DeliverControlledRelogNotice(Player* player)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    if (!player || player!=GetPlayer() || player->GetSession()!=this ||
+        !player->IsInWorld() || PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed())
+    {
+        _controlledRelogNotice.Clear();
+        return;
+    }
+    auto notice=_controlledRelogNotice.Take(_altOwnerAttachmentGeneration,player->GetGUID().GetCounter(),GetAccountId());
+    if (!notice) return;
+    if (notice->outcome==W::ControlledRelogNotice::Outcome::Settled)
+        player->SendSystemMessage("Your Character Services purchase was recorded successfully. Review your updated progression with Chronomancer Vezrath.");
+    else
+        player->SendSystemMessage("Your Character Services purchase did not complete. No purchase payment was taken. Review the offer again with Chronomancer Vezrath.");
+}
+
+bool WorldSession::HasVerifiedControlledRelogSave(uint64 operationId,uint32 guid,uint32 account) const
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto const& request=_controlledRelogSave;
+    return request.phase==ControlledRelogPhase::Ready &&
+        request.operation==operationId && request.guid==guid && request.account==account &&
+        GetAccountId()==account && request.generation+1==_altOwnerAttachmentGeneration &&
+        request.removedFromMap && !GetPlayer() && !PlayerLoading() && !PlayerLogout() &&
+        !IsSocketClosed() && !IsKicked() && !IsHeadless() &&
+        std::chrono::steady_clock::now()<request.readyUntil &&
+        W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration);
+}
+
+bool WorldSession::QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*),
+    uint32 requestedReference,uint64 authorizationRevision)
+{
+    auto* player=GetPlayer();
+    // Only the thread-unsafe gossip select path queues a value request.
+    // No database mutation or Player pointer is retained here.
+    if (!eligible || !player || !eligible(player) ||
+        !((requestedMode==1 && requestedReference && requestedReference!=player->GetGUID().GetCounter() && authorizationRevision) ||
+          ((requestedMode==0 || requestedMode==2) && !requestedReference && !authorizationRevision)) ||
+        HasControlledRelogSavePending() ||
+        (_exclusiveReferenceChoice.eligible && !_exclusiveReferenceChoice.initializeOnly) || _managedReferencePreviewPending ||
+        _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
+        CanRequestManagedReferenceChoice() ||
+        !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
+        !player->HasPaidExpansionSnapshotLoad() || IsHeadless() || IsKicked() ||
+        IsSocketClosed() || PlayerLoading() || PlayerLogout() ||
+        GetSecurity()!=SEC_PLAYER || player->IsGameMaster())
+        return false;
+    _exclusiveReferenceChoice={_altOwnerAttachmentGeneration,player->GetGUID().GetCounter(),
+        GetAccountId(),requestedMode,eligible,requestedReference,authorizationRevision};
+    return true;
+}
+
+bool WorldSession::QueueDefaultReferenceInitialization(bool (*eligible)(Player*))
+{
+    if (_defaultReferenceChecked || _exclusiveReferenceChoice.eligible ||
+        !QueueExclusiveReferenceChoice(0,eligible)) return false;
+    _exclusiveReferenceChoice.initializeOnly=true;
+    return true;
+}
+
+void WorldSession::PollExclusiveReferenceChoice()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    namespace R=W::ExclusiveReferencePreference;
+    auto const request=_exclusiveReferenceChoice;
+    _exclusiveReferenceChoice={};
+    auto* current=GetPlayer();
+    if (!request.eligible || request.generation!=_altOwnerAttachmentGeneration ||
+        !IsAltProgressionOwnerCallback(current) ||
+        current->GetGUID().GetCounter()!=request.guid || GetAccountId()!=request.account ||
+        !request.eligible(current) || CanRequestManagedReferenceChoice() ||
+        _managedReferencePreviewPending || _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
+        !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
+        sWorldSessionMgr->BlocksLegacyCharacterAdmission(request.account,request.guid))
+        return;
+    auto unavailable=[current,&request] {
+        if (!request.initializeOnly)
+            current->SendSystemMessage("Reference change unavailable or stale. No gold was charged.");
+    };
+    if (!W::MayLoadWithoutPendingPurchase(request.guid,true)) { unavailable(); return; }
+    auto schema=CharacterDatabase.Query(
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
+        " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB'"
+        " AND BINARY TABLE_NAME IN ('ip_alt_reference','ip_alt_active_operation','cosmic_character_owner_active')");
+    if (!schema || schema->GetRowCount()!=1 || schema->Fetch()[0].IsNull() ||
+        schema->Fetch()[0].Get<uint64>()!=3) { unavailable(); return; }
+    if (request.mode==1)
+    {
+        auto legacy=CharacterDatabase.Query(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
+            " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME='ip_alt_legacy_authorization'");
+        if (!legacy || legacy->GetRowCount()!=1 || legacy->Fetch()[0].IsNull() ||
+            legacy->Fetch()[0].Get<uint64>()!=1) { unavailable(); return; }
+    }
+    auto plan=R::Decode(request.guid,request.account,request.mode,
+        CharacterDatabase.Query(R::ReadSql(request.guid,request.account)),
+        request.requestedReference,request.authorizationRevision);
+    if (!plan) { unavailable(); return; }
+    if (request.initializeOnly)
+    {
+        // Read and CAS on the manager owner tick. A saved choice is
+        // already authoritative, including explicit unlink. No update.
+        if (plan->priorRevision) { _defaultReferenceChecked=true; return; }
+        auto result=R::InitializeDefault(*plan);
+        if (result==R::Result::VerifiedCommit)
+            _defaultReferenceChecked=true;
+        else if (result==R::Result::Uncertain)
+        {
+            _defaultReferenceChecked=true;
+            current->SendSystemMessage("Automatic reference preference could not be confirmed. Review your preference or relog before retrying. No gold was charged.");
+        }
+        // Definite busy/refusal can be re-read on another NPC visit.
+        return;
+    }
+    auto result=R::Submit(*plan);
+    if (result==R::Result::VerifiedCommit)
+        current->SendSystemMessage(request.mode==0
+            ? "Automatic reference preference saved. Eligible characters must still be verified."
+            : request.mode==1 ? "Your chosen reference has been saved. Your progression has not changed."
+            : "Reference unlinked. Your progression has not changed.");
+    else if (result==R::Result::Uncertain)
+        current->SendSystemMessage("Reference change could not be confirmed. Review your saved preference before making another choice. No gold was charged.");
+    else
+        unavailable();
+}
+
+bool WorldSession::QueueManagedReferencePreview(uint8 requestedMode)
+{
+    return QueueManagedReferenceRequest(requestedMode,nullptr);
+}
+
+bool WorldSession::QueueManagedReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*))
+{
+    if (!eligible || !CanRequestManagedReferenceChoice() || !GetPlayer() || !eligible(GetPlayer()))
+        return false;
+    return QueueManagedReferenceRequest(requestedMode,eligible);
+}
+
+bool WorldSession::QueueManagedReferenceRequest(uint8 requestedMode,bool (*eligible)(Player*))
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!coordinator || !player || !_managedSessionToken || _managedReferencePreviewPending ||
+        _submittedManagedReferenceChange ||
+        (requestedMode!=0 && requestedMode!=2) || !player->IsInWorld() ||
+        !player->HasPaidExpansionSnapshotLoad() || GetSecurity()!=SEC_PLAYER || player->IsGameMaster() ||
+        IsHeadless() || IsKicked() || IsSocketClosed() || PlayerLoading() || PlayerLogout() ||
+        player->IsBeingTeleportedNear() || player->IsBeingTeleportedFar() ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false)) return false;
+    auto fence=coordinator->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),
+        {_managedSessionToken,_altOwnerAttachmentGeneration});
+    if (!fence) return false;
+    auto op=W::ManagedReferenceChangeSql::ReferenceOperation(*fence);
+    if (!op) return false;
+    auto const generation=_altOwnerAttachmentGeneration;
+    auto query=CharacterDatabase.AsyncQuery(Acore::StringFormat(
+        "SELECT r.mode,r.reference_guid,r.revision FROM characters c"
+        " LEFT JOIN ip_alt_reference r ON r.buyer_guid=c.guid"
+        " WHERE c.guid={} AND c.account={} AND c.deleteDate IS NULL AND {}"
+        " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=c.guid)",
+        fence->key.guid,fence->key.account,W::ManagedCharacterAdmissionSql::Current(*fence)));
+    _preparedManagedReferenceChange.reset();
+    _managedReferencePreviewPending=true;
+    _queryProcessor.AddCallback(query.WithCallback([this,generation,fence=*fence,operation=*op,requestedMode,eligible](QueryResult row)
+    {
+        if (generation!=_altOwnerAttachmentGeneration) return;
+        _managedReferencePreviewPending=false;
+        auto* current=GetPlayer();
+        auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+        if (!owner || !MatchesManagedCharacterAttachment(*owner,fence,current) ||
+            !owner->MatchesAttachedFence(fence) ||
+            !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+            !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false)) return;
+        if (!row || row->GetRowCount()!=1)
+        {
+            current->SendSystemMessage("Reference preference is unavailable. No change was saved.");
+            return;
+        }
+        auto* f=row->Fetch();
+        bool absent=f[0].IsNull() && f[1].IsNull() && f[2].IsNull();
+        if (!absent && (f[0].IsNull() || f[2].IsNull() ||
+            (f[0].Get<uint8>()==1 ? f[1].IsNull() : !f[1].IsNull())))
+        {
+            current->SendSystemMessage("Reference preference is invalid. No change was saved.");
+            return;
+        }
+        W::ManagedReferenceChange plan{fence,operation,absent?0:f[2].Get<uint64>(),
+            absent?uint8(0):f[0].Get<uint8>(),f[1].IsNull()?0:f[1].Get<uint32>(),requestedMode};
+        if (!W::ManagedReferenceChangeSql::Valid(plan) || (!absent && !plan.priorPreferenceRevision))
+        {
+            current->SendSystemMessage("Reference preference is invalid. No change was saved.");
+            return;
+        }
+        _preparedManagedReferenceChange=std::make_shared<W::ManagedReferenceChange const>(std::move(plan));
+        if (!eligible)
+        {
+            current->SendSystemMessage("Reference preference checked. No gold was charged and no change was saved.");
+            return;
+        }
+        // A real confirmed NPC choice is distinct from a read-only preview.
+        // Keep the explicit writer boundary: no synthesized proof flag.
+        if (!CanRequestManagedReferenceChoice() || !eligible(current))
+        {
+            _preparedManagedReferenceChange.reset();
+            current->SendSystemMessage("Reference change is unavailable. No gold was charged.");
+            return;
+        }
+        auto submitted=_preparedManagedReferenceChange;
+        if (!SubmitManagedReferenceChange(*submitted,CanRequestManagedReferenceChoice()))
+        {
+            _preparedManagedReferenceChange.reset();
+            current->SendSystemMessage("Reference change could not be submitted or verified. No gold was charged.");
+            return;
+        }
+        _submittedManagedReferenceChange=std::move(submitted);
+        _managedReferenceBlockedReported=false;
+        current->SendSystemMessage("Reference change submitted; confirming the saved preference. No gold was charged.");
+    }));
+    return true;
+}
+
+std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> WorldSession::ReadPreparedManagedReferenceChange()
+{
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!owner || !_preparedManagedReferenceChange ||
+        !MatchesManagedCharacterAttachment(*owner,_preparedManagedReferenceChange->fence,GetPlayer()) ||
+        !owner->MatchesAttachedFence(_preparedManagedReferenceChange->fence)) return {};
+    return _preparedManagedReferenceChange;
+}
+
+bool WorldSession::SubmitManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
+    bool exclusiveReferenceWritersVerified)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveReferenceWritersVerified || !coordinator ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
+        !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) ||
+        !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        !player->HasPaidExpansionSnapshotLoad() ||
+        GetSecurity()!=SEC_PLAYER || player->IsGameMaster() ||
+        plan.fence.key.guid!=player->GetGUID().GetCounter() ||
+        plan.fence.key.account!=GetAccountId() ||
+        !coordinator->MatchesAttachedFence(plan.fence)) return false;
+    auto prepared=ReadPreparedManagedReferenceChange();
+    if (!prepared || !Acore::CharacterWriteOrdering::ManagedReferenceChangeSql::Same(*prepared,plan)) return false;
+    // Consume the exact preview once. No fallback or retry on failure.
+    _preparedManagedReferenceChange.reset();
+    // No money or live progression changes. No success message on submission.
+    return coordinator->SubmitReferenceChange(plan);
+}
+
+bool WorldSession::CompleteManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
+    bool ownerAndQuoteStateRecovered)
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    // Settlement must remain possible if the feature is disabled after
+    // submission. Owner/quote recovery is still an external obligation.
+    if (!ownerAndQuoteStateRecovered || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        plan.fence.key.guid!=player->GetGUID().GetCounter() ||
+        plan.fence.key.account!=GetAccountId() ||
+        !coordinator->MatchesReferenceChangeDelivery(plan)) return false;
+    return coordinator->ConfirmReferenceChange(plan.fence,plan.operation,true);
+}
+
+void WorldSession::PollManagedReferenceChoice()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto const plan=_submittedManagedReferenceChange;
+    auto* player=GetPlayer();
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!plan || !owner || !player || !IsAltProgressionOwnerCallback(player))
+        return;
+    if (owner->Status(plan->fence.key.guid)==W::ManagedCharacterCoordinator::State::Blocked)
+    {
+        if (!_managedReferenceBlockedReported)
+        {
+            _managedReferenceBlockedReported=true;
+            player->SendSystemMessage("Reference change needs recovery. No gold was charged; do not repeat the request.");
+        }
+        return;
+    }
+    if (!owner->MatchesReferenceChangeDelivery(*plan)) return;
+    // The coordinator's positive readback includes exact committed
+    // preference and next fence. No live money/quest effect to apply.
+    // This route has consumed its only retained preview, and all future
+    // quotes must revalidate the owner and preference revision.
+    if (!CanRequestManagedReferenceChoice() || _preparedManagedReferenceChange ||
+        _managedReferencePreviewPending ||
+        !CompleteManagedReferenceChange(*plan,CanRequestManagedReferenceChoice()))
+        return;
+    _submittedManagedReferenceChange.reset();
+    player->SendSystemMessage(plan->requestedMode==0
+        ? "Automatic reference preference saved. Eligibility must still be verified before any catch-up purchase."
+        : "Reference unlinked. Your progression has not changed.");
+}
+
 void WorldSession::ProcessQueryCallbacks()
 {
+    ProcessQueryCallbacksInternal(false);
+}
+
+void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
+{
+    // Direct module and map callbacks retain their existing behavior but
+    // cannot inherit the world manager's context even if nested.
+    Acore::CharacterWriteOrdering::OwnerCallbackContext::Scope scope(
+        fromWorldManager ? this : nullptr, fromWorldManager ? GetPlayer() : nullptr,
+        fromWorldManager ? _altOwnerAttachmentGeneration : 0);
     _queryProcessor.ProcessReadyCallbacks();
     _transactionCallbacks.ProcessReadyCallbacks();
     _queryHolderProcessor.ProcessReadyCallbacks();
+    if (fromWorldManager)
+    {
+        PollManagedReferenceChoice();
+        PollExclusiveReferenceChoice();
+        PollControlledRelogOffer();
+        PollControlledRelogSave();
+    }
 }
 
 TransactionCallback& WorldSession::AddTransactionCallback(TransactionCallback&& callback)

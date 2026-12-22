@@ -32,6 +32,8 @@
 #include "SpellAuraEffects.h"
 #include "SpellMgr.h"
 #include "WorldSession.h"
+#include <limits>
+#include <algorithm>
 
 /*********************************************************/
 /***                    QUEST SYSTEM                   ***/
@@ -474,6 +476,9 @@ bool Player::CanRewardQuest(Quest const* quest, uint32 reward, bool msg)
     if (!CanRewardQuest(quest, msg))
         return false;
 
+    if (!sScriptMgr->OnPlayerCanRewardQuest(this, quest, msg))
+        return false;
+
     // gate the actual turn-in here rather than in the overload above, which LFG also uses
     // as a "already did today's random" probe
     if (HasPlayerFlag(PLAYER_FLAGS_NO_PLAY_TIME))
@@ -525,6 +530,9 @@ void Player::AddQuest(Quest const* quest, Object* questGiver)
         return;
 
     uint32 quest_id = quest->GetQuestId();
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(quest_id);
+#endif
 
     // if not exist then created with set uState == NEW and rewarded=false
     QuestStatusData& questStatusData = m_QuestStatus[quest_id];
@@ -657,6 +665,9 @@ void Player::CompleteQuest(uint32 quest_id)
 
 void Player::IncompleteQuest(uint32 quest_id)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(quest_id);
+#endif
     if (quest_id)
     {
         SetQuestStatus(quest_id, QUEST_STATUS_INCOMPLETE);
@@ -674,11 +685,73 @@ void Player::IncompleteQuest(uint32 quest_id)
 
 void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, bool announce, bool isLFGReward)
 {
+    RewardQuestWithOrigin(quest, reward, questGiver, announce, isLFGReward, Acore::AltProgressionNaturalOrigin::Path::Unknown);
+}
+
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+void Player::RewardQuestFromValidatedClient(Quest const* quest,uint32 reward,Object* giver)
+{
+    namespace N=Acore::AltProgressionNaturalOrigin;
+    auto owner=AltRewardOwner();
+    // This wrapper is called only after the real packet handler's giver,
+    // interaction, status and CanRewardQuest checks. Scope eligibility
+    // affects only new provenance capture, never the ordinary reward.
+    bool const enter=quest && giver && owner.Valid() && !_altNativeQuest &&
+        !_altRewardTrackingFailed && N::IsQuestMilestone(quest->GetQuestId()) &&
+        !GetQuestRewardStatus(quest->GetQuestId()) &&
+        m_RewardedQuestsSave.count(quest->GetQuestId())==0 &&
+        GetSession()->GetPlayer()==this && !GetSession()->IsHeadless() &&
+        GetSession()->GetSecurity()==SEC_PLAYER && !IsGameMaster() &&
+        IsInWorld() && !GetSession()->PlayerLoading() && !GetSession()->PlayerLogout() &&
+        !GetSession()->IsSocketClosed() && !GetSession()->IsKicked() &&
+        !IsBeingTeleportedNear() && !IsBeingTeleportedFar();
+    if (!enter)
+    {
+        RewardQuestWithOrigin(quest,reward,giver,true,false,N::Path::ClientQuestTurnIn);
+        return;
+    }
+    _altNativeQuest.emplace(AltNativeQuestTurnIn{owner,quest->GetQuestId(),giver->GetGUID().GetRawValue()});
+    struct ScopeEnd
+    {
+        Player& player;
+        ~ScopeEnd()
+        {
+            // Only auxiliary tracking is discarded; never native dirty
+            // rows, never a durable intent or an uncertainty hold.
+            if (player._altRewardDirty)
+                player._altRewardDirty->Detach();
+            player._altRewardDirty.reset();
+            player._altNativeQuest.reset();
+        }
+    } end{*this};
+    RewardQuestWithOrigin(quest,reward,giver,true,false,N::Path::ClientQuestTurnIn);
+}
+#endif
+
+void Player::RewardQuestWithOrigin(Quest const* quest, uint32 reward, Object* questGiver, bool announce, bool isLFGReward,
+    Acore::AltProgressionNaturalOrigin::Path origin)
+{
+    // Direct server-side reward callers may skip CanRewardQuest entirely.
+    // Veto before any quest, inventory, money or teleport state changes.
+    if (!sScriptMgr->OnPlayerCanRewardQuest(this, quest, announce))
+        return;
+
     //this THING should be here to protect code from quest, which cast on player far teleport as a reward
     //should work fine, cause far teleport will be executed in Player::Update()
     SetMustDelayTeleport(true);
 
     uint32 quest_id = quest->GetQuestId();
+    namespace N=Acore::AltProgressionNaturalOrigin;
+    N::Observation observation;
+    bool const observe=N::IsQuestMilestone(quest_id);
+    if (observe)
+    {
+        observation={origin,N::Kind::Quest,GetGUID().GetCounter(),
+            GetSession()?GetSession()->GetAccountId():0,quest_id,
+            questGiver?questGiver->GetGUID().GetRawValue():0,GetMapId(),GetInstanceId(),
+            GetSession() && !GetSession()->IsHeadless() && GetSession()->GetSecurity()==SEC_PLAYER && !IsGameMaster(),false};
+        observation.sourceEntry=questGiver?questGiver->GetEntry():0;
+    }
 
     for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
     {
@@ -763,12 +836,21 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
 
     sScriptMgr->OnPlayerQuestComputeXP(this, quest, XP);
     int32 moneyRew = 0;
+    bool personalCapCompensation = false;
     if (GetLevel() >= sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL) || sScriptMgr->OnPlayerShouldBeRewardedWithMoneyInsteadOfExp(this))
     {
         moneyRew = quest->GetRewMoneyMaxLevel();
     }
     else
     {
+        // Resolve compensation against the PRE-award character state:
+        // a quest that reaches the cap is still an XP reward, not both.
+        auto const copper=sScriptMgr->GetPlayerPersonalCapQuestMoney(this,quest);
+        if (copper)
+        {
+            moneyRew=static_cast<int32>(std::min<uint32>(copper,std::numeric_limits<int32>::max()));
+            personalCapCompensation=true;
+        }
         sScriptMgr->OnPlayerGiveXP(this, XP, nullptr, isLFGReward ? PlayerXPSource::XPSOURCE_QUEST_DF : PlayerXPSource::XPSOURCE_QUEST);
         GiveXP(XP, nullptr, 1.0f, isLFGReward);
     }
@@ -776,7 +858,11 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
     // Give player extra money if GetRewOrReqMoney > 0 and get ReqMoney if negative
     if (int32 rewOrReqMoney = quest->GetRewOrReqMoney(GetLevel()))
     {
-        moneyRew += rewOrReqMoney;
+        if (personalCapCompensation)
+            moneyRew=static_cast<int32>(std::clamp<int64>(int64(moneyRew)+rewOrReqMoney,
+                std::numeric_limits<int32>::min(),std::numeric_limits<int32>::max()));
+        else
+            moneyRew += rewOrReqMoney;
     }
 
     // CAIS reduces quest money, mirroring looted money and XP. Applied here as well as at the
@@ -880,6 +966,12 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST_COUNT);
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_QUEST, quest->GetQuestId());
 
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    // Exact source row may still be pending here. Do not reorder the
+    // legacy full save, reward effects or post-completion script.
+    if (observe)
+        ObserveAltNativeQuestBeforeSave(observation);
+#endif
     // pussywizard: replaced partial save with full save
     SaveToDB(false, false);
 
@@ -901,16 +993,31 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
     UpdateAreaDependentAuras(GetAreaId());
 
     sScriptMgr->OnPlayerCompleteQuest(this, quest);
+    if (observe)
+    {
+        observation.recipientEligible=GetQuestRewardStatus(quest_id);
+        sScriptMgr->OnPlayerAltNaturalOriginObservation(this, observation);
+    }
 }
 
 void Player::SetRewardedQuest(uint32 quest_id)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    if (!_altNativeQuest || _altNativeQuest->quest!=quest_id || !IsAltNativeQuestOwner())
+        InvalidateAltNokhorRoute(quest_id);
+#endif
     m_RewardedQuests.insert(quest_id);
     m_RewardedQuestsSave[quest_id] = true;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    TrackAltRewardMutation(quest_id,true);
+#endif
 }
 
 void Player::FailQuest(uint32 questId)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(questId);
+#endif
     if (Quest const* quest = sObjectMgr->GetQuestTemplate(questId))
     {
         QuestStatus qStatus = GetQuestStatus(questId);
@@ -970,6 +1077,9 @@ void Player::FailQuestsOnDeath()
 
 void Player::AbandonQuest(uint32 questId)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(questId);
+#endif
     if (Quest const* quest = sObjectMgr->GetQuestTemplate(questId))
     {
         // It will Destroy quest items on quests abandons.
@@ -1568,6 +1678,12 @@ void Player::SetQuestStatus(uint32 questId, QuestStatus status, bool update /*= 
 
 void Player::RemoveActiveQuest(uint32 questId, bool update /*= true*/)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    // The validated reward's own removal precedes the pre-save observation.
+    // Other removals cannot preserve the transient route.
+    if (!_altNativeQuest || _altNativeQuest->quest!=questId || !IsAltNativeQuestOwner())
+        InvalidateAltNokhorRoute(questId);
+#endif
     QuestStatusMap::iterator itr = m_QuestStatus.find(questId);
     if (itr != m_QuestStatus.end())
     {
@@ -1586,11 +1702,17 @@ void Player::RemoveActiveQuest(uint32 questId, bool update /*= true*/)
 
 void Player::RemoveRewardedQuest(uint32 questId, bool update /*= true*/)
 {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    InvalidateAltNokhorRoute(questId);
+#endif
     RewardedQuestSet::iterator rewItr = m_RewardedQuests.find(questId);
     if (rewItr != m_RewardedQuests.end())
     {
         m_RewardedQuests.erase(rewItr);
         m_RewardedQuestsSave[questId] = false;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        TrackAltRewardMutation(questId,false);
+#endif
     }
 
     if (update)
@@ -2047,6 +2169,12 @@ void Player::KilledMonsterCredit(uint32 entry, ObjectGuid guid)
                         if (curkillcount < reqkillcount)
                         {
                             q_status.CreatureOrGOCount[j] = curkillcount + addkillcount;
+                            // Raw actual counter increment for the bounded
+                            // reviewed quest route; no behavior/authority change.
+                            if (questid==108744 && guid)
+                                Acore::AltProgressionNaturalOrigin::QuestCreditScope::Record(
+                                    this,guid.GetRawValue(),questid,entry,real_entry,j,
+                                    curkillcount,q_status.CreatureOrGOCount[j],reqkillcount);
 
                             m_QuestStatusSave[questid] = true;
 

@@ -106,6 +106,22 @@ protected:
     TransactionPromise m_result;
 };
 
+// Separate task: no legacy deadlock or connection-loss retry loop.
+class AC_DATABASE_API TransactionOnceTask : public SQLOperation
+{
+public:
+    explicit TransactionOnceTask(std::shared_ptr<TransactionBase> transaction)
+        : _transaction(std::move(transaction)) {}
+    TransactionFuture GetFuture() { return _result.get_future(); }
+
+protected:
+    bool Execute() override;
+
+private:
+    std::shared_ptr<TransactionBase> _transaction;
+    TransactionPromise _result;
+};
+
 class AC_DATABASE_API TransactionCallback
 {
 public:

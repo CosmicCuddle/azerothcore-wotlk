@@ -21,15 +21,31 @@
 #include "SQLOperation.h"
 #include <vector>
 
+// A complete buffer is not an ordered or transactionally consistent
+// snapshot. Legacy query retries and connection recovery remain unchanged.
+enum class QueryHolderBufferStatus : uint8 { NotChecked, Complete, Failed };
+enum class QueryHolderMode : uint8 { Legacy, Checked, ReadOnlySnapshot };
+
 class AC_DATABASE_API SQLQueryHolderBase
 {
 friend class SQLQueryHolderTask;
+friend class SQLQueryHolderCallback;
+friend class MySQLConnection;
 
 public:
     SQLQueryHolderBase() = default;
     virtual ~SQLQueryHolderBase();
     void SetSize(std::size_t size);
+    [[nodiscard]] QueryHolderBufferStatus GetBufferStatus() const { return m_bufferStatus; }
+    [[nodiscard]] bool HasCompletedReadOnlySnapshot() const { return m_readOnlySnapshot; }
     PreparedQueryResult GetPreparedResult(std::size_t index) const;
+    // Read-only view of the queued statements (CSA-CLA-001 holder
+    // classification). Null for an unset index; ownership is unchanged.
+    [[nodiscard]] std::size_t GetPreparedQueryCount() const { return m_queries.size(); }
+    [[nodiscard]] PreparedStatementBase const* GetPreparedQuery(std::size_t index) const
+    {
+        return index < m_queries.size() ? m_queries[index].first : nullptr;
+    }
     void SetPreparedResult(std::size_t index, PreparedResultSet* result);
 
 protected:
@@ -37,6 +53,8 @@ protected:
 
 private:
     std::vector<std::pair<PreparedStatementBase*, PreparedQueryResult>> m_queries;
+    QueryHolderBufferStatus m_bufferStatus = QueryHolderBufferStatus::NotChecked;
+    bool m_readOnlySnapshot = false;
 };
 
 template<typename T>
@@ -52,8 +70,8 @@ public:
 class AC_DATABASE_API SQLQueryHolderTask : public SQLOperation
 {
 public:
-    explicit SQLQueryHolderTask(std::shared_ptr<SQLQueryHolderBase> holder)
-        : m_holder(std::move(holder)) { }
+    explicit SQLQueryHolderTask(std::shared_ptr<SQLQueryHolderBase> holder, QueryHolderMode mode = QueryHolderMode::Legacy)
+        : m_holder(std::move(holder)), m_mode(mode) { }
 
     ~SQLQueryHolderTask();
 
@@ -63,13 +81,15 @@ public:
 private:
     std::shared_ptr<SQLQueryHolderBase> m_holder;
     QueryResultHolderPromise m_result;
+    QueryHolderMode const m_mode;
 };
 
 class AC_DATABASE_API SQLQueryHolderCallback
 {
 public:
-    SQLQueryHolderCallback(std::shared_ptr<SQLQueryHolderBase>&& holder, QueryResultHolderFuture&& future)
-        : m_holder(std::move(holder)), m_future(std::move(future)) { }
+    SQLQueryHolderCallback(std::shared_ptr<SQLQueryHolderBase>&& holder, QueryResultHolderFuture&& future,
+        QueryHolderMode mode = QueryHolderMode::Legacy)
+        : m_holder(std::move(holder)), m_future(std::move(future)), m_mode(mode) { }
 
     SQLQueryHolderCallback(SQLQueryHolderCallback&&) = default;
     SQLQueryHolderCallback& operator=(SQLQueryHolderCallback&&) = default;
@@ -84,6 +104,9 @@ public:
     std::shared_ptr<SQLQueryHolderBase> m_holder;
     QueryResultHolderFuture m_future;
     std::function<void(SQLQueryHolderBase const&)> m_callback;
+
+private:
+    QueryHolderMode m_mode;
 };
 
 #endif

@@ -27,6 +27,11 @@
 #include "Common.h"
 #include "Config.h"
 #include "DatabaseEnv.h"
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+#include "AltProgressionRewardSettlement.h"
+#include "AltProgressionNokhorCommissionGate.h"
+#include "AltProgressionTrustedSaveSql.h"
+#endif
 #include "DisableMgr.h"
 #include "GameEventMgr.h"
 #include "GameObjectAI.h"
@@ -41,6 +46,8 @@
 #include "Log.h"
 #include "LootItemStorage.h"
 #include "MailMgr.h"
+#include "ManagedCharacterCoordinator.h"
+#include "ManagedCharacterSaveSql.h"
 #include "MapMgr.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -5708,6 +5715,9 @@ bool Player::LoadFromDB(ObjectGuid playerGuid, CharacterDatabaseQueryHolder cons
     _LoadBrewOfTheMonth(holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_BREW_OF_THE_MONTH));
 
     _LoadCharacterSettings(holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_CHARACTER_SETTINGS));
+    m_paidExpansionSnapshotLoad = holder.HasCompletedReadOnlySnapshot() &&
+        holder.GetBufferStatus() == QueryHolderBufferStatus::Complete;
+    m_paidExpansionSnapshotReceiptTaken = false;
 
     // Players are immune to taunt
     ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_MOD_TAUNT, true);
@@ -7246,6 +7256,13 @@ void Player::SaveToDB(bool create, bool logout)
 
 void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logout)
 {
+    // Preserve the legacy API and transaction ownership exactly.
+    (void)PrepareFullSaveTransaction(trans, create, logout);
+}
+
+Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout,
+    QuestSaveDirtyHandling questDirtyHandling)
+{
     // delay auto save at any saves (manual, in code, or autosave)
     m_nextSave = sWorld->getIntConfig(CONFIG_INTERVAL_SAVE);
 
@@ -7253,12 +7270,17 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
     if (IsBeingTeleportedFar())
     {
         ScheduleDelayedOperation(DELAYED_SAVE_PLAYER);
-        return;
+        return FullSavePreparation::DeferredTeleport;
     }
 
-    // pussywizard: full save now, so clear partial additional saves
-    m_additionalSaveTimer = 0;
-    m_additionalSaveMask = 0;
+    // A legacy full save retains its established behavior. Managed
+    // preparation must not consume pending additional-save intent before
+    // the exact transaction has been verified and the owner reconciled.
+    if (questDirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+    {
+        m_additionalSaveTimer = 0;
+        m_additionalSaveMask = 0;
+    }
 
     // first save/honor gain after midnight will also update the player's honor fields
     UpdateHonorFields();
@@ -7276,11 +7298,14 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
 
     _SaveEntryPoint(trans);
     _SaveInventory(trans);
-    _SaveQuestStatus(trans);
-    _SaveDailyQuestStatus(trans);
-    _SaveWeeklyQuestStatus(trans);
-    _SaveSeasonalQuestStatus(trans);
-    _SaveMonthlyQuestStatus(trans);
+    if (questDirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        _SaveQuestStatus(trans);
+    else
+        AppendQuestStatus(trans, questDirtyHandling);
+    AppendDailyQuestStatus(trans, questDirtyHandling);
+    AppendWeeklyQuestStatus(trans, questDirtyHandling);
+    AppendSeasonalQuestStatus(trans, questDirtyHandling);
+    AppendMonthlyQuestStatus(trans, questDirtyHandling);
     _SaveTalents(trans);
     _SaveSpells(trans);
     _SaveSpellCooldowns(trans, logout);
@@ -7293,7 +7318,7 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
     GetSession()->SaveTutorialsData(trans);                 // changed only while character in game
     _SaveGlyphs(trans);
     _SaveInstanceTimeRestrictions(trans);
-    _SavePlayerSettings(trans);
+    _SavePlayerSettings(trans,create);
 
     // check if stats should only be saved on logout
     // save stats can be out of transaction
@@ -7301,8 +7326,13 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
         _SaveStats(trans);
 
     // save pet (hunter pet level and experience and all type pets health/mana).
+    // This existing path may enqueue separate transactions, not covered by trans.
     if (Pet* pet = GetPet())
+    {
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);
+        return FullSavePreparation::CharacterTransactionPreparedWithIndependentPetSave;
+    }
+    return FullSavePreparation::CharacterTransactionPrepared;
 }
 
 // flag data to be saved by UpdateAdditionalSaves a moment after an important change,
@@ -7324,11 +7354,32 @@ void Player::SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans)
     SaveGoldToDB(trans);
 }
 
+bool Player::CaptureManagedMoneySave(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+    Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,uint64 saveId,
+    uint32 expectedPersistedMoney,Acore::CharacterWriteOrdering::ManagedMoneySave& result) const
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    // Caller first reserves the ordered writer lane and exact local hold,
+    // and proves the durable preimage and complete earlier-writer drain.
+    // No dirty flags consumed, no money mutation, no SQL submission.
+    if (!HasPaidExpansionSnapshotLoad() || !GetSession() ||
+        !W::ManagedCharacterAdmissionSql::Valid(fence) ||
+        fence.key.guid!=GetGUID().GetCounter() || fence.key.account!=GetSession()->GetAccountId() ||
+        !GetSession()->MatchesManagedCharacterAttachment(coordinator,fence,this) ||
+        !coordinator.MatchesMoneySavePreparation(fence,saveId))
+        return false;
+    W::ManagedMoneySave captured{fence,saveId,expectedPersistedMoney,GetMoney()};
+    if (!W::ManagedCharacterSaveSql::Valid(captured)) return false;
+    result=std::move(captured);
+    return true;
+}
+
 void Player::SaveGoldToDB(CharacterDatabaseTransaction trans)
 {
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
     stmt->SetData(0, GetMoney());
     stmt->SetData(1, GetGUID().GetRawValue());
+    BindCharacterWriteToken(stmt);
     trans->Append(stmt);
 }
 
@@ -7657,6 +7708,13 @@ void Player::_SaveQuestStatus(CharacterDatabaseTransaction trans)
     if (!isTransaction)
         trans = CharacterDatabase.BeginTransaction();
 
+    AppendQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+    if (!isTransaction)
+        CharacterDatabase.CommitTransaction(trans);
+}
+
+void Player::AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
+{
     QuestStatusSaveMap::iterator saveItr;
     QuestStatusMap::iterator statusItr;
     CharacterDatabasePreparedStatement* stmt = nullptr;
@@ -7686,6 +7744,7 @@ void Player::_SaveQuestStatus(CharacterDatabaseTransaction trans)
                     stmt->SetData(index++, statusItr->second.ItemCount[i]);
 
                 stmt->SetData(index, statusItr->second.PlayerCount);
+                BindCharacterWriteToken(stmt);
                 trans->Append(stmt);
             }
         }
@@ -7694,11 +7753,13 @@ void Player::_SaveQuestStatus(CharacterDatabaseTransaction trans)
             stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_QUESTSTATUS_BY_QUEST);
             stmt->SetData(0, GetGUID().GetRawValue());
             stmt->SetData(1, saveItr->first);
+            BindCharacterWriteToken(stmt);
             trans->Append(stmt);
         }
     }
 
-    m_QuestStatusSave.clear();
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_QuestStatusSave.clear();
 
     for (saveItr = m_RewardedQuestsSave.begin(); saveItr != m_RewardedQuestsSave.end(); ++saveItr)
     {
@@ -7709,21 +7770,267 @@ void Player::_SaveQuestStatus(CharacterDatabaseTransaction trans)
 
         stmt->SetData(0, GetGUID().GetRawValue());
         stmt->SetData(1, saveItr->first);
+        BindCharacterWriteToken(stmt);
         trans->Append(stmt);
     }
 
-    m_RewardedQuestsSave.clear();
-
-    if (!isTransaction)
-        CharacterDatabase.CommitTransaction(trans);
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+    {
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+        ForgetAltRewardLegacyConsumption();
+#endif
+        m_RewardedQuestsSave.clear();
+    }
 }
 
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+Acore::AltProgressionRewardDirty::Owner Player::AltRewardOwner() const
+{
+    if (!_characterWriteLease || !GetSession())
+        return {};
+    auto token=_characterWriteLease->Token();
+    if (token.guid!=GetGUID().GetCounter())
+        return {};
+    return {token.guid,GetSession()->GetAccountId(),token.epoch};
+}
+
+bool Player::IsAltNativeQuestOwner() const
+{
+    auto owner=AltRewardOwner();
+    return _altNativeQuest && owner.Valid() && owner==_altNativeQuest->owner &&
+        GetSession()->GetPlayer()==this && !GetSession()->IsHeadless() &&
+        GetSession()->GetSecurity()==SEC_PLAYER && !IsGameMaster() && IsInWorld() &&
+        !GetSession()->PlayerLoading() && !GetSession()->PlayerLogout() &&
+        !GetSession()->IsSocketClosed() && !GetSession()->IsKicked() &&
+        !IsBeingTeleportedNear() && !IsBeingTeleportedFar();
+}
+
+bool Player::AltNokhorPrerequisitesPresent() const
+{
+    // Source-reviewed IP quest conditions, raw current status only.
+    // This is not proof that the prerequisites were naturally earned.
+    return (GetQuestRewardStatus(8743) || GetQuestRewardStatus(108743)) &&
+        GetQuestRewardStatus(108745) && GetQuestRewardStatus(108746) && GetQuestRewardStatus(108747);
+}
+
+void Player::ResetAltNokhorTrail()
+{
+    _altNokhorTrail.Reset();
+    _altNokhorPreAccept.reset();
+    _altNokhorCandidate.reset();
+}
+
+std::optional<IndividualProgressionNokhorRouteRead::PreAccept> Player::CaptureAltNokhorPreAccept() const
+{
+    namespace N=IndividualProgressionNokhorRouteRead;
+    auto owner=AltRewardOwner();
+    if (!owner.Valid() || GetSession()->GetPlayer()!=this || !IsInWorld() ||
+        GetSession()->IsHeadless() || GetSession()->GetSecurity()!=SEC_PLAYER || IsGameMaster() ||
+        GetSession()->PlayerLoading() || GetSession()->PlayerLogout() ||
+        GetSession()->IsSocketClosed() || GetSession()->IsKicked() ||
+        IsBeingTeleportedNear() || IsBeingTeleportedFar() || !AltNokhorPrerequisitesPresent())
+        return std::nullopt;
+    // Read the original inputs before AddQuest can mutate the objective.
+    // Invalid/previously rewarded commission evidence cannot enter the native
+    // attempt path. Ordinary quest acceptance is unchanged.
+    auto original=N::CapturePreAccept([](std::string const& sql){return CharacterDatabase.Query(sql);},
+        owner.guid,owner.account,owner.epoch);
+    if (!original || !Acore::AltProgressionNokhorCommission::ValidPreAccept(
+        *original,owner.guid,owner.account,owner.epoch))
+        return std::nullopt;
+    // Read exactly once, before native AddQuest. The eventual protected
+    // allocator must repeat this history predicate, not recapture it later.
+    namespace T=Acore::AltProgressionTrustedSave;
+    original->retryCursor=T::CaptureNokhorRetryCursor(
+        [](std::string const& sql){return CharacterDatabase.Query(sql);},
+        original->domain,original->route.generation,owner.guid,owner.account);
+    if (!T::MatchesNokhorPreAcceptCursor(*original)) return std::nullopt;
+    return original;
+}
+
+void Player::InvalidateAltNokhorRoute(uint32 quest)
+{
+    if (quest==8743 || quest==108743 || (quest>=108744 && quest<=108747) ||
+        quest==108850 || quest==108855)
+        ResetAltNokhorTrail();
+}
+
+void Player::ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observation const& observation,
+    std::optional<IndividualProgressionNokhorRouteRead::PreAccept> original)
+{
+    ResetAltNokhorTrail();
+    auto owner=AltRewardOwner();
+    if (owner.Valid() && GetSession()->GetPlayer()==this && IsInWorld() &&
+        observation.guid==owner.guid && observation.account==owner.account &&
+        AltNokhorPrerequisitesPresent() && _altNokhorTrail.Accept(observation,owner.epoch))
+    {
+        if (original)
+        {
+            auto candidate=Acore::AltProgressionNokhorCommission::PrepareCandidate(
+                *original,observation,owner.guid,owner.account,owner.epoch);
+            if (candidate)
+            {
+                _altNokhorCandidate=std::move(candidate);
+                _altNokhorPreAccept=std::move(original);
+            }
+        }
+        // No call to TryAllocateTrustedQuestOnce until positive provenance
+        // and intervention exclusion are established. Ordinary gameplay
+        // remains independent of this candidate.
+    }
+}
+
+void Player::ObserveAltNokhorCredit(Acore::AltProgressionNaturalOrigin::Observation const& observation)
+{
+    auto owner=AltRewardOwner();
+    if (!owner.Valid() || GetSession()->GetPlayer()!=this || !IsInWorld() ||
+        observation.guid!=owner.guid || observation.account!=owner.account ||
+        !AltNokhorPrerequisitesPresent())
+    {
+        ResetAltNokhorTrail();
+        return;
+    }
+    if (!_altNokhorTrail.Credit(observation,owner.epoch))
+        ResetAltNokhorTrail();
+}
+
+void Player::ObserveAltNativeQuestBeforeSave(Acore::AltProgressionNaturalOrigin::Observation const& observation)
+{
+    namespace N=Acore::AltProgressionNaturalOrigin;
+    auto owner=AltRewardOwner();
+    if (_altRewardTrackingFailed || !_altRewardDirty || !IsAltNativeQuestOwner() ||
+        _altNativeQuest->observed || observation.path!=N::Path::ClientQuestTurnIn ||
+        observation.kind!=N::Kind::Quest || observation.guid!=owner.guid ||
+        observation.account!=owner.account || observation.milestoneId!=_altNativeQuest->quest ||
+        observation.sourceGuid!=_altNativeQuest->giver || !observation.normalRecipient)
+        return;
+    auto it=m_RewardedQuestsSave.find(observation.milestoneId);
+    if (it==m_RewardedQuestsSave.end() || !it->second ||
+        !GetQuestRewardStatus(observation.milestoneId) ||
+        !_altRewardDirty->HasInsertion(owner,observation.milestoneId))
+        return;
+    _altNativeQuest->observed=true;
+    _altNativeQuest->preSave=true;
+    struct EndPreSave
+    {
+        bool& active;
+        ~EndPreSave() {active=false;}
+    } end{_altNativeQuest->preSave};
+    auto pending=observation;
+    pending.path=N::Path::ClientQuestBeforeSave;
+    pending.recipientEligible=true; // native reward status only
+    if (pending.milestoneId==108744)
+    {
+        if (AltNokhorPrerequisitesPresent())
+            pending.nokhorTrail=_altNokhorTrail.Take(pending,owner.epoch);
+        ResetAltNokhorTrail(); // no durable caller consumes the raw capture yet
+    }
+    // Diagnostic boundary; MayCertify remains false. No trusted
+    // request is manufactured from this event or from the dirty flag.
+    sScriptMgr->OnPlayerAltNaturalOriginObservation(this,pending);
+}
+
+void Player::TrackAltRewardMutation(uint32 questId,bool insertion)
+{
+    namespace D=Acore::AltProgressionRewardDirty;
+    if (_altRewardTrackingFailed)
+        return;
+    auto owner=AltRewardOwner();
+    // Ordinary nonprotected players retain legacy behavior. Do not
+    // synthesize a tracker for a player without an original load lease.
+    if (!owner.Valid() || (!IsAltNativeQuestOwner() && !GetSession()->IsAltProgressionOwnerCallback(this)))
+    {
+        if (_altRewardDirty)
+        {
+            _altRewardDirty->Detach();
+            _altRewardTrackingFailed=true;
+        }
+        return;
+    }
+    try
+    {
+        if (!_altRewardDirty)
+            _altRewardDirty=std::make_unique<D::Tracker>(owner);
+        if (_altRewardDirty->Changed(owner,questId,insertion?D::Mutation::InsertIgnore:D::Mutation::Delete))
+            return;
+    }
+    catch (...) { /* Keep native dirty state and fail closed for certification. */ }
+    if (_altRewardDirty)
+        _altRewardDirty->Detach();
+    _altRewardTrackingFailed=true;
+}
+
+void Player::ForgetAltRewardLegacyConsumption()
+{
+    if (!_altRewardDirty || _altRewardTrackingFailed)
+        return;
+    auto owner=AltRewardOwner();
+    if (!owner.Valid() || (!IsAltNativeQuestOwner() && !GetSession()->IsAltProgressionOwnerCallback(this)))
+    {
+        _altRewardDirty->Detach();
+        _altRewardTrackingFailed=true;
+        return;
+    }
+    // Legacy full/partial saves consume on submission, not acknowledged
+    // durability. Never manufacture an earlier-source proof here.
+    for (auto const& entry:m_RewardedQuestsSave)
+        (void)_altRewardDirty->ConsumedByLegacySave(owner,entry.first);
+}
+
+Acore::AltProgressionRewardDirty::SettlementResult Player::SettleAltNativeRewards(
+    Acore::AltProgressionTrustedSave::NativeSourceMarkerSave const& request)
+{
+    namespace D=Acore::AltProgressionRewardDirty;
+    auto owner=AltRewardOwner();
+    if (_altRewardTrackingFailed || !_altRewardDirty || !owner.Valid() || request.sourceAlreadyPersisted)
+        return {};
+    auto const& event=request.settlement.credit.start.occurrence;
+    // A quest settlement must occur at the exact original validated
+    // native pre-save boundary, not a later payment/query callback.
+    if (event.kind==1)
+    {
+        if (!IsAltNativeQuestOwner() || !_altNativeQuest->preSave ||
+            _altNativeQuest->quest!=event.eventId)
+            return {};
+    }
+    else if (!GetSession()->IsAltProgressionOwnerCallback(this))
+        return {};
+    auto dirtyInsertion=[this](uint32 quest)
+    {
+        auto it=m_RewardedQuestsSave.find(quest);
+        return it!=m_RewardedQuestsSave.end() && it->second &&
+            m_RewardedQuests.find(quest)!=m_RewardedQuests.end();
+    };
+    if (event.stage<1 || event.stage>18 || event.kind>1 ||
+        !dirtyInsertion(66000u+event.stage) || (event.kind==1 && !dirtyInsertion(event.eventId)))
+        return {};
+    // Synchronous finite submission; no scripts, full save or callbacks
+    // while the database gate is held. The returned IDs are the exact
+    // matching tracked changes, never the entire native dirty map.
+    auto result=D::SubmitNewRewards(*_altRewardDirty,owner,_characterWriteLease->Token(),request);
+    if (result.outcome==D::Result::VerifiedCommit)
+        for (std::size_t i=0;i<result.acknowledged.count;++i)
+        {
+            auto quest=result.acknowledged.quests[i];
+            if (dirtyInsertion(quest))
+                m_RewardedQuestsSave.erase(quest);
+        }
+    return result;
+}
+#endif
+
 void Player::_SaveDailyQuestStatus(CharacterDatabaseTransaction trans)
+{
+    AppendDailyQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+}
+
+void Player::AppendDailyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
 {
     if (!m_DailyQuestChanged)
         return;
 
-    m_DailyQuestChanged = false;
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_DailyQuestChanged = false;
 
     // save last daily quest time for all quests: we need only mostly reset time for reset check anyway
 
@@ -7758,6 +8065,11 @@ void Player::_SaveDailyQuestStatus(CharacterDatabaseTransaction trans)
 
 void Player::_SaveWeeklyQuestStatus(CharacterDatabaseTransaction trans)
 {
+    AppendWeeklyQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+}
+
+void Player::AppendWeeklyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
+{
     if (!m_WeeklyQuestChanged || m_weeklyquests.empty())
         return;
 
@@ -7776,10 +8088,16 @@ void Player::_SaveWeeklyQuestStatus(CharacterDatabaseTransaction trans)
         trans->Append(stmt);
     }
 
-    m_WeeklyQuestChanged = false;
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_WeeklyQuestChanged = false;
 }
 
 void Player::_SaveSeasonalQuestStatus(CharacterDatabaseTransaction trans)
+{
+    AppendSeasonalQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+}
+
+void Player::AppendSeasonalQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
 {
     if (!m_SeasonalQuestChanged)
     {
@@ -7791,7 +8109,8 @@ void Player::_SaveSeasonalQuestStatus(CharacterDatabaseTransaction trans)
     stmt->SetData(0, GetGUID().GetRawValue());
     trans->Append(stmt);
 
-    m_SeasonalQuestChanged = false;
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_SeasonalQuestChanged = false;
 
     if (m_seasonalquests.empty())
     {
@@ -7815,6 +8134,11 @@ void Player::_SaveSeasonalQuestStatus(CharacterDatabaseTransaction trans)
 
 void Player::_SaveMonthlyQuestStatus(CharacterDatabaseTransaction trans)
 {
+    AppendMonthlyQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
+}
+
+void Player::AppendMonthlyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)
+{
     if (!m_MonthlyQuestChanged || m_monthlyquests.empty())
         return;
 
@@ -7832,7 +8156,8 @@ void Player::_SaveMonthlyQuestStatus(CharacterDatabaseTransaction trans)
         trans->Append(stmt);
     }
 
-    m_MonthlyQuestChanged = false;
+    if (dirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
+        m_MonthlyQuestChanged = false;
 }
 
 void Player::_SaveSkills(CharacterDatabaseTransaction trans)

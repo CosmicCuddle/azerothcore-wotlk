@@ -273,6 +273,10 @@ public:
     ConditionList GetConditionsForVehicleSpell(uint32 creatureId, uint32 spellId);
     ConditionList GetConditionsForNpcVendorEvent(uint32 creatureId, uint32 itemId);
     ConditionList GetConditionsForObjectVisibility(WorldObject const* object) const;
+    // Query the same loaded conditions for an audited, possibly unloaded
+    // spawn. Never change or bypass condition evaluation.
+#define COSMIC_OBJECT_VISIBILITY_SPAWN_QUERY_VERSION 1
+    ConditionList GetConditionsForObjectVisibility(uint32 entry,uint32 sourceGroup,uint32 guid) const;
 
 private:
     bool isSourceTypeValid(Condition* cond);

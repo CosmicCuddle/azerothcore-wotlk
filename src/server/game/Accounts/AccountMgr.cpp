@@ -18,6 +18,8 @@
 #include "AccountMgr.h"
 #include "Common.h"
 #include "DatabaseEnv.h"
+#include "CharacterPurchaseAdmissionGuard.h"
+#include "Config.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
@@ -114,7 +116,14 @@ AccountOpResult AccountMgr::DeleteAccount(uint32 accountId)
     if (!result)
         return AOR_NAME_NOT_EXIST;
 
-    sScriptMgr->OnBeforeAccountDelete(accountId);
+    // Cross-database account deletion is not one atomic character
+    // mutation. Do not begin destructive cleanup in the experimental
+    // writer candidate until account-wide ownership is implemented.
+    if (WorldSession::ProtectedWriteOwnershipEnabled())
+    {
+        LOG_WARN("entities.player","Account deletion unavailable during experimental character writer mode");
+        return AOR_DB_INTERNAL_ERROR;
+    }
 
     // Obtain accounts characters
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARS_BY_ACCOUNT_ID);
@@ -122,11 +131,27 @@ AccountOpResult AccountMgr::DeleteAccount(uint32 accountId)
 
     result = CharacterDatabase.Query(stmt);
 
+    // Check every character before any account-deletion hook or cleanup.
+    // The separate raw COUNT distinguishes query failure from zero rows.
+    auto count=CharacterDatabase.Query("SELECT COUNT(*) FROM characters WHERE account={}",accountId);
+    if (!count || count->GetRowCount()!=1 || count->Fetch()[0].IsNull() ||
+        count->Fetch()[0].Get<uint64>()!=(result?result->GetRowCount():0))
+        return AOR_DB_INTERNAL_ERROR;
+    std::vector<uint32> guids;
     if (result)
     {
         do
         {
-            ObjectGuid guid = ObjectGuid::Create<HighGuid::Player>((*result)[0].Get<uint32>());
+            auto guid=(*result)[0].Get<uint32>();
+            if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid,false))
+                return AOR_DB_INTERNAL_ERROR;
+            guids.push_back(guid);
+        } while (result->NextRow());
+    }
+    sScriptMgr->OnBeforeAccountDelete(accountId);
+    for (auto lowGuid:guids)
+    {
+            ObjectGuid guid = ObjectGuid::Create<HighGuid::Player>(lowGuid);
 
             // Kick if player is online
             if (Player* p = ObjectAccessor::FindPlayer(guid))
@@ -136,8 +161,8 @@ AccountOpResult AccountMgr::DeleteAccount(uint32 accountId)
                 s->LogoutPlayer(false);                     // logout player without waiting next session list update
             }
 
-            Player::DeleteFromDB(guid.GetCounter(), accountId, false, true);       // no need to update realm characters
-        } while (result->NextRow());
+            if (!Player::TryDeleteFromDB(guid.GetCounter(),accountId,false,true))
+                return AOR_DB_INTERNAL_ERROR;
     }
 
     // table realm specific but common for all characters of account for realm

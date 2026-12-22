@@ -2123,6 +2123,16 @@ PlayerStart.String = ""
 EnablePlayerSettings = 0
 
 #
+#    CosmicAltProgression.ExperimentalLoginSnapshot
+#        Development-only shared human/Playerbot login snapshot experiment.
+#        Keep disabled until the matched candidate has been compiled and
+#        tested. Does NOT provide durable admission, writer ordering or
+#        purchase authorisation. No automatic legacy fallback on failure.
+#        Default: 0 (disabled).
+
+CosmicAltProgression.ExperimentalLoginSnapshot = 0
+
+#
 #    MaxPlayerLevel
 #        Description: Maximum level that can be reached by players.
 #        Important:   Levels beyond 100 are not recommended at all.

@@ -1108,14 +1108,16 @@ ConditionList ConditionMgr::GetConditionsForObjectVisibility(WorldObject const* 
     if (!object->IsCreature() && !object->IsGameObject())
         return cond;
 
-    uint32 entry = object->GetEntry();
-    uint32 sourceGroup = object->IsGameObject() ? 1 : 0;
+    return GetConditionsForObjectVisibility(object->GetEntry(),object->IsGameObject()?1:0,
+        object->IsGameObject()?object->ToGameObject()->GetSpawnId():object->ToCreature()->GetSpawnId());
+}
 
+ConditionList ConditionMgr::GetConditionsForObjectVisibility(uint32 entry,uint32 sourceGroup,uint32 guid) const
+{
+    ConditionList cond;
     auto itrBucket = ObjectVisibilityConditionStore.find(std::make_pair(entry, sourceGroup));
     if (itrBucket == ObjectVisibilityConditionStore.end())
         return cond;
-
-    uint32 guid = object->IsGameObject() ? object->ToGameObject()->GetSpawnId() : object->ToCreature()->GetSpawnId();
 
     auto const& sourceIdConditions = itrBucket->second;
 

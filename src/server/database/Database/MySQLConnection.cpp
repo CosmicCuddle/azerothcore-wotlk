@@ -16,6 +16,7 @@
  */
 
 #include "MySQLConnection.h"
+#include "QueryHolder.h"
 #include "DatabaseWorker.h"
 #include "Log.h"
 #include "MySQLHacks.h"
@@ -30,6 +31,7 @@
 #include <errmsg.h>
 #include <mysql.h>
 #include <mysqld_error.h>
+#include <string_view>
 
 MySQLConnectionInfo::MySQLConnectionInfo(std::string_view infoString)
 {
@@ -288,11 +290,16 @@ bool MySQLConnection::_Query(PreparedStatementBase* stmt, MySQLPreparedStatement
     if (mysql_stmt_bind_param(msql_STMT, msql_BIND))
 #endif
     {
-        uint32 lErrno = mysql_errno(m_Mysql);
+        uint32 lErrno = mysql_stmt_errno(msql_STMT);
+        if (!lErrno)
+            lErrno = mysql_errno(m_Mysql);
         LOG_ERROR("sql.sql", "SQL(p): {}\n [ERROR]: [{}] {}", m_mStmt->getQueryString(), lErrno, mysql_stmt_error(msql_STMT));
 
         if (_HandleMySQLErrno(lErrno, mysql_stmt_error(msql_STMT)))  // If it returns true, an error was handled successfully (i.e. reconnection)
             return _Query(stmt, mysqlStmt, pResult, pRowCount, pFieldCount);       // Try again
+
+        if (m_lostTransactionError)
+            return false; // reconnect replaced the original prepared statement
 
         m_mStmt->ClearParameters();
         return false;
@@ -300,11 +307,16 @@ bool MySQLConnection::_Query(PreparedStatementBase* stmt, MySQLPreparedStatement
 
     if (mysql_stmt_execute(msql_STMT))
     {
-        uint32 lErrno = mysql_errno(m_Mysql);
+        uint32 lErrno = mysql_stmt_errno(msql_STMT);
+        if (!lErrno)
+            lErrno = mysql_errno(m_Mysql);
         LOG_ERROR("sql.sql", "SQL(p): {}\n [ERROR]: [{}] {}", m_mStmt->getQueryString(), lErrno, mysql_stmt_error(msql_STMT));
 
         if (_HandleMySQLErrno(lErrno, mysql_stmt_error(msql_STMT)))  // If it returns true, an error was handled successfully (i.e. reconnection)
             return _Query(stmt, mysqlStmt, pResult, pRowCount, pFieldCount);      // Try again
+
+        if (m_lostTransactionError)
+            return false; // reconnect replaced the original prepared statement
 
         m_mStmt->ClearParameters();
         return false;
@@ -391,6 +403,210 @@ void MySQLConnection::RollbackTransaction()
 void MySQLConnection::CommitTransaction()
 {
     Execute("COMMIT");
+}
+
+namespace
+{
+    // Deliberately narrow: no DDL, CALL, transaction/session commands or
+    // multi-statement raw SQL. This is a guardrail, not a SQL parser or an
+    // engine/trigger safety check. Only reviewed InnoDB DML may reach this API.
+    bool IsCheckedTransactionDml(std::string_view sql)
+    {
+        auto first = sql.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos || sql.find(';') != std::string_view::npos)
+            return false;
+        sql.remove_prefix(first);
+        return sql.rfind("INSERT ", 0) == 0 || sql.rfind("UPDATE ", 0) == 0 ||
+            sql.rfind("DELETE ", 0) == 0 || sql.rfind("REPLACE ", 0) == 0;
+    }
+}
+
+bool MySQLConnection::CanCheckQueryBuffer(PreparedStatementBase* stmt)
+{
+    if (!stmt || !m_Mysql || stmt->GetIndex() >= m_stmts.size())
+        return false;
+    auto* prepared = GetPreparedStatement(stmt->GetIndex());
+    if (!prepared)
+        return false;
+    std::string_view sql = prepared->m_queryString;
+    auto first = sql.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos || sql.find(';') != std::string_view::npos)
+        return false;
+    sql.remove_prefix(first);
+    return sql.rfind("SELECT ", 0) == 0;
+}
+
+bool MySQLConnection::ReadQueryHolderSnapshotOnce(SQLQueryHolderBase& holder)
+{
+    holder.m_readOnlySnapshot = false;
+    holder.m_bufferStatus = QueryHolderBufferStatus::Failed;
+    for (auto& query : holder.m_queries)
+        query.second.reset();
+
+    if (!m_Mysql || m_inTransaction || m_lostTransactionError ||
+        (m_Mysql->server_status & SERVER_STATUS_IN_TRANS) ||
+        !(m_Mysql->server_status & SERVER_STATUS_AUTOCOMMIT))
+        return false;
+
+    bool sawQuery = false;
+    for (auto const& query : holder.m_queries)
+        if (query.first)
+        {
+            sawQuery = true;
+            if (!CanCheckQueryBuffer(query.first))
+                return false;
+        }
+    if (!sawQuery)
+        return false;
+
+    // Scope the isolation setting to the next transaction only. Mark the
+    // attempt first so legacy reconnect handling cannot replay a statement
+    // outside the original transaction. All failures discard the holder.
+    auto const connectionId = mysql_thread_id(m_Mysql);
+    m_inTransaction = true;
+    auto current = [&]()
+    {
+        return m_Mysql && m_inTransaction && !m_lostTransactionError &&
+            mysql_thread_id(m_Mysql) == connectionId &&
+            (m_Mysql->server_status & SERVER_STATUS_IN_TRANS) &&
+            (m_Mysql->server_status & SERVER_STATUS_IN_TRANS_READONLY);
+    };
+    auto abandon = [&]()
+    {
+        for (auto& query : holder.m_queries)
+            query.second.reset();
+        // Replace the connection on failure, including failed START after
+        // SET TRANSACTION or failed result buffering. Do not leak pending
+        // isolation settings, bound results or open read work to the pool.
+        // Existing reconnect/fatal policy applies; never replay the holder.
+        if (!m_lostTransactionError)
+            _HandleMySQLErrno(CR_SERVER_GONE_ERROR, "Checked snapshot cleanup");
+        m_inTransaction = false;
+        m_lostTransactionError = 0;
+        return false;
+    };
+
+    try
+    {
+        if (!Execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") ||
+            !m_Mysql || m_lostTransactionError ||
+            !Execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY") ||
+            !current() || mysql_warning_count(m_Mysql))
+            return abandon();
+
+        for (std::size_t i = 0; i < holder.m_queries.size(); ++i)
+            if (auto* stmt = holder.m_queries[i].first)
+            {
+                std::unique_ptr<PreparedResultSet> result(Query(stmt));
+                if (!result || !result->IsFullyBuffered() || !current())
+                    return abandon();
+                holder.SetPreparedResult(i, result.release());
+            }
+
+        if (!Execute("COMMIT") || !m_Mysql || m_lostTransactionError ||
+            mysql_thread_id(m_Mysql) != connectionId ||
+            (m_Mysql->server_status & SERVER_STATUS_IN_TRANS) ||
+            !(m_Mysql->server_status & SERVER_STATUS_AUTOCOMMIT))
+            return abandon();
+
+        m_inTransaction = false;
+        holder.m_bufferStatus = QueryHolderBufferStatus::Complete;
+        holder.m_readOnlySnapshot = true;
+        return true;
+    }
+    catch (...)
+    {
+        return abandon();
+    }
+}
+
+bool MySQLConnection::ExecuteTransactionOnce(std::shared_ptr<TransactionBase> const& transaction)
+{
+    // Refuse a missing/dirty connection instead of beginning over unknown
+    // previous work. Only this opt-in lane changes behavior.
+    if (!transaction || transaction->m_queries.empty() || !m_Mysql ||
+        m_inTransaction || m_lostTransactionError ||
+        (m_Mysql->server_status & SERVER_STATUS_IN_TRANS) ||
+        !(m_Mysql->server_status & SERVER_STATUS_AUTOCOMMIT))
+        return false;
+
+    // Inspect the actual prepared SQL and raw statements before START.
+    for (auto const& data : transaction->m_queries)
+    {
+        if (data.type == SQL_ELEMENT_RAW)
+        {
+            auto const* sql = std::get_if<std::string>(&data.element);
+            if (!sql || !IsCheckedTransactionDml(*sql))
+                return false;
+        }
+        else if (data.type == SQL_ELEMENT_PREPARED)
+        {
+            auto const* stmt = std::get_if<PreparedStatementBase*>(&data.element);
+            if (!stmt || !*stmt || (*stmt)->GetIndex() >= m_stmts.size())
+                return false;
+            auto* prepared = GetPreparedStatement((*stmt)->GetIndex());
+            if (!prepared || !IsCheckedTransactionDml(prepared->m_queryString))
+                return false;
+        }
+        else
+            return false;
+    }
+
+    // Mark before START so Execute's reconnect handler never retries a
+    // statement on a new connection in autocommit. Check every boundary.
+    m_inTransaction = true;
+    auto abandon = [this]()
+    {
+        if (!m_lostTransactionError)
+        {
+            // Do not return an uncertain open transaction to the shared
+            // pool. Rollback on the original connection, or use existing
+            // reconnect/fatal policy to replace an unusable connection.
+            if (!m_Mysql || !Execute("ROLLBACK") ||
+                (m_Mysql && (m_Mysql->server_status & SERVER_STATUS_IN_TRANS)))
+            {
+                if (!m_lostTransactionError)
+                    _HandleMySQLErrno(CR_SERVER_GONE_ERROR, "Checked transaction cleanup");
+            }
+        }
+        m_inTransaction = false;
+        m_lostTransactionError = 0;
+        return false; // even a successful rollback cannot disprove a lost COMMIT
+    };
+
+    try
+    {
+        if (!Execute("START TRANSACTION") || !m_Mysql ||
+            !(m_Mysql->server_status & SERVER_STATUS_IN_TRANS))
+            return abandon();
+
+        for (auto const& data : transaction->m_queries)
+        {
+            bool const ok = data.type == SQL_ELEMENT_RAW ?
+                Execute(std::get<std::string>(data.element)) :
+                Execute(std::get<PreparedStatementBase*>(data.element));
+            if (!ok || !m_Mysql || !m_inTransaction || m_lostTransactionError ||
+                !(m_Mysql->server_status & SERVER_STATUS_IN_TRANS))
+                return abandon();
+        }
+
+        if (!Execute("COMMIT") || !m_Mysql || m_lostTransactionError ||
+            (m_Mysql->server_status & SERVER_STATUS_IN_TRANS))
+            return abandon();
+
+        m_inTransaction = false;
+        return true;
+    }
+    catch (...)
+    {
+        // No automatic replay. An unexpected exception must not leave
+        // bound parameters or open work on a connection reused by others.
+        if (!m_lostTransactionError)
+            _HandleMySQLErrno(CR_SERVER_GONE_ERROR, "Checked transaction exception cleanup");
+        m_inTransaction = false;
+        m_lostTransactionError = 0;
+        return false;
+    }
 }
 
 int MySQLConnection::ExecuteTransaction(std::shared_ptr<TransactionBase> transaction)

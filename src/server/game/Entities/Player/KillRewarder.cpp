@@ -16,6 +16,7 @@
  */
 
 #include "KillRewarder.h"
+#include "AltProgressionNaturalOrigin.h"
 #include "Creature.h"
 #include "Formulas.h"
 #include "Group.h"
@@ -202,8 +203,61 @@ void KillRewarder::_RewardKillCredit(Player* player)
     if (!_group || player->IsAlive() || !player->GetCorpse())
         if (Creature* target = _victim->ToCreature())
         {
-            player->KilledMonster(target->GetCreatureTemplate(), target->GetGUID());
+            namespace N=Acore::AltProgressionNaturalOrigin;
+            auto const path=N::RewardScope::Match(_victim,_killer);
+            std::optional<N::QuestKillFacts> questCredit;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+            // Capture only the existing DB-backed creature at the immediate
+            // native credit boundary, before potentially reentrant hooks.
+            auto captureNokhorSpawn=[target]() -> std::optional<N::NokhorSpawnFacts>
+            {
+                auto const* data=target->GetCreatureData();
+                if (!data || !target->GetSpawnId() || data->spawnId!=target->GetSpawnId() ||
+                    target->GetEntry()!=15818 || target->GetMapId()!=1 || target->GetInstanceId())
+                    return std::nullopt;
+                N::NokhorSpawnFacts facts{target->GetSpawnId(),target->GetEntry(),target->GetOriginalEntry(),
+                    data->id,data->mapid,data->phaseMask,data->spawnMask,data->posX,data->posY,data->posZ,
+                    data->orientation,data->dbData,target->IsSummon()};
+                return N::IsReviewedNokhorSpawn(facts)?std::optional<N::NokhorSpawnFacts>{facts}:std::nullopt;
+            };
+            auto const originalNokhorSpawn=captureNokhorSpawn();
+#endif
+            {
+                N::QuestCreditScope creditScope(player,target->GetGUID().GetRawValue(),path);
+                player->KilledMonster(target->GetCreatureTemplate(), target->GetGUID());
+                questCredit=creditScope.Facts();
+            }
+            if (questCredit && target->GetEntry()==15818 && target->GetMapId()==1 && !target->GetInstanceId())
+            {
+                auto* session=player->GetSession();
+                N::Observation observation{N::Path::RewardedQuestKillCredit,N::Kind::Quest,
+                    player->GetGUID().GetCounter(),session?session->GetAccountId():0,108744,
+                    target->GetGUID().GetRawValue(),target->GetMapId(),target->GetInstanceId(),
+                    session && !session->IsHeadless() && session->GetSecurity()==SEC_PLAYER && !player->IsGameMaster(),
+                    player->IsAtLootRewardDistance(target)};
+                observation.sourceEntry=target->GetEntry();
+                observation.questKill=questCredit;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+                auto const currentNokhorSpawn=captureNokhorSpawn();
+                if (originalNokhorSpawn && currentNokhorSpawn && *originalNokhorSpawn==*currentNokhorSpawn)
+                    observation.nokhorSpawn=originalNokhorSpawn;
+                player->ObserveAltNokhorCredit(observation);
+#endif
+                sScriptMgr->OnPlayerAltNaturalOriginObservation(player,observation);
+            }
             player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_KILL_CREATURE_TYPE, target->GetCreatureType(), 1, target);
+            if (N::IsBossMilestone(target->GetEntry()))
+            {
+                auto* session=player->GetSession();
+                N::Observation observation{N::RewardScope::Match(_victim,_killer),
+                    N::Kind::Encounter,player->GetGUID().GetCounter(),
+                    session ? session->GetAccountId() : 0,target->GetEntry(),
+                    target->GetGUID().GetRawValue(),target->GetMapId(),target->GetInstanceId(),
+                    session && !session->IsHeadless() && session->GetSecurity()==SEC_PLAYER && !player->IsGameMaster(),
+                    player->IsAtLootRewardDistance(target)};
+                N::CthunDeathScope::Capture(_victim,player->GetGUID().GetRawValue(),observation);
+                sScriptMgr->OnPlayerAltNaturalOriginObservation(player,observation);
+            }
         }
 }
 

@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "AltProgressionNaturalOrigin.h"
 #include "AreaTriggerScript.h"
 #include "CreatureScript.h"
 #include "Player.h"
@@ -130,8 +131,12 @@ public:
 //Kick out position
 const Position KickPos = { -8545.0f, 1984.0f, -96.0f, 0.0f};
 
+namespace NaturalOrigin=Acore::AltProgressionNaturalOrigin;
+
 struct boss_eye_of_cthun : public BossAI
 {
+    std::optional<NaturalOrigin::CthunStart> observedStart;
+
     boss_eye_of_cthun(Creature* creature) : BossAI(creature, DATA_CTHUN)
     {
         me->SetCombatMovement(false);
@@ -140,6 +145,7 @@ struct boss_eye_of_cthun : public BossAI
 
     void Reset() override
     {
+        observedStart.reset();
         //Dark Beam phase 35 seconds (each tick = 1 second, 35 ticks)
         DarkGlareTick = 0;
         DarkGlareAngle = 0;
@@ -166,9 +172,26 @@ struct boss_eye_of_cthun : public BossAI
 
     void JustEngagedWith(Unit* who) override
     {
+        bool const fresh=instance && instance->GetBossState(DATA_CTHUN)==NOT_STARTED;
         ScheduleTask(true);
         BossAI::JustEngagedWith(who);
         _beamTarget = who->GetGUID();
+        if (fresh && instance->GetBossState(DATA_CTHUN)==IN_PROGRESS &&
+            instance->GetCreature(DATA_EYE_OF_CTHUN)==me)
+            if (Creature* body=instance->GetCreature(DATA_CTHUN))
+            {
+                NaturalOrigin::CthunStart start{me->GetGUID().GetRawValue(),body->GetGUID().GetRawValue(),
+                    me->GetSpawnId(),body->GetSpawnId(),me->GetMapId(),me->GetInstanceId(),
+                    static_cast<uint32>(me->GetMap()->GetDifficulty())};
+                if (body->GetEntry()==NPC_CTHUN && start.Valid())
+                    observedStart=start;
+            }
+    }
+
+    void EnterEvadeMode(EvadeReason why=EVADE_REASON_OTHER) override
+    {
+        observedStart.reset();
+        BossAI::EnterEvadeMode(why);
     }
 
     void MoveInLineOfSight(Unit* who) override
@@ -346,6 +369,14 @@ private:
 
 struct boss_cthun : public BossAI
 {
+    boss_eye_of_cthun* ObservedEye() const
+    {
+        if (instance)
+            if (Creature* eye=instance->GetCreature(DATA_EYE_OF_CTHUN))
+                return CAST_AI(boss_eye_of_cthun,eye->AI());
+        return nullptr;
+    }
+
     boss_cthun(Creature* creature) : BossAI(creature, DATA_CTHUN)
     {
         me->SetCombatMovement(false);
@@ -353,6 +384,8 @@ struct boss_cthun : public BossAI
 
     void Reset() override
     {
+        if (auto* eye=ObservedEye())
+            eye->observedStart.reset();
         //One random wisper every 90 - 300 seconds
         WisperTimer = 90000;
 
@@ -464,9 +497,26 @@ struct boss_cthun : public BossAI
         scheduler.Update(diff);
     }
 
+    void EnterEvadeMode(EvadeReason why=EVADE_REASON_OTHER) override
+    {
+        if (auto* eye=ObservedEye())
+            eye->observedStart.reset();
+        BossAI::EnterEvadeMode(why);
+    }
+
     void JustDied(Unit* killer) override
     {
+        auto* eye=ObservedEye();
+        auto const start=eye ? eye->observedStart : std::optional<NaturalOrigin::CthunStart>{};
+        if (eye)
+            eye->observedStart.reset();
+        bool const before=instance && instance->GetCreature(DATA_CTHUN)==me &&
+            instance->GetBossState(DATA_CTHUN)==IN_PROGRESS;
         BossAI::JustDied(killer);
+        if (start && before && instance->GetBossState(DATA_CTHUN)==DONE && !me->IsAlive())
+            NaturalOrigin::CthunDeathScope::Finish(static_cast<Unit*>(me),*start,
+                me->GetGUID().GetRawValue(),me->GetSpawnId(),me->GetMapId(),me->GetInstanceId(),
+                static_cast<uint32>(me->GetMap()->GetDifficulty()),true);
 
         if (Creature* pPortal = me->FindNearestCreature(NPC_CTHUN_PORTAL, 10.0f))
             pPortal->DespawnOrUnsummon();

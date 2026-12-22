@@ -585,13 +585,31 @@ void WorldSession::HandleAcceptTradeOpcode(WorldPacket& /*recvPacket*/)
         // logging money
         if (my_trade->GetMoney() >= 10 * GOLD )
         {
-            CharacterDatabase.Execute("INSERT INTO log_money VALUES({}, {}, \"{}\", \"{}\", {}, \"{}\", {}, \"goods\", NOW(), {})",
-                GetAccountId(), _player->GetGUID().GetCounter(), _player->GetName(), GetRemoteAddress(), trader->GetSession()->GetAccountId(), trader->GetName(), my_trade->GetMoney(), 6);
+            CharacterDatabasePreparedStatement* moneyLog = CharacterDatabase.GetPreparedStatement(CHAR_INS_LOG_MONEY);
+            moneyLog->SetData(0, GetAccountId());
+            moneyLog->SetData(1, _player->GetGUID().GetCounter());
+            moneyLog->SetData(2, _player->GetName());
+            moneyLog->SetData(3, GetRemoteAddress());
+            moneyLog->SetData(4, trader->GetSession()->GetAccountId());
+            moneyLog->SetData(5, trader->GetName());
+            moneyLog->SetData(6, uint64(my_trade->GetMoney()));
+            moneyLog->SetData(7, std::string("goods"));
+            moneyLog->SetData(8, uint8(6));
+            CharacterDatabase.Execute(moneyLog);
         }
         if (his_trade->GetMoney() >= 10 * GOLD )
         {
-            CharacterDatabase.Execute("INSERT INTO log_money VALUES({}, {}, \"{}\", \"{}\", {}, \"{}\", {}, \"goods\", NOW(), {})",
-                trader->GetSession()->GetAccountId(), trader->GetGUID().GetCounter(), trader->GetName(), trader->GetSession()->GetRemoteAddress(), GetAccountId(), _player->GetName(), his_trade->GetMoney(), 6);
+            CharacterDatabasePreparedStatement* moneyLog = CharacterDatabase.GetPreparedStatement(CHAR_INS_LOG_MONEY);
+            moneyLog->SetData(0, trader->GetSession()->GetAccountId());
+            moneyLog->SetData(1, trader->GetGUID().GetCounter());
+            moneyLog->SetData(2, trader->GetName());
+            moneyLog->SetData(3, trader->GetSession()->GetRemoteAddress());
+            moneyLog->SetData(4, GetAccountId());
+            moneyLog->SetData(5, _player->GetName());
+            moneyLog->SetData(6, uint64(his_trade->GetMoney()));
+            moneyLog->SetData(7, std::string("goods"));
+            moneyLog->SetData(8, uint8(6));
+            CharacterDatabase.Execute(moneyLog);
         }
 
         // update money

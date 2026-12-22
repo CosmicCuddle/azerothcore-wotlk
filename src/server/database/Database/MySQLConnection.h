@@ -31,6 +31,7 @@ class ProducerConsumerQueue;
 class DatabaseWorker;
 class MySQLPreparedStatement;
 class SQLOperation;
+class SQLQueryHolderBase;
 
 enum ConnectionFlags
 {
@@ -73,6 +74,11 @@ public:
     bool Execute(PreparedStatementBase* stmt);
     ResultSet* Query(std::string_view sql);
     PreparedResultSet* Query(PreparedStatementBase* stmt);
+    // Guardrail for reviewed SELECT-only checked holders, not a SQL parser.
+    bool CanCheckQueryBuffer(PreparedStatementBase* stmt);
+    // Single read-only repeatable-read snapshot for reviewed InnoDB SELECTs.
+    // No durable character ownership or ordering is implied.
+    bool ReadQueryHolderSnapshotOnce(SQLQueryHolderBase& holder);
     bool _Query(std::string_view sql, MySQLResult** pResult, MySQLField** pFields, uint64* pRowCount, uint32* pFieldCount);
     bool _Query(PreparedStatementBase* stmt, MySQLPreparedStatement** mysqlStmt, MySQLResult** pResult, uint64* pRowCount, uint32* pFieldCount);
 
@@ -80,6 +86,9 @@ public:
     void RollbackTransaction();
     void CommitTransaction();
     int ExecuteTransaction(std::shared_ptr<TransactionBase> transaction);
+    // Opt-in single attempt for reviewed transactional DML only.
+    // False includes unknown outcome; a true acknowledgement is not durable proof.
+    bool ExecuteTransactionOnce(std::shared_ptr<TransactionBase> const& transaction);
     std::size_t EscapeString(char* to, char const* from, std::size_t length);
     void Ping();
 

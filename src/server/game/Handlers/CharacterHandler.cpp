@@ -24,8 +24,10 @@
 #include "CalendarMgr.h"
 #include "CharacterCache.h"
 #include "CharacterPackets.h"
+#include "CharacterPurchaseAdmissionGuard.h"
 #include "Chat.h"
 #include "Common.h"
+#include "Config.h"
 #include "DatabaseEnv.h"
 #include "GameTime.h"
 #include "GitRevision.h"
@@ -614,6 +616,7 @@ void WorldSession::HandleCharCreateOpcode(WorldPacket& recvData)
 
 void WorldSession::HandleCharDeleteOpcode(WorldPacket& recvData)
 {
+    if (HasControlledRelogSavePending()) { SendCharDelete(CHAR_DELETE_FAILED); return; }
     ObjectGuid guid;
     recvData >> guid;
 
@@ -661,12 +664,26 @@ void WorldSession::HandleCharDeleteOpcode(WorldPacket& recvData)
         return;
     }
 
-    LOG_INFO("entities.player.character", "Account: {}, IP: {} deleted character: {}, {}, Level: {}", accountId, GetRemoteAddress(), name, guid.ToString(), level);
+    // A retained purchase must be reconciled before deleting its owner.
+    // Keep the original failed-delete hook and normal deletion semantics.
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid.GetCounter(),false))
+    {
+        sScriptMgr->OnPlayerFailedDelete(guid, initAccountId);
+        SendCharDelete(CHAR_DELETE_FAILED);
+        return;
+    }
 
-    // To prevent hook failure, place hook before removing reference from DB
-    sScriptMgr->OnPlayerDelete(guid, initAccountId); // To prevent race conditioning, but as it also makes sense, we hand the accountId over for successful delete.
-    sCalendarMgr->RemoveAllPlayerEventsAndInvites(guid);
-    Player::DeleteFromDB(guid.GetCounter(), GetAccountId(), true, false);
+    if (!Player::TryDeleteFromDB(guid.GetCounter(),GetAccountId(),true,false,[&]
+    {
+        LOG_INFO("entities.player.character", "Account: {}, IP: {} deleted character: {}, {}, Level: {}", accountId, GetRemoteAddress(), name, guid.ToString(), level);
+        sScriptMgr->OnPlayerDelete(guid,initAccountId);
+        sCalendarMgr->RemoveAllPlayerEventsAndInvites(guid);
+    }))
+    {
+        sScriptMgr->OnPlayerFailedDelete(guid,initAccountId);
+        SendCharDelete(CHAR_DELETE_FAILED);
+        return;
+    }
 
     sWorld->UpdateRealmCharCount(GetAccountId());
 
@@ -675,6 +692,11 @@ void WorldSession::HandleCharDeleteOpcode(WorldPacket& recvData)
 
 void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
 {
+    if (HasControlledRelogSavePending())
+    {
+        SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+        return;
+    }
     if (!sWorld->getBoolConfig(CONFIG_REALM_LOGIN_ENABLED))
     {
         SendCharLoginFailed(LoginFailureReason::NoWorld);
@@ -700,6 +722,15 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
         return;
     }
 
+    // Independent of the experimental switch: an existing retained
+    // managed owner cannot be bypassed by legacy login or same-Player
+    // rebind. This also catches ownership changes across accounts.
+    if (sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),playerGuid.GetCounter()))
+    {
+        SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+        return;
+    }
+
     // pussywizard:
     if (WorldSession* sess = sWorldSessionMgr->FindOfflineSessionForCharacterGUID(playerGuid.GetCounter()))
     {
@@ -713,8 +744,35 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
     // pussywizard:
     if (WorldSession* sess = sWorldSessionMgr->FindOfflineSession(GetAccountId()))
     {
+        // The same Player may be rebound without constructing a new one.
+        // A retained durable purchase cannot be bypassed by that route.
+        if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(playerGuid.GetCounter(),
+            sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false)))
+        {
+            SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+            return;
+        }
+        // Until a durable owner handoff and final-save drain exist, neither
+        // same-Player rebind nor a different character login may bypass the
+        // experimental admission path while this account has an offline owner.
+        // Keep the old session intact; its normal retirement is unchanged.
+        // The default-OFF option must not alter the established reconnect path.
+        if (ProtectedWriteOwnershipEnabled() ||
+            sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false))
+        {
+            SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+            return;
+        }
+
         Player* p = sess->GetPlayer();
         if (!p || sess->IsKicked())
+        {
+            SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+            return;
+        }
+
+        if (p->GetGUID() != playerGuid && !Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(
+            p->GetGUID().GetCounter(),false))
         {
             SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
             return;
@@ -794,18 +852,161 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
         return;
 
     m_playerLoading = true;
-    AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(holder)).AfterComplete([this](SQLQueryHolderBase const& holder)
+    auto* callback = TryQueueCharacterLoginQuery(holder);
+    if (!callback)
+    {
+        m_playerLoading = false;
+        SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+        return;
+    }
+    callback->AfterComplete([this](SQLQueryHolderBase const& holder)
     {
         HandlePlayerLoginFromDB(static_cast<LoginQueryHolder const&>(holder));
     });
 }
 
+namespace
+{
+    Acore::CharacterWriteOrdering::CharacterLoadLease::SuccessorProvider ProtectedSuccessorProvider=nullptr;
+    bool ProtectedSuccessorProviderConflict=false;
+}
+
+bool WorldSession::RegisterProtectedSuccessorProvider(Acore::CharacterWriteOrdering::CharacterLoadLease::SuccessorProvider provider)
+{
+    if (!provider || ProtectedSuccessorProviderConflict) return false;
+    if (ProtectedSuccessorProvider && ProtectedSuccessorProvider!=provider)
+    {
+        ProtectedSuccessorProvider=nullptr;
+        ProtectedSuccessorProviderConflict=true;
+        return false;
+    }
+    ProtectedSuccessorProvider=provider;
+    return true;
+}
+
+SQLQueryHolderCallback* WorldSession::TryQueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder)
+{
+    using Mode = Acore::CharacterWriteOrdering::LoginReadMode;
+    if (!holder || holder->GetAccountId() != GetAccountId() ||
+        !holder->GetGuid().IsPlayer() || GetPlayer() || IsKicked())
+        return nullptr;
+    auto const mode = sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false)
+        ? Mode::ExperimentalSnapshot : Mode::Legacy;
+    if (holder->_requiresWriteLease || holder->_writeLease || _loginSubmissionOwner.HasPending())
+        return nullptr;
+    if (ProtectedWriteOwnershipEnabled())
+    {
+        if (mode!=Mode::ExperimentalSnapshot || sToCloud9Sidecar->ClusterModeEnabled() ||
+            !CharacterDatabase.HasSingleAsyncConnection())
+            return nullptr;
+        auto guid=holder->GetGuid().GetCounter();
+        if (CharacterDatabase.PendingCharacterHoldRelease(guid))
+        {
+            // Only the normal authenticated human login may release a
+            // same-process hold. No bots, clusters or legacy fallback.
+            if (IsHeadless() || IsSocketClosed() || GetSecurity()!=SEC_PLAYER ||
+                sToCloud9Sidecar->ClusterModeEnabled() || !IsLegitCharacterForAccount(holder->GetGuid()) ||
+                sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),guid) ||
+                sWorldSessionMgr->FindOfflineSessionForCharacterGUID(guid) ||
+                ObjectAccessor::FindConnectedPlayer(holder->GetGuid()))
+                return nullptr;
+            holder->_writeLease=Acore::CharacterWriteOrdering::CharacterLoadLease::AcquireSuccessor(
+                guid,GetAccountId(),ProtectedSuccessorProvider);
+        }
+        else
+        {
+            if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid,true))
+                return nullptr;
+            holder->_writeLease=Acore::CharacterWriteOrdering::CharacterLoadLease::Acquire(guid);
+        }
+        if (!holder->_writeLease)
+            return nullptr;
+        holder->_requiresWriteLease=true;
+    }
+    if (!_loginSubmissionOwner.Begin(holder->_submission,mode))
+    {
+        holder->_writeLease.reset();
+        return nullptr;
+    }
+    // Scope the exact experimental snapshot through Player lifetime.
+    // This is still NOT durable payment authority. No managed purchases.
+    if (mode == Mode::ExperimentalSnapshot)
+        return &AddQueryHolderCallback(CharacterDatabase.DelayQueryHolderSnapshotOnce(std::move(holder)));
+    return &AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(std::move(holder)));
+}
+
+SQLQueryHolderCallback& WorldSession::QueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder)
+{
+    // v1 compatibility route. An unbound result cannot construct a
+    // Player while the experimental option is enabled. Updated callers
+    // must use v2; never submit an already bound holder via v1.
+    return AddQueryHolderCallback(CharacterDatabase.DelayQueryHolder(std::move(holder)));
+}
+
 void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
 {
+    if (HasControlledRelogSavePending()) return;
+    using Mode = Acore::CharacterWriteOrdering::LoginReadMode;
+    bool purchaseSchemaRequired=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false);
+    if (holder._submission.IsBound())
+    {
+        // Wrong/replayed/canceled delivery must not touch the current
+        // session's loading state, or kick a different healthy session.
+        auto const mode = _loginSubmissionOwner.Consume(holder._submission);
+        if (!mode)
+            return;
+        if (GetPlayer())
+            return;
+        purchaseSchemaRequired |= *mode == Mode::ExperimentalSnapshot;
+        if (*mode == Mode::ExperimentalSnapshot &&
+            (IsKicked() || !holder.HasCompletedReadOnlySnapshot() ||
+                holder.GetBufferStatus() != QueryHolderBufferStatus::Complete ||
+                holder.GetAccountId() != GetAccountId() ||
+                !holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_FROM)))
+        {
+            m_playerLoading = false;
+            KickPlayer("Experimental character login snapshot rejected");
+            return;
+        }
+    }
+    else
+    {
+        if (_loginSubmissionOwner.HasPending() || GetPlayer())
+            return;
+        // Legacy direct callers remain supported only outside experiment.
+        if (sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false))
+        {
+            m_playerLoading = false;
+            KickPlayer("Experimental character login requires bound submission");
+            return;
+        }
+    }
     m_playerLoading = true; // Set here for direct callers.
     ObjectGuid playerGuid = holder.GetGuid();
 
+    // Before construction, login hooks, or any save can touch character
+    // state, refuse a retained operation even with the experimental switch
+    // off. This also covers direct holder callers that use this handler.
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(playerGuid.GetCounter(),purchaseSchemaRequired))
+    {
+        m_playerLoading = false;
+        KickPlayer("Character purchase recovery required before login");
+        return;
+    }
+
+    if ((ProtectedWriteOwnershipEnabled() || holder._requiresWriteLease) &&
+        (!holder._requiresWriteLease || !holder._writeLease ||
+        holder._writeLease->Token().guid!=playerGuid.GetCounter() ||
+        holder.GetAccountId()!=GetAccountId()))
+    {
+        m_playerLoading=false;
+        KickPlayer("Character login ownership rejected");
+        return;
+    }
     Player* pCurrChar = new Player(this);
+    // Transfer only from this consumed, verified holder. Failed loading
+    // deletes the Player, and the lease retires with its lifetime.
+    pCurrChar->_characterWriteLease=std::move(holder._writeLease);
     // for send server info and strings (config)
     ChatHandler chH = ChatHandler(pCurrChar->GetSession());
 
@@ -1138,6 +1339,7 @@ void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
         sScriptMgr->OnPlayerFirstLogin(pCurrChar);
     }
 
+    DeliverControlledRelogNotice(pCurrChar);
     METRIC_EVENT("player_events", "Login", pCurrChar->GetName());
 }
 
@@ -1402,6 +1604,7 @@ void WorldSession::HandleCharRenameOpcode(WorldPacket& recvData)
 
 void WorldSession::HandleCharRenameCallBack(std::shared_ptr<CharacterRenameInfo> renameInfo, PreparedQueryResult result)
 {
+    if (HasControlledRelogSavePending()) { SendCharRename(CHAR_CREATE_ERROR,renameInfo.get()); return; }
     if (!result)
     {
         SendCharRename(CHAR_CREATE_ERROR, renameInfo.get());
@@ -1424,6 +1627,12 @@ void WorldSession::HandleCharRenameCallBack(std::shared_ptr<CharacterRenameInfo>
 
     // pussywizard:
     if (ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(guidLow)) || sWorldSessionMgr->FindOfflineSessionForCharacterGUID(guidLow))
+    {
+        SendCharRename(CHAR_CREATE_ERROR, renameInfo.get());
+        return;
+    }
+
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guidLow,false))
     {
         SendCharRename(CHAR_CREATE_ERROR, renameInfo.get());
         return;
@@ -1685,7 +1894,15 @@ void WorldSession::HandleCharCustomize(WorldPacket& recvData)
 
 void WorldSession::HandleCharCustomizeCallback(std::shared_ptr<CharacterCustomizeInfo> customizeInfo, PreparedQueryResult result)
 {
+    if (HasControlledRelogSavePending()) { SendCharCustomize(CHAR_CREATE_ERROR,customizeInfo.get()); return; }
     if (!result)
+    {
+        SendCharCustomize(CHAR_CREATE_ERROR, customizeInfo.get());
+        return;
+    }
+
+    // Recheck at delivery, not just when the asynchronous query was queued.
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(customizeInfo->Guid.GetCounter(),false))
     {
         SendCharCustomize(CHAR_CREATE_ERROR, customizeInfo.get());
         return;
@@ -1984,6 +2201,25 @@ void WorldSession::HandleCharFactionOrRaceChange(WorldPacket& recvData)
 
     factionChangeInfo->FactionChange = (recvData.GetOpcode() == CMSG_CHAR_FACTION_CHANGE);
 
+    if (ProtectedWriteOwnershipEnabled())
+    {
+        auto guid=factionChangeInfo->Guid.GetCounter();
+        if (HasControlledRelogSavePending() ||
+            !Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(guid,true) ||
+            sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),guid) ||
+            sToCloud9Sidecar->ClusterModeEnabled() || !CharacterDatabase.HasSingleAsyncConnection())
+        {
+            SendCharFactionChange(CHAR_CREATE_ERROR,factionChangeInfo.get());
+            return;
+        }
+        factionChangeInfo->writeLease=Acore::CharacterWriteOrdering::CharacterLoadLease::Acquire(guid);
+        if (!factionChangeInfo->writeLease)
+        {
+            SendCharFactionChange(CHAR_CREATE_ERROR,factionChangeInfo.get());
+            return;
+        }
+    }
+
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_RACE_OR_FACTION_CHANGE_INFOS);
     stmt->SetData(0, factionChangeInfo->Guid.GetCounter());
 
@@ -1993,6 +2229,7 @@ void WorldSession::HandleCharFactionOrRaceChange(WorldPacket& recvData)
 
 void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<CharacterFactionChangeInfo> factionChangeInfo, PreparedQueryResult result)
 {
+    if (HasControlledRelogSavePending()) { SendCharFactionChange(CHAR_CREATE_ERROR,factionChangeInfo.get()); return; }
     if (!result)
     {
         SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
@@ -2000,6 +2237,28 @@ void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<Charact
     }
 
     ObjectGuid::LowType lowGuid = factionChangeInfo->Guid.GetCounter();
+
+    if (factionChangeInfo->writeLease || ProtectedWriteOwnershipEnabled())
+    {
+        if (!factionChangeInfo->writeLease || factionChangeInfo->writeLease->Token().guid!=lowGuid ||
+            !IsLegitCharacterForAccount(factionChangeInfo->Guid) ||
+            ObjectAccessor::FindConnectedPlayer(factionChangeInfo->Guid) ||
+            sWorldSessionMgr->FindOfflineSessionForCharacterGUID(lowGuid) ||
+            sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),lowGuid) ||
+            sToCloud9Sidecar->ClusterModeEnabled() || !CharacterDatabase.HasSingleAsyncConnection())
+        {
+            SendCharFactionChange(CHAR_CREATE_ERROR,factionChangeInfo.get());
+            return;
+        }
+    }
+
+    // Race/faction conversion can rewrite money, quests and other purchase
+    // state. Do not let a retained operation cross this mutation boundary.
+    if (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(lowGuid,false))
+    {
+        SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
+        return;
+    }
 
     // get the players old (at this moment current) race
     CharacterCacheEntry const* playerData = sCharacterCache->GetCharacterCacheByGuid(factionChangeInfo->Guid);
@@ -2639,7 +2898,10 @@ void WorldSession::HandleCharFactionOrRaceChangeCallback(std::shared_ptr<Charact
     stmt->SetData(1, lowGuid);
     trans->Append(stmt);
 
-    CharacterDatabase.CommitTransaction(trans);
+    if (factionChangeInfo->writeLease)
+        CharacterDatabase.CommitCharacterTransaction(trans,{factionChangeInfo->writeLease->Token()});
+    else
+        CharacterDatabase.CommitTransaction(trans);
 
     LOG_DEBUG("entities.player", "{} (IP: {}) changed race from {} to {}", GetPlayerInfo(), GetRemoteAddress(), oldRace, factionChangeInfo->Race);
 

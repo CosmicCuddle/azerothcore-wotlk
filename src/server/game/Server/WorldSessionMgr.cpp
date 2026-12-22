@@ -19,11 +19,30 @@
 #include "ChatPackets.h"
 #include "RBAC.h"
 #include "GameTime.h"
+#include "Log.h"
+#include "ManagedCharacterCoordinator.h"
+#include "CharacterPurchaseAdmissionGuard.h"
 #include "Metric.h"
 #include "Player.h"
 #include "World.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
+
+namespace
+{
+    thread_local WorldSessionMgr* activeWorldSessionUpdate=nullptr;
+    class WorldSessionUpdateScope
+    {
+    public:
+        explicit WorldSessionUpdateScope(WorldSessionMgr* manager) : _previous(activeWorldSessionUpdate)
+        { activeWorldSessionUpdate=manager; }
+        ~WorldSessionUpdateScope() { activeWorldSessionUpdate=_previous; }
+        WorldSessionUpdateScope(WorldSessionUpdateScope const&)=delete;
+        WorldSessionUpdateScope& operator=(WorldSessionUpdateScope const&)=delete;
+    private:
+        WorldSessionMgr* _previous;
+    };
+}
 
 WorldSessionMgr* WorldSessionMgr::Instance()
 {
@@ -90,8 +109,38 @@ WorldSession* WorldSessionMgr::FindOfflineSessionForCharacterGUID(ObjectGuid::Lo
     return nullptr;
 }
 
+bool WorldSessionMgr::InitializeManagedCharacterCoordinator(uint64 dispatcherEpoch,bool startupRecoveryVerified)
+{
+    if (activeWorldSessionUpdate!=this || !dispatcherEpoch || !startupRecoveryVerified || _managedCharacterCoordinator)
+        return false;
+    _managedCharacterCoordinator=std::make_unique<Acore::CharacterWriteOrdering::ManagedCharacterCoordinator>(dispatcherEpoch);
+    return true;
+}
+
+Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* WorldSessionMgr::GetManagedCharacterCoordinator()
+{
+    if (activeWorldSessionUpdate!=this)
+        return nullptr;
+    return _managedCharacterCoordinator.get();
+}
+
+bool WorldSessionMgr::BlocksLegacyCharacterAdmission(uint32 account,uint32 guid) const
+{
+    if (!_managedCharacterCoordinator) return false;
+    // All actual entry points below are world-manager-owned. A wrong
+    // context must refuse rather than inspect mutable coordinator entries.
+    if (activeWorldSessionUpdate!=this) return true;
+    return _managedCharacterCoordinator->BlocksLegacyAdmission(account,guid);
+}
+
 void WorldSessionMgr::UpdateSessions(uint32 const diff)
 {
+    WorldSessionUpdateScope managedScope(this);
+    // Once explicitly commissioned, progress outstanding operations even if
+    // configuration changes or no sockets remain. Never recreate on reload.
+    if (_managedCharacterCoordinator && !_managedCharacterCoordinator->Pump())
+        LOG_ERROR("server.worldserver","Managed character coordinator pump refused; ownership retained for recovery");
+
     _stalePruneTimer += diff;
     if (_stalePruneTimer >= 10 * MINUTE * IN_MILLISECONDS)
     {
@@ -176,7 +225,7 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
         [[maybe_unused]] uint32 currentSessionId = itr->first;
         METRIC_DETAILED_TIMER("world_update_sessions_time", METRIC_TAG("account_id", std::to_string(currentSessionId)));
 
-        if (!pSession->Update(diff, updater))
+        if (!pSession->UpdateFromWorldManager(diff, updater))
         {
             Seconds const now = GameTime::GetGameTime();
 
@@ -331,6 +380,42 @@ int32 WorldSessionMgr::GetQueuePos(WorldSession* session)
 void WorldSessionMgr::AddSession_(WorldSession* session)
 {
     ASSERT(session);
+
+    // Do not destroy/replace a managed owner via the ordinary duplicate
+    // login path. This remains enforced with the feature switch off.
+    // No automatic takeover: retirement/recovery must release the entry.
+    if (BlocksLegacyCharacterAdmission(session->GetAccountId()))
+    {
+        session->KickPlayer("Managed character ownership retained; reconnect requires recovery");
+        delete session;
+        return;
+    }
+
+    // Do not replace a connected controlled-relog session while its
+    // final save is pending. This save-only lane does not charge gold.
+    if (auto* existing=FindSession(session->GetAccountId()); existing && existing->HasControlledRelogSavePending())
+    {
+        session->KickPlayer("Controlled character relog save pending");
+        delete session;
+        return;
+    }
+
+    // The exclusive purchase lane is not a managed coordinator owner.
+    // Inspect existing attached buyers before duplicate login can kick or
+    // destroy them. An absent experimental schema remains legacy-safe.
+    auto retainedPurchase=[](WorldSession* existing)
+    {
+        auto* player=existing?existing->GetPlayer():nullptr;
+        return player && !Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(
+            player->GetGUID().GetCounter(),false);
+    };
+    if (retainedPurchase(FindSession(session->GetAccountId())) ||
+        retainedPurchase(FindOfflineSession(session->GetAccountId())))
+    {
+        session->KickPlayer("Character purchase recovery required before replacing session");
+        delete session;
+        return;
+    }
 
     // kick existing session with same account (if any)
     // if character on old session is being loaded, then return

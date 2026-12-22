@@ -234,8 +234,17 @@ void AuctionHouseMgr::SendAuctionSuccessfulMail(AuctionEntry* auction, Character
                     owner_name = gpd_owner->Name;
                     owner_level = gpd_owner->Level;
                 }
-                CharacterDatabase.Execute("INSERT INTO log_money VALUES({}, {}, \"{}\", \"{}\", {}, \"{}\", {}, \"profit: {}g, bidder: {} {} lvl (guid: {}), seller: {} {} lvl (guid: {}), item {} ({})\", NOW(), {})",
-                    gpd->AccountId, auction->bidder.GetCounter(), gpd->Name, bidder ? bidder->GetSession()->GetRemoteAddress() : "", owner_accId, owner_name, auction->bid, (profit / GOLD), gpd->Name, gpd->Level, auction->bidder.GetCounter(), owner_name, owner_level, auction->owner.GetCounter(), auction->item_template, auction->itemCount, 2);
+                CharacterDatabasePreparedStatement* moneyLog = CharacterDatabase.GetPreparedStatement(CHAR_INS_LOG_MONEY);
+                moneyLog->SetData(0, gpd->AccountId);
+                moneyLog->SetData(1, auction->bidder.GetCounter());
+                moneyLog->SetData(2, gpd->Name);
+                moneyLog->SetData(3, bidder ? bidder->GetSession()->GetRemoteAddress() : "");
+                moneyLog->SetData(4, owner_accId);
+                moneyLog->SetData(5, owner_name);
+                moneyLog->SetData(6, uint64(auction->bid));
+                moneyLog->SetData(7, Acore::StringFormat("profit: {}g, bidder: {} {} lvl (guid: {}), seller: {} {} lvl (guid: {}), item {} ({})", (profit / GOLD), gpd->Name, gpd->Level, auction->bidder.GetCounter(), owner_name, owner_level, auction->owner.GetCounter(), auction->item_template, auction->itemCount));
+                moneyLog->SetData(8, uint8(2));
+                CharacterDatabase.Execute(moneyLog);
             }
     }
 }

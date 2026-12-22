@@ -178,3 +178,9 @@ if (BUILD_TESTING AND BUILD_APPLICATION_WORLDSERVER)
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
         )
 endif()
+
+# Explicit development-only build targets; disabled in all normal builds.
+option(COSMIC_ALT_PROGRESSION_TESTS "Build isolated alt-progression test targets" OFF)
+if(COSMIC_ALT_PROGRESSION_TESTS)
+  add_subdirectory(tests/character_services EXCLUDE_FROM_ALL)
+endif()

@@ -1,0 +1,140 @@
+/*
+ * CosmicCuddle - experimental durable character admission SQL adapter.
+ * No automatic schema creation, no runtime activation or ownership takeover.
+ * Requires reviewed InnoDB schema, strict SQL mode, prior writer drain,
+ * and a single managed owner. Never interpret missing rows as proof.
+ */
+#pragma once
+
+#include "DatabaseEnv.h"
+#include "QueryResult.h"
+#include "Field.h"
+#include <optional>
+#include <string>
+#include <limits>
+#include <stdexcept>
+
+namespace Acore::CharacterWriteOrdering
+{
+    struct DurableClaimKey
+    {
+        uint32 guid;
+        uint32 account;
+        std::string token; // Unique, nonzero, uppercase hexadecimal 128-bit claim identity.
+    };
+
+    struct DurableCharacterFence
+    {
+        DurableClaimKey key;
+        uint64 epoch;
+        uint64 revision;
+    };
+
+    class ManagedCharacterAdmissionSql
+    {
+    public:
+        static bool Valid(DurableClaimKey const& key)
+        {
+            return key.guid && key.account && key.token.size()==32 &&
+                key.token.find_first_not_of('0')!=std::string::npos &&
+                key.token.find_first_not_of("0123456789ABCDEF")==std::string::npos;
+        }
+
+        static bool Valid(DurableCharacterFence const& fence)
+        {
+            return Valid(fence.key) && fence.epoch && fence.revision;
+        }
+
+        // Build only. The owner must submit this once through its ordered
+        // dispatcher, after all prior/unmanaged writers have been drained.
+        // A failed/ambiguous result requires exact readback, never takeover.
+        static CharacterDatabaseTransaction BuildClaim(DurableClaimKey const& key)
+        {
+            if (!Valid(key)) throw std::invalid_argument("invalid durable character claim");
+            auto tx=CharacterDatabase.BeginTransaction();
+            // A missing or mismatched character is a hard error (NOT NULL,
+            // positive GUID CHECK), not an empty INSERT SELECT success.
+            tx->Append(StringFormat("INSERT INTO cosmic_character_owner_epoch(guid,account_id,claim_token)"
+                " VALUES (IF(EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={}),{},NULL),{},UNHEX('{}'))",
+                key.guid,key.account,key.guid,key.account,key.token));
+            tx->Append(StringFormat("INSERT INTO cosmic_character_owner_active(guid,account_id,epoch,revision)"
+                " VALUES ({},{},IF(EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={}),NULL,({})),1)",
+                key.guid,key.account,key.guid,EpochSql(key)));
+            return tx;
+        }
+
+        // Exact claim evidence. Empty result, worker failure, another epoch,
+        // a live reservation or a changed revision is not an admission.
+        static QueryCallback ReadClaim(DurableClaimKey const& key)
+        {
+            if (!Valid(key)) throw std::invalid_argument("invalid durable claim readback");
+            return CharacterDatabase.AsyncQuery(StringFormat(
+                "SELECT l.epoch,l.revision,l.guid,l.account_id,HEX(e.claim_token) FROM cosmic_character_owner_active l"
+                " JOIN cosmic_character_owner_epoch e ON e.guid=l.guid AND e.account_id=l.account_id AND e.epoch=l.epoch"
+                " JOIN characters c ON c.guid=l.guid AND c.account=l.account_id"
+                " WHERE l.guid={} AND l.account_id={} AND e.claim_token=UNHEX('{}') AND l.revision=1"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=l.guid)",
+                key.guid,key.account,key.token));
+        }
+
+        static std::optional<DurableCharacterFence> DecodeClaim(DurableClaimKey const& key,QueryResult row)
+        {
+            if (!Valid(key) || !row || row->GetRowCount()!=1) return std::nullopt;
+            auto* fields=row->Fetch();
+            for (unsigned i=0;i<5;++i) if (fields[i].IsNull()) return std::nullopt;
+            auto epoch=fields[0].Get<uint64>(), revision=fields[1].Get<uint64>();
+            if (!epoch || revision!=1 || fields[2].Get<uint32>()!=key.guid ||
+                fields[3].Get<uint32>()!=key.account || fields[4].Get<std::string>()!=key.token) return std::nullopt;
+            return DurableCharacterFence{key,epoch,revision};
+        }
+
+        // Exact current owner predicate for future fenced writer builders.
+        // Must be used in a locked SQL transaction, not as a standalone
+        // authorization to mutate a live Player.
+        static std::string Current(DurableCharacterFence const& fence)
+        {
+            if (!Valid(fence)) throw std::invalid_argument("invalid durable fence");
+            auto const& k=fence.key;
+            return StringFormat("EXISTS (SELECT 1 FROM cosmic_character_owner_active"
+                " WHERE guid={} AND account_id={} AND epoch={} AND epoch=({}) AND revision={})",
+                k.guid,k.account,fence.epoch,EpochSql(k),fence.revision);
+        }
+
+        // Only after authoritative final-save, no outstanding writer, and
+        // owner detachment proof. Not an automatic logout or expiry path.
+        static CharacterDatabaseTransaction BuildRetirement(DurableCharacterFence const& fence,bool drainedAndDetached)
+        {
+            if (!Valid(fence) || !drainedAndDetached) throw std::invalid_argument("incomplete retirement proof");
+            auto const& k=fence.key;
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append(StringFormat("DELETE FROM cosmic_character_owner_active WHERE guid={} AND account_id={}"
+                " AND epoch={} AND epoch=({}) AND revision={}"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={})",
+                k.guid,k.account,fence.epoch,EpochSql(k),fence.revision,k.guid));
+            // A zero-row deletion is a hard failure, including an old
+            // token trying to retire its replacement. Atomic journal.
+            tx->Append(StringFormat("INSERT INTO cosmic_character_owner_release(epoch,guid,account_id,final_revision)"
+                " VALUES ({},{},{},IF(ROW_COUNT()=1,{},NULL))",
+                fence.epoch,k.guid,k.account,fence.revision));
+            return tx;
+        }
+
+        static std::string Retired(DurableCharacterFence const& fence)
+        {
+            if (!Valid(fence)) throw std::invalid_argument("invalid durable fence");
+            auto const& k=fence.key;
+            return StringFormat("EXISTS (SELECT 1 FROM cosmic_character_owner_release t"
+                " JOIN cosmic_character_owner_epoch e ON e.epoch=t.epoch AND e.guid=t.guid AND e.account_id=t.account_id"
+                " WHERE t.epoch={} AND t.guid={} AND t.account_id={} AND t.final_revision={} AND e.claim_token=UNHEX('{}'))"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_active WHERE guid={})"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_epoch WHERE guid={} AND epoch>{})",
+                fence.epoch,k.guid,k.account,fence.revision,k.token,k.guid,k.guid,fence.epoch);
+        }
+    private:
+        static std::string EpochSql(DurableClaimKey const& key)
+        {
+            return StringFormat("SELECT epoch FROM cosmic_character_owner_epoch WHERE guid={} AND account_id={}"
+                " AND claim_token=UNHEX('{}')",key.guid,key.account,key.token);
+        }
+    };
+}

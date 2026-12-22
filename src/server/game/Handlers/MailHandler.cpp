@@ -353,8 +353,17 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
         if (money >= 10 * GOLD)
         {
             CleanStringForMysqlQuery(subject);
-            CharacterDatabase.Execute("INSERT INTO log_money VALUES({}, {}, \"{}\", \"{}\", {}, \"{}\", {}, \"{}\", NOW(), {})",
-                GetAccountId(), player->GetGUID().GetCounter(), player->GetName(), player->GetSession()->GetRemoteAddress(), rc_account, receiver, money, subject, 5);
+            CharacterDatabasePreparedStatement* moneyLog = CharacterDatabase.GetPreparedStatement(CHAR_INS_LOG_MONEY);
+            moneyLog->SetData(0, GetAccountId());
+            moneyLog->SetData(1, player->GetGUID().GetCounter());
+            moneyLog->SetData(2, player->GetName());
+            moneyLog->SetData(3, player->GetSession()->GetRemoteAddress());
+            moneyLog->SetData(4, rc_account);
+            moneyLog->SetData(5, receiver);
+            moneyLog->SetData(6, uint64(money));
+            moneyLog->SetData(7, subject);
+            moneyLog->SetData(8, uint8(5));
+            CharacterDatabase.Execute(moneyLog);
         }
     }
 
@@ -595,8 +604,17 @@ void WorldSession::HandleMailTakeItem(WorldPacket& recvData)
                     }
                     std::string subj = m->subject;
                     CleanStringForMysqlQuery(subj);
-                    CharacterDatabase.Execute("INSERT INTO log_money VALUES({}, {}, \"{}\", \"{}\", {}, \"{}\", {}, \"{}\", NOW(), {})",
-                        GetAccountId(), player->GetGUID().GetCounter(), player->GetName(), player->GetSession()->GetRemoteAddress(), sender_accId, senderName, m->COD, subj, 1);
+                    CharacterDatabasePreparedStatement* moneyLog = CharacterDatabase.GetPreparedStatement(CHAR_INS_LOG_MONEY);
+                    moneyLog->SetData(0, GetAccountId());
+                    moneyLog->SetData(1, player->GetGUID().GetCounter());
+                    moneyLog->SetData(2, player->GetName());
+                    moneyLog->SetData(3, player->GetSession()->GetRemoteAddress());
+                    moneyLog->SetData(4, sender_accId);
+                    moneyLog->SetData(5, senderName);
+                    moneyLog->SetData(6, uint64(m->COD));
+                    moneyLog->SetData(7, subj);
+                    moneyLog->SetData(8, uint8(1));
+                    CharacterDatabase.Execute(moneyLog);
                 }
             }
 

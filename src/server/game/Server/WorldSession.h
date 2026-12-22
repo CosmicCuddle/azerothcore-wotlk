@@ -31,12 +31,22 @@
 #include "Duration.h"
 #include "GossipDef.h"
 #include "QueryHolder.h"
+#include "CharacterLoginSubmission.h"
+#include "CharacterLoadLease.h"
+#include "ManagedSessionAttachment.h"
+#include "ControlledRelogOffer.h"
 #include "Packet.h"
 #include "SharedDefines.h"
 #include "World.h"
+#include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <chrono>
 #include <utility>
+
+namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; }
 
 class Creature;
 class GameObject;
@@ -290,6 +300,12 @@ enum CharterTypes
     ARENA_TEAM_CHARTER_5v5_TYPE                   = 5
 };
 
+// Shared login-query submission API for the matched Playerbots adapter.
+#define COSMIC_SHARED_CHARACTER_LOGIN_QUERY_API_VERSION 2
+#define COSMIC_PROTECTED_SUCCESSOR_LOGIN_API_VERSION 1
+#define COSMIC_ALT_PROGRESSION_WORLD_CALLBACK_API_VERSION 1
+#define COSMIC_MANAGED_SESSION_ATTACHMENT_API_VERSION 1
+
 class LoginQueryHolder : public CharacterDatabaseQueryHolder
 {
 public:
@@ -300,6 +316,12 @@ public:
     bool Initialize();
 
 private:
+    friend class WorldSession;
+    Acore::CharacterWriteOrdering::LoginSubmission _submission;
+    // The callback consumes this only after the exact submission binds.
+    // A cancelled/dropped holder keeps ownership until worker destruction.
+    mutable std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _writeLease;
+    bool _requiresWriteLease=false;
     uint32 _accountId;
     ObjectGuid _guid;
 };
@@ -417,6 +439,9 @@ struct CharacterFactionChangeInfo : public CharacterCustomizeInfo
 protected:
     uint8 Race = 0;
     bool FactionChange = false;
+    // Retain ownership from the initial asynchronous read, never
+    // acquire a new epoch for the returned (possibly stale) result.
+    std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> writeLease;
 };
 
 struct PacketCounter
@@ -698,6 +723,18 @@ public:                                                 // opcodes handlers
     void HandleCharCreateOpcode(WorldPacket& recvPacket);
     void HandlePlayerLoginOpcode(WorldPacket& recvPacket);
     void HandleCharEnum(PreparedQueryResult result);
+    // Common submission boundary for normal and bot character loads.
+    // v2 returns null on refused submission. v1 is retained for older
+    // modules but cannot authorize experimental snapshot delivery.
+    // One trusted module supplies exact retained-payment SQL. Register
+    // during script loading only, before sessions or worker login requests.
+    static bool RegisterProtectedSuccessorProvider(Acore::CharacterWriteOrdering::CharacterLoadLease::SuccessorProvider provider);
+    // Development-only ownership mode is frozen at startup; never
+    // switch live managed/unmanaged Player lifetimes on config reload.
+    static void InitializeProtectedWriteOwnership(bool requested);
+    [[nodiscard]] static bool ProtectedWriteOwnershipEnabled();
+    SQLQueryHolderCallback* TryQueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder);
+    SQLQueryHolderCallback& QueueCharacterLoginQuery(std::shared_ptr<LoginQueryHolder> holder);
     void HandlePlayerLoginFromDB(LoginQueryHolder const& holder);
     void HandlePlayerLoginToCharInWorld(Player* pCurrChar);
     void HandlePlayerLoginToCharOutOfWorld(Player* pCurrChar);
@@ -1224,6 +1261,88 @@ public:                                                 // opcodes handlers
     TransactionCallback& AddTransactionCallback(TransactionCallback&& callback);
     SQLQueryHolderCallback& AddQueryHolderCallback(SQLQueryHolderCallback&& callback);
     void ProcessQueryCallbacks();
+    // Only the normal world manager's current attached human callback
+    // dispatch can establish this local context. Not a durable writer fence.
+    [[nodiscard]] bool IsAltProgressionOwnerCallback(Player const* player) const;
+    // Experimental managed admission, not called by normal login yet.
+    bool BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+        Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
+        bool exclusiveDrainVerified);
+    bool CompleteManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+        Acore::CharacterWriteOrdering::DurableClaimKey const& key,bool initializationWritersCovered,
+        bool exclusiveReferenceWritersVerified=false);
+    [[nodiscard]] bool MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+        Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,Player const* player) const;
+    // Money-only, not a general/transaction-composed or final save. Future
+    // runtime caller must establish writer exclusion and money quiescence.
+    bool SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,uint32 expectedPersistedMoney,bool exclusiveWriterAndMoneyHoldVerified);
+    bool CompleteManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,bool exclusiveWriterAndMoneyHoldVerified);
+
+    // Candidate ordinary full save; not called by autosave/logout until
+    // real writer exclusion, serializer recovery and hook coverage exist.
+    bool SubmitManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,uint32 expectedPersistedMoney,bool allWritersAndOwnerStateHeld);
+    bool CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered);
+
+    // Free reference preference only; the normal admission caller must
+    // independently verify ongoing reference writer coverage. No inference
+    // from a snapshot, config option or mere local coordinator identity.
+#define COSMIC_MANAGED_REFERENCE_SESSION_API_VERSION 6
+    // Separate free preference lane for experimental snapshot characters.
+    bool QueueExclusiveReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*),
+        uint32 requestedReference=0,uint64 authorizationRevision=0);
+    // First eligible Vezrath visit only: persist the implicit automatic
+    // preference if absent. Never overwrite a saved manual/unlinked choice.
+    bool QueueDefaultReferenceInitialization(bool (*eligible)(Player*));
+    // Preview only: acquire a value plan asynchronously from the exact
+    // current owner and preference. Does not reserve, submit or charge.
+    bool QueueManagedReferencePreview(uint8 requestedMode);
+
+#define COSMIC_CONTROLLED_RELOG_OFFER_API_VERSION 1
+    // Read-only until a separately verified payment caller is supplied.
+    // The closure retains an immutable server offer, not a Player pointer.
+    using ControlledOfferReview=std::function<void(Player*)>;
+    uint32 StageControlledRelogOffer(ObjectGuid npc,uint8 service,ControlledOfferReview review);
+    bool ConfirmControlledRelogOffer(ObjectGuid npc,uint8 service,uint32 token);
+    void ClearControlledRelogOffer();
+
+#define COSMIC_CONTROLLED_RELOG_QUOTE_IDENTITY_VERSION 1
+    // Candidate ID becomes durable only on unique journal reservation.
+    // Epoch identifies this attachment; sequence identifies the immutable
+    // confirmed offer inside it. Neither is a DB writer fence.
+    struct ControlledQuoteIdentity
+    {
+        uint64 operationId,sessionEpoch,stateVersion;
+        uint32 guid,account;
+        uint8 service;
+    };
+    std::optional<ControlledQuoteIdentity> AllocateControlledQuoteIdentity(Player* player,uint8 service);
+    bool MatchesControlledQuoteIdentity(Player const* player,ControlledQuoteIdentity const& identity) const;
+
+#define COSMIC_CONTROLLED_RELOG_SAVE_API_VERSION 2
+    // Callbacks may retain immutable server-built purchase values only.
+    // Never capture a Player pointer, gossip index or client-supplied price.
+    enum class ControlledRelogDelivery : uint8 { Refused, Settled, Retained, Uncertain };
+    using ControlledRelogRevalidate=std::function<bool(Player*,uint64)>;
+    using ControlledRelogDeliver=std::function<ControlledRelogDelivery(WorldSession&,uint64,uint32,uint32)>;
+    bool QueueControlledRelogSave(uint64 operationId,ControlledRelogRevalidate revalidate,
+        ControlledRelogDeliver deliver={});
+    bool HasControlledRelogSavePending() const;
+    bool HasVerifiedControlledRelogSave(uint64 operationId,uint32 guid,uint32 account) const;
+    void CancelControlledRelogSave();
+    [[nodiscard]] bool CanRequestManagedReferenceChoice() const { return _managedReferenceWriterCoverage.load(); }
+    // The module supplies a stable, noncapturing policy callback, rechecked
+    // on the exact world-owner callback before submitting the choice.
+    bool QueueManagedReferenceChoice(uint8 requestedMode,bool (*eligible)(Player*));
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> ReadPreparedManagedReferenceChange();
+
+    bool SubmitManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
+        bool exclusiveReferenceWritersVerified);
+    bool CompleteManagedReferenceChange(Acore::CharacterWriteOrdering::ManagedReferenceChange const& plan,
+        bool ownerAndQuoteStateRecovered);
 
     void InitializeSession();
     void InitializeSessionCallback(CharacterDatabaseQueryHolder const& realmHolder, uint32 clientCacheVersion);
@@ -1235,6 +1354,60 @@ public:                                                 // opcodes handlers
     [[nodiscard]] bool IsHeadless() const { return _headless; }
 
 private:
+    friend class WorldSessionMgr;
+    bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
+    bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
+    void ProcessQueryCallbacksInternal(bool fromWorldManager);
+    uint64 _altOwnerAttachmentGeneration = 1;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedSessionToken const> _managedSessionToken;
+    bool QueueManagedReferenceRequest(uint8 requestedMode,bool (*eligible)(Player*));
+    void PollManagedReferenceChoice();
+    std::atomic<bool> _managedReferenceWriterCoverage{false};
+    bool _managedReferencePreviewPending=false;
+    // Value-only request consumed on the manager callback, not a map
+    // callback or an arbitrary async query delivery.
+    struct ExclusiveReferenceChoiceRequest
+    {
+        uint64 generation=0;
+        uint32 guid=0,account=0;
+        uint8 mode=0;
+        bool (*eligible)(Player*)=nullptr;
+        uint32 requestedReference=0;
+        uint64 authorizationRevision=0;
+        bool initializeOnly=false;
+    };
+    ExclusiveReferenceChoiceRequest _exclusiveReferenceChoice;
+    bool _defaultReferenceChecked=false;
+    void PollExclusiveReferenceChoice();
+    enum class ControlledRelogPhase : uint8 { None, Queued, Detaching, WaitingSave, Ready, Quarantined };
+    struct ControlledRelogSaveRequest
+    {
+        ControlledRelogPhase phase=ControlledRelogPhase::None;
+        uint64 operation=0,generation=0;
+        uint32 guid=0,account=0;
+        ControlledRelogRevalidate revalidate;
+        ControlledRelogDeliver deliver;
+        std::optional<Acore::CharacterWriteOrdering::ControlledRelogOffer::Confirmation> confirmation;
+        std::optional<Acore::CharacterWriteOrdering::Fence::Token> writeToken;
+        bool removedFromMap=false;
+        std::optional<TransactionFuture> finalSave;
+        std::optional<TransactionFuture> offlineSave;
+        std::chrono::steady_clock::time_point readyUntil;
+    };
+    ControlledRelogSaveRequest _controlledRelogSave;
+    void PollControlledRelogSave();
+    Acore::CharacterWriteOrdering::ControlledRelogNotice _controlledRelogNotice;
+    void DeliverControlledRelogNotice(Player* player);
+    Acore::CharacterWriteOrdering::ControlledRelogOffer _controlledRelogOffer;
+    ControlledOfferReview _controlledOfferReview;
+    std::optional<Acore::CharacterWriteOrdering::ControlledRelogOffer::Confirmation> _controlledConfirmation;
+    std::optional<ControlledQuoteIdentity> _controlledQuoteIdentity;
+    uint64 _controlledQuoteEpoch=0;
+    bool _controlledQuoteAllocationAttempted=false;
+    void PollControlledRelogOffer();
+    bool _managedReferenceBlockedReported=false;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _submittedManagedReferenceChange;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedReferenceChange const> _preparedManagedReferenceChange;
     QueryCallbackProcessor _queryProcessor;
     AsyncCallbackProcessor<TransactionCallback> _transactionCallbacks;
     AsyncCallbackProcessor<SQLQueryHolderCallback> _queryHolderProcessor;
@@ -1313,6 +1486,7 @@ private:
     time_t _logoutTime;
     bool m_inQueue;                                     // session wait in auth.queue
     bool m_playerLoading;                               // code processed in LoginPlayer
+    Acore::CharacterWriteOrdering::LoginSubmissionOwner _loginSubmissionOwner;
     bool m_playerLogout;                                // code processed in LogoutPlayer
     bool m_playerRecentlyLogout;
     bool m_playerSave;

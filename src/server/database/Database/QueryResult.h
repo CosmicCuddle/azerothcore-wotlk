@@ -104,6 +104,9 @@ public:
     bool NextRow();
     [[nodiscard]] uint64 GetRowCount() const { return m_rowCount; }
     [[nodiscard]] uint32 GetFieldCount() const { return m_fieldCount; }
+    // True only after metadata, storage, binding and every expected row
+    // were successfully buffered without a truncated fetch.
+    [[nodiscard]] bool IsFullyBuffered() const { return m_fullyBuffered; }
 
     [[nodiscard]] Field* Fetch() const;
     Field const& operator[](std::size_t index) const;
@@ -135,6 +138,8 @@ protected:
     uint32 m_fieldCount;
 
 private:
+    bool m_fullyBuffered = false;
+    bool m_truncatedFetch = false;
     MySQLBind* m_rBind;
     MySQLStmt* m_stmt;
     MySQLResult* m_metadataResult;    ///< Field metadata, returned by mysql_stmt_result_metadata

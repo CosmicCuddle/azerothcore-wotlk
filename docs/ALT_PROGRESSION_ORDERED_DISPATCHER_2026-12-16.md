@@ -1,0 +1,16 @@
+# Explicit Core character transaction dispatcher — 2026-12-16
+
+Owner CosmicCuddle. Character Services and Alt Progression, Coordination #61. Isolated source development, not enabled or compiled.
+
+## Implementation
+OrderedCharacterTransactionDispatcher.h connects the previously added multi-key queue to a pool's actual BeginTransaction / AsyncCommitTransaction API and takes ownership of the returned move-only future. CharacterDatabaseOrderedDispatcher.h binds the template to DatabaseWorkerPool<CharacterDatabaseConnection>. There is no global instance, no change to existing pool methods or callers, and no IP feature-version macro. Existing normal DB operation is untouched.
+
+An owner-thread admission supplies a nonzero durable-admission epoch, operation identity, affected key set and lazy SQL-only builder. Duplicate in-flight IDs rejected; failed admission bookkeeping cancels only an undispatched ticket. Dispatch is budgeted and builds once on the owning thread; null, empty, oversized or throwing builder is NeverSubmitted, ambiguous submit/future is MissingAcknowledgement, true callback is Acknowledged. **All three observations hold affected keys until trusted external proof**, including true callback. No timeout or blind retry. Non-reused dispatcher epoch + ticket + operation ID + recovery generation bind recovery and one delivery claim; failed owner-state delivery increments generation and freezes again. No raw Player or SQLOperation pointers retained by dispatcher itself. CloseAdmission prevents new submissions; Drained cannot report true while pending/uncertain/delivering entries exist.
+
+## Evidence and tests
+Deferred fake-pool test covers lazy dispatch, overlapping/multi-key ordering, independent work, false/true acknowledgements held, wrong operation/epoch, stale recovery/delivery, duplicate claims, builder empty/oversized/throw, ambiguous submit exception, close/drain and foreign-thread refusal. No native compilation or test execution. Core API inspected at 8f3cb2b2 / checked-out DB layer 020b2b3c: TransactionCallback publicly owns TransactionFuture std::future<bool>. No claimed executable validation.
+
+## Limits and next integration
+This is a concrete opt-in adapter to existing pool APIs, NOT a production writer fence. AcceptVerifiedOutcome trusts the future durable adapter; must verify real journal/marker, current admission, all effects and durable reservation, never derive proof from the callback alone. Epoch must be supplied by non-reusing durable admission owner. Owner must settle and drain before pool Close; no automatic shutdown/abandon, restart loading or disconnected-session recovery. Statement count limit is not a byte limit; captured builder lifetime and payload bounds remain for review. No ordinary/direct/multi-character writer or login holder routed yet; do not construct on live server. No DB schema/config/DBC change. Next: actual admission/lease and task/lifecycle owner, durable proof/readback, current writer coverage and exact memory reconciliation before exposing purchase calls. Preserve REP and personal XP branches.
+
+Rollback: isolated candidate only; no runtime instances or persistent state to remove. Preserve branches and records.

@@ -18,6 +18,10 @@
 #ifndef SC_SCRIPTMGR_H
 #define SC_SCRIPTMGR_H
 
+// Optional module API: an XP award cap may only reduce the existing maximum.
+#define COSMIC_PLAYER_XP_AWARD_CAP_API_VERSION 1
+
+#include "AltProgressionNaturalOrigin.h"
 #include "AchievementMgr.h"
 #include "ArenaTeam.h"
 #include "AuctionHouseMgr.h"
@@ -321,6 +325,11 @@ public: /* PlayerScript */
     bool OnPlayerCanLearnTalent(Player* player, TalentEntry const* talent, uint32 rank);
     void OnPlayerAfterSpecSlotChanged(Player* player, uint8 newSlot);
     void OnPlayerMoneyChanged(Player* player, int32& amount);
+    // Read-only diagnostic of the actual registered money hook dispatch
+    // list. Call only during normal server lifetime, never during unload.
+    // Registration is not evidence that the virtual hook is overridden.
+#define COSMIC_MONEY_HOOK_INSPECTION_API_VERSION 1
+    [[nodiscard]] bool InspectPlayerMoneyChangeHooks(std::vector<std::string>& names) const;
     void OnPlayerBeforeLootMoney(Player* player, Loot* loot);
     void OnPlayerBeforeSendLoot(Player* player, ObjectGuid lootGuid, Loot* loot);
     void OnPlayerGiveXP(Player* player, uint32& amount, Unit* victim, uint8 xpSource);
@@ -387,6 +396,7 @@ public: /* PlayerScript */
     void OnPlayerGroupRollRewardItem(Player* player, Item* item, uint32 count, RollVote voteType, Roll* roll);
     bool OnPlayerBeforeOpenItem(Player* player, Item* item);
     bool OnPlayerBeforeQuestComplete(Player* player, uint32 quest_id);
+    bool OnPlayerCanRewardQuest(Player* player, Quest const* quest, bool notify);
     void OnPlayerQuestComputeXP(Player* player, Quest const* quest, uint32& xpValue);
     void OnPlayerBeforeDurabilityRepair(Player* player, ObjectGuid npcGUID, ObjectGuid itemGUID, float& discountMod, uint8 guildBank);
     void OnPlayerBeforeBuyItemFromVendor(Player* player, ObjectGuid vendorguid, uint32 vendorslot, uint32& item, uint8 count, uint8 bag, uint8 slot);
@@ -401,6 +411,7 @@ public: /* PlayerScript */
     void OnPlayerFirstLogin(Player* player);
     void OnPlayerSetMaxLevel(Player* player, uint32& maxPlayerLevel);
     void OnPlayerCompleteQuest(Player* player, Quest const* quest);
+    void OnPlayerAltNaturalOriginObservation(Player* player, Acore::AltProgressionNaturalOrigin::Observation const& observation);
     void OnPlayerBattlegroundDesertion(Player* player, BattlegroundDesertionType const desertionType);
     bool OnPlayerCanJoinInBattlegroundQueue(Player* player, ObjectGuid BattlemasterGuid, BattlegroundTypeId BGTypeID, uint8 joinAsGroup, GroupJoinBattlegroundResult& err);
     bool OnPlayerShouldBeRewardedWithMoneyInsteadOfExp(Player* player);
@@ -494,6 +505,8 @@ public: /* PlayerScript */
     void OnPlayerGetReputationPriceDiscount(Player const* player, FactionTemplateEntry const* factionTemplate, float& discount);
     void OnPlayerLearnTaxiNode(Player const* player, uint32 nodeId);
     void OnPlayerBeforeGetLevelForXPGain(Player const* player, uint8& level);
+    uint32 GetPlayerXPAwardLevelCap(Player* player, uint32 maxLevel);
+    uint32 GetPlayerPersonalCapQuestMoney(Player* player, Quest const* quest);
     void OnPlayerAfterTakeItemFromMail(Player* player, Item* item, uint32 count);
     bool OnPlayerCanLearnSpell(Player* player, uint32 spellId);
     bool OnPlayerCanResetLearnedSpell(Player const* player, uint32 spellId);

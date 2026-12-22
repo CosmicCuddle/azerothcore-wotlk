@@ -18,7 +18,14 @@
 #ifndef _PLAYER_H
 #define _PLAYER_H
 
+#include "AltProgressionNaturalOrigin.h"
 #include "ArenaTeam.h"
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+#include "AltProgressionRewardDirtySnapshot.h"
+#include "AltProgressionTrustedSaveSql.h"
+namespace Acore::AltProgressionTrustedSave { struct NativeSourceMarkerSave; }
+namespace Acore::AltProgressionRewardDirty { struct SettlementResult; }
+#endif
 #include "Battleground.h"
 #include "CharmInfo.h"
 #include "CharacterCache.h"
@@ -44,6 +51,13 @@
 #include <set>
 #include <string>
 #include <vector>
+
+namespace Acore::CharacterWriteOrdering
+{
+    class ManagedCharacterCoordinator;
+    struct DurableCharacterFence;
+    struct ManagedMoneySave;
+}
 
 struct CreatureTemplate;
 struct Mail;
@@ -1084,7 +1098,13 @@ struct PendingSpellCastRequest
 
 class Player : public Unit, public GridObject<Player>
 {
+    // First member: keep ownership through the destructor's save hooks
+    // and other member destruction, not merely while a session is attached.
+    std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _characterWriteLease;
     friend class WorldSession;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    friend class KillRewarder;
+#endif
     friend class CinematicMgr;
     friend void Item::AddToUpdateQueueOf(Player* player);
     friend void Item::RemoveFromUpdateQueueOf(Player* player);
@@ -1464,6 +1484,9 @@ public:
     void CompleteQuest(uint32 quest_id);
     void IncompleteQuest(uint32 quest_id);
     void RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, bool announce = true, bool isLFGReward = false);
+    // Explicit immediate path only; never certifies objective history.
+    void RewardQuestWithOrigin(Quest const* quest, uint32 reward, Object* questGiver, bool announce, bool isLFGReward,
+        Acore::AltProgressionNaturalOrigin::Path origin);
     void SetRewardedQuest(uint32 quest_id);
     void FailQuest(uint32 quest_id);
     void FailQuestsOnDeath();
@@ -1602,8 +1625,22 @@ public:
 
     void SaveToDB(bool create, bool logout);
     void SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logout);
+    // Preparation only: consumes dirty state, calls existing save hooks and
+    // may submit independent pet work. None of these outcomes proves a commit.
+    enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave };
+    enum class QuestSaveDirtyHandling { LegacyConsume, RetainPending };
+    // RetainPending preserves quest dirty state only; other serializers and
+    // hooks still require recovery coverage before managed full-save use.
+    [[nodiscard]] FullSavePreparation PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout,
+        QuestSaveDirtyHandling questDirtyHandling = QuestSaveDirtyHandling::LegacyConsume);
     void SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans);                    // fast save function for item/money cheating preventing
     void SaveGoldToDB(CharacterDatabaseTransaction trans);
+    // Capture the exact Player-owned epoch on an individual statement.
+    void BindCharacterWriteToken(CharacterDatabasePreparedStatement* stmt) const;
+    // Candidate money-only capture, not a replacement for existing save calls.
+    [[nodiscard]] bool CaptureManagedMoneySave(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+        Acore::CharacterWriteOrdering::DurableCharacterFence const& fence, uint64 saveId,
+        uint32 expectedPersistedMoney,Acore::CharacterWriteOrdering::ManagedMoneySave& result) const;
     void _SaveSkills(CharacterDatabaseTransaction trans);
 
     static void Customize(CharacterCustomizeInfo const* customizeInfo, CharacterDatabaseTransaction trans);
@@ -1611,6 +1648,10 @@ public:
     static void SavePositionInDB(WorldLocation const& loc, uint16 zoneId, ObjectGuid guid, CharacterDatabaseTransaction trans);
 
     static void DeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool updateRealmChars, bool deleteFinally);
+    // True means the existing deletion workflow submitted its writes,
+    // not a durable database commit acknowledgement.
+    static bool TryDeleteFromDB(ObjectGuid::LowType lowGuid, uint32 accountId, bool updateRealmChars, bool deleteFinally,
+        std::function<void()> const& beforeDelete={});
     static void DeleteOldCharacters();
     static void DeleteOldCharacters(uint32 keepDays);
 
@@ -2684,6 +2725,29 @@ public:
     std::string GetPlayerName();
 
     // Settings
+    // Original bytes from the login holder, not a live entitlement or proof
+    // of an ordered snapshot. False includes absent, disabled, failed, or
+    // ambiguous load; never commission a missing receipt from this result.
+    [[nodiscard]] bool TryGetLoginPaidExpansionReceipt(std::string& raw) const;
+
+    // Development seam: read only the existing paid receipt cache. Never
+    // create missing rows, repair malformed data or change login evidence.
+#define COSMIC_CACHED_PAID_EXPANSION_RECEIPT_API_VERSION 4
+    [[nodiscard]] bool TryGetCachedPaidExpansionReceipt(std::string& raw) const;
+    // Experimental snapshot provenance only, NOT durable admission.
+    // The initial receipt is consumable once; rebind/worldport must not
+    // reapply historical login bytes after the live cache changes.
+    [[nodiscard]] bool HasPaidExpansionSnapshotLoad() const { return m_paidExpansionSnapshotLoad; }
+    [[nodiscard]] bool TakePaidExpansionSnapshotReceipt(std::string& raw, bool& captured);
+    // Owner-context-only reconciliation of an already durably written
+    // receipt. Caller must validate the IP ledger and hold all writers.
+    // No database write, row creation or change to login evidence.
+    [[nodiscard]] bool ReplaceCachedPaidExpansionReceipt(std::string const& expected,
+        std::string const& replacement);
+    // Pending event observations, not authoritative earned progression.
+#define COSMIC_ALT_OBSERVATION_SETTINGS_API_VERSION 1
+    [[nodiscard]] bool RecordAltProgressionObservation(bool questEvent, uint8 stage, uint32 eventId);
+    [[nodiscard]] bool CaptureAltProgressionObservations(std::string& boss,std::string& quest) const;
     [[nodiscard]] PlayerSetting GetPlayerSetting(std::string const& source, uint32 index);
     void UpdatePlayerSetting(std::string const& source, uint32 index, uint32 value);
     [[nodiscard]] bool HasPlrTrialDialogue(uint32 questId) const;
@@ -2826,6 +2890,13 @@ protected:
     void _SaveWeeklyQuestStatus(CharacterDatabaseTransaction trans);
     void _SaveMonthlyQuestStatus(CharacterDatabaseTransaction trans);
     void _SaveSeasonalQuestStatus(CharacterDatabaseTransaction trans);
+    // Append only; never submit an independent transaction or clear pending
+    // quest state when RetainPending is requested.
+    void AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
+    void AppendDailyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
+    void AppendWeeklyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
+    void AppendSeasonalQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
+    void AppendMonthlyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
     void _SaveSpells(CharacterDatabaseTransaction trans);
     void _SaveEquipmentSets(CharacterDatabaseTransaction trans);
     void _SaveEntryPoint(CharacterDatabaseTransaction trans);
@@ -2834,7 +2905,7 @@ protected:
     void _SaveStats(CharacterDatabaseTransaction trans);
     void _SaveCharacter(bool create, CharacterDatabaseTransaction trans);
     void _SaveInstanceTimeRestrictions(CharacterDatabaseTransaction trans);
-    void _SavePlayerSettings(CharacterDatabaseTransaction trans);
+    void _SavePlayerSettings(CharacterDatabaseTransaction trans, bool create);
     void UpdateAdditionalSaves(uint32 p_time);
 
     /*********************************************************/
@@ -2879,6 +2950,42 @@ protected:
 
     RewardedQuestSet m_RewardedQuests;
     QuestStatusSaveMap m_RewardedQuestsSave;
+#ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
+    // Isolated native adapter, no public provenance/settlement entry point.
+    // The tracker is never rebound to a successor or reconstructed after
+    // a tracking failure. Ordinary reward saving is unchanged.
+    std::unique_ptr<Acore::AltProgressionRewardDirty::Tracker> _altRewardDirty;
+    bool _altRewardTrackingFailed=false;
+    // Only the validated client reward handler (WorldSession friend)
+    // enters this synchronous native scope. Never extend the payment
+    // OwnerCallbackContext or infer authority from an arbitrary script.
+    struct AltNativeQuestTurnIn
+    {
+        Acore::AltProgressionRewardDirty::Owner owner;
+        uint32 quest=0;
+        uint64 giver=0;
+        bool preSave=false, observed=false;
+    };
+    std::optional<AltNativeQuestTurnIn> _altNativeQuest;
+    Acore::AltProgressionNaturalOrigin::NokhorTrail _altNokhorTrail;
+    std::optional<IndividualProgressionNokhorRouteRead::PreAccept> _altNokhorPreAccept;
+    std::optional<Acore::AltProgressionTrustedSave::RecipientStart> _altNokhorCandidate;
+    std::optional<IndividualProgressionNokhorRouteRead::PreAccept> CaptureAltNokhorPreAccept() const;
+    void ObserveAltNokhorAccept(Acore::AltProgressionNaturalOrigin::Observation const& observation,
+        std::optional<IndividualProgressionNokhorRouteRead::PreAccept> original);
+    void ResetAltNokhorTrail();
+    void ObserveAltNokhorCredit(Acore::AltProgressionNaturalOrigin::Observation const& observation);
+    void InvalidateAltNokhorRoute(uint32 quest);
+    bool AltNokhorPrerequisitesPresent() const;
+    void RewardQuestFromValidatedClient(Quest const* quest,uint32 reward,Object* giver);
+    bool IsAltNativeQuestOwner() const;
+    void ObserveAltNativeQuestBeforeSave(Acore::AltProgressionNaturalOrigin::Observation const& observation);
+    Acore::AltProgressionRewardDirty::Owner AltRewardOwner() const;
+    void TrackAltRewardMutation(uint32 questId,bool insertion);
+    void ForgetAltRewardLegacyConsumption();
+    Acore::AltProgressionRewardDirty::SettlementResult SettleAltNativeRewards(
+        Acore::AltProgressionTrustedSave::NativeSourceMarkerSave const& request);
+#endif
     void SendQuestGiverStatusMultiple();
 
     SkillStatusMap mSkillStatus;
@@ -3099,6 +3206,22 @@ private:
     // A paid-expansion RAW settings row was malformed at login. Block even
     // implicit GetPlayerSetting zero-initialisation until a reviewed repair.
     bool m_preserveMalformedPaidSettingsRow = false;
+    bool m_preserveMalformedAltObservation = false;
+    // Fresh callbacks only; never populated from loaded observation rows.
+    struct FreshAltObservation
+    {
+        uint32 account;
+        uint8 stage,kind;
+        uint32 id;
+        uint64 observedAt;
+    };
+    std::vector<FreshAltObservation> m_freshAltObservations;
+    bool m_altObservationSchemaChecked=false;
+    bool m_altObservationSchemaPresent=false;
+    bool m_loginPaidExpansionReceiptCaptured = false;
+    bool m_paidExpansionSnapshotLoad = false;
+    bool m_paidExpansionSnapshotReceiptTaken = false;
+    std::string m_loginPaidExpansionReceipt;
 
     Seconds m_creationTime;
 
