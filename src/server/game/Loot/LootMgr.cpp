@@ -588,6 +588,7 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
     // All checks precede mutation; rejected or absent offers retain the original processor.
     _deathLootOverflow.Reset();
     uint8 replacedGroup = 0;
+    uint32 ordinaryRare = 0;
     std::vector<LootStoreItem const*> fixedRateRows;
     if (creatureDeath && &store == &LootTemplates_Creature && lootSource)
     {
@@ -641,6 +642,18 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
                 };
                 if (!Acore::LootPolicy::ValidateCreatureDeathFixedRates(offers, checkFixedItem, checkFixedRows))
                     fixedRateRows.clear();
+                else if (uint32 id = offers.front().ordinaryRare)
+                {
+                    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
+                    if (proto && (proto->Class == ITEM_CLASS_WEAPON || proto->Class == ITEM_CLASS_ARMOR) &&
+                        proto->Quality == ITEM_QUALITY_RARE && proto->Bonding == BIND_WHEN_EQUIPPED &&
+                        proto->GetMaxStackSize() == 1 && !proto->StartQuest &&
+                        !proto->RandomProperty && !proto->RandomSuffix &&
+                        !proto->HasFlag(ITEM_FLAG_MULTI_DROP) &&
+                        !sDisableMgr->IsDisabledFor(DISABLE_TYPE_LOOT, id, nullptr) &&
+                        tab->HasDisjointLootClosure(LootIdSet{id}))
+                        ordinaryRare = id;
+                }
             }
         }
     }
@@ -648,6 +661,14 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
     // Dedicated items take capacity first; native incidental and quest rolls follow.
     tab->Process(*this, store, lootMode, lootOwner, 0, true, replacedGroup,
         fixedRateRows.empty() ? nullptr : &fixedRateRows);
+
+    // Ordinary rare bonus follows native loot: never displace existing loot
+    // or use a direct-to-character delivery path. Native capacity still applies.
+    if (ordinaryRare)
+    {
+        _deathLootOverflow.Begin();
+        AddItem(LootStoreItem(ordinaryRare, 0, 100.0f, false, lootMode, 0, 1, 1));
+    }
 
     sScriptMgr->OnAfterLootTemplateProcess(this, tab, store, lootOwner, personal, noEmptyError, lootMode);
 
