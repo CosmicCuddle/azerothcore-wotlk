@@ -2,6 +2,8 @@
 // Never run against production. Original owner and Challenge holds are
 // intentionally retained when the disposable process exits.
 #include "ManagedCharacterCoordinator.h"
+#include "SharedServiceAdmissionFixtureSql.h"
+#include "IndividualProgressionManagedPurchaseSql.h"
 #include "MySQLThreading.h"
 #include <cassert>
 #include <charconv>
@@ -131,6 +133,59 @@ static void Test(C& c,uint32 guid,uint32 account,uint32 item,uint64 attempt,
     assert(!c.BeginRetirement(key,attempt+8000,true));
     assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
 }
+// Test actual reservation builders in an exclusive disposable fixture.
+// Not a runtime admission route or real player; no service effects.
+static void CrossAdmission(uint32 guid,uint32 account,uint32 item,uint64 attempt,int order)
+{
+    namespace M=IndividualProgressionManagedPurchase;
+    namespace P=IndividualProgressionAltPurchase;
+    using A=SharedServiceAdmissionFixtureSql;
+    DurableClaimKey key{guid,account,guid==45?"44444444444444444444444444444444":
+        guid==46?"55555555555555555555555555555555":"66666666666666666666666666666666"};
+    auto commit=[](CharacterDatabaseTransaction tx)
+    { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
+    assert(commit(ManagedCharacterAdmissionSql::BuildClaim(key)));
+    auto row=CharacterDatabase.Query("SELECT epoch FROM cosmic_character_owner_active WHERE guid={}",guid);
+    assert(row && row->GetRowCount()==1);
+    DurableCharacterFence f{key,row->Fetch()[0].Get<uint64>(),1};
+    ManagedRepairFixture repair{f,attempt,999,20,item,1234,1000000,250,0,100,15};
+    M::Plan purchase{f,{attempt+1000,guid,account,f.epoch,P::Service::Travel,0,0,0,42,1,1,1,
+        IndividualProgressionAltTravel::CostCopper},{guid,account,1000000,0,0,0,false,""},1800000000};
+    assert(S::Valid(repair) && M::Valid(purchase));
+    assert(Predicate(ManagedCharacterAdmissionSql::Current(f)+" AND "+A::ClearChallenge(guid)+" AND "+S::ClearPurchase(repair)));
+    bool r=false,p=false;
+    if (order==0)
+    {
+        r=commit(A::ReserveRepair(repair));
+        assert(r);
+        p=commit(M::ReserveSharedAdmissionFixture(purchase));
+        assert(!p);
+    }
+    else if (order==1)
+    {
+        p=commit(M::ReserveSharedAdmissionFixture(purchase));
+        assert(p);
+        auto updated=repair; ++updated.fence.revision; // exact new fence, not merely stale revision rejection
+        r=commit(A::ReserveRepair(updated));
+        assert(!r);
+    }
+    else
+    {
+        auto first=CharacterDatabase.AsyncCommitTransactionOnce(A::ReserveRepair(repair));
+        auto second=CharacterDatabase.AsyncCommitTransactionOnce(M::ReserveSharedAdmissionFixture(purchase));
+        r=first.m_future.get(); p=second.m_future.get();
+        assert(r!=p);
+    }
+    if (r)
+        assert(Predicate(A::ReservedRepair(repair)));
+    else
+        assert(Predicate(M::Reserved(purchase)+" AND "+A::ClearChallenge(guid)));
+    assert(Predicate(S::ExactImage(repair,false)));
+    assert(Predicate(Acore::StringFormat(
+        "(SELECT COUNT(*) FROM repair_fixture_receipt WHERE attempt_id={})=0",attempt)));
+    std::printf("PASS cross-service reservation order %d: Challenge=%d IP=%d; exact exclusive hold, unchanged money/item\n",order,int(r),int(p));
+}
+
 int main(int argc,char** argv)
 {
     if (argc!=2 || !Safe(argv[1]) ||
@@ -158,6 +213,11 @@ int main(int argc,char** argv)
         // All held states intentionally survive as durable evidence;
         // no worldserver, no real Player or session recovered, no release.
     }
+    // Independent reservation-only test owners. Existing fixture holds
+    // were checked before entering this extension; never clear them.
+    CrossAdmission(45,10,904,103,0);
+    CrossAdmission(46,11,905,104,1);
+    CrossAdmission(47,12,906,105,2);
     CharacterDatabase.Close(); MySQL::Library_End();
     std::puts("PASS real native coordinator fixture, with exclusive disposable writer assumption; no gameplay or release");
 }
