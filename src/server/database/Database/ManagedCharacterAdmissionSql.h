@@ -45,36 +45,53 @@ namespace Acore::CharacterWriteOrdering
             return Valid(fence.key) && fence.epoch && fence.revision;
         }
 
+        // Explicit shared fixture only: check both representations of the
+        // original Challenge journal. Missing schema is a SQL failure,
+        // never a silently omitted guard. Existing IP slot stays mandatory.
+        static std::string ClearSharedChallengeHold(uint32 guid)
+        {
+            if (!guid) throw std::invalid_argument("invalid shared owner");
+            return StringFormat("NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE open_guid={})"
+                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={} AND resolution=0)",guid,guid);
+        }
+
         // Build only. The owner must submit this once through its ordered
         // dispatcher, after all prior/unmanaged writers have been drained.
         // A failed/ambiguous result requires exact readback, never takeover.
-        static CharacterDatabaseTransaction BuildClaim(DurableClaimKey const& key)
+        static CharacterDatabaseTransaction BuildClaim(DurableClaimKey const& key,bool sharedAdmissionFixture=false)
         {
             if (!Valid(key)) throw std::invalid_argument("invalid durable character claim");
             auto tx=CharacterDatabase.BeginTransaction();
             // A missing or mismatched character is a hard error (NOT NULL,
             // positive GUID CHECK), not an empty INSERT SELECT success.
+            auto const characterGuard=sharedAdmissionFixture?std::string(" AND deleteDate IS NULL"):std::string{};
             tx->Append(StringFormat("INSERT INTO cosmic_character_owner_epoch(guid,account_id,claim_token)"
-                " VALUES (IF(EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={}),{},NULL),{},UNHEX('{}'))",
-                key.guid,key.account,key.guid,key.account,key.token));
+                " VALUES (IF(EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={}{}),{},NULL),{},UNHEX('{}'))",
+                key.guid,key.account,characterGuard,key.guid,key.account,key.token));
+            auto const sharedGuard=sharedAdmissionFixture?
+                " AND "+ClearSharedChallengeHold(key.guid):std::string{};
+            // The existing unique owner row is acquired in this same
+            // transaction; failed hold/identity checks roll back the epoch.
             tx->Append(StringFormat("INSERT INTO cosmic_character_owner_active(guid,account_id,epoch,revision)"
-                " VALUES ({},{},IF(EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={}),NULL,({})),1)",
-                key.guid,key.account,key.guid,EpochSql(key)));
+                " VALUES ({},{},IF(NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={}){},({}),NULL),1)",
+                key.guid,key.account,key.guid,sharedGuard,EpochSql(key)));
             return tx;
         }
 
         // Exact claim evidence. Empty result, worker failure, another epoch,
         // a live reservation or a changed revision is not an admission.
-        static QueryCallback ReadClaim(DurableClaimKey const& key)
+        static QueryCallback ReadClaim(DurableClaimKey const& key,bool sharedAdmissionFixture=false)
         {
             if (!Valid(key)) throw std::invalid_argument("invalid durable claim readback");
+            auto const sharedGuard=sharedAdmissionFixture?
+                " AND c.deleteDate IS NULL AND "+ClearSharedChallengeHold(key.guid):std::string{};
             return CharacterDatabase.AsyncQuery(StringFormat(
                 "SELECT l.epoch,l.revision,l.guid,l.account_id,HEX(e.claim_token) FROM cosmic_character_owner_active l"
                 " JOIN cosmic_character_owner_epoch e ON e.guid=l.guid AND e.account_id=l.account_id AND e.epoch=l.epoch"
                 " JOIN characters c ON c.guid=l.guid AND c.account=l.account_id"
                 " WHERE l.guid={} AND l.account_id={} AND e.claim_token=UNHEX('{}') AND l.revision=1"
-                " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=l.guid)",
-                key.guid,key.account,key.token));
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=l.guid){}",
+                key.guid,key.account,key.token,sharedGuard));
         }
 
         static std::optional<DurableCharacterFence> DecodeClaim(DurableClaimKey const& key,QueryResult row)

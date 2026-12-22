@@ -44,14 +44,14 @@ namespace Acore::CharacterWriteOrdering
         // catalogue for this key. Caller owns that validation and prior
         // writer drain. No session/Player pointer is retained.
         bool BeginAdmission(DurableClaimKey key,uint64 operation,Holder holder,bool exclusiveDrainVerified,
-            std::optional<ManagedSessionAttachment> session=std::nullopt)
+            std::optional<ManagedSessionAttachment> session=std::nullopt,bool sharedAdmissionFixture=false)
         {
             if (!OnOwner() || _pumping || !exclusiveDrainVerified || !holder ||
                 !ManagedCharacterAdmissionSql::Valid(key) || !operation ||
                 _entries.size()>=_limit || _entries.count(key.guid) ||
                 holder->GetBufferStatus()!=QueryHolderBufferStatus::NotChecked ||
                 (session && (!session->Valid() || session->generation>=std::numeric_limits<uint64>::max()-1))) return false;
-            auto tx=ManagedCharacterAdmissionSql::BuildClaim(key);
+            auto tx=ManagedCharacterAdmissionSql::BuildClaim(key,sharedAdmissionFixture);
             auto guid=key.guid;
             auto [it,inserted]=_entries.try_emplace(guid);
             if (!inserted) return false;
@@ -59,6 +59,7 @@ namespace Acore::CharacterWriteOrdering
             e.key=std::move(key);
             e.holder=std::move(holder);
             e.session=std::move(session);
+            e.sharedAdmissionFixture=sharedAdmissionFixture;
             auto permit=_dispatcher.TryReserveAdmissionPreparation(guid,operation);
             if (!permit) { _entries.erase(it); return false; }
             e.ticket=permit->ticket;
@@ -121,7 +122,7 @@ namespace Acore::CharacterWriteOrdering
             std::optional<ManagedSessionAttachment> session=std::nullopt)
         {
             auto* e=FindKey(key);
-            if (!e || e->state!=State::Ready || !e->snapshotTaken || !e->snapshotDelivery ||
+            if (!e || e->sharedAdmissionFixture || e->state!=State::Ready || !e->snapshotTaken || !e->snapshotDelivery ||
                 !exactPlayerAttached || !initializationWritersCovered || bool(e->session)!=bool(session) ||
                 (session && !e->session->IsNext(*session))) return false;
             if (!_leases.ConfirmPlayerAttached(e->snapshot,true,true) ||
@@ -581,6 +582,9 @@ namespace Acore::CharacterWriteOrdering
             BoundLoginSnapshot binding;
             std::optional<SnapshotDelivery> snapshotDelivery;
             bool snapshotTaken=false;
+            // Test-only claim/readback/snapshot boundary. No attachment or
+            // service execution/release authorised by this mode.
+            bool sharedAdmissionFixture=false;
             std::optional<PreparationPermit> purchasePermit;
             std::optional<PurchaseSql> purchase;
             std::optional<MutationOutcome> purchaseOutcome;
@@ -735,12 +739,14 @@ namespace Acore::CharacterWriteOrdering
                 case State::Claim:
                 {
                     if (!request) return;
+                    if (e.sharedAdmissionFixture && request->observation!=Observation::Acknowledged)
+                    { e.state=State::Blocked; return; }
                     e.claimResult=std::make_shared<std::optional<DurableCharacterFence>>();
                     auto result=e.claimResult;
-                    if (!_dispatcher.StartPurchaseReadback(*request,PurchasePhaseProof::AdmissionClaimVerified,[key=e.key,result]
+                    if (!_dispatcher.StartPurchaseReadback(*request,PurchasePhaseProof::AdmissionClaimVerified,[key=e.key,result,shared=e.sharedAdmissionFixture]
                     {
                         auto done=std::make_shared<std::optional<bool>>();
-                        auto cb=std::make_shared<QueryCallback>(A::ReadClaim(key));
+                        auto cb=std::make_shared<QueryCallback>(A::ReadClaim(key,shared));
                         cb->WithCallback([key,result,done](QueryResult row)
                         { *result=A::DecodeClaim(key,std::move(row)); *done=bool(*result); });
                         return [cb,done]() -> std::optional<bool> { cb->InvokeIfReady(); return *done; };
@@ -768,8 +774,10 @@ namespace Acore::CharacterWriteOrdering
                     if (!request) return;
                     if (request->observation!=Observation::SnapshotFutureReady || !e.holder->HasCompletedReadOnlySnapshot())
                     { e.state=State::Blocked; return; }
-                    StartProof(e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}) AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={}),1,0)",
-                        A::Current(*e.fence),e.key.guid)),State::SnapshotProof);
+                    StartProof(e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}) AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={}){},1,0)",
+                        A::Current(*e.fence),e.key.guid,e.sharedAdmissionFixture?
+                        " AND "+A::ClearSharedChallengeHold(e.key.guid)+" AND "+StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL)",e.key.guid,e.key.account):
+                        std::string{})),State::SnapshotProof);
                     return;
                 case State::SnapshotProof:
                     if (!request || !PollProof(e)) return;
