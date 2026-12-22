@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 028a33a80a60189f89dca8ff5c2af9c2afd1402b
+test "$(git -C core rev-parse HEAD)" = 6f293db6b0096fe4e0b5d0e2c24adcc15f3d5d0d
 test "$(git -C ip rev-parse HEAD)" = 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
