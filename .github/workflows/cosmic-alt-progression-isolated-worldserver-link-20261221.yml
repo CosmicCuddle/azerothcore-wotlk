@@ -15,10 +15,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
-      PIN_CORE: f6ad537ae65b24fce5e20827356181b870cfcb6b
+      PIN_CORE: 527175e6a95668fe18000e3592c0c0606a7aec53
       PIN_IP: 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
-      PIN_CS: 16784aef1d209d168d611310235b5d2c5320ad55
-      PIN_PB: 92ee44fea1d9ad9cfe53ed5c40ea829529d9b531
+      PIN_CS: e152c2b02b0b4edb15943215d74aa870deee6ecc
+      PIN_PB: 01879fc14136eb7e922d80d90ce9cf7916038b7a
     steps:
       - name: Verify hosted-only scope before checkout
         shell: bash
@@ -30,7 +30,7 @@ jobs:
       - name: Checkout exact Core
         uses: actions/checkout@v4
         with:
-          ref: f6ad537ae65b24fce5e20827356181b870cfcb6b
+          ref: 527175e6a95668fe18000e3592c0c0606a7aec53
           path: core
           persist-credentials: false
       - name: Checkout exact Individual Progression
@@ -44,14 +44,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-character-services
-          ref: 16784aef1d209d168d611310235b5d2c5320ad55
+          ref: e152c2b02b0b4edb15943215d74aa870deee6ecc
           path: cs
           persist-credentials: false
       - name: Checkout exact Playerbots
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-playerbots
-          ref: 92ee44fea1d9ad9cfe53ed5c40ea829529d9b531
+          ref: 01879fc14136eb7e922d80d90ce9cf7916038b7a
           path: pb
           persist-credentials: false
       - name: Verify immutable source revisions and dependencies
