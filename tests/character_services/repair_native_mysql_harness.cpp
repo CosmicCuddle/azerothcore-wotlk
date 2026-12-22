@@ -321,11 +321,68 @@ static void ObserveRepairIntentRestart()
     std::puts("PASS fresh process reconstructs exact stored intent and distinguishes committed/reserved/changed image without release");
 }
 
+static void RepairIntentCoordinatorCases()
+{
+    using O=RepairIntentObservation;
+    C c(97503);
+    for (uint32 guid=56;guid<=57;++guid)
+    {
+        uint32 account=guid-35;
+        uint64 attempt=guid+200;
+        DurableClaimKey key{guid,account,guid==56?"C1111111111111111111111111111111":"C2222222222222222222222222222222"};
+        ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
+        ManagedSessionAttachment other{std::make_shared<ManagedSessionToken const>(),2};
+        auto attached=initial; ++attached.generation;
+        assert(c.BeginAdmission(key,attempt+1000,Holder(guid),true,initial));
+        Wait(c,guid,C::State::Ready);
+        assert(c.TakeReadySnapshot(key,initial));
+        assert(c.ConfirmAttachment(key,true,true,attached)); // synthetic owner only
+        auto f=c.BeginRepairFixture(key,attempt,attached,true,true);
+        assert(f && f->revision==1);
+        ManagedRepairFixture p{*f,attempt,999,20,guid+860,1234,1000,250,0,100,15};
+        assert(c.MatchesRepairFixturePreparation(p));
+        assert(!c.DecideReservedRepairFixture(p,attached,true));
+        assert(!c.SubmitRepairFixture(p,other));
+        assert(c.SubmitRepairFixture(p,attached));
+        Wait(c,guid,C::State::RepairIntentReserved);
+        assert(InspectRepairIntentFixture(attempt,guid,account)==O::ReservedPreimage);
+        auto changed=p; ++changed.maximum;
+        assert(!c.MatchesReservedRepairFixture(changed,attached));
+        assert(!c.DecideReservedRepairFixture(changed,attached,true));
+        assert(!c.DecideReservedRepairFixture(p,other,true));
+        assert(!c.SubmitRepairFixture(p,attached));
+        assert(!c.BeginMoneySave(key,attempt+2000) && !c.BeginPurchase(key,attempt+3000));
+        assert(!c.BeginRetirement(key,attempt+4000,true));
+        if (guid==56)
+        {
+            assert(c.DecideReservedRepairFixture(p,attached,true)); // synthetic coverage/preimage decision
+            assert(!c.DecideReservedRepairFixture(p,attached,true));
+            Wait(c,guid,C::State::RepairFixtureHeld);
+            assert(InspectRepairIntentFixture(attempt,guid,account)==O::CommittedPostimage);
+            assert(c.ClaimRepairFixtureReconciliation(p,attached));
+            assert(c.FinishRepairFixtureReconciliationHeld(p,attached,true));
+            assert(c.Status(guid)==C::State::RepairFixtureReconciledHeld);
+            assert(!c.ClaimRepairFixtureReconciliation(p,attached));
+        }
+        else
+        {
+            assert(!c.DecideReservedRepairFixture(p,attached,false));
+            assert(c.Status(guid)==C::State::Blocked);
+            assert(InspectRepairIntentFixture(attempt,guid,account)==O::ReservedPreimage);
+            assert(!c.DecideReservedRepairFixture(p,attached,true));
+        }
+        assert(!c.BeginMoneySave(key,attempt+5000) && !c.BeginPurchase(key,attempt+6000));
+        assert(!c.BeginRetirement(key,attempt+7000,true));
+        assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
+    }
+    std::puts("PASS same coordinator lane durable reservation, exact owner decision, held committed effect and negative decision without debit or release");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -346,6 +403,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--claim-restart") SharedClaimFixture(false);
         else if (std::string_view(argv[2])=="--intent-write") RepairIntentCases();
         else if (std::string_view(argv[2])=="--intent-observe") ObserveRepairIntentRestart();
+        else if (std::string_view(argv[2])=="--intent-coordinator") RepairIntentCoordinatorCases();
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
