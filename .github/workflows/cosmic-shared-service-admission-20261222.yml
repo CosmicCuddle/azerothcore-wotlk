@@ -1,0 +1,69 @@
+name: Cosmic shared writer - shared service mutual exclusion MySQL proof
+on:
+  push:
+    branches: [test/alt-progression-disposable-mysql-20261216]
+    paths:
+      - .github/workflows/cosmic-shared-service-admission-20261222.yml
+      - tests/character_services/shared_service_admission_fixture.sql
+      - tests/character_services/run_shared_service_admission_fixture.sh
+permissions:
+  contents: read
+jobs:
+  cross-admission:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          sparse-checkout: tests/character_services
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: e690bc72f5fb6f43272b1d632ae1138c7e4e9276
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
+          path: ip
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: e152c2b02b0b4edb15943215d74aa870deee6ecc
+          path: cs
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-challenge-modes
+          ref: 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
+          path: challenge
+          persist-credentials: false
+      - name: Build native coordinator harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = e690bc72f5fb6f43272b1d632ae1138c7e4e9276
+          test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
+          test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/repair-native-build" \
+            -DAPPS_BUILD=auth-only -DSCRIPTS=none -DMODULES=none -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
+            -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
+            -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs"
+          cmake --build "$RUNNER_TEMP/repair-native-build" --target alt_repair_native_mysql_harness -j 4
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Execute exact native repair on fresh disposable MySQL
+        shell: bash
+        run: bash control/tests/character_services/run_shared_service_admission_fixture.sh
+
