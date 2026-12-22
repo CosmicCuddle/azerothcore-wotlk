@@ -25,7 +25,9 @@
 #include "SharedDefines.h"
 #include "SpellInfo.h"
 #include "SpellCastRetirementReceipt.h"
+#include <algorithm>
 #include <memory>
+#include <vector>
 #include "Unit.h"
 
 class Unit;
@@ -301,7 +303,24 @@ class Spell
     friend void Unit::SetCurrentCastedSpell(Spell* pSpell);
     friend class SpellScript;
     friend class WorldObject;
+    // Allocated only for opt-in proc scripts; lifetime is exactly this cast.
+    mutable std::unique_ptr<std::vector<uint32>> _claimedProcScriptEvents;
 public:
+    // Claim a script's single evaluation of this originating cast before rolling.
+    // Only call on the owning world/map execution thread, never for auto swings.
+    [[nodiscard]] bool TryClaimProcScriptEvent(uint32 listenerSpellId) const
+    {
+        if (!listenerSpellId)
+            return false;
+        if (!_claimedProcScriptEvents)
+            _claimedProcScriptEvents = std::make_unique<std::vector<uint32>>();
+        auto& claims = *_claimedProcScriptEvents;
+        if (std::find(claims.begin(), claims.end(), listenerSpellId) != claims.end())
+            return false;
+        claims.push_back(listenerSpellId);
+        return true;
+    }
+
     Spell(WorldObject* caster, SpellInfo const* info, TriggerCastFlags triggerFlags, ObjectGuid originalCasterGUID = ObjectGuid::Empty, bool skipCheck = false);
     ~Spell();
 
