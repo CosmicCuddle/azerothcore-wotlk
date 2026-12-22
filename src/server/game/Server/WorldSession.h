@@ -1362,6 +1362,10 @@ private:
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedSessionToken const> _managedSessionToken;
     // Dormant, private owner-context candidate. No opcode, poller, module
     // binding or feature switch calls this. Caller coverage remains unproved.
+    bool SubmitManagedRepairIntentFixture(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
+        bool exclusiveWriterDrainAndQuoteVerified);
+    bool DecideManagedRepairIntentFixture(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
+        bool exclusiveWritersAndQuoteStillVerified);
     bool ReconcileManagedRepairFixtureHeld(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
         bool exclusiveWritersAndHooksVerified);
     bool QueueManagedReferenceRequest(uint8 requestedMode,bool (*eligible)(Player*));

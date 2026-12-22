@@ -1611,6 +1611,50 @@ bool WorldSession::MatchesManagedCharacterAttachment(Acore::CharacterWriteOrderi
         coordinator.MatchesSessionAttachment(fence,{_managedSessionToken,_altOwnerAttachmentGeneration});
 }
 
+// Private owner-context bridge, not an NPC quote or activation API.
+// The immutable fixture plan must come from an independently confirmed
+// quote and reviewed stable schema/writer coverage. Neither flag nor a
+// local image comparison establishes that coverage.
+bool WorldSession::SubmitManagedRepairIntentFixture(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
+    bool exclusiveWriterDrainAndQuoteVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveWriterDrainAndQuoteVerified || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        !coordinator->MatchesAttachedFence(plan.fence) ||
+        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto reserved=coordinator->BeginRepairFixture(plan.fence.key,plan.attempt,attachment,true,true);
+    if (!reserved) return false;
+    // Revalidate the immutable preimage under the acquired local hold.
+    // A failed capture retains preparation; never fall back to stock repair.
+    if (!player->MatchesManagedRepairFixturePreimage(*coordinator,plan))
+        return false;
+    return coordinator->SubmitRepairFixture(plan,attachment);
+}
+
+bool WorldSession::DecideManagedRepairIntentFixture(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
+    bool exclusiveWritersAndQuoteStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->MatchesReservedRepairFixture(plan,attachment))
+        return false;
+    // Same owner callback and exact immutable plan, including unchanged
+    // money, equipped item identity, durability and clean target queue.
+    // False explicitly blocks the reserved operation, retaining its intent.
+    bool const valid=exclusiveWritersAndQuoteStillVerified &&
+        player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability);
+    return coordinator->DecideReservedRepairFixture(plan,attachment,valid);
+}
+
 bool WorldSession::ReconcileManagedRepairFixtureHeld(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
     bool exclusiveWritersAndHooksVerified)
 {
