@@ -8,6 +8,7 @@
 #include "ManagedCharacterSaveSql.h"
 #include "ManagedRepairFixtureSql.h"
 #include "SharedServiceAdmissionFixtureSql.h"
+#include "GeneratedRepairReservationFixtureSql.h"
 #include "BoundLoginSnapshot.h"
 #include "ManagedSessionAttachment.h"
 #include "OrderedCharacterTransactionDispatcher.h"
@@ -20,7 +21,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -396,6 +397,57 @@ namespace Acore::CharacterWriteOrdering
             return false;
         }
 
+        // Generated-key reservation only. Local operation identity is
+        // deliberately distinct from the database-generated attempt ID.
+        // No new ownership registry, effect, release or runtime caller.
+        std::optional<DurableCharacterFence> BeginGeneratedRepairFixture(DurableClaimKey const& key,uint64 operation,
+            ManagedSessionAttachment const& session,bool exclusiveDrainVerified)
+        {
+            auto fence=BeginRepairFixture(key,operation,session,exclusiveDrainVerified,true);
+            if (!fence) return std::nullopt;
+            auto* e=FindKey(key);
+            e->generatedRepairOperation=operation;
+            e->state=State::GeneratedRepairPreparing;
+            return fence;
+        }
+
+        bool SubmitGeneratedRepairFixture(ManagedRepairFixture plan,uint64 operation,ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            if (!e || e->state!=State::GeneratedRepairPreparing || !e->fence || !e->savePermit ||
+                !operation || e->generatedRepairOperation!=operation || e->savePermit->operationId!=operation ||
+                !SameFence(*e->fence,plan.fence) || !MatchesSessionAttachment(plan.fence,session) ||
+                !_leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,operation) ||
+                !GeneratedRepairReservationFixtureSql::Valid(plan)) return false;
+            auto permit=*e->savePermit;
+            try
+            {
+                auto tx=GeneratedRepairReservationFixtureSql::Build(plan);
+                e->repairFixture=std::move(plan);
+                e->savePermit.reset();
+                if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                { e->state=State::GeneratedRepairReserving; return true; }
+            }
+            catch (...) { _dispatcher.AbandonPreparation(permit); e->savePermit.reset(); }
+            e->state=State::Blocked;
+            return false;
+        }
+
+        // Only returns the exact retained identity after ORIGINAL positive
+        // ack and dispatcher-bound async readback. Not an effect permit.
+        std::optional<uint64> ReadGeneratedRepairAttemptHeld(ManagedRepairFixture const& plan,uint64 operation,
+            ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            if (!e || e->state!=State::GeneratedRepairReservedHeld || !e->repairFixture || !e->fence ||
+                !operation || e->generatedRepairOperation!=operation || !SameFence(*e->fence,plan.fence) ||
+                !ManagedRepairFixtureSql::Same(*e->repairFixture,plan) ||
+                !MatchesSessionAttachment(plan.fence,session) ||
+                !_leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,operation) ||
+                !e->generatedRepairAttempt || !e->generatedRepairAttempt->value_or(0)) return std::nullopt;
+            return e->generatedRepairAttempt->value();
+        }
+
         // An independently proven reservation does not authorize effect
         // until the original owner revalidates the exact live preimage.
         bool MatchesReservedRepairFixture(ManagedRepairFixture const& plan,ManagedSessionAttachment const& session)
@@ -669,6 +721,8 @@ namespace Acore::CharacterWriteOrdering
             std::optional<ManagedReferenceChange> reference;
             std::optional<ManagedRepairFixture> repairFixture;
             bool durableRepairIntent=false;
+            uint64 generatedRepairOperation=0;
+            std::shared_ptr<std::optional<uint64>> generatedRepairAttempt;
             std::optional<Delivery> saveDelivery;
             std::optional<QueryCallback> proof;
             std::shared_ptr<std::optional<bool>> proofResult;
@@ -908,6 +962,37 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
                     e.state=e.saveDelivery?State::SaveReady:State::Blocked;
+                    return;
+                case State::GeneratedRepairReserving:
+                {
+                    if (!request || !e.repairFixture) return;
+                    if (request->observation!=Observation::Acknowledged ||
+                        request->operationId!=e.generatedRepairOperation)
+                    { e.state=State::Blocked; return; }
+                    e.generatedRepairAttempt=std::make_shared<std::optional<uint64>>();
+                    auto result=e.generatedRepairAttempt;
+                    auto plan=*e.repairFixture;
+                    if (!_dispatcher.StartPurchaseReadback(*request,PurchasePhaseProof::RepairReservationVerified,[plan,result]
+                    {
+                        auto cb=std::make_shared<QueryCallback>(GeneratedRepairReservationFixtureSql::ReadBoundAttemptAsync(plan));
+                        cb->WithCallback([result](QueryResult row)
+                        { *result=GeneratedRepairReservationFixtureSql::DecodeBoundAttempt(std::move(row)).value_or(0); });
+                        return [cb,result]() -> std::optional<bool>
+                        {
+                            cb->InvokeIfReady();
+                            if (!result->has_value()) return std::nullopt;
+                            return result->value()!=0;
+                        };
+                    })) { e.state=State::Blocked; return; }
+                    e.state=State::GeneratedRepairProof;
+                    return;
+                }
+                case State::GeneratedRepairProof:
+                    if (!request || !e.generatedRepairAttempt || !e.generatedRepairAttempt->has_value()) return;
+                    if (!e.generatedRepairAttempt->value() ||
+                        !_dispatcher.HasVerifiedPurchaseReadback(*request,PurchasePhaseProof::RepairReservationVerified))
+                    { e.state=State::Blocked; return; }
+                    e.state=State::GeneratedRepairReservedHeld;
                     return;
                 case State::RepairIntentReserving:
                     if (!request || !e.repairFixture) return;

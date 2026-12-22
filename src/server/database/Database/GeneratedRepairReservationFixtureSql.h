@@ -46,12 +46,12 @@ namespace Acore::CharacterWriteOrdering
         // Read back the exact uniquely bound original intent, not a
         // connection-local ID from another connection or arbitrary open row.
         // This is observational; no authority to execute a payment.
-        static std::optional<uint64> ReadBoundAttempt(ManagedRepairFixture const& p,bool originalAcknowledged)
+        static std::string BoundAttemptQuery(ManagedRepairFixture const& p)
         {
-            if (!originalAcknowledged || !Valid(p)) return std::nullopt;
+            Check(p);
             using S=ManagedRepairFixtureSql;
             auto const& f=p.fence; auto const& k=f.key;
-            auto row=CharacterDatabase.Query(StringFormat(
+            return StringFormat(
                 "SELECT i.attempt_id FROM repair_fixture_intent i"
                 " JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id"
                 " WHERE i.guid={} AND i.account_id={} AND i.epoch={} AND i.prior_revision={}"
@@ -64,11 +64,24 @@ namespace Acore::CharacterWriteOrdering
                 " AND {} AND {} AND {}",
                 k.guid,k.account,f.epoch,f.revision,k.token,p.npc,p.item,p.entry,
                 static_cast<unsigned>(p.slot),p.beforeMoney,p.cost,p.durability,p.maximum,p.prepared,
-                ManagedCharacterAdmissionSql::Current(f),S::ClearPurchase(p),S::ExactImage(p,false)));
+                ManagedCharacterAdmissionSql::Current(f),S::ClearPurchase(p),S::ExactImage(p,false));
+        }
+
+        static std::optional<uint64> DecodeBoundAttempt(QueryResult row)
+        {
             if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=1 || row->Fetch()[0].IsNull()) return std::nullopt;
             auto id=row->Fetch()[0].Get<uint64>();
             return id?std::optional<uint64>{id}:std::nullopt;
         }
+
+        static std::optional<uint64> ReadBoundAttempt(ManagedRepairFixture const& p,bool originalAcknowledged)
+        {
+            if (!originalAcknowledged || !Valid(p)) return std::nullopt;
+            return DecodeBoundAttempt(CharacterDatabase.Query(BoundAttemptQuery(p)));
+        }
+
+        static QueryCallback ReadBoundAttemptAsync(ManagedRepairFixture const& p)
+        { return CharacterDatabase.AsyncQuery(BoundAttemptQuery(p)); }
 
     private:
         static void Check(ManagedRepairFixture const& p)
