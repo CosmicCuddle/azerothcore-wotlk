@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = d2347f7e9f9c6f146a2fff781acc4b32278b37cd
+test "$(git -C core rev-parse HEAD)" = b94c3e2ce8a917a07eb4331409c303dc97265c05
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -177,3 +177,41 @@ before_observer="$(intent_state)"
 timeout 45 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --intent-observe || { diagnostic; exit 1; }
 test "$before_observer" = "$(intent_state)"
 echo 'PASS independent durable intent, exact committed/reserved/changed effects and unchanged fresh-process observation'
+
+# Integrated coordinator phase fixture; independent new characters, no
+# alteration of earlier intent, owner or payment records.
+mysql_root "$db" <<'SQL'
+INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
+    VALUES (56,21,'CoordPaid',1000,'',0,1),(57,22,'CoordHeld',1000,'',0,1);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+    VALUES (916,1234,56,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'coordinator committed'),
+           (917,1234,57,18,1,'0 0 0 0 0',8,'1 2 3',0,99,'coordinator held');
+INSERT INTO character_inventory VALUES (56,0,15,916),(57,0,15,917);
+INSERT INTO naxx_challenge_run VALUES (56,3,1),(57,3,1);
+INSERT INTO naxx_challenge_rule(guid,rule_id,handler_version,xp_multiplier_bits,disable_level,item_reward_amount)
+    VALUES (56,'cost-of-living',1,0,0,0),(57,'cost-of-living',1,0,0,0);
+INSERT INTO naxx_challenge_cost_profile VALUES (56,'cost-of-living',4,4,4,4,4,4,4),(57,'cost-of-living',4,4,4,4,4,4,4);
+SQL
+coord_old_state() {
+    snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid<56 ORDER BY guid'
+    snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE guid<56 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_intent WHERE guid<56 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_receipt WHERE guid<56 ORDER BY attempt_id'
+    snapshot 'SELECT guid,money FROM characters WHERE guid<56 ORDER BY guid'
+    snapshot 'SELECT guid,durability FROM item_instance WHERE owner_guid<56 ORDER BY guid'
+}
+coord_old="$(coord_old_state)"
+coord_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+coord_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --intent-coordinator || { diagnostic; exit 1; }
+test "$coord_old" = "$(coord_old_state)"
+test "$coord_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+test "$coord_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE (guid=56 AND money=750) OR (guid=57 AND money=1000)')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid=916 AND durability=100) OR (guid=917 AND durability=0)')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE attempt_id BETWEEN 256 AND 257')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt WHERE attempt_id=256')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt WHERE attempt_id=257')" = 0
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE attempt_id BETWEEN 256 AND 257 AND resolution=0')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid=56 AND revision=2) OR (guid=57 AND revision=1)')" = 2
+echo 'PASS independent same-lane coordinator effects and retained original holds; no release'
