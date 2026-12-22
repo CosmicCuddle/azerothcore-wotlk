@@ -41,6 +41,15 @@ namespace Acore::CharacterWriteOrdering
             return StringFormat("NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={})",s.fence.key.guid);
         }
 
+        // Explicit fixture mode, stable reviewed module schema required.
+        static std::string ClearSaveHolds(ManagedMoneySave const& s,bool sharedRepairFixture)
+        {
+            auto guard=ClearPurchase(s);
+            if (sharedRepairFixture)
+                guard+=" AND "+ManagedCharacterAdmissionSql::ClearSharedChallengeHold(s.fence.key.guid);
+            return guard;
+        }
+
         static DurableCharacterFence SettledFence(ManagedMoneySave const& s)
         {
             if (!Valid(s)) throw std::invalid_argument("invalid managed money save");
@@ -53,7 +62,7 @@ namespace Acore::CharacterWriteOrdering
         // revision. A journal is inserted only if the CAS matched; strict
         // schema constraints cause the whole transaction to roll back on
         // failure. No automatic replay or refund.
-        static CharacterDatabaseTransaction Build(ManagedMoneySave const& s,MutationOutcome outcome)
+        static CharacterDatabaseTransaction Build(ManagedMoneySave const& s,MutationOutcome outcome,bool sharedRepairFixture=false)
         {
             if (!Valid(s) || (outcome!=MutationOutcome::VerifiedCommit && outcome!=MutationOutcome::VerifiedNoEffect))
                 throw std::invalid_argument("invalid managed money save");
@@ -65,7 +74,7 @@ namespace Acore::CharacterWriteOrdering
                 " WHERE guid={} AND account_id={} AND epoch={} AND revision={}"
                 " AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={} AND e.guid={}"
                 " AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {}",
-                k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,ClearPurchase(s),ExactMoney(s,s.before)));
+                k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,ClearSaveHolds(s,sharedRepairFixture),ExactMoney(s,s.before)));
             // Must immediately follow the CAS; zero rows is not success.
             tx->Append(StringFormat("INSERT INTO cosmic_character_money_save(save_id,guid,account_id,epoch,"
                 "prior_revision,settled_revision,claim_token,outcome,before_money,requested_money)"
@@ -80,14 +89,14 @@ namespace Acore::CharacterWriteOrdering
             }
             tx->Append(StringFormat("INSERT INTO cosmic_character_money_save_check(save_id,ok)"
                 " VALUES ({},IF(({}),1,0))",s.saveId,
-                ManagedCharacterAdmissionSql::Current(SettledFence(s))+" AND "+ClearPurchase(s)+" AND "+
+                ManagedCharacterAdmissionSql::Current(SettledFence(s))+" AND "+ClearSaveHolds(s,sharedRepairFixture)+" AND "+
                     ExactMoney(s,apply?s.requested:s.before)));
             return tx;
         }
 
         // Positive exact proof is required even if the SQL future returned
         // success. Do not infer no effect from missing journal or query error.
-        static std::string Proof(ManagedMoneySave const& s,MutationOutcome outcome)
+        static std::string Proof(ManagedMoneySave const& s,MutationOutcome outcome,bool sharedRepairFixture=false)
         {
             if (!Valid(s) || (outcome!=MutationOutcome::VerifiedCommit && outcome!=MutationOutcome::VerifiedNoEffect))
                 throw std::invalid_argument("invalid managed money save proof");
@@ -100,13 +109,13 @@ namespace Acore::CharacterWriteOrdering
                 " AND j.prior_revision={} AND j.settled_revision={} AND j.claim_token=UNHEX('{}')"
                 " AND j.outcome={} AND j.before_money={} AND j.requested_money={})",
                 s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,apply?1:2,s.before,s.requested)+
-                " AND "+ManagedCharacterAdmissionSql::Current(SettledFence(s))+" AND "+ClearPurchase(s)+
+                " AND "+ManagedCharacterAdmissionSql::Current(SettledFence(s))+" AND "+ClearSaveHolds(s,sharedRepairFixture)+
                 " AND "+ExactMoney(s,apply?s.requested:s.before);
         }
 
-        static QueryCallback ReadProof(ManagedMoneySave const& s,MutationOutcome outcome)
+        static QueryCallback ReadProof(ManagedMoneySave const& s,MutationOutcome outcome,bool sharedRepairFixture=false)
         {
-            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s,outcome)));
+            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s,outcome,sharedRepairFixture)));
         }
 
         static bool DecodeProof(QueryResult row)
@@ -176,7 +185,7 @@ namespace Acore::CharacterWriteOrdering
             append("ip_alt_observed_quest",s.questObservation);
             return result;
         }
-        static CharacterDatabaseTransaction Begin(ManagedFullSave const& s)
+        static CharacterDatabaseTransaction Begin(ManagedFullSave const& s,bool sharedRepairFixture=false)
         {
             if (!Valid(s)) throw std::invalid_argument("invalid managed full save");
             auto const& f=s.fence;
@@ -188,7 +197,7 @@ namespace Acore::CharacterWriteOrdering
                 " AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={} AND e.guid={}"
                 " AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {}",
                 k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,
-                ManagedCharacterSaveSql::ClearPurchase(money),ManagedCharacterSaveSql::ExactMoney(money,s.before)));
+                ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture),ManagedCharacterSaveSql::ExactMoney(money,s.before)));
             // Must immediately follow the CAS. Journal and payload are in
             // one transaction; no success on zero affected ownership rows.
             tx->Append(StringFormat("INSERT INTO cosmic_character_full_save(save_id,guid,account_id,epoch,"
@@ -198,7 +207,7 @@ namespace Acore::CharacterWriteOrdering
                 ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation)));
             return tx;
         }
-        static void Finish(CharacterDatabaseTransaction const& tx,ManagedFullSave const& s)
+        static void Finish(CharacterDatabaseTransaction const& tx,ManagedFullSave const& s,bool sharedRepairFixture=false)
         {
             if (!tx || !Valid(s)) throw std::invalid_argument("invalid full save completion");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
@@ -217,10 +226,10 @@ namespace Acore::CharacterWriteOrdering
             append("ip_alt_observed_quest",s.questObservation);
             // NULL forces rollback if owner, purchase slot, gold or supplied evidence differs.
             tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND ok=0",
-                ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearPurchase(money)+" AND "+
+                ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture)+" AND "+
                     ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s),s.saveId));
         }
-        static std::string Proof(ManagedFullSave const& s)
+        static std::string Proof(ManagedFullSave const& s,bool sharedRepairFixture=false)
         {
             if (!Valid(s)) throw std::invalid_argument("invalid full save proof");
             auto const& f=s.fence;
@@ -232,12 +241,12 @@ namespace Acore::CharacterWriteOrdering
                 s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested,
                 ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation))+
                 " AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
-                " AND "+ManagedCharacterSaveSql::ClearPurchase(money)+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
+                " AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture)+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
                 " AND "+ObservationRows(s);
         }
-        static QueryCallback ReadProof(ManagedFullSave const& s)
+        static QueryCallback ReadProof(ManagedFullSave const& s,bool sharedRepairFixture=false)
         {
-            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s)));
+            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s,sharedRepairFixture)));
         }
     };
 

@@ -155,7 +155,7 @@ namespace Acore::CharacterWriteOrdering
         // Reserve before live capture. A caller with an actual Player
         // uses Player::CaptureManagedMoneySave against the returned fence
         // and these leases. This is NOT a general save or final save.
-        std::optional<DurableCharacterFence> BeginMoneySave(DurableClaimKey const& key,uint64 saveId)
+        std::optional<DurableCharacterFence> BeginMoneySave(DurableClaimKey const& key,uint64 saveId,bool sharedRepairFixture=false)
         {
             auto* e=FindKey(key);
             if (!e || e->state!=State::Attached || !e->fence || !saveId) return std::nullopt;
@@ -167,6 +167,7 @@ namespace Acore::CharacterWriteOrdering
             e->savePermit=*permit;
             if (!_leases.HoldSave(id,e->fence->revision,saveId,false))
             { _dispatcher.AbandonPreparation(*permit); e->state=State::Blocked; return std::nullopt; }
+            e->sharedSaveFixture=sharedRepairFixture;
             e->state=State::SavePreparing;
             return e->fence;
         }
@@ -321,7 +322,7 @@ namespace Acore::CharacterWriteOrdering
             if (!e || e->state!=State::SavePreparing || !e->fence || !e->savePermit ||
                 save.saveId!=e->savePermit->operationId || !SameFence(*e->fence,save.fence) ||
                 !ManagedCharacterSaveSql::Valid(save)) return false;
-            auto tx=ManagedCharacterSaveSql::Build(save,MutationOutcome::VerifiedCommit);
+            auto tx=ManagedCharacterSaveSql::Build(save,MutationOutcome::VerifiedCommit,e->sharedSaveFixture);
             e->save=std::move(save);
             auto permit=*e->savePermit;
             e->savePermit.reset();
@@ -473,9 +474,9 @@ namespace Acore::CharacterWriteOrdering
 
         // Reserve the same ordered writer lane BEFORE invoking a serializer.
         // Full-save and money-only state/receipts are deliberately distinct.
-        std::optional<DurableCharacterFence> BeginFullSave(DurableClaimKey const& key,uint64 saveId)
+        std::optional<DurableCharacterFence> BeginFullSave(DurableClaimKey const& key,uint64 saveId,bool sharedRepairFixture=false)
         {
-            auto fence=BeginMoneySave(key,saveId);
+            auto fence=BeginMoneySave(key,saveId,sharedRepairFixture);
             if (fence) FindKey(key)->state=State::FullSavePreparing;
             return fence;
         }
@@ -493,11 +494,11 @@ namespace Acore::CharacterWriteOrdering
             struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
             try
             {
-                auto tx=ManagedFullSaveSql::Begin(save);
+                auto tx=ManagedFullSaveSql::Begin(save,e->sharedSaveFixture);
                 auto initial=tx->GetSize();
                 if (!append(tx) || tx->GetSize()<=initial)
                 { e->state=State::Blocked; return false; }
-                ManagedFullSaveSql::Finish(tx,save);
+                ManagedFullSaveSql::Finish(tx,save,e->sharedSaveFixture);
                 e->fullSave=std::move(save);
                 auto permit=*e->savePermit;
                 e->savePermit.reset();
@@ -515,7 +516,7 @@ namespace Acore::CharacterWriteOrdering
             uint32 currentMoney,bool allOwnerStateAndIndependentWritersRecovered)
         {
             auto* e=FindKey(fence.key);
-            if (!e || e->state!=State::FullSaveReady || !e->fullSave || !e->saveDelivery ||
+            if (!e || e->sharedSaveFixture || e->state!=State::FullSaveReady || !e->fullSave || !e->saveDelivery ||
                 !e->fence || !SameFence(*e->fence,fence) || !SameFence(e->fullSave->fence,fence) ||
                 e->fullSave->saveId!=saveId || e->fullSave->requested!=currentMoney ||
                 !allOwnerStateAndIndependentWritersRecovered) return false;
@@ -596,7 +597,7 @@ namespace Acore::CharacterWriteOrdering
         bool ConfirmMoneySave(DurableClaimKey const& key,bool ownerStateRecovered)
         {
             auto* e=FindKey(key);
-            if (!e || e->state!=State::SaveReady || !ownerStateRecovered ||
+            if (!e || e->sharedSaveFixture || e->state!=State::SaveReady || !ownerStateRecovered ||
                 !e->save || !e->saveDelivery) return false;
             auto const& s=*e->save;
             auto next=ManagedCharacterSaveSql::SettledFence(s);
@@ -662,6 +663,7 @@ namespace Acore::CharacterWriteOrdering
             PurchasePhaseProof purchaseProof=PurchasePhaseProof::ReservationVerified;
             std::shared_ptr<std::optional<bool>> purchaseProofResult;
             std::optional<PreparationPermit> savePermit;
+            bool sharedSaveFixture=false; // held proof only; no release
             std::optional<ManagedMoneySave> save;
             std::optional<ManagedFullSave> fullSave;
             std::optional<ManagedReferenceChange> reference;
@@ -896,7 +898,9 @@ namespace Acore::CharacterWriteOrdering
                     return;
                 case State::Saving:
                     if (!request) return;
-                    StartProof(e,S::ReadProof(*e.save,MutationOutcome::VerifiedCommit),State::SaveProof);
+                    if (e.sharedSaveFixture && request->observation!=Observation::Acknowledged)
+                    { e.state=State::Blocked; return; }
+                    StartProof(e,S::ReadProof(*e.save,MutationOutcome::VerifiedCommit,e.sharedSaveFixture),State::SaveProof);
                     return;
                 case State::SaveProof:
                     if (!request || !PollProof(e)) return;
@@ -953,7 +957,9 @@ namespace Acore::CharacterWriteOrdering
                     return;
                 case State::FullSaving:
                     if (!request || !e.fullSave) return;
-                    StartProof(e,ManagedFullSaveSql::ReadProof(*e.fullSave),State::FullSaveProof);
+                    if (e.sharedSaveFixture && request->observation!=Observation::Acknowledged)
+                    { e.state=State::Blocked; return; }
+                    StartProof(e,ManagedFullSaveSql::ReadProof(*e.fullSave,e.sharedSaveFixture),State::FullSaveProof);
                     return;
                 case State::FullSaveProof:
                     if (!request || !PollProof(e)) return;
