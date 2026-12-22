@@ -3,6 +3,7 @@
 // intentionally retained when the disposable process exits.
 #include "ManagedCharacterCoordinator.h"
 #include "SharedServiceAdmissionFixtureSql.h"
+#include "RepairIntentFixtureInspection.h"
 #include "SharedCharacterAdmissionFixture.h"
 #include "IndividualProgressionManagedPurchaseSql.h"
 #include "MySQLThreading.h"
@@ -256,11 +257,75 @@ static void SharedClaimFixture(bool missing)
     }
 }
 
+// Separate disposable owners; no real Player or released writer.
+// The second executable invocation has no original in-memory plan.
+static void RepairIntentCases()
+{
+    using A=SharedServiceAdmissionFixtureSql;
+    using O=RepairIntentObservation;
+    auto commit=[](CharacterDatabaseTransaction tx)
+    { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
+    for (uint32 guid=53;guid<=55;++guid)
+    {
+        uint32 account=guid-35;
+        uint64 attempt=guid+200;
+        DurableClaimKey key{guid,account,guid==53?"B1111111111111111111111111111111":
+            guid==54?"B2222222222222222222222222222222":"B3333333333333333333333333333333"};
+        assert(commit(ManagedCharacterAdmissionSql::BuildClaim(key,true)));
+        auto row=CharacterDatabase.Query("SELECT epoch FROM cosmic_character_owner_active WHERE guid={}",guid);
+        assert(row && row->GetRowCount()==1);
+        DurableCharacterFence f{key,row->Fetch()[0].Get<uint64>(),1};
+        ManagedRepairFixture p{f,attempt,999,20,guid+860,1234,1000,250,0,100,15};
+        assert(S::Valid(p));
+        assert(InspectRepairIntentFixture(attempt,guid,account)==O::Unverified);
+        assert(!commit(S::Build(p,true)));
+        assert(commit(A::ReserveRepairWithIntent(p)));
+        assert(Predicate(S::Intent(p)+" AND "+A::ReservedRepair(p)));
+        assert(!commit(A::ReserveRepairWithIntent(p)));
+        assert(InspectRepairIntentFixture(attempt,guid,account)==O::ReservedPreimage);
+        assert(InspectRepairIntentFixture(attempt,guid,account+99)==O::Unverified);
+        auto mismatch=p; ++mismatch.maximum; // same quote and original image, different typed intent
+        assert(!commit(S::Build(mismatch,true)));
+        assert(InspectRepairIntentFixture(attempt,guid,account)==O::ReservedPreimage);
+        if (guid==53)
+        {
+            assert(commit(S::Build(p,true)));
+            assert(InspectRepairIntentFixture(attempt,guid,account)==O::CommittedPostimage);
+            assert(!commit(S::Build(p,true)));
+            assert(Predicate(S::Intent(p)+" AND "+S::Proof(p)));
+        }
+        else if (guid==55)
+        {
+            // Original typed evidence retained, but independent preimage
+            // changed by a synthetic competing writer. Not recoverable.
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append("UPDATE item_instance SET durability=1 WHERE guid=915 AND owner_guid=55 AND durability=0");
+            assert(commit(std::move(tx)));
+            assert(!commit(S::Build(p,true)));
+            assert(InspectRepairIntentFixture(attempt,guid,account)==O::Unverified);
+            assert(Predicate(S::Intent(p)+" AND "+S::OpenAttempt(p)+
+                " AND "+ManagedCharacterAdmissionSql::Current(f)));
+        }
+    }
+    std::puts("PASS native durable repair intent, mismatched/replayed effect refusal, original hold retained");
+}
+
+static void ObserveRepairIntentRestart()
+{
+    using O=RepairIntentObservation;
+    assert(InspectRepairIntentFixture(253,53,18)==O::CommittedPostimage);
+    assert(InspectRepairIntentFixture(254,54,19)==O::ReservedPreimage);
+    assert(InspectRepairIntentFixture(255,55,20)==O::Unverified);
+    assert(InspectRepairIntentFixture(253,53,19)==O::Unverified);
+    assert(InspectRepairIntentFixture(999,53,18)==O::Unverified);
+    std::puts("PASS fresh process reconstructs exact stored intent and distinguishes committed/reserved/changed image without release");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -279,6 +344,8 @@ int main(int argc,char** argv)
         }
         else if (std::string_view(argv[2])=="--claim-missing") SharedClaimFixture(true);
         else if (std::string_view(argv[2])=="--claim-restart") SharedClaimFixture(false);
+        else if (std::string_view(argv[2])=="--intent-write") RepairIntentCases();
+        else if (std::string_view(argv[2])=="--intent-observe") ObserveRepairIntentRestart();
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
