@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 81bf2bdbcaaa50b433571ea2b9a7d40485527188
+test "$(git -C core rev-parse HEAD)" = 6c96d67b6a4133b47f86cb2372083bb5abf2394e
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -258,3 +258,48 @@ test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE atte
 test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE attempt_id BETWEEN 258 AND 261')" = 2
 test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid IN (58,60) AND revision=1) OR (guid IN (59,61) AND revision=2)')" = 4
 echo 'PASS independent ordinary-save hold exclusion and positive save-first effects; prior records and item fields preserved'
+
+# Real generated IDs, canonical zero offer. No effect or release.
+mysql_root "$db" <<'SQL'
+INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
+    VALUES (62,27,'GeneratedA',1000,'',0,1),(63,28,'GeneratedB',1000,'',0,1),(64,29,'StaleKey',1000,'',0,1),(65,30,'FailedKey',1000,'',0,1);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+    VALUES (922,1234,62,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'generated key'),
+           (923,1234,63,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'generated key'),
+           (924,1234,64,17,1,'0 0 0 0 0',8,'1 2 3',1,99,'stale image'),
+           (925,1234,65,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'intent failure');
+INSERT INTO character_inventory VALUES (62,0,15,922),(63,0,15,923),(64,0,15,924),(65,0,15,925);
+INSERT INTO naxx_challenge_run VALUES (62,3,1),(63,3,1),(64,3,1),(65,3,1);
+INSERT INTO naxx_challenge_rule(guid,rule_id,handler_version,xp_multiplier_bits,disable_level,item_reward_amount)
+    VALUES (62,'cost-of-living',1,0,0,0),(63,'cost-of-living',1,0,0,0),(64,'cost-of-living',1,0,0,0),(65,'cost-of-living',1,0,0,0);
+INSERT INTO naxx_challenge_cost_profile VALUES (62,'cost-of-living',4,4,4,4,4,4,4),(63,'cost-of-living',4,4,4,4,4,4,4),(64,'cost-of-living',4,4,4,4,4,4,4),(65,'cost-of-living',4,4,4,4,4,4,4);
+DELIMITER //
+CREATE TRIGGER fixture_generated_intent_failure BEFORE INSERT ON repair_fixture_intent FOR EACH ROW
+BEGIN
+    IF NEW.guid=65 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture generated intent second insert failure';
+    END IF;
+END//
+DELIMITER ;
+SQL
+generated_old_state() {
+    snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid<62 ORDER BY guid'
+    snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE guid<62 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_intent WHERE guid<62 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_receipt ORDER BY attempt_id'
+}
+generated_old="$(generated_old_state)"
+generated_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+generated_items="$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
+generated_money="$(snapshot 'SELECT guid,money FROM characters ORDER BY guid')"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --generated-attempt || { diagnostic; exit 1; }
+test "$generated_old" = "$(generated_old_state)"
+test "$generated_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+test "$generated_items" = "$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
+test "$generated_money" = "$(snapshot 'SELECT guid,money FROM characters ORDER BY guid')"
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid>=62')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE guid>=62')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent i JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id JOIN cosmic_character_owner_active a ON a.guid=i.guid AND a.account_id=i.account_id AND a.epoch=i.epoch AND a.revision=i.prior_revision WHERE i.guid IN (62,63) AND j.guid=i.guid AND j.service_kind=4 AND j.offer_id=0 AND j.quantity=1 AND j.npc_guid=i.npc_guid AND j.copper=i.cost AND j.balance_before=i.before_money AND j.prepared_at=i.prepared_at AND j.resolution=0 AND j.open_guid=i.guid')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 62 AND 65 AND revision=1')" = 4
+test "$(mysql_root -N -B -e "SELECT COUNT(*) FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO=1644 AND MESSAGE_TEXT='fixture generated intent second insert failure'")" != 0
+echo 'PASS independent original generated key binding, second INSERT failure rollback and unchanged prior records/item/money'
