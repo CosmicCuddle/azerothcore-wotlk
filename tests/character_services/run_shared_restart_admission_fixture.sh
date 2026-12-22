@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 7183b2d2d69471e546b24e6ed86572c267bfaec6
+test "$(git -C core rev-parse HEAD)" = 83427201f98d2db24f9b961b6a65e598542b22c2
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -356,3 +356,47 @@ test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE guid>=68')" =
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent i JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id JOIN cosmic_character_owner_active a ON a.guid=i.guid AND a.account_id=i.account_id AND a.epoch=i.epoch AND a.revision=i.prior_revision WHERE i.guid=68 AND j.guid=i.guid AND j.service_kind=4 AND j.offer_id=0 AND j.quantity=1 AND j.npc_guid=i.npc_guid AND j.copper=i.cost AND j.balance_before=i.before_money AND j.prepared_at=i.prepared_at AND j.resolution=0 AND j.open_guid=i.guid')" = 1
 test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid IN (68,69) AND revision=1')" = 2
 echo 'PASS independent generated coordinator identity, exact unchanged effects and retained original owner holds'
+
+# Frozen quote evidence: exact schema 2 and 3, original profile mismatch.
+mysql_root "$db" < core/tests/character_services/repair_quote_fixture.sql
+mysql_root "$db" <<'SQL'
+INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
+    VALUES (70,35,'QuoteAuto',1000,'',0,1),(71,36,'QuoteFull',1000,'',0,1),(72,37,'QuoteRate',1000,'',0,1),(73,38,'QuoteReason',1000,'',0,1);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+    VALUES (930,1234,70,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'quote automatic'),
+           (931,1234,71,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'quote overrides'),
+           (932,1234,72,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'stale rate'),
+           (933,1234,73,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'stale reason');
+INSERT INTO character_inventory VALUES (70,0,15,930),(71,0,15,931),(72,0,15,932),(73,0,15,933);
+INSERT INTO naxx_challenge_run VALUES (70,2,1),(71,3,1),(72,2,1),(73,3,1);
+INSERT INTO naxx_challenge_rule(guid,rule_id,handler_version,xp_multiplier_bits,disable_level,item_reward_amount)
+    VALUES (70,'cost-of-living',1,0,0,0),(71,'cost-of-living',1,0,0,0),(72,'cost-of-living',1,0,0,0),(73,'cost-of-living',1,0,0,0);
+INSERT INTO naxx_challenge_cost_profile VALUES (70,'cost-of-living',4,5,6,7,8,9,10),(71,'cost-of-living',4,5,6,7,8,9,10),(72,'cost-of-living',4,5,6,7,8,9,11),(73,'cost-of-living',4,5,6,7,8,9,10);
+INSERT INTO naxx_challenge_cost_override VALUES
+    (71,7,2,1,123,456,2,'Reviewed trainer'),(71,7,2,2,124,457,4,'Reviewed vendor'),
+    (73,7,2,1,123,456,2,'Different trainer'),(73,7,2,2,124,457,4,'Reviewed vendor');
+SQL
+quote_old_state() {
+    snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid<70 ORDER BY guid'
+    snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE guid<70 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_intent WHERE guid<70 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_receipt ORDER BY attempt_id'
+    snapshot 'SELECT * FROM naxx_challenge_cost_profile WHERE guid<70 ORDER BY guid'
+    snapshot 'SELECT * FROM naxx_challenge_cost_override ORDER BY guid,offer_kind,npc_entry,offer_id'
+}
+quote_old="$(quote_old_state)"
+quote_items="$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
+quote_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+quote_money="$(snapshot 'SELECT guid,money FROM characters ORDER BY guid')"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --frozen-quote || { diagnostic; exit 1; }
+test "$quote_old" = "$(quote_old_state)"
+test "$quote_items" = "$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
+test "$quote_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+test "$quote_money" = "$(snapshot 'SELECT guid,money FROM characters ORDER BY guid')"
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid>=70')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE guid>=70')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_quote')" = 2
+test "$(snapshot "SELECT COUNT(*) FROM repair_fixture_quote v JOIN repair_fixture_intent i ON i.attempt_id=v.attempt_id JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id WHERE i.guid IN (70,71) AND j.guid=i.guid AND j.offer_id=0 AND j.resolution=0 AND j.open_guid=i.guid AND v.request_id=i.guid+7000 AND v.attachment_generation=2 AND v.activated_at=1 AND v.npc_entry=123 AND v.map_id=0 AND v.instance_id=0 AND ((i.guid=70 AND v.profile_image=BINARY '2:1:0:4:5:6:7:8:9:10') OR (i.guid=71 AND v.profile_image=BINARY '3:1:7:4:5:6:7:8:9:10|1,123,456,2,Reviewed trainer|2,124,457,4,Reviewed vendor'))")" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 70 AND 73 AND revision=1')" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_cost_profile WHERE guid IN (70,71,72) AND repair_quarters=11')" = 3
+echo 'PASS independent exact frozen quotes, stale reservation rollback, changed current profile and unchanged money/item/previous records'
