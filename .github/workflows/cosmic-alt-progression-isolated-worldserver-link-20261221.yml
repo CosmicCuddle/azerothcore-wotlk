@@ -100,6 +100,7 @@ jobs:
           cmake -S "$GITHUB_WORKSPACE/core" -B "$build" -G Ninja \
             -DAPPS_BUILD=world-only -DSCRIPTS=static -DMODULES=static -DTOOLS_BUILD=none \
             -DBUILD_TESTING=OFF -DCOSMIC_ALT_PROGRESSION_TESTS=OFF \
+            -DCOSMIC_DYNAMIC_PASS_BY_BUFF_BUILD=ON -DCOSMIC_DYNAMIC_PASS_BY_BUFF_DIAGNOSTICS=OFF \
             -DNOPCH=OFF -DUSE_COREPCH=ON -DUSE_SCRIPTPCH=ON \
             -DUSE_REAL_LIBSIDECAR=OFF -DCMAKE_BUILD_TYPE=Release \
             '-DCMAKE_CXX_FLAGS=-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1 -DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1' \
@@ -113,6 +114,7 @@ jobs:
           build = pathlib.Path(os.environ["RUNNER_TEMP"], "csa-isolated-worldserver-link").resolve()
           entries = json.loads((build/"compile_commands.json").read_text())
           files = set()
+          pb_enabled = set()
           for entry in entries:
               f = pathlib.Path(entry["file"]).resolve()
               if f.suffix not in (".cpp", ".cc", ".cxx", ".C", ".c++"):
@@ -122,6 +124,10 @@ jobs:
               assert "-DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1" in args, str(f)
               assert pathlib.Path(entry["directory"]).resolve().is_relative_to(build)
               files.add(f)
+              if f.is_relative_to(root/"modules/mod-playerbots"):
+                  for macro in ("IP_STATIC_BRIDGE", "RUNTIME_VERIFIED", "UPGRADE_VERIFIED", "THORNS_CONTEXT_VERIFIED"):
+                      assert "-DCOSMIC_DYNAMIC_PASS_BY_BUFF_" + macro + "=1" in args, (str(f), macro)
+                  pb_enabled.add(f)
           for rel in (
               "src/server/game/Entities/Player/PlayerStorage.cpp",
               "src/server/game/Handlers/QuestHandler.cpp",
@@ -133,7 +139,9 @@ jobs:
               "modules/mod-playerbots/src/Ai/Base/Actions/HireAction.cpp",
           ):
               assert (root/rel).resolve() in files, rel
-          print(f"PASS consistent experimental compile definitions across {len(files)} C++ sources and exact matched module entrypoints")
+          for rel in ("src/Bot/PlayerbotMgr.cpp", "src/Bot/PlayerbotAI.cpp", "src/Bot/Engine/Engine.cpp", "src/Bot/DynamicPassByBuffIPBridge.cpp", "src/Script/Playerbots.cpp"):
+              assert (root/"modules/mod-playerbots"/rel).resolve() in pb_enabled, rel
+          print(f"PASS consistent experimental compile definitions across {len(files)} C++ sources; Dynamic Pass-by Buffing enabled across {len(pb_enabled)} Playerbots sources")
           PY
       - name: Compile and link complete worldserver -j8 (never run)
         shell: bash
@@ -149,4 +157,4 @@ jobs:
           readelf -h "$binary"
           sha256sum "$binary"
           test ! -e "$RUNNER_TEMP/csa-never-install"
-          echo "PASS complete matched worldserver compile/link only; no execution, install, SQL, activation or deployment"
+          echo "PASS complete matched worldserver compile/link with Dynamic Pass-by Buffing built in; no execution, install, SQL, activation or deployment"
