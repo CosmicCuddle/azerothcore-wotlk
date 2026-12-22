@@ -1,0 +1,89 @@
+name: Cosmic shared writer - durable repair native owner syntax
+on:
+  push:
+    branches: [test/alt-progression-disposable-mysql-20261216]
+    paths:
+      - .github/workflows/cosmic-durable-repair-owner-syntax-20261222.yml
+permissions:
+  contents: read
+jobs:
+  native-owner-syntax:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 94ed0706c5c0bafc837b3667b32e2dbe0ce58648
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
+          path: ip
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: e152c2b02b0b4edb15943215d74aa870deee6ecc
+          path: cs
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: 01879fc14136eb7e922d80d90ce9cf7916038b7a
+          path: pb
+          persist-credentials: false
+      - name: Check native Player and session reconciliation syntax only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = 94ed0706c5c0bafc837b3667b32e2dbe0ce58648
+          test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
+          test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
+          test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
+          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=60 install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev
+          for module in mod-individual-progression mod-character-services mod-playerbots; do
+            test ! -e "core/modules/$module"
+          done
+          cp -a ip core/modules/mod-individual-progression
+          cp -a cs core/modules/mod-character-services
+          cp -a pb core/modules/mod-playerbots
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/repair-owner-syntax" \
+            -DAPPS_BUILD=world-only -DSCRIPTS=static -DMODULES=static -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=OFF -DCOSMIC_DYNAMIC_PASS_BY_BUFF_BUILD=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          python3 - <<'PY'
+          import concurrent.futures,json,os,pathlib,shlex,subprocess
+          root=pathlib.Path(os.environ["GITHUB_WORKSPACE"],"core").resolve()
+          build=pathlib.Path(os.environ["RUNNER_TEMP"],"repair-owner-syntax").resolve()
+          entries=json.loads((build/"compile_commands.json").read_text())
+          sources=["src/server/game/Entities/Player/PlayerStorage.cpp",
+                   "src/server/game/Server/WorldSession.cpp",
+                   "src/server/game/Entities/Player/Player.cpp"]
+          def check(relative):
+              matches=[e for e in entries if pathlib.Path(e["file"]).resolve()==(root/relative).resolve()]
+              assert len(matches)==1,(relative,len(matches))
+              e=matches[0]
+              args=e.get("arguments") or shlex.split(e["command"])
+              assert pathlib.Path(args[0]).name=="clang++-18"
+              assert args.count("-c")==1 and args.count("-o")==1 and "-fsyntax-only" not in args
+              i=args.index("-o")
+              del args[i:i+2]
+              args.remove("-c")
+              args.append("-fsyntax-only")
+              assert pathlib.Path(e["directory"]).resolve().is_relative_to(build)
+              result=subprocess.run(args,cwd=e["directory"],text=True,capture_output=True,timeout=300)
+              return relative,result.returncode,result.stdout,result.stderr
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              results=list(pool.map(check,sources))
+          for relative,code,out,err in results:
+              print(out,err,sep="\n")
+              print("PASS" if code==0 else "FAIL",relative,flush=True)
+          if any(code for _,code,_,_ in results): raise SystemExit(1)
+          print("PASS focused native durable-intent owner bridge and reconciliation syntax; no game object build, link, installation or execution",flush=True)
+          PY
