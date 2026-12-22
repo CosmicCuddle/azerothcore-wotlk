@@ -1356,6 +1356,12 @@ LootStoreItem const* LootTemplate::LootGroup::Roll(Loot& loot, Player const* pla
 {
     LootStoreItemList possibleLoot = ExplicitlyChanced;
     possibleLoot.remove_if(LootGroupInvalidSelector(loot, lootMode));
+    // Grouped and reference-reachable reserved items cannot use a root-row authorization.
+    if (&store == &LootTemplates_Creature)
+        possibleLoot.remove_if([](LootStoreItem const* row)
+        {
+            return !row->reference && !sScriptMgr->CanRollCreatureFixedRateItem(row->itemid, false);
+        });
 
     if (!possibleLoot.empty())                             // First explicitly chanced entries are checked
     {
@@ -1383,6 +1389,12 @@ LootStoreItem const* LootTemplate::LootGroup::Roll(Loot& loot, Player const* pla
 
     possibleLoot = EqualChanced;
     possibleLoot.remove_if(LootGroupInvalidSelector(loot, lootMode));
+    // Grouped and reference-reachable reserved items cannot use a root-row authorization.
+    if (&store == &LootTemplates_Creature)
+        possibleLoot.remove_if([](LootStoreItem const* row)
+        {
+            return !row->reference && !sScriptMgr->CanRollCreatureFixedRateItem(row->itemid, false);
+        });
     if (!possibleLoot.empty())                              // If nothing selected yet - an item is taken from equal-chanced part
         return Acore::Containers::SelectRandomContainerElement(possibleLoot);
 
@@ -1870,6 +1882,9 @@ void LootTemplate::Process(Loot& loot, LootStore const& store, uint16 lootMode, 
         // direct rows in the authorized root bypass the quality multiplier.
         bool const fixed = isTopLevel && fixedRateRows &&
             std::find(fixedRateRows->begin(), fixedRateRows->end(), item) != fixedRateRows->end();
+        if (&store == &LootTemplates_Creature && !item->reference &&
+            !sScriptMgr->CanRollCreatureFixedRateItem(item->itemid, fixed))
+            continue;
         if (!item->Roll(rate && !fixed, player, loot, store))
             continue;                                           // Bad luck for the entry
 
