@@ -81,9 +81,9 @@ echo 'PASS independently verified mutually exclusive original durable holds and 
 # cross-admission assertions. All six original durable holds remain intact.
 mysql_root "$db" <<'SQL'
 INSERT INTO characters (guid,account,name,money,taximask,innTriggerId,online)
-    VALUES (48,13,'ClearProof',1000,'',0,0),(49,14,'ChallengeOnly',1000,'',0,0),
+    VALUES (48,13,'ClearProof',1000,'',0,0),(49,14,'ChalOnly',1000,'',0,0),
            (50,15,'OwnerOnly',1000,'',0,0),(51,16,'IPOnly',1000,'',0,0),
-           (52,17,'ResolvedProof',1000,'',0,0);
+           (52,17,'ResolvedTest',1000,'',0,0);
 INSERT INTO cosmic_character_owner_epoch(guid,account_id,claim_token)
     VALUES (50,15,UNHEX('77777777777777777777777777777777'));
 INSERT INTO cosmic_character_owner_active(guid,account_id,epoch,revision)
