@@ -18,7 +18,7 @@ namespace Acore::CharacterWriteOrdering
     public:
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
-            ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
+            ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
             PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
@@ -367,6 +367,38 @@ namespace Acore::CharacterWriteOrdering
             return e && e->state==State::RepairFixtureHeld && e->repairFixture && e->saveDelivery &&
                 e->fence && SameFence(*e->fence,plan.fence) && MatchesSessionAttachment(plan.fence,session) &&
                 ManagedRepairFixtureSql::Same(*e->repairFixture,plan);
+        }
+
+        // The original positive async acknowledgement and independent
+        // postimage are already required to enter RepairFixtureHeld.
+        // Consume local reconciliation permission BEFORE any native hook.
+        // Neither completion nor failure releases the durable owner hold.
+        bool ClaimRepairFixtureReconciliation(ManagedRepairFixture const& plan,ManagedSessionAttachment const& session)
+        {
+            if (!MatchesHeldRepairFixture(plan,session)) return false;
+            auto* e=FindKey(plan.fence.key);
+            e->state=State::RepairFixtureReconciling;
+            return true;
+        }
+
+        bool MatchesRepairFixtureReconciliation(ManagedRepairFixture const& plan,ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            return e && e->state==State::RepairFixtureReconciling && e->repairFixture && e->saveDelivery &&
+                e->fence && SameFence(*e->fence,plan.fence) && MatchesSessionAttachment(plan.fence,session) &&
+                ManagedRepairFixtureSql::Same(*e->repairFixture,plan) &&
+                _leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,plan.attempt);
+        }
+
+        bool FinishRepairFixtureReconciliationHeld(ManagedRepairFixture const& plan,ManagedSessionAttachment const& session,
+            bool exactLocalPostimage)
+        {
+            if (!MatchesRepairFixtureReconciliation(plan,session)) return false;
+            auto* e=FindKey(plan.fence.key);
+            e->state=exactLocalPostimage?State::RepairFixtureReconciledHeld:State::Blocked;
+            // Do NOT call ResolveSave, CompleteDelivery, or update the
+            // coordinator fence here. No service result/settlement/release.
+            return exactLocalPostimage;
         }
 
         // Reserve the same ordered writer lane BEFORE invoking a serializer.

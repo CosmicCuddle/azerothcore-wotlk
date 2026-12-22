@@ -2655,6 +2655,9 @@ public:
 
 private:
     [[nodiscard]] bool AnyVendorOptionAvailable(uint32 menuId, Creature const* creature) const;
+    // Used only by the dormant first-repair owner-context candidate.
+    [[nodiscard]] bool MatchesManagedRepairFixtureLocalImage(
+        Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,uint32 money,uint32 durability) const;
 public:
     [[nodiscard]] uint32 GetChampioningFaction() const { return m_ChampioningFaction; }
     void SetChampioningFaction(uint32 faction) { m_ChampioningFaction = faction; }

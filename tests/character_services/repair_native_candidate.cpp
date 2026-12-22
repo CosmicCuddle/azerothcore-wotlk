@@ -33,6 +33,10 @@ int main()
     assert(!c.BeginRepairFixture(p.fence.key,p.attempt,session,true));
     assert(!c.SubmitRepairFixture(p,session));
     assert(!c.MatchesHeldRepairFixture(p,session));
+    assert(!c.MatchesRepairFixturePreparation(p));
+    assert(!c.ClaimRepairFixtureReconciliation(p,session));
+    assert(!c.MatchesRepairFixtureReconciliation(p,session));
+    assert(!c.FinishRepairFixtureReconciliationHeld(p,session,true));
     assert(c.Drained());
     std::puts("PASS native typed repair fixture shape, exact proof and unattached refusal; no SQL executed");
 }

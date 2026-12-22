@@ -46,7 +46,7 @@
 #include <chrono>
 #include <utility>
 
-namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; }
+namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; struct ManagedRepairFixture; }
 
 class Creature;
 class GameObject;
@@ -1360,6 +1360,10 @@ private:
     void ProcessQueryCallbacksInternal(bool fromWorldManager);
     uint64 _altOwnerAttachmentGeneration = 1;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedSessionToken const> _managedSessionToken;
+    // Dormant, private owner-context candidate. No opcode, poller, module
+    // binding or feature switch calls this. Caller coverage remains unproved.
+    bool ReconcileManagedRepairFixtureHeld(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
+        bool exclusiveWritersAndHooksVerified);
     bool QueueManagedReferenceRequest(uint8 requestedMode,bool (*eligible)(Player*));
     void PollManagedReferenceChoice();
     std::atomic<bool> _managedReferenceWriterCoverage{false};

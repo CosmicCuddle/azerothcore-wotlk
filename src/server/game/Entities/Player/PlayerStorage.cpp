@@ -7377,25 +7377,32 @@ bool Player::CaptureManagedMoneySave(Acore::CharacterWriteOrdering::ManagedChara
 bool Player::MatchesManagedRepairFixturePreimage(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
     Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan) const
 {
-    namespace W=Acore::CharacterWriteOrdering;
     // Initial isolated scope only: actual owner callback, exact held
     // session/attempt, clean equipped target and original quote balance.
     // The DB preimage and complete writer exclusion are separate proofs.
+    return GetSession() &&
+        GetSession()->MatchesManagedCharacterAttachment(coordinator,plan.fence,this) &&
+        coordinator.MatchesRepairFixturePreparation(plan) &&
+        MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability);
+}
+
+bool Player::MatchesManagedRepairFixtureLocalImage(
+    Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,uint32 money,uint32 durability) const
+{
+    namespace W=Acore::CharacterWriteOrdering;
     if (!HasPaidExpansionSnapshotLoad() || !GetSession() || !IsInWorld() ||
         !W::ManagedRepairFixtureSql::Valid(plan) ||
         plan.fence.key.guid!=GetGUID().GetCounter() ||
         plan.fence.key.account!=GetSession()->GetAccountId() ||
-        !GetSession()->MatchesManagedCharacterAttachment(coordinator,plan.fence,this) ||
-        !coordinator.MatchesRepairFixturePreparation(plan) ||
-        GetMoney()!=plan.beforeMoney || GetTradeData() || m_itemUpdateQueueBlocked ||
+        GetMoney()!=money || GetTradeData() || m_itemUpdateQueueBlocked ||
         !IsEquipmentPos(INVENTORY_SLOT_BAG_0,plan.slot))
         return false;
 
     Item const* item=GetItemByPos(INVENTORY_SLOT_BAG_0,plan.slot);
-    if (!item || !item->IsEquipped() || item->GetOwnerGUID()!=GetGUID() ||
+    if (!item || !item->GetTemplate() || !item->IsEquipped() || item->GetOwnerGUID()!=GetGUID() ||
         item->GetGUID().GetCounter()!=plan.item || item->GetEntry()!=plan.entry ||
         item->GetBagSlot()!=INVENTORY_SLOT_BAG_0 || item->GetSlot()!=plan.slot ||
-        item->GetUInt32Value(ITEM_FIELD_DURABILITY)!=plan.durability ||
+        item->GetUInt32Value(ITEM_FIELD_DURABILITY)!=durability ||
         item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY)!=plan.maximum ||
         item->GetState()!=ITEM_UNCHANGED || item->IsInUpdateQueue())
         return false;
