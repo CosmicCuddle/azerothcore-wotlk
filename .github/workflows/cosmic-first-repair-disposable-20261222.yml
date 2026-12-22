@@ -1,0 +1,47 @@
+name: Cosmic shared writer - first repair disposable SQL proof
+on:
+  push:
+    branches: [test/alt-progression-disposable-mysql-20261216]
+    paths:
+      - .github/workflows/cosmic-first-repair-disposable-20261222.yml
+      - tests/character_services/repair_first_mysql_proof.py
+permissions:
+  contents: read
+jobs:
+  repair-sql:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          sparse-checkout: tests/character_services/repair_first_mysql_proof.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 527175e6a95668fe18000e3592c0c0606a7aec53
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
+          path: ip
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-challenge-modes
+          ref: 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
+          path: challenge
+          persist-credentials: false
+      - name: Exact fresh MySQL repair fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo systemctl start mysql
+          python3 control/tests/character_services/repair_first_mysql_proof.py core ip challenge
