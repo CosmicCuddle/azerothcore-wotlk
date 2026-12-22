@@ -15,6 +15,8 @@ struct CreatureDeathLootPlan
     std::vector<ExpectedPlainRow> expectedGroup;
     // Ordinary-only offer: exact existing direct rows, without quality multiplier.
     std::vector<ExpectedPlainRow> fixedRateRows = {};
+    // Optional ordinary-creature rare selection. Never a boss replacement.
+    std::uint32_t ordinaryRare = 0;
 };
 
 // Validate every offered change before touching the actual corpse loot.
@@ -26,7 +28,7 @@ bool ValidateCreatureDeathLootPlan(std::vector<CreatureDeathLootPlan> const& off
     if (offers.size() != 1)
         return false;
     auto const& plan = offers.front();
-    if (!plan.fixedRateRows.empty() || !plan.primary || plan.primary == plan.secondary ||
+    if (plan.ordinaryRare || !plan.fixedRateRows.empty() || !plan.primary || plan.primary == plan.secondary ||
         (plan.replacedGroup == 0) != plan.expectedGroup.empty())
         return false;
     if (!checkItem(plan.primary) || (plan.secondary && !checkItem(plan.secondary)))
@@ -35,7 +37,8 @@ bool ValidateCreatureDeathLootPlan(std::vector<CreatureDeathLootPlan> const& off
 }
 
 
-// Fixed-rate offers cannot insert rewards or suppress a group. Competing
+// Fixed-rate offers cannot replace boss rewards or suppress a group.
+// Optional rare delivery is validated separately after the fixed-rate offer. Competing
 // providers, invalid rows and missing templates retain native processing.
 template <typename CheckItem, typename CheckRows>
 bool ValidateCreatureDeathFixedRates(std::vector<CreatureDeathLootPlan> const& offers,
