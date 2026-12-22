@@ -78,6 +78,20 @@ namespace Acore::CharacterWriteOrdering
             return StringFormat("NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={})",p.fence.key.guid);
         }
 
+        // Immutable pre-effect evidence in the disposable fixture. This is
+        // not another ownership slot and is never automatically deleted.
+        static std::string Intent(ManagedRepairFixture const& p)
+        {
+            Check(p);
+            auto const& f=p.fence; auto const& k=f.key;
+            return StringFormat("EXISTS (SELECT 1 FROM repair_fixture_intent WHERE attempt_id={}"
+                " AND guid={} AND account_id={} AND epoch={} AND prior_revision={}"
+                " AND claim_token=UNHEX('{}') AND npc_guid={} AND item_guid={} AND item_entry={} AND slot={}"
+                " AND before_money={} AND cost={} AND before_durability={} AND after_durability={} AND prepared_at={})",
+                p.attempt,k.guid,k.account,f.epoch,f.revision,k.token,p.npc,p.item,p.entry,
+                static_cast<unsigned>(p.slot),p.beforeMoney,p.cost,p.durability,p.maximum,p.prepared);
+        }
+
         static std::string Receipt(ManagedRepairFixture const& p)
         {
             Check(p);
@@ -100,7 +114,7 @@ namespace Acore::CharacterWriteOrdering
         // evidence. This builder does not create that evidence. No retry.
         // Unlike the Python fixture, no temporary tables: pooled connection
         // lifetime is not a transaction-local assertion namespace.
-        static CharacterDatabaseTransaction Build(ManagedRepairFixture const& p)
+        static CharacterDatabaseTransaction Build(ManagedRepairFixture const& p,bool requireIntent=false)
         {
             Check(p);
             auto const& f=p.fence; auto const& k=f.key;
@@ -109,9 +123,10 @@ namespace Acore::CharacterWriteOrdering
                 " WHERE guid={} AND account_id={} AND epoch={} AND revision={}"
                 " AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={} AND e.guid={}"
                 " AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {} AND {}"
-                " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",
+                " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={}){}",
                 k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,
-                OpenAttempt(p),ClearPurchase(p),ExactImage(p,false),p.attempt));
+                OpenAttempt(p),ClearPurchase(p),ExactImage(p,false),p.attempt,
+                requireIntent?" AND "+Intent(p):std::string{}));
             // Must immediately follow CAS. NOT NULL forces complete rollback
             // if the original revision/preimage was not acquired.
             tx->Append(StringFormat("INSERT INTO repair_fixture_receipt"
@@ -128,7 +143,8 @@ namespace Acore::CharacterWriteOrdering
             tx->Append(StringFormat("UPDATE item_instance SET durability={} WHERE guid={} AND owner_guid={}"
                 " AND itemEntry={} AND durability={}",p.maximum,p.item,k.guid,p.entry,p.durability));
             auto post=ManagedCharacterAdmissionSql::Current(Next(p))+" AND "+OpenAttempt(p)+" AND "+
-                ClearPurchase(p)+" AND "+ExactImage(p,true);
+                ClearPurchase(p)+" AND "+ExactImage(p,true)+
+                (requireIntent?" AND "+Intent(p):std::string{});
             tx->Append(StringFormat("UPDATE repair_fixture_receipt SET settled_revision=IF(ROW_COUNT()=1 AND ({}),settled_revision,NULL)"
                 " WHERE attempt_id={}",post,p.attempt));
             return tx;

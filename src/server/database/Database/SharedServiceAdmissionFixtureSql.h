@@ -47,6 +47,22 @@ namespace Acore::CharacterWriteOrdering
             return tx;
         }
 
+        // The original attempt and immutable typed preimage are committed
+        // together, before any effect. No new admission registry or new
+        // service ABI. The old fixture path remains separate.
+        static CharacterDatabaseTransaction ReserveRepairWithIntent(ManagedRepairFixture const& p)
+        {
+            auto tx=ReserveRepair(p);
+            auto const& f=p.fence; auto const& k=f.key;
+            tx->Append(StringFormat("INSERT INTO repair_fixture_intent"
+                " (attempt_id,guid,account_id,epoch,prior_revision,claim_token,npc_guid,"
+                "item_guid,item_entry,slot,before_money,cost,before_durability,after_durability,prepared_at)"
+                " VALUES ({},{},{},{},{},UNHEX('{}'),{},{},{},{},{},{},{},{},{})",
+                p.attempt,k.guid,k.account,f.epoch,f.revision,k.token,p.npc,p.item,p.entry,
+                static_cast<unsigned>(p.slot),p.beforeMoney,p.cost,p.durability,p.maximum,p.prepared));
+            return tx;
+        }
+
         static std::string ReservedRepair(ManagedRepairFixture const& p)
         {
             return ManagedCharacterAdmissionSql::Current(p.fence)+" AND "+
