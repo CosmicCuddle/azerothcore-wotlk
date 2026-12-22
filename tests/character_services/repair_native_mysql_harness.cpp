@@ -554,11 +554,69 @@ static void GeneratedRepairAttemptCases()
     std::puts("PASS concurrent generated reservation exact per-owner effects or unchanged rollback; no retries; external deadlock diagnosis required for negative ack");
 }
 
+static void GeneratedRepairCoordinatorCases()
+{
+    using G=GeneratedRepairReservationFixtureSql;
+    C c(97505);
+    for (uint32 guid=68;guid<=69;++guid)
+    {
+        uint32 account=guid-35;
+        uint64 operation=guid+6000;
+        DurableClaimKey key{guid,account,guid==68?"F1111111111111111111111111111111":"F2222222222222222222222222222222"};
+        ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
+        ManagedSessionAttachment other{std::make_shared<ManagedSessionToken const>(),2};
+        auto attached=initial; ++attached.generation;
+        assert(c.BeginAdmission(key,operation+1000,Holder(guid),true,initial));
+        Wait(c,guid,C::State::Ready);
+        assert(c.TakeReadySnapshot(key,initial));
+        assert(c.ConfirmAttachment(key,true,true,attached));
+        auto f=c.BeginGeneratedRepairFixture(key,operation,attached,true);
+        assert(f && f->revision==1);
+        ManagedRepairFixture p{*f,0,999,20,guid+860,1234,1000,250,0,100,15};
+        assert(G::Valid(p));
+        assert(!c.ReadGeneratedRepairAttemptHeld(p,operation,attached));
+        assert(!c.SubmitGeneratedRepairFixture(p,operation+1,attached));
+        assert(!c.SubmitGeneratedRepairFixture(p,operation,other));
+        auto legacy=p; legacy.attempt=operation;
+        assert(!c.SubmitRepairFixture(legacy,attached));
+        assert(!c.SubmitGeneratedRepairFixture(legacy,operation,attached));
+        assert(c.SubmitGeneratedRepairFixture(p,operation,attached));
+        Wait(c,guid,guid==68?C::State::GeneratedRepairReservedHeld:C::State::Blocked);
+        auto id=c.ReadGeneratedRepairAttemptHeld(p,operation,attached);
+        if (guid==68)
+        {
+            assert(id && *id!=operation);
+            assert(G::ReadBoundAttempt(p,true)==id); // independently observe durable binding
+            assert(!c.ReadGeneratedRepairAttemptHeld(p,operation+1,attached));
+            assert(!c.ReadGeneratedRepairAttemptHeld(p,operation,other));
+            auto mismatch=p; ++mismatch.maximum;
+            assert(!c.ReadGeneratedRepairAttemptHeld(mismatch,operation,attached));
+            legacy.attempt=*id;
+            assert(!c.DecideReservedRepairFixture(legacy,attached,true));
+            assert(!c.ClaimRepairFixtureReconciliation(legacy,attached));
+        }
+        else
+        {
+            assert(!id && !G::ReadBoundAttempt(p,true));
+            assert(Predicate(Acore::StringFormat(
+                "NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={})"
+                " AND NOT EXISTS (SELECT 1 FROM repair_fixture_intent WHERE guid={}) AND {}",
+                guid,guid,ManagedCharacterAdmissionSql::Current(*f))));
+        }
+        assert(!c.SubmitGeneratedRepairFixture(p,operation,attached));
+        assert(!c.BeginMoneySave(key,operation+2000,true));
+        assert(!c.BeginPurchase(key,operation+3000));
+        assert(!c.BeginRetirement(key,operation+4000,true));
+        assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
+    }
+    std::puts("PASS original coordinator operation binds generated durable attempt after async ack and exact readback; negative ack held; no effect or release");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -582,6 +640,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--intent-coordinator") RepairIntentCoordinatorCases();
         else if (std::string_view(argv[2])=="--shared-ordinary-save") SharedOrdinarySaveCases();
         else if (std::string_view(argv[2])=="--generated-attempt") GeneratedRepairAttemptCases();
+        else if (std::string_view(argv[2])=="--generated-coordinator") GeneratedRepairCoordinatorCases();
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
