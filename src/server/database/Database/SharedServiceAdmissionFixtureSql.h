@@ -28,11 +28,15 @@ namespace Acore::CharacterWriteOrdering
             auto const& f=p.fence;
             auto const& k=f.key;
             auto tx=CharacterDatabase.BeginTransaction();
-            tx->Append(StringFormat("UPDATE cosmic_character_owner_active SET revision=revision"
+            // Check Challenge absence while acquiring the common owner row,
+            // NOT via a self-reference inside the subsequent INSERT VALUES.
+            // A competing open journal makes the NOT NULL revision assertion
+            // fail. The existing unique open_guid is a second atomic guard.
+            tx->Append(StringFormat("UPDATE cosmic_character_owner_active SET revision=IF(({}),revision,NULL)"
                 " WHERE guid={} AND account_id={} AND epoch={} AND revision={}",
-                k.guid,k.account,f.epoch,f.revision));
+                ClearChallenge(k.guid),k.guid,k.account,f.epoch,f.revision));
             auto guard=ManagedCharacterAdmissionSql::Current(f)+" AND "+S::ClearPurchase(p)+" AND "+
-                ClearChallenge(k.guid)+" AND "+S::ExactImage(p,false);
+                S::ExactImage(p,false);
             // Existing open_guid unique key is the durable Challenge hold.
             // Reject on missing fence, either competing hold or changed
             // preimage. Strict NOT NULL + CHECK aborts the transaction.
