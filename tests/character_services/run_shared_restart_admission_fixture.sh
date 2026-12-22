@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 61b46d939d077c57f0cd18f1b52083b2995bf949
+test "$(git -C core rev-parse HEAD)" = 06b6ec4415d71a30462c6cebe76b9d2d8271ad57
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -442,3 +442,57 @@ test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_quote')" = 4
 test "$(snapshot "SELECT COUNT(*) FROM repair_fixture_quote v JOIN repair_fixture_intent i ON i.attempt_id=v.attempt_id JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id JOIN cosmic_character_owner_active a ON a.guid=i.guid AND a.account_id=i.account_id AND a.epoch=i.epoch AND a.revision=i.prior_revision WHERE i.guid IN (74,75) AND j.guid=i.guid AND j.offer_id=0 AND j.resolution=0 AND j.open_guid=i.guid AND v.request_id=i.guid+8100 AND v.attachment_generation=2 AND v.activated_at=1 AND v.npc_entry=123 AND v.map_id=0 AND v.instance_id=0 AND ((i.guid=74 AND v.profile_image=BINARY '2:1:0:4:5:6:7:8:9:10') OR (i.guid=75 AND v.profile_image=BINARY '3:1:7:4:5:6:7:8:9:10|1,123,456,2,Reviewed trainer|2,124,457,4,Reviewed vendor'))")" = 2
 test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 74 AND 76 AND revision=1')" = 3
 echo 'PASS independent frozen coordinator quote/identity and original holds; no changes to money, item, profile or earlier records'
+
+# Canonical frozen payment effect, same existing coordinator and original
+# generated identity. No reconciliation, terminal transition or release.
+mysql_root "$db" <<'SQL'
+INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
+    VALUES (77,42,'FrozenPaid',1000,'',0,1),(78,43,'FrozenHeld',1000,'',0,1),(79,44,'FrozenRate',1000,'',0,1),(80,45,'FrozenFail',1000,'',0,1);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+    VALUES (937,1234,77,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical paid'),
+           (938,1234,78,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical held'),
+           (939,1234,79,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical changed profile'),
+           (940,1234,80,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical failed durability');
+INSERT INTO character_inventory VALUES (77,0,15,937),(78,0,15,938),(79,0,15,939),(80,0,15,940);
+INSERT INTO naxx_challenge_run VALUES (77,2,1),(78,2,1),(79,2,1),(80,2,1);
+INSERT INTO naxx_challenge_rule(guid,rule_id,handler_version,xp_multiplier_bits,disable_level,item_reward_amount)
+    VALUES (77,'cost-of-living',1,0,0,0),(78,'cost-of-living',1,0,0,0),(79,'cost-of-living',1,0,0,0),(80,'cost-of-living',1,0,0,0);
+INSERT INTO naxx_challenge_cost_profile VALUES (77,'cost-of-living',4,5,6,7,8,9,10),(78,'cost-of-living',4,5,6,7,8,9,10),(79,'cost-of-living',4,5,6,7,8,9,10),(80,'cost-of-living',4,5,6,7,8,9,10);
+DELIMITER //
+CREATE TRIGGER fixture_frozen_effect_failure BEFORE UPDATE ON item_instance FOR EACH ROW
+BEGIN
+    IF OLD.guid=940 AND NEW.durability<>OLD.durability THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture canonical late durability failure';
+    END IF;
+END//
+DELIMITER ;
+SQL
+effect_old_state() {
+    snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid<77 ORDER BY guid'
+    snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE guid<77 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_intent WHERE guid<77 ORDER BY attempt_id'
+    snapshot 'SELECT v.* FROM repair_fixture_quote v JOIN repair_fixture_intent i ON i.attempt_id=v.attempt_id WHERE i.guid<77 ORDER BY v.attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_receipt WHERE guid<77 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM naxx_challenge_cost_profile WHERE guid<77 ORDER BY guid'
+    snapshot 'SELECT * FROM naxx_challenge_cost_override ORDER BY guid,offer_kind,npc_entry,offer_id'
+    snapshot 'SELECT guid,money FROM characters WHERE guid<77 ORDER BY guid'
+    snapshot 'SELECT guid,durability FROM item_instance WHERE owner_guid<77 ORDER BY guid'
+}
+effect_old="$(effect_old_state)"
+effect_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+effect_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --frozen-effect || { diagnostic; exit 1; }
+test "$effect_old" = "$(effect_old_state)"
+test "$effect_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+test "$effect_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE (guid=77 AND money=750) OR (guid BETWEEN 78 AND 80 AND money=1000)')" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid=937 AND durability=100) OR (guid BETWEEN 938 AND 940 AND durability=0)')" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE guid BETWEEN 77 AND 80')" = 4
+test "$(snapshot "SELECT COUNT(*) FROM repair_fixture_quote v JOIN repair_fixture_intent i ON i.attempt_id=v.attempt_id JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id WHERE i.guid BETWEEN 77 AND 80 AND j.guid=i.guid AND j.service_kind=4 AND j.offer_id=0 AND j.quantity=1 AND j.npc_guid=i.npc_guid AND j.copper=i.cost AND j.balance_before=i.before_money AND j.prepared_at=i.prepared_at AND j.resolution=0 AND j.open_guid=i.guid AND v.request_id=i.guid+9100 AND v.attachment_generation=2 AND v.activated_at=1 AND v.npc_entry=123 AND v.map_id=0 AND v.instance_id=0 AND v.profile_image=BINARY '2:1:0:4:5:6:7:8:9:10'")" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 77 AND 80')" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid BETWEEN 77 AND 80')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt r JOIN repair_fixture_intent i ON i.attempt_id=r.attempt_id WHERE r.guid=77 AND r.guid=i.guid AND r.account_id=i.account_id AND r.epoch=i.epoch AND r.prior_revision=i.prior_revision AND r.settled_revision=i.prior_revision+1 AND r.claim_token=i.claim_token AND r.npc_guid=i.npc_guid AND r.item_guid=i.item_guid AND r.item_entry=i.item_entry AND r.slot=i.slot AND r.before_money=i.before_money AND r.cost=i.cost AND r.before_durability=i.before_durability AND r.after_durability=i.after_durability AND r.prepared_at=i.prepared_at')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid=77 AND revision=2) OR (guid BETWEEN 78 AND 80 AND revision=1)')" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_cost_profile WHERE (guid=79 AND repair_quarters=11) OR (guid IN (77,78,80) AND repair_quarters=10)')" = 4
+test "$(mysql_root -N -B -e "SELECT COUNT(*) FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO=1644 AND MESSAGE_TEXT='fixture canonical late durability failure'")" != 0
+echo 'PASS independent canonical effect, exact receipt and retained original journal; refused/late-failed effects unchanged'
