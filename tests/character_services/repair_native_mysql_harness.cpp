@@ -472,12 +472,14 @@ static void GeneratedRepairAttemptCases()
     auto commit=[](CharacterDatabaseTransaction tx)
     { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
     std::vector<ManagedRepairFixture> plans;
-    for (uint32 guid=62;guid<=65;++guid)
+    for (uint32 guid=62;guid<=67;++guid)
     {
         uint32 account=guid-35;
         DurableClaimKey key{guid,account,guid==62?"E1111111111111111111111111111111":
             guid==63?"E2222222222222222222222222222222":
-            guid==64?"E3333333333333333333333333333333":"E4444444444444444444444444444444"};
+            guid==64?"E3333333333333333333333333333333":
+            guid==65?"E4444444444444444444444444444444":
+            guid==66?"E5555555555555555555555555555555":"E6666666666666666666666666666666"};
         assert(commit(ManagedCharacterAdmissionSql::BuildClaim(key,true)));
         auto row=CharacterDatabase.Query("SELECT epoch FROM cosmic_character_owner_active WHERE guid={}",guid);
         assert(row && row->GetRowCount()==1);
@@ -486,11 +488,11 @@ static void GeneratedRepairAttemptCases()
         assert(G::Valid(plans.back()) && !S::Valid(plans.back()));
         assert(!G::ReadBoundAttempt(plans.back(),true));
     }
-    // Two async tasks use the same existing worker pool. No dependence on
-    // which connection allocates first, or contiguous generated numbers.
-    auto a=CharacterDatabase.AsyncCommitTransactionOnce(G::Build(plans[0]));
-    auto b=CharacterDatabase.AsyncCommitTransactionOnce(G::Build(plans[1]));
-    assert(a.m_future.get() && b.m_future.get());
+    // Establish two independent positive allocations without contention.
+    // The concurrent phase below has a separate safety oracle and checks
+    // both acknowledgements, even if the first is negative.
+    assert(commit(G::Build(plans[0])));
+    assert(commit(G::Build(plans[1])));
     auto first=G::ReadBoundAttempt(plans[0],true);
     auto second=G::ReadBoundAttempt(plans[1],true);
     assert(first && second && *first!=*second);
@@ -522,6 +524,34 @@ static void GeneratedRepairAttemptCases()
             " AND {}",p.fence.key.guid,p.fence.key.guid,ManagedCharacterAdmissionSql::Current(p.fence))));
     }
     std::puts("PASS original database-generated repair attempts bound atomically to exact zero-offer intent; duplicate/mismatch/legacy effect refused; failed second insert rolled back");
+
+    // Separate concurrent owners. InnoDB may deadlock on absence/gap
+    // predicates even with distinct character keys. Do not automatically
+    // retry, relax the guards, or infer success from absent rows.
+    auto a=CharacterDatabase.AsyncCommitTransactionOnce(G::Build(plans[4]));
+    auto b=CharacterDatabase.AsyncCommitTransactionOnce(G::Build(plans[5]));
+    bool const ackA=a.m_future.get();
+    bool const ackB=b.m_future.get();
+    std::printf("GENERATED_CONCURRENT_ACK 66=%d 67=%d\n",int(ackA),int(ackB));
+    assert(ackA || ackB);
+    auto idA=G::ReadBoundAttempt(plans[4],ackA);
+    auto idB=G::ReadBoundAttempt(plans[5],ackB);
+    assert(bool(idA)==ackA && bool(idB)==ackB);
+    if (idA) assert(*idA!=*first && *idA!=*second);
+    if (idB) assert(*idB!=*first && *idB!=*second);
+    if (idA && idB) assert(*idA!=*idB);
+    for (unsigned i=4;i<6;++i)
+    {
+        auto const& p=plans[i];
+        assert(!G::ReadBoundAttempt(p,false));
+        if (i==4?ackA:ackB) continue;
+        assert(!G::ReadBoundAttempt(p,true));
+        assert(Predicate(Acore::StringFormat(
+            "NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={})"
+            " AND NOT EXISTS (SELECT 1 FROM repair_fixture_intent WHERE guid={})"
+            " AND {}",p.fence.key.guid,p.fence.key.guid,ManagedCharacterAdmissionSql::Current(p.fence))));
+    }
+    std::puts("PASS concurrent generated reservation exact per-owner effects or unchanged rollback; no retries; external deadlock diagnosis required for negative ack");
 }
 
 int main(int argc,char** argv)
