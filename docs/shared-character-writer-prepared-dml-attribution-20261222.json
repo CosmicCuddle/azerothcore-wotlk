@@ -1,0 +1,323 @@
+{
+  "source_commit": "94ed0706c5c0bafc837b3667b32e2dbe0ce58648",
+  "source_path": "src/server/database/Database/Implementation/CharacterDatabase.cpp",
+  "scope": "Prepared DML mentioning nine listed tables; not all character writes, raw SQL, hooks, external writers or coverage proof.",
+  "tables": [
+    "item_instance",
+    "character_inventory",
+    "mail_items",
+    "auctionhouse",
+    "guild_bank_item",
+    "character_gifts",
+    "item_refund_instance",
+    "item_soulbound_trade_data",
+    "mail"
+  ],
+  "status": "reviewed attribution requirements only; no statement is certified routed",
+  "statements": [
+    {
+      "id": "CHAR_DEL_NONEXISTENT_GUILD_BANK_ITEM",
+      "sql": "DELETE FROM guild_bank_item WHERE guildid = ? AND TabId = ? AND SlotId = ?",
+      "line": 28,
+      "classification": "guild-slot",
+      "required_evidence": "Existing slot item and any character-owned membership; guild ID is not character ID.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_INS_AUCTION",
+      "sql": "INSERT INTO auctionhouse (id, houseid, itemguid, itemowner, buyoutprice, time, buyguid, lastbid, startbid, deposit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "line": 121,
+      "classification": "auction-create",
+      "required_evidence": "Item index 2; seller index 3; bidder index 6 if nonzero; prior item owner/membership under ordered hold.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_AUCTION",
+      "sql": "DELETE FROM auctionhouse WHERE id = ?",
+      "line": 122,
+      "classification": "auction-id",
+      "required_evidence": "Existing auction row, seller, bidder, item owner and recipients of associated mail.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_AUCTION_BID",
+      "sql": "UPDATE auctionhouse SET buyguid = ?, lastbid = ? WHERE id = ?",
+      "line": 123,
+      "classification": "auction-id",
+      "required_evidence": "New bidder index 0 plus existing seller/bidder/item ownership; grouped gold/refund transaction.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_INS_MAIL",
+      "sql": "INSERT INTO mail(id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "line": 124,
+      "classification": "mail-create",
+      "required_evidence": "Sender index 4 is typed by messageType index 1; receiver index 5; item ownership and money/COD participants.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_MAIL_BY_ID",
+      "sql": "DELETE FROM mail WHERE id = ?",
+      "line": 125,
+      "classification": "mail-id",
+      "required_evidence": "Existing mail receiver, sender type and affected item ownership.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_INS_MAIL_ITEM",
+      "sql": "INSERT INTO mail_items(mail_id, item_guid, receiver) VALUES (?, ?, ?)",
+      "line": 126,
+      "classification": "mail-item",
+      "required_evidence": "Mail index 0, item index 1, receiver index 2; prior owner and membership.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_MAIL_ITEM",
+      "sql": "DELETE FROM mail_items WHERE item_guid = ?",
+      "line": 127,
+      "classification": "item-id",
+      "required_evidence": "Item index 0; existing receiver and owner under hold.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_INVALID_MAIL_ITEM",
+      "sql": "DELETE FROM mail_items WHERE item_guid = ?",
+      "line": 128,
+      "classification": "item-id",
+      "required_evidence": "Item index 0; existing receiver and owner; missing/corrupt relationship requires explicit review.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_MAIL_RETURNED",
+      "sql": "UPDATE mail SET sender = ?, receiver = ?, expire_time = ?, deliver_time = ?, cod = 0, checked = ? WHERE id = ?",
+      "line": 131,
+      "classification": "mail-id",
+      "required_evidence": "New typed sender/receiver indexes 0/1; old sender/receiver and all item owners.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_MAIL_ITEM_RECEIVER",
+      "sql": "UPDATE mail_items SET receiver = ? WHERE item_guid = ?",
+      "line": 132,
+      "classification": "item-transfer",
+      "required_evidence": "New receiver index 0; item index 1; old receiver and owner.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_ITEM_OWNER",
+      "sql": "UPDATE item_instance SET owner_guid = ? WHERE guid = ?",
+      "line": 133,
+      "classification": "item-transfer",
+      "required_evidence": "New owner index 0; item index 1; old owner under hold. Noncharacter ownership requires explicit category.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_ITEM_BOP_TRADE",
+      "sql": "DELETE FROM item_soulbound_trade_data WHERE itemGuid = ? LIMIT 1",
+      "line": 137,
+      "classification": "item-id",
+      "required_evidence": "Item index 0; owner and recipient authorization state.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_INS_ITEM_BOP_TRADE",
+      "sql": "INSERT INTO item_soulbound_trade_data VALUES (?, ?)",
+      "line": 138,
+      "classification": "item-id",
+      "required_evidence": "Item index 0; owner and allowed-trader data; validate owner, not serialized recipient list as key.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_REP_INVENTORY_ITEM",
+      "sql": "REPLACE INTO character_inventory (guid, bag, slot, item) VALUES (?, ?, ?, ?)",
+      "line": 139,
+      "classification": "inventory-replace",
+      "required_evidence": "Character index 0, bag/slot 1/2, item 3; prior item membership and displaced slot item. REPLACE may delete rows.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_REP_ITEM_INSTANCE",
+      "sql": "REPLACE INTO item_instance (itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text, guid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "line": 140,
+      "classification": "item-replace",
+      "required_evidence": "New owner index 1, item index 13; prior owner/row and membership if replacement.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_ITEM_INSTANCE",
+      "sql": "UPDATE item_instance SET itemEntry = ?, owner_guid = ?, creatorGuid = ?, giftCreatorGuid = ?, count = ?, duration = ?, charges = ?, flags = ?, enchantments = ?, randomPropertyId = ?, durability = ?, playedTime = ?, text = ? WHERE guid = ?",
+      "line": 141,
+      "classification": "item-transfer",
+      "required_evidence": "Owner index 1, item index 13; previous owner and current membership; full row writes durability.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_ITEM_INSTANCE_ON_LOAD",
+      "sql": "UPDATE item_instance SET duration = ?, flags = ?, durability = ? WHERE guid = ?",
+      "line": 142,
+      "classification": "item-id",
+      "required_evidence": "Item index 3; exact owner and original load authority; writes durability.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_ITEM_COUNT",
+      "sql": "UPDATE item_instance SET count = ? WHERE guid = ?",
+      "line": 143,
+      "classification": "item-id",
+      "required_evidence": "Item index 1; exact owner; check inventory/trade relation.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_ITEM_INSTANCE",
+      "sql": "DELETE FROM item_instance WHERE guid = ?",
+      "line": 144,
+      "classification": "item-id",
+      "required_evidence": "Item index 0; current owner/membership; cascade/associated cleanup.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_ITEM_INSTANCE_BY_OWNER",
+      "sql": "DELETE FROM item_instance WHERE owner_guid = ?",
+      "line": 145,
+      "classification": "character-key",
+      "required_evidence": "Owner index 0; include all affected items and transfer exclusion; no item-ID inference.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_GIFT_OWNER",
+      "sql": "UPDATE character_gifts SET guid = ? WHERE item_guid = ?",
+      "line": 146,
+      "classification": "item-transfer",
+      "required_evidence": "New owner index 0; item index 1; previous gift owner and item owner.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_GIFT",
+      "sql": "DELETE FROM character_gifts WHERE item_guid = ?",
+      "line": 147,
+      "classification": "item-id",
+      "required_evidence": "Item index 0; gift and item owner.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_INS_GUILD_BANK_ITEM",
+      "sql": "INSERT INTO guild_bank_item (guildid, TabId, SlotId, item_guid) VALUES (?, ?, ?, ?)",
+      "line": 178,
+      "classification": "guild-slot",
+      "required_evidence": "Guild/slot indexes 0/1/2, item 3; prior item ownership and displaced membership.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_GUILD_BANK_ITEM",
+      "sql": "DELETE FROM guild_bank_item WHERE guildid = ? AND TabId = ? AND SlotId = ?",
+      "line": 179,
+      "classification": "guild-slot",
+      "required_evidence": "Guild/slot; resolve actual item and prior ownership.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_GUILD_BANK_ITEMS",
+      "sql": "DELETE FROM guild_bank_item WHERE guildid = ?",
+      "line": 180,
+      "classification": "guild-scope",
+      "required_evidence": "Enumerate all affected slots/items/character ownership under ordered hold; never treat guild as character.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_ITEM_REFUND_INSTANCE",
+      "sql": "DELETE FROM item_refund_instance WHERE item_guid = ?",
+      "line": 460,
+      "classification": "item-id",
+      "required_evidence": "Item index 0; refund beneficiary and item owner.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_INS_ITEM_REFUND_INSTANCE",
+      "sql": "INSERT INTO item_refund_instance (item_guid, player_guid, paidMoney, paidExtendedCost) VALUES (?, ?, ?, ?)",
+      "line": 461,
+      "classification": "item-refund",
+      "required_evidence": "Item index 0, beneficiary index 1; prior item ownership/refund state.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_INS_CHAR_GIFT",
+      "sql": "INSERT INTO character_gifts (guid, item_guid, entry, flags) VALUES (?, ?, ?, ?)",
+      "line": 464,
+      "classification": "item-gift",
+      "required_evidence": "Character index 0, item index 1; original item ownership.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_MAIL_ITEM_BY_ID",
+      "sql": "DELETE FROM mail_items WHERE mail_id = ?",
+      "line": 466,
+      "classification": "mail-id",
+      "required_evidence": "Mail index 0; enumerate existing items/receiver and owners.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_CHAR_INVENTORY_FACTION_CHANGE",
+      "sql": "UPDATE item_instance ii, character_inventory ci SET ii.itemEntry = ? WHERE ii.itemEntry = ? AND ci.guid = ? AND ci.item = ii.guid",
+      "line": 482,
+      "classification": "character-key",
+      "required_evidence": "Character index 2; all matching inventory items, original owner relation; exclusive offline change.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_CHAR_GIFT",
+      "sql": "DELETE FROM character_gifts WHERE guid = ?",
+      "line": 500,
+      "classification": "character-key",
+      "required_evidence": "Character index 0; affected gift/item owners and deletion exclusion.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_CHAR_INVENTORY",
+      "sql": "DELETE FROM character_inventory WHERE guid = ?",
+      "line": 502,
+      "classification": "character-key",
+      "required_evidence": "Character index 0; all affected item membership; deletion/transfer exclusion.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_MAIL",
+      "sql": "DELETE FROM mail WHERE receiver = ?",
+      "line": 506,
+      "classification": "character-key",
+      "required_evidence": "Receiver index 0; all affected mail/items and sender/refund effects.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_MAIL_ITEMS",
+      "sql": "DELETE FROM mail_items WHERE receiver = ?",
+      "line": 507,
+      "classification": "character-key",
+      "required_evidence": "Receiver index 0; affected item owners and memberships.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_CHAR_INVENTORY_BY_ITEM",
+      "sql": "DELETE FROM character_inventory WHERE item = ?",
+      "line": 528,
+      "classification": "item-id",
+      "required_evidence": "Item index 0; existing inventory owner plus item owner.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_DEL_CHAR_INVENTORY_BY_BAG_SLOT",
+      "sql": "DELETE FROM character_inventory WHERE bag = ? AND slot = ? AND guid = ?",
+      "line": 529,
+      "classification": "character-key",
+      "required_evidence": "Character index 2; resolve occupied item and ownership, including bag context.",
+      "runtime_covered": false
+    },
+    {
+      "id": "CHAR_UPD_MAIL",
+      "sql": "UPDATE mail SET has_items = ?, expire_time = ?, deliver_time = ?, money = ?, cod = ?, checked = ? WHERE id = ?",
+      "line": 530,
+      "classification": "mail-id",
+      "required_evidence": "Mail index 6; actual receiver, sender type, affected items, money/COD relationships.",
+      "runtime_covered": false
+    }
+  ]
+}
