@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 74758ef8420ed36917c3055fded6bd18248fb86b
+test "$(git -C core rev-parse HEAD)" = 8bbad0703ac1f7b660efb4f7a13921dc44aa5dd4
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -115,6 +115,10 @@ mysql_root "$db" -e 'RENAME TABLE naxx_challenge_payment_attempt TO naxx_payment
 trap 'mysql_root "$db" -e "RENAME TABLE naxx_payment_attempt_fixture_hidden TO naxx_challenge_payment_attempt"' EXIT
 timeout 45 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --inspect-missing
 timeout 45 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --claim-missing || { diagnostic; exit 1; }
+# Verify missing optional schema was rejected by metadata preflight, not
+# by executing against the absent table and entering Core fatal handling.
+test "$(mysql_root -N -B -e "SELECT COUNT(*) FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO IN (1054,1146)")" = 0
+echo 'PASS metadata preflight refused missing schema without native missing-table/field error'
 mysql_root "$db" -e 'RENAME TABLE naxx_payment_attempt_fixture_hidden TO naxx_challenge_payment_attempt'
 trap - EXIT
 test "$before_admission" = "$(admission_snapshot)"
