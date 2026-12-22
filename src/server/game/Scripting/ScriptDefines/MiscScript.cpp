@@ -96,6 +96,12 @@ void ScriptMgr::BuildCreatureDeathLootPlans(Creature const* source, Player const
         script->BuildCreatureDeathLootPlans(source, owner, lootId, lootMode, offers));
 }
 
+bool ScriptMgr::CanRollCreatureFixedRateItem(uint32 itemId, bool authorizedRow)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(MiscScript, MISCHOOK_CAN_ROLL_CREATURE_FIXED_RATE_ITEM,
+        !script->CanRollCreatureFixedRateItem(itemId, authorizedRow));
+}
+
 void ScriptMgr::OnAfterLootTemplateProcess(Loot* loot, LootTemplate const* tab, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError, uint16 lootMode)
 {
     CALL_ENABLED_HOOKS(MiscScript, MISCHOOK_ON_AFTER_LOOT_TEMPLATE_PROCESS, script->OnAfterLootTemplateProcess(loot, tab, store, lootOwner, personal, noEmptyError, lootMode));
