@@ -325,6 +325,17 @@ namespace Acore::CharacterWriteOrdering
             return fence;
         }
 
+        // Read-only native Player capture boundary. Exact live session
+        // identity is independently checked by WorldSession before use.
+        bool MatchesRepairFixturePreparation(ManagedRepairFixture const& plan)
+        {
+            auto* e=FindKey(plan.fence.key);
+            return e && e->state==State::RepairFixturePreparing && e->fence && e->savePermit &&
+                SameFence(*e->fence,plan.fence) && e->savePermit->operationId==plan.attempt &&
+                _leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,plan.attempt) &&
+                ManagedRepairFixtureSql::Valid(plan);
+        }
+
         bool SubmitRepairFixture(ManagedRepairFixture plan,ManagedSessionAttachment const& session)
         {
             auto* e=FindKey(plan.fence.key);

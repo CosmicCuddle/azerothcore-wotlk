@@ -57,6 +57,7 @@ namespace Acore::CharacterWriteOrdering
     class ManagedCharacterCoordinator;
     struct DurableCharacterFence;
     struct ManagedMoneySave;
+    struct ManagedRepairFixture;
 }
 
 struct CreatureTemplate;
@@ -1641,6 +1642,10 @@ public:
     [[nodiscard]] bool CaptureManagedMoneySave(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableCharacterFence const& fence, uint64 saveId,
         uint32 expectedPersistedMoney,Acore::CharacterWriteOrdering::ManagedMoneySave& result) const;
+    // Experimental clean equipped-item preimage check. No mutation,
+    // queue consumption, quote construction, writer release or runtime caller.
+    [[nodiscard]] bool MatchesManagedRepairFixturePreimage(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+        Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan) const;
     void _SaveSkills(CharacterDatabaseTransaction trans);
 
     static void Customize(CharacterCustomizeInfo const* customizeInfo, CharacterDatabaseTransaction trans);
