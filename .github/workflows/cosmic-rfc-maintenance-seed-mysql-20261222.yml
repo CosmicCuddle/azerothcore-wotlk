@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/Mod-Naxxramas-Core
-          ref: a27cd6df1f98c42b5bf58816dede46ca795d7be9
+          ref: d187b5dbe3cd82a23cf009baecc32be442c4f0f9
           path: naxx
           persist-credentials: false
       - name: Verify backup-first candidate in disposable database
@@ -47,12 +47,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C core rev-parse HEAD)" = 7bffa98e490133252ffa2b052cfe9effc1812bb7
-          test "$(git -C naxx rev-parse HEAD)" = a27cd6df1f98c42b5bf58816dede46ca795d7be9
+          test "$(git -C naxx rev-parse HEAD)" = d187b5dbe3cd82a23cf009baecc32be442c4f0f9
           test "$(git -C core hash-object data/sql/base/db_world/item_template.sql)" = a5f561ba1928c4b1d15a18effb73e348f64573ce
           test "$(git -C core hash-object data/sql/base/db_world/spell_script_names.sql)" = e93f9e13d5ab2c98b134c5c632fa1f6f688afa15
           test "$(git -C naxx hash-object tests/rfc/test_boss_mysql.py)" = 0ac28990267216c3cf19839f17e0f86ded633414
           test "$(git -C naxx hash-object tests/rfc/build_playtest_seed.py)" = 301aea62b6985761ce8b331656494f2f9196b776
-          test "$(git -C naxx hash-object tests/rfc/build_maintenance_seed.py)" = 6908d516f6fba54478fbe9cda07e9d5e1a5af1b5
-          test "$(git -C naxx hash-object tests/rfc/test_maintenance_seed_mysql.py)" = c94b6a1fdadac72485e1bcfdf3ec9a0ce35606be
+          test "$(git -C naxx hash-object tests/rfc/build_maintenance_seed.py)" = afb72307a4cb2c52aa3366e6e0109ff05c58ad97
+          test "$(git -C naxx hash-object tests/rfc/test_maintenance_seed_mysql.py)" = 8ee1445eba3563a9cc60ae1dc7bd5f0b92779a6b
           python3 -m py_compile naxx/tests/rfc/build_maintenance_seed.py naxx/tests/rfc/test_maintenance_seed_mysql.py
           python3 naxx/tests/rfc/test_maintenance_seed_mysql.py core naxx
