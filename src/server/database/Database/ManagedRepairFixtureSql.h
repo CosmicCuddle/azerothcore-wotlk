@@ -120,6 +120,22 @@ namespace Acore::CharacterWriteOrdering
         static CharacterDatabaseTransaction Build(ManagedRepairFixture const& p,bool requireIntent=false)
         {
             Check(p);
+            return BuildChecked(p,OpenAttempt(p),requireIntent?Intent(p):std::string{});
+        }
+
+        static QueryCallback ReadProof(ManagedRepairFixture const& p)
+        {
+            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(p)));
+        }
+
+    private:
+        // Only the typed frozen quote adapter may supply canonical guards.
+        // No public arbitrary SQL or caller-provided journal convention.
+        friend class FrozenRepairQuoteFixtureSql;
+        static CharacterDatabaseTransaction BuildChecked(ManagedRepairFixture const& p,
+            std::string const& openAttempt,std::string const& extraGuard)
+        {
+            Check(p);
             auto const& f=p.fence; auto const& k=f.key;
             auto tx=CharacterDatabase.BeginTransaction();
             tx->Append(StringFormat("UPDATE cosmic_character_owner_active SET revision=revision+1"
@@ -128,8 +144,8 @@ namespace Acore::CharacterWriteOrdering
                 " AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {} AND {}"
                 " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={}){}",
                 k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,
-                OpenAttempt(p),ClearPurchase(p),ExactImage(p,false),p.attempt,
-                requireIntent?" AND "+Intent(p):std::string{}));
+                openAttempt,ClearPurchase(p),ExactImage(p,false),p.attempt,
+                extraGuard.empty()?std::string{}:" AND "+extraGuard));
             // Must immediately follow CAS. NOT NULL forces complete rollback
             // if the original revision/preimage was not acquired.
             tx->Append(StringFormat("INSERT INTO repair_fixture_receipt"
@@ -145,20 +161,14 @@ namespace Acore::CharacterWriteOrdering
                 " WHERE attempt_id={}",p.attempt));
             tx->Append(StringFormat("UPDATE item_instance SET durability={} WHERE guid={} AND owner_guid={}"
                 " AND itemEntry={} AND durability={}",p.maximum,p.item,k.guid,p.entry,p.durability));
-            auto post=ManagedCharacterAdmissionSql::Current(Next(p))+" AND "+OpenAttempt(p)+" AND "+
+            auto post=ManagedCharacterAdmissionSql::Current(Next(p))+" AND "+openAttempt+" AND "+
                 ClearPurchase(p)+" AND "+ExactImage(p,true)+
-                (requireIntent?" AND "+Intent(p):std::string{});
+                (extraGuard.empty()?std::string{}:" AND "+extraGuard);
             tx->Append(StringFormat("UPDATE repair_fixture_receipt SET settled_revision=IF(ROW_COUNT()=1 AND ({}),settled_revision,NULL)"
                 " WHERE attempt_id={}",post,p.attempt));
             return tx;
         }
 
-        static QueryCallback ReadProof(ManagedRepairFixture const& p)
-        {
-            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(p)));
-        }
-
-    private:
         static void Check(ManagedRepairFixture const& p)
         {
             if (!Valid(p)) throw std::invalid_argument("invalid repair fixture");

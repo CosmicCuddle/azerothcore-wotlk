@@ -22,7 +22,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -484,6 +484,47 @@ namespace Acore::CharacterWriteOrdering
                 !_leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,operation) ||
                 !e->generatedRepairAttempt || !e->generatedRepairAttempt->value_or(0)) return std::nullopt;
             return e->generatedRepairAttempt->value();
+        }
+
+        // Exact original operation, generated ID and quote must match
+        // the retained reservation. Owner revalidation is a prerequisite,
+        // not an attestation of real gameplay coverage in this fixture.
+        bool DecideFrozenRepairFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session,bool exactLiveQuoteAndCoverage)
+        {
+            auto id=ReadFrozenRepairAttemptHeld(quote,operation,session);
+            if (!id || *id!=attempt) return false;
+            auto* e=FindKey(quote.preimage.fence.key);
+            if (!exactLiveQuoteAndCoverage) { e->state=State::Blocked; return false; }
+            auto request=_dispatcher.Recovery(e->ticket);
+            if (!request || request->operationId!=operation) { e->state=State::Blocked; return false; }
+            auto permit=_dispatcher.AdvanceRepairEffect(*request);
+            if (!permit) { e->state=State::Blocked; return false; }
+            try
+            {
+                auto tx=FrozenRepairQuoteFixtureSql::BuildEffect(*e->frozenRepairQuote,attempt);
+                if (_dispatcher.SubmitPrepared(*permit,std::move(tx)))
+                { e->state=State::FrozenRepairEffectSaving; return true; }
+            }
+            catch (...) { _dispatcher.AbandonPreparation(*permit); }
+            e->state=State::Blocked;
+            return false;
+        }
+
+        // Historical committed evidence, not permission to reconcile or
+        // release. Keep original local operation and owner lease held.
+        bool MatchesFrozenRepairEffectHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            return e && e->state==State::FrozenRepairEffectHeld && e->saveDelivery &&
+                e->frozenRepairQuote && e->fence && SameFence(*e->fence,p.fence) &&
+                operation && e->generatedRepairOperation==operation && attempt &&
+                e->generatedRepairAttempt && e->generatedRepairAttempt->value_or(0)==attempt &&
+                FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) &&
+                MatchesSessionAttachment(p.fence,session) && quote.attachmentGeneration==session.generation &&
+                _leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation);
         }
 
         // Only returns the exact retained identity after ORIGINAL positive
@@ -1084,6 +1125,22 @@ namespace Acore::CharacterWriteOrdering
                             e.state=State::RepairIntentEffectProof;
                     }
                     else StartProof(e,ManagedRepairFixtureSql::ReadProof(*e.repairFixture),State::RepairFixtureProof);
+                    return;
+                case State::FrozenRepairEffectSaving:
+                    if (!request || !e.frozenRepairQuote || !e.generatedRepairAttempt) return;
+                    if (request->observation!=Observation::Acknowledged ||
+                        request->operationId!=e.generatedRepairOperation || !e.generatedRepairAttempt->value_or(0))
+                    { e.state=State::Blocked; return; }
+                    if (StartPurchaseProof(e,*request,PurchasePhaseProof::RepairEffectVerified,
+                        FrozenRepairQuoteFixtureSql::EffectProof(*e.frozenRepairQuote,e.generatedRepairAttempt->value())))
+                        e.state=State::FrozenRepairEffectProof;
+                    return;
+                case State::FrozenRepairEffectProof:
+                    if (!request || !e.purchaseProofResult || !e.purchaseProofResult->has_value()) return;
+                    if (!e.purchaseProofResult->value() || !_dispatcher.AcceptVerifiedRepairHeld(*request))
+                    { e.state=State::Blocked; return; }
+                    e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
+                    e.state=e.saveDelivery?State::FrozenRepairEffectHeld:State::Blocked;
                     return;
                 case State::RepairIntentEffectProof:
                     if (!request || !e.purchaseProofResult || !e.purchaseProofResult->has_value()) return;

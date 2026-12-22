@@ -1,5 +1,5 @@
 // CosmicCuddle - frozen quote evidence, disposable fixture only.
-// No production quote capture, payment effect, updater or release.
+// No production quote capture, runtime caller, updater or release.
 #pragma once
 #include "GeneratedRepairReservationFixtureSql.h"
 #include <array>
@@ -140,7 +140,47 @@ namespace Acore::CharacterWriteOrdering
         static QueryCallback ReadBoundAsync(FrozenRepairQuoteFixture const& q)
         { return CharacterDatabase.AsyncQuery(BoundQuery(q)); }
 
+        // The canonical effect uses the original generated attempt, never
+        // the process-local operation or legacy synthetic offer=item.
+        static CharacterDatabaseTransaction BuildEffect(FrozenRepairQuoteFixture const& q,uint64 attempt)
+        {
+            auto p=BoundPlan(q,attempt);
+            return ManagedRepairFixtureSql::BuildChecked(p,CanonicalOpen(p),EffectGuard(q,p));
+        }
+
+        static std::string EffectProof(FrozenRepairQuoteFixture const& q,uint64 attempt)
+        {
+            using S=ManagedRepairFixtureSql;
+            auto p=BoundPlan(q,attempt);
+            return ManagedCharacterAdmissionSql::Current(S::Next(p))+" AND "+CanonicalOpen(p)+" AND "+
+                S::ClearPurchase(p)+" AND "+S::ExactImage(p,true)+" AND "+S::Receipt(p)+" AND "+EffectGuard(q,p);
+        }
+
     private:
+        static ManagedRepairFixture BoundPlan(FrozenRepairQuoteFixture const& q,uint64 attempt)
+        {
+            Check(q);
+            if (!attempt) throw std::invalid_argument("missing generated repair attempt");
+            auto p=q.preimage; p.attempt=attempt; return p;
+        }
+
+        static std::string CanonicalOpen(ManagedRepairFixture const& p)
+        {
+            return StringFormat("EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt"
+                " WHERE attempt_id={} AND guid={} AND service_kind=4 AND npc_guid={} AND offer_id=0"
+                " AND quantity=1 AND copper={} AND balance_before={} AND prepared_at={} AND resolution=0 AND open_guid={})",
+                p.attempt,p.fence.key.guid,p.npc,p.cost,p.beforeMoney,p.prepared,p.fence.key.guid);
+        }
+
+        static std::string EffectGuard(FrozenRepairQuoteFixture const& q,ManagedRepairFixture const& p)
+        {
+            return ManagedRepairFixtureSql::Intent(p)+" AND "+ExactProfile(q)+
+                StringFormat(" AND EXISTS (SELECT 1 FROM repair_fixture_quote WHERE attempt_id={} AND request_id={}"
+                    " AND attachment_generation={} AND activated_at={} AND npc_entry={} AND map_id={} AND instance_id={}"
+                    " AND profile_image=BINARY '{}')",p.attempt,q.request,q.attachmentGeneration,q.activatedAt,
+                    q.npcEntry,q.map,q.instance,ProfileImage(q));
+        }
+
         static void Check(FrozenRepairQuoteFixture const& q)
         { if (!Valid(q)) throw std::invalid_argument("invalid frozen repair quote fixture"); }
     };
