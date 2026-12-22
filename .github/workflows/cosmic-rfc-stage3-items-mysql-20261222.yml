@@ -1,0 +1,59 @@
+# CosmicCuddle — isolated native SQL fixture only; no worldserver or installed database.
+name: Cosmic RFC - Stage 3 set items
+on:
+  push:
+    branches:
+      - test/rfc-native-compile-20261221
+    paths:
+      - .github/workflows/cosmic-rfc-stage3-items-mysql-20261222.yml
+permissions:
+  contents: read
+jobs:
+  native-mysql:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/rfc-native-compile-20261221'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: rfc_disposable_fixture_only
+        options: >-
+          --health-cmd="mysqladmin ping --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - name: Verify hosted-only scope
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/rfc-native-compile-20261221
+      - uses: actions/checkout@v4
+        with:
+          ref: 7bffa98e490133252ffa2b052cfe9effc1812bb7
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/Mod-Naxxramas-Core
+          ref: 2d90ce806a9cf08a6514e6dda35879f79c4d6869
+          path: naxx
+          persist-credentials: false
+      - name: Verify ten set items in disposable database
+        env:
+          RFC_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test "$(git -C core rev-parse HEAD)" = 7bffa98e490133252ffa2b052cfe9effc1812bb7
+          test "$(git -C naxx rev-parse HEAD)" = 2d90ce806a9cf08a6514e6dda35879f79c4d6869
+          test "$(git -C core hash-object data/sql/base/db_world/item_template.sql)" = a5f561ba1928c4b1d15a18effb73e348f64573ce
+          test "$(git -C core hash-object data/sql/base/db_world/spell_script_names.sql)" = e93f9e13d5ab2c98b134c5c632fa1f6f688afa15
+          test "$(git -C naxx hash-object tests/rfc/test_boss_mysql.py)" = 0ac28990267216c3cf19839f17e0f86ded633414
+          test "$(git -C naxx hash-object tests/rfc/build_playtest_seed.py)" = 301aea62b6985761ce8b331656494f2f9196b776
+          test "$(git -C naxx hash-object docs/rfc/stage3/set-items.tsv)" = c1581699f82fa0bdaf047cea41a19537831a3e77
+          test "$(git -C naxx hash-object docs/rfc/stage3/set-items.fixture.sql)" = 907498f14791935c787067f8e1c974ad2fad472c
+          test "$(git -C naxx hash-object tests/rfc/test_set_items_mysql.py)" = c4b5e75939ca7840f5ff8b79e59371a3387acfd0
+          python3 -m py_compile naxx/tests/rfc/test_set_items_mysql.py
+          python3 naxx/tests/rfc/test_set_items_mysql.py core naxx
