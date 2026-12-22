@@ -213,10 +213,54 @@ static void InspectRestartAdmission()
     std::puts("PASS fresh process durable admission observation, exact account, no inherited ownership or automatic clearance");
 }
 
+static void SharedClaimFixture(bool missing)
+{
+    C c(97502);
+    auto exercise=[&](uint32 guid,uint32 account,char const* token,uint64 op,bool ready)
+    {
+        DurableClaimKey key{guid,account,token};
+        ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
+        auto attached=initial; ++attached.generation;
+        assert(c.BeginAdmission(key,op,Holder(guid),true,initial,true));
+        Wait(c,guid,ready?C::State::Ready:C::State::Blocked);
+        assert(c.BlocksLegacyAdmission(account,guid));
+        if (ready)
+        {
+            assert(c.TakeReadySnapshot(key,initial));
+            assert(!c.ConfirmAttachment(key,true,true,attached));
+            assert(!c.ReadAttachedFence(guid,account,attached));
+            assert(Predicate(Acore::StringFormat(
+                "EXISTS (SELECT 1 FROM cosmic_character_owner_active a JOIN cosmic_character_owner_epoch e ON a.epoch=e.epoch"
+                " WHERE a.guid={} AND a.account_id={} AND a.revision=1 AND e.claim_token=UNHEX('{}'))",guid,account,token)));
+        }
+        else
+        {
+            assert(!c.TakeReadySnapshot(key,initial));
+            assert(Predicate(Acore::StringFormat(
+                "NOT EXISTS (SELECT 1 FROM cosmic_character_owner_epoch WHERE claim_token=UNHEX('{}'))",token)));
+        }
+    };
+    if (missing)
+    {
+        exercise(52,17,"A1111111111111111111111111111111",801,false);
+        std::puts("PASS missing shared schema claim refused without new epoch");
+    }
+    else
+    {
+        exercise(49,14,"A2222222222222222222222222222222",802,false);
+        exercise(50,15,"A3333333333333333333333333333333",803,false);
+        exercise(51,16,"A4444444444444444444444444444444",804,false);
+        exercise(52,99,"A5555555555555555555555555555555",805,false);
+        exercise(48,13,"A6666666666666666666666666666666",806,true);
+        std::puts("PASS atomic shared claim refusal and exact snapshot delivery; no attachment or release");
+    }
+}
+
 int main(int argc,char** argv)
 {
+    std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -233,6 +277,8 @@ int main(int argc,char** argv)
             assert(!MayLoadWithoutSharedHoldFixture(48,13));
             std::puts("PASS absent expected Challenge table refuses even previously clear character");
         }
+        else if (std::string_view(argv[2])=="--claim-missing") SharedClaimFixture(true);
+        else if (std::string_view(argv[2])=="--claim-restart") SharedClaimFixture(false);
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
