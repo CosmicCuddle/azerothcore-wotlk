@@ -44,6 +44,7 @@ enum MiscHook
     MISCHOOK_ON_INSTANCE_SAVE,
     MISCHOOK_GET_DIALOG_STATUS,
     MISCHOOK_BUILD_CREATURE_DEATH_LOOT_PLANS,
+    MISCHOOK_CAN_ROLL_CREATURE_FIXED_RATE_ITEM,
     MISCHOOK_END
 };
 
@@ -86,6 +87,9 @@ public:
     // Providers append a complete proposal; no proposal or competing proposals retain native loot.
     virtual void BuildCreatureDeathLootPlans(Creature const* /*source*/, Player const* /*owner*/,
         uint32 /*lootId*/, uint16 /*lootMode*/, std::vector<Acore::LootPolicy::CreatureDeathLootPlan>& /*offers*/) { }
+
+    // Optional reservation: ordinary creature loot must have an authorized exact row.
+    virtual bool CanRollCreatureFixedRateItem(uint32 /*itemId*/, bool /*authorizedRow*/) { return true; }
 
     virtual void OnAfterLootTemplateProcess(Loot* /*loot*/, LootTemplate const* /*tab*/, LootStore const& /*store*/, Player* /*lootOwner*/, bool /*personal*/, bool /*noEmptyError*/, uint16 /*lootMode*/) { }
 
