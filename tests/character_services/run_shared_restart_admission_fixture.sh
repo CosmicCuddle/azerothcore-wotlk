@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = b94c3e2ce8a917a07eb4331409c303dc97265c05
+test "$(git -C core rev-parse HEAD)" = 81bf2bdbcaaa50b433571ea2b9a7d40485527188
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -215,3 +215,46 @@ test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt WHERE attempt_id=2
 test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE attempt_id BETWEEN 256 AND 257 AND resolution=0')" = 2
 test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid=56 AND revision=2) OR (guid=57 AND revision=1)')" = 2
 echo 'PASS independent same-lane coordinator effects and retained original holds; no release'
+
+# Bounded shared ordinary-save proof. Separate owners, no existing holds
+# cleared or modified. Real prepared full-row item update versus repair hold.
+mysql_root "$db" <<'SQL'
+INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
+    VALUES (58,23,'FullBlocked',1000,'',0,1),(59,24,'FullFirst',1000,'',0,1),(60,25,'MoneyBlocked',1000,'',0,1),(61,26,'MoneyFirst',1000,'',0,1);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+    VALUES (918,1234,58,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'ordinary save'),
+           (919,1234,59,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'ordinary save'),
+           (920,1234,60,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'ordinary save'),
+           (921,1234,61,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'ordinary save');
+INSERT INTO character_inventory VALUES (58,0,15,918),(59,0,15,919),(60,0,15,920),(61,0,15,921);
+INSERT INTO naxx_challenge_run VALUES (58,3,1),(59,3,1),(60,3,1),(61,3,1);
+INSERT INTO naxx_challenge_rule(guid,rule_id,handler_version,xp_multiplier_bits,disable_level,item_reward_amount)
+    VALUES (58,'cost-of-living',1,0,0,0),(59,'cost-of-living',1,0,0,0),(60,'cost-of-living',1,0,0,0),(61,'cost-of-living',1,0,0,0);
+INSERT INTO naxx_challenge_cost_profile VALUES (58,'cost-of-living',4,4,4,4,4,4,4),(59,'cost-of-living',4,4,4,4,4,4,4),(60,'cost-of-living',4,4,4,4,4,4,4),(61,'cost-of-living',4,4,4,4,4,4,4);
+SQL
+ordinary_old_state() {
+    snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid<58 ORDER BY guid'
+    snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE guid<58 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_intent WHERE guid<58 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_receipt ORDER BY attempt_id'
+    snapshot 'SELECT guid,money FROM characters WHERE guid<58 ORDER BY guid'
+    snapshot 'SELECT guid,durability FROM item_instance WHERE owner_guid<58 ORDER BY guid'
+}
+ordinary_old="$(ordinary_old_state)"
+ordinary_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+ordinary_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --shared-ordinary-save || { diagnostic; exit 1; }
+test "$ordinary_old" = "$(ordinary_old_state)"
+test "$ordinary_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+test "$ordinary_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE (guid IN (58,59,60) AND money=1000) OR (guid=61 AND money=900)')" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid IN (918,920,921) AND durability=0) OR (guid=919 AND durability=1)')" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE save_id IN (5058,5059,5060,5061) AND save_id=5059 AND ok=1')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE save_id IN (5058,5059,5060,5061)')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_money_save WHERE save_id IN (5058,5059,5060,5061) AND save_id=5061 AND outcome=1')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_money_save WHERE save_id IN (5058,5059,5060,5061)')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE attempt_id BETWEEN 258 AND 261')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE attempt_id IN (258,260) AND resolution=0')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE attempt_id BETWEEN 258 AND 261')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid IN (58,60) AND revision=1) OR (guid IN (59,61) AND revision=2)')" = 4
+echo 'PASS independent ordinary-save hold exclusion and positive save-first effects; prior records and item fields preserved'
