@@ -4,6 +4,7 @@
 #include "ManagedCharacterCoordinator.h"
 #include "SharedServiceAdmissionFixtureSql.h"
 #include "RepairIntentFixtureInspection.h"
+#include "GeneratedRepairReservationFixtureSql.h"
 #include "SharedCharacterAdmissionFixture.h"
 #include "IndividualProgressionManagedPurchaseSql.h"
 #include "MySQLThreading.h"
@@ -465,11 +466,69 @@ static void SharedOrdinarySaveCases()
     std::puts("PASS shared ordinary full-row item and money saves refuse retained Challenge holds; save-first stale repair refused; all lanes held");
 }
 
+static void GeneratedRepairAttemptCases()
+{
+    using G=GeneratedRepairReservationFixtureSql;
+    auto commit=[](CharacterDatabaseTransaction tx)
+    { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
+    std::vector<ManagedRepairFixture> plans;
+    for (uint32 guid=62;guid<=65;++guid)
+    {
+        uint32 account=guid-35;
+        DurableClaimKey key{guid,account,guid==62?"E1111111111111111111111111111111":
+            guid==63?"E2222222222222222222222222222222":
+            guid==64?"E3333333333333333333333333333333":"E4444444444444444444444444444444"};
+        assert(commit(ManagedCharacterAdmissionSql::BuildClaim(key,true)));
+        auto row=CharacterDatabase.Query("SELECT epoch FROM cosmic_character_owner_active WHERE guid={}",guid);
+        assert(row && row->GetRowCount()==1);
+        DurableCharacterFence f{key,row->Fetch()[0].Get<uint64>(),1};
+        plans.push_back({f,0,999,20,guid+860,1234,1000,250,0,100,15});
+        assert(G::Valid(plans.back()) && !S::Valid(plans.back()));
+        assert(!G::ReadBoundAttempt(plans.back(),true));
+    }
+    // Two async tasks use the same existing worker pool. No dependence on
+    // which connection allocates first, or contiguous generated numbers.
+    auto a=CharacterDatabase.AsyncCommitTransactionOnce(G::Build(plans[0]));
+    auto b=CharacterDatabase.AsyncCommitTransactionOnce(G::Build(plans[1]));
+    assert(a.m_future.get() && b.m_future.get());
+    auto first=G::ReadBoundAttempt(plans[0],true);
+    auto second=G::ReadBoundAttempt(plans[1],true);
+    assert(first && second && *first!=*second);
+    for (unsigned i=0;i<2;++i)
+    {
+        auto const& p=plans[i];
+        auto id=i?*second:*first;
+        assert(!G::ReadBoundAttempt(p,false));
+        auto mismatch=p; ++mismatch.maximum;
+        assert(!G::ReadBoundAttempt(mismatch,true));
+        assert(!commit(G::Build(p)));
+        assert(G::ReadBoundAttempt(p,true)==id);
+        // Legacy synthetic offer=item effect MUST NOT authorize a canonical
+        // zero-offer reservation, even with exact typed intent and key.
+        auto legacy=p; legacy.attempt=id;
+        assert(!commit(S::Build(legacy,true)));
+        assert(G::ReadBoundAttempt(p,true)==id);
+    }
+    // Owner 64 has a stale item image; owner65 has a synthetic intent
+    // insertion failure AFTER original AUTO_INCREMENT allocation.
+    for (unsigned i=2;i<4;++i)
+    {
+        auto const& p=plans[i];
+        assert(!commit(G::Build(p)));
+        assert(!G::ReadBoundAttempt(p,true));
+        assert(Predicate(Acore::StringFormat(
+            "NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={})"
+            " AND NOT EXISTS (SELECT 1 FROM repair_fixture_intent WHERE guid={})"
+            " AND {}",p.fence.key.guid,p.fence.key.guid,ManagedCharacterAdmissionSql::Current(p.fence))));
+    }
+    std::puts("PASS original database-generated repair attempts bound atomically to exact zero-offer intent; duplicate/mismatch/legacy effect refused; failed second insert rolled back");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -492,6 +551,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--intent-observe") ObserveRepairIntentRestart();
         else if (std::string_view(argv[2])=="--intent-coordinator") RepairIntentCoordinatorCases();
         else if (std::string_view(argv[2])=="--shared-ordinary-save") SharedOrdinarySaveCases();
+        else if (std::string_view(argv[2])=="--generated-attempt") GeneratedRepairAttemptCases();
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
