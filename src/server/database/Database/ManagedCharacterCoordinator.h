@@ -19,7 +19,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -51,7 +51,8 @@ namespace Acore::CharacterWriteOrdering
                 _entries.size()>=_limit || _entries.count(key.guid) ||
                 holder->GetBufferStatus()!=QueryHolderBufferStatus::NotChecked ||
                 (session && (!session->Valid() || session->generation>=std::numeric_limits<uint64>::max()-1))) return false;
-            auto tx=ManagedCharacterAdmissionSql::BuildClaim(key,sharedAdmissionFixture);
+            CharacterDatabaseTransaction tx;
+            if (!sharedAdmissionFixture) tx=ManagedCharacterAdmissionSql::BuildClaim(key);
             auto guid=key.guid;
             auto [it,inserted]=_entries.try_emplace(guid);
             if (!inserted) return false;
@@ -63,6 +64,21 @@ namespace Acore::CharacterWriteOrdering
             auto permit=_dispatcher.TryReserveAdmissionPreparation(guid,operation);
             if (!permit) { _entries.erase(it); return false; }
             e.ticket=permit->ticket;
+            if (sharedAdmissionFixture)
+            {
+                e.admissionPermit=*permit;
+                try
+                {
+                    StartProof(e,ManagedCharacterAdmissionSql::ReadSharedSchemaProof(),State::SharedAdmissionPreflight);
+                }
+                catch (...)
+                {
+                    _dispatcher.AbandonPreparation(*permit);
+                    e.admissionPermit.reset();
+                    e.state=State::Blocked;
+                }
+                return true;
+            }
             e.state=State::Claim;
             // Retain the entry on submission failure; caller must not
             // interpret false as permission to fall back to legacy login.
@@ -171,7 +187,7 @@ namespace Acore::CharacterWriteOrdering
             auto* e=FindKey(fence.key);
             return e && e->session && e->session->Same(session) && e->fence && SameFence(*e->fence,fence) &&
                 e->state!=State::Blocked && e->state!=State::Retired && e->state!=State::Ready &&
-                e->state!=State::Snapshot && e->state!=State::SnapshotProof && e->state!=State::Claim && e->state!=State::ClaimProof;
+                e->state!=State::Snapshot && e->state!=State::SnapshotProof && e->state!=State::Claim && e->state!=State::ClaimProof && e->state!=State::SharedAdmissionPreflight;
         }
 
         // Read current fence only for the exact attached session. Not
@@ -585,6 +601,8 @@ namespace Acore::CharacterWriteOrdering
             // Test-only claim/readback/snapshot boundary. No attachment or
             // service execution/release authorised by this mode.
             bool sharedAdmissionFixture=false;
+            std::optional<PreparationPermit> admissionPermit;
+            std::shared_ptr<std::optional<bool>> sharedClaimReadbackDone;
             std::optional<PreparationPermit> purchasePermit;
             std::optional<PurchaseSql> purchase;
             std::optional<MutationOutcome> purchaseOutcome;
@@ -736,6 +754,30 @@ namespace Acore::CharacterWriteOrdering
             using S=ManagedCharacterSaveSql;
             switch (e.state)
             {
+                case State::SharedAdmissionPreflight:
+                {
+                    if (!e.admissionPermit) { e.state=State::Blocked; return; }
+                    if (!PollProof(e))
+                    {
+                        if (e.state==State::Blocked)
+                        {
+                            _dispatcher.AbandonPreparation(*e.admissionPermit);
+                            e.admissionPermit.reset();
+                        }
+                        return;
+                    }
+                    auto permit=*e.admissionPermit;
+                    e.admissionPermit.reset();
+                    try
+                    {
+                        auto tx=A::BuildClaim(e.key,true);
+                        if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                        { e.state=State::Claim; return; }
+                    }
+                    catch (...) { _dispatcher.AbandonPreparation(permit); }
+                    e.state=State::Blocked;
+                    return;
+                }
                 case State::Claim:
                 {
                     if (!request) return;
@@ -743,9 +785,10 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.claimResult=std::make_shared<std::optional<DurableCharacterFence>>();
                     auto result=e.claimResult;
-                    if (!_dispatcher.StartPurchaseReadback(*request,PurchasePhaseProof::AdmissionClaimVerified,[key=e.key,result,shared=e.sharedAdmissionFixture]
+                    auto done=std::make_shared<std::optional<bool>>();
+                    if (e.sharedAdmissionFixture) e.sharedClaimReadbackDone=done;
+                    if (!_dispatcher.StartPurchaseReadback(*request,PurchasePhaseProof::AdmissionClaimVerified,[key=e.key,result,shared=e.sharedAdmissionFixture,done]
                     {
-                        auto done=std::make_shared<std::optional<bool>>();
                         auto cb=std::make_shared<QueryCallback>(A::ReadClaim(key,shared));
                         cb->WithCallback([key,result,done](QueryResult row)
                         { *result=A::DecodeClaim(key,std::move(row)); *done=bool(*result); });
@@ -756,6 +799,12 @@ namespace Acore::CharacterWriteOrdering
                 }
                 case State::ClaimProof:
                 {
+                    // Dispatcher retains the lane even when readback is
+                    // negative. Do not leave the coordinator waiting for
+                    // a verification which is known to have failed.
+                    if (e.sharedAdmissionFixture && e.sharedClaimReadbackDone &&
+                        e.sharedClaimReadbackDone->has_value() && !e.sharedClaimReadbackDone->value())
+                    { e.state=State::Blocked; return; }
                     if (!request || !_dispatcher.HasVerifiedPurchaseReadback(*request,PurchasePhaseProof::AdmissionClaimVerified)) return;
                     if (!e.claimResult || !*e.claimResult) { e.state=State::Blocked; return; }
                     e.fence=**e.claimResult;

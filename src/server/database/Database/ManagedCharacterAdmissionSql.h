@@ -45,6 +45,25 @@ namespace Acore::CharacterWriteOrdering
             return Valid(fence.key) && fence.epoch && fence.revision;
         }
 
+        // Metadata-only preflight: never query an absent optional module
+        // table. Core's normal SQL missing-table path is fatal. This is
+        // not permission to change/drop commissioned schema after admission.
+        // Requires stable reviewed schema for the lifetime of the realm.
+        static QueryCallback ReadSharedSchemaProof()
+        {
+            return CharacterDatabase.AsyncQuery(
+                "SELECT IF((SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
+                " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME IN ("
+                "'characters','cosmic_character_owner_epoch','cosmic_character_owner_active',"
+                "'ip_alt_active_operation','naxx_challenge_payment_attempt'))=5"
+                " AND (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ("
+                "(BINARY TABLE_NAME=BINARY 'characters' AND BINARY COLUMN_NAME IN ('guid','account','deleteDate'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_epoch' AND BINARY COLUMN_NAME IN ('guid','account_id','epoch','claim_token'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_active' AND BINARY COLUMN_NAME IN ('guid','account_id','epoch','revision'))"
+                " OR (BINARY TABLE_NAME=BINARY 'ip_alt_active_operation' AND BINARY COLUMN_NAME='buyer_guid')"
+                " OR (BINARY TABLE_NAME=BINARY 'naxx_challenge_payment_attempt' AND BINARY COLUMN_NAME IN ('guid','resolution','open_guid'))))=15,1,0)");
+        }
+
         // Explicit shared fixture only: check both representations of the
         // original Challenge journal. Missing schema is a SQL failure,
         // never a silently omitted guard. Existing IP slot stays mandatory.
