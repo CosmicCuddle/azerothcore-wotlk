@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 4befeda8f2f5b7dcef73079a280d716996ff340a
+test "$(git -C core rev-parse HEAD)" = a6852b6f6f18b58b0d8fd58e6ef09922faca0d2d
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -501,6 +501,9 @@ echo 'PASS independent canonical effect, exact receipt and retained original jou
 mysql_root "$db" <<'SQL'
 INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
  VALUES (82,47,'OwnerProofA',1000,'',0,1),(83,48,'OwnerProofB',1000,'',0,1);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+ VALUES (942,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'producer preimage');
+INSERT INTO character_inventory VALUES (82,0,15,942);
 SQL
 owner_items="$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
 owner_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
