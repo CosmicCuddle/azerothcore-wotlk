@@ -886,11 +886,50 @@ static void FrozenRepairEffectCases()
     std::puts("PASS canonical frozen effect same lane exact debit/durability/receipt, negative decision, stale profile and late failure rollback; no release");
 }
 
+static void ProducerOwnerCases()
+{
+    namespace A=RepairAttribution;
+    C c(97508);
+    DurableClaimKey a{82,47,"D1111111111111111111111111111112"};
+    DurableClaimKey b{83,48,"D2222222222222222222222222222223"};
+    ManagedSessionAttachment sa{std::make_shared<ManagedSessionToken const>(),1};
+    ManagedSessionAttachment sb{std::make_shared<ManagedSessionToken const>(),1};
+    assert(c.BeginAdmission(a,1082,Holder(82),true,sa));
+    Wait(c,82,C::State::Ready);
+    assert(c.TakeReadySnapshot(a,sa));
+    ++sa.generation;
+    assert(c.ConfirmAttachment(a,true,true,sa));
+    assert(c.BeginAdmission(b,1083,Holder(83),true,sb));
+    Wait(c,83,C::State::Ready);
+    assert(c.TakeReadySnapshot(b,sb));
+    ++sb.generation;
+    assert(c.ConfirmAttachment(b,true,true,sb));
+    auto fa=c.ReadAttachedFence(82,47,sa), fb=c.ReadAttachedFence(83,48,sb);
+    assert(fa && fb);
+    A::Owner oa{82,47,fa->epoch,fa->revision}, ob{83,48,fb->epoch,fb->revision};
+    A::Mutation transfer{A::Kind::TransferOwned,{942},oa,ob};
+    A::Mutation update{A::Kind::UpdateOwned,{942},oa,oa};
+    assert(c.MatchesRepairProducerOwners({transfer},{{*fa,sa},{*fb,sb}}));
+    assert(!c.MatchesRepairProducerOwners({transfer},{{*fa,sa}}));
+    assert(!c.MatchesRepairProducerOwners({transfer},{{*fa,sb},{*fb,sb}}));
+    auto stale=*fb; ++stale.revision;
+    assert(!c.MatchesRepairProducerOwners({transfer},{{*fa,sa},{stale,sb}}));
+    auto wrong=*fb; wrong.key.token=a.token;
+    assert(!c.MatchesRepairProducerOwners({transfer},{{*fa,sa},{wrong,sb}}));
+    assert(c.BeginFrozenRepairFixture(b,9083,sb,true));
+    assert(!c.MatchesRepairProducerOwners({transfer},{{*fa,sa},{*fb,sb}}));
+    assert(c.MatchesRepairProducerOwners({update},{{*fa,sa}}));
+    assert(c.BeginFrozenRepairFixture(a,9082,sa,true));
+    assert(!c.MatchesRepairProducerOwners({update},{{*fa,sa}}));
+    assert(c.BlocksLegacyAdmission(47,82) && c.BlocksLegacyAdmission(48,83));
+    std::puts("PASS attached producer owner observation; missing/stale/wrong-session/held owners refused; no publication");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -918,6 +957,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--frozen-quote") FrozenRepairQuoteCases();
         else if (std::string_view(argv[2])=="--frozen-coordinator") FrozenRepairCoordinatorCases();
         else if (std::string_view(argv[2])=="--frozen-effect") FrozenRepairEffectCases();
+        else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
