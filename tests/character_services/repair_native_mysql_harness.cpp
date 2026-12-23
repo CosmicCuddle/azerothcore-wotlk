@@ -1,3 +1,4 @@
+#include "RepairProducerPreimageSql.h"
 // CosmicCuddle: isolated real connector + coordinator proof. No Player or NPC.
 // Never run against production. Original owner and Challenge holds are
 // intentionally retained when the disposable process exits.
@@ -906,6 +907,22 @@ static void ProducerOwnerCases()
     assert(c.ConfirmAttachment(b,true,true,sb));
     auto fa=c.ReadAttachedFence(82,47,sa), fb=c.ReadAttachedFence(83,48,sb);
     assert(fa && fb);
+    using P=RepairProducerPreimageSql;
+    P::Image image{*fa,942,1234,30,15};
+    assert(Predicate(P::Predicate(image)));
+    auto wrongImage=image; wrongImage.owner=*fb;
+    assert(!Predicate(P::Predicate(wrongImage)));
+    wrongImage=image; ++wrongImage.slot;
+    assert(!Predicate(P::Predicate(wrongImage)));
+    wrongImage=image; ++wrongImage.durability;
+    assert(!Predicate(P::Predicate(wrongImage)));
+    wrongImage=image; ++wrongImage.entry;
+    assert(!Predicate(P::Predicate(wrongImage)));
+    wrongImage=image; ++wrongImage.owner.revision;
+    assert(!Predicate(P::Predicate(wrongImage)));
+    wrongImage=image; wrongImage.owner.key.token=b.token;
+    assert(!Predicate(P::Predicate(wrongImage)));
+    std::puts("PASS equipped producer preimage exact durable owner, item, slot and durability");
     A::Owner oa{82,47,fa->epoch,fa->revision}, ob{83,48,fb->epoch,fb->revision};
     A::Mutation transfer{A::Kind::TransferOwned,{942},oa,ob};
     A::Mutation update{A::Kind::UpdateOwned,{942},oa,oa};
