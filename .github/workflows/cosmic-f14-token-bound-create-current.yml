@@ -28,7 +28,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Verify exact current CREATE source boundary
-        run: python3 tests/cosmic_f14_token_bound_create_current/test_f14_token_bound_create_current_source.py
+        run: python3 tests/cosmic_f14_token_bound_create_current/test_f14_token_bound_create_current_source.py ${{ github.event_name == 'pull_request' && '--current-source' || '' }}
       - name: Replay immutable Core21 malformed-OUT source contract
         shell: bash
         run: |
