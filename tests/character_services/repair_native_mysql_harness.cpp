@@ -843,6 +843,18 @@ static void FrozenRepairEffectCases()
                 assert(!c.MatchesFrozenRepairEffectHeld(q,operation+1,*id,attached));
                 assert(!commit(Q::BuildEffect(q,*id)));
                 assert(Predicate(Q::EffectProof(q,*id)));
+                assert(!c.ClaimFrozenRepairReconciliation(q,operation,*id,other));
+                assert(!c.ClaimFrozenRepairReconciliation(q,*id,*id,attached));
+                assert(c.ClaimFrozenRepairReconciliation(q,operation,*id,attached));
+                assert(!c.ClaimFrozenRepairReconciliation(q,operation,*id,attached));
+                assert(c.MatchesFrozenRepairReconciliation(q,operation,*id,attached));
+                assert(!c.FinishFrozenRepairReconciliationHeld(q,operation,*id,other,true));
+                assert(c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,true));
+                assert(c.Status(guid)==C::State::FrozenRepairReconciledHeld);
+                assert(!c.ClaimFrozenRepairReconciliation(q,operation,*id,attached));
+                assert(!c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,true));
+                assert(Predicate(Q::EffectProof(q,*id)));
+                std::puts("PASS canonical single-use reconciliation authority; original local operation and durable hold retained");
             }
             else
             {
