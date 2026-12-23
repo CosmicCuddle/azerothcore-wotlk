@@ -105,8 +105,23 @@ jobs:
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev
+          # Syntax-only: retain installed SDK versions; never upgrade MySQL server.
+          packages=(cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev)
+          missing=()
+          for package in "${packages[@]}"; do
+            if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo timeout 120 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update
+            sudo apt-get -s --no-install-recommends --no-upgrade install "${missing[@]}" | tee "$RUNNER_TEMP/native-dependency-plan.txt"
+            if grep -Eq '^Inst (mysql-server|mysql-client|libmysqlclient|libssl|openssl)([^ ]*) \[' "$RUNNER_TEMP/native-dependency-plan.txt"; then
+              echo 'Refusing unrelated installed database/TLS package upgrades in syntax-only job' >&2
+              exit 1
+            fi
+            sudo timeout 300 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y --no-install-recommends --no-upgrade "${missing[@]}"
+          fi
           for module in mod-individual-progression mod-character-services mod-playerbots; do
             test ! -e "core/modules/$module"
           done
