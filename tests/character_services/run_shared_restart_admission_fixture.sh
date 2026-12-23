@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = a6852b6f6f18b58b0d8fd58e6ef09922faca0d2d
+test "$(git -C core rev-parse HEAD)" = 22b3c82b1f842389ae8b717308c3711a6593b182
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -504,7 +504,18 @@ INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
 INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
  VALUES (942,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'producer preimage');
 INSERT INTO character_inventory VALUES (82,0,15,942);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+ VALUES (943,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'mail conflict'),
+ (944,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'auction conflict'),
+ (945,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'guild conflict');
+INSERT INTO character_inventory VALUES (82,0,12,943),(82,0,13,944),(82,0,14,945);
+INSERT INTO mail_items(mail_id,item_guid,receiver) VALUES (943,943,83);
+INSERT INTO auctionhouse(id,itemguid,itemowner) VALUES (944,944,82);
+INSERT INTO guild_bank_item(guildid,TabId,SlotId,item_guid) VALUES (945,0,0,945);
 SQL
+owner_mail="$(snapshot 'SELECT * FROM mail_items ORDER BY item_guid')"
+owner_auction="$(snapshot 'SELECT * FROM auctionhouse ORDER BY id')"
+owner_guild="$(snapshot 'SELECT * FROM guild_bank_item ORDER BY guildid,TabId,SlotId')"
 owner_items="$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
 owner_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 owner_journal="$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
@@ -515,3 +526,8 @@ test "$owner_journal" = "$(snapshot 'SELECT * FROM naxx_challenge_payment_attemp
 test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE ((guid=82 AND account_id=47) OR (guid=83 AND account_id=48)) AND revision=1')" = 2
 test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid IN (82,83) AND money=1000')" = 2
 echo 'PASS independent owner observation leaves items, inventory, money and journal unchanged'
+
+test "$owner_mail" = "$(snapshot 'SELECT * FROM mail_items ORDER BY item_guid')"
+test "$owner_auction" = "$(snapshot 'SELECT * FROM auctionhouse ORDER BY id')"
+test "$owner_guild" = "$(snapshot 'SELECT * FROM guild_bank_item ORDER BY guildid,TabId,SlotId')"
+echo 'PASS independent conflicting membership records unchanged'
