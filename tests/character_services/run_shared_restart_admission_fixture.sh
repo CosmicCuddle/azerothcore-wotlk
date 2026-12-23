@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = a30ebc16a0a06a735bf7548fb4e0f584eca35a9a
+test "$(git -C core rev-parse HEAD)" = 20e8fb40ec76a5e6ceb6ef2b789d4e9af55e4173
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -447,17 +447,17 @@ echo 'PASS independent frozen coordinator quote/identity and original holds; no 
 # generated identity. No reconciliation, terminal transition or release.
 mysql_root "$db" <<'SQL'
 INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
-    VALUES (77,42,'FrozenPaid',1000,'',0,1),(78,43,'FrozenHeld',1000,'',0,1),(79,44,'FrozenRate',1000,'',0,1),(80,45,'FrozenFail',1000,'',0,1);
+    VALUES (77,42,'FrozenPaid',1000,'',0,1),(78,43,'FrozenHeld',1000,'',0,1),(79,44,'FrozenRate',1000,'',0,1),(80,45,'FrozenFail',1000,'',0,1),(81,46,'FrozenLocal',1000,'',0,1);
 INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
     VALUES (937,1234,77,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical paid'),
            (938,1234,78,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical held'),
            (939,1234,79,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical changed profile'),
-           (940,1234,80,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical failed durability');
-INSERT INTO character_inventory VALUES (77,0,15,937),(78,0,15,938),(79,0,15,939),(80,0,15,940);
-INSERT INTO naxx_challenge_run VALUES (77,2,1),(78,2,1),(79,2,1),(80,2,1);
+           (940,1234,80,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical failed durability'),(941,1234,81,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical local failure');
+INSERT INTO character_inventory VALUES (77,0,15,937),(78,0,15,938),(79,0,15,939),(80,0,15,940),(81,0,15,941);
+INSERT INTO naxx_challenge_run VALUES (77,2,1),(78,2,1),(79,2,1),(80,2,1),(81,2,1);
 INSERT INTO naxx_challenge_rule(guid,rule_id,handler_version,xp_multiplier_bits,disable_level,item_reward_amount)
-    VALUES (77,'cost-of-living',1,0,0,0),(78,'cost-of-living',1,0,0,0),(79,'cost-of-living',1,0,0,0),(80,'cost-of-living',1,0,0,0);
-INSERT INTO naxx_challenge_cost_profile VALUES (77,'cost-of-living',4,5,6,7,8,9,10),(78,'cost-of-living',4,5,6,7,8,9,10),(79,'cost-of-living',4,5,6,7,8,9,10),(80,'cost-of-living',4,5,6,7,8,9,10);
+    VALUES (77,'cost-of-living',1,0,0,0),(78,'cost-of-living',1,0,0,0),(79,'cost-of-living',1,0,0,0),(80,'cost-of-living',1,0,0,0),(81,'cost-of-living',1,0,0,0);
+INSERT INTO naxx_challenge_cost_profile VALUES (77,'cost-of-living',4,5,6,7,8,9,10),(78,'cost-of-living',4,5,6,7,8,9,10),(79,'cost-of-living',4,5,6,7,8,9,10),(80,'cost-of-living',4,5,6,7,8,9,10),(81,'cost-of-living',4,5,6,7,8,9,10);
 DELIMITER //
 CREATE TRIGGER fixture_frozen_effect_failure BEFORE UPDATE ON item_instance FOR EACH ROW
 BEGIN
@@ -485,14 +485,14 @@ timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_n
 test "$effect_old" = "$(effect_old_state)"
 test "$effect_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 test "$effect_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
-test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE (guid=77 AND money=750) OR (guid BETWEEN 78 AND 80 AND money=1000)')" = 4
-test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid=937 AND durability=100) OR (guid BETWEEN 938 AND 940 AND durability=0)')" = 4
-test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE guid BETWEEN 77 AND 80')" = 4
-test "$(snapshot "SELECT COUNT(*) FROM repair_fixture_quote v JOIN repair_fixture_intent i ON i.attempt_id=v.attempt_id JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id WHERE i.guid BETWEEN 77 AND 80 AND j.guid=i.guid AND j.service_kind=4 AND j.offer_id=0 AND j.quantity=1 AND j.npc_guid=i.npc_guid AND j.copper=i.cost AND j.balance_before=i.before_money AND j.prepared_at=i.prepared_at AND j.resolution=0 AND j.open_guid=i.guid AND v.request_id=i.guid+9100 AND v.attachment_generation=2 AND v.activated_at=1 AND v.npc_entry=123 AND v.map_id=0 AND v.instance_id=0 AND v.profile_image=BINARY '2:1:0:4:5:6:7:8:9:10'")" = 4
-test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 77 AND 80')" = 4
-test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid BETWEEN 77 AND 80')" = 1
-test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt r JOIN repair_fixture_intent i ON i.attempt_id=r.attempt_id WHERE r.guid=77 AND r.guid=i.guid AND r.account_id=i.account_id AND r.epoch=i.epoch AND r.prior_revision=i.prior_revision AND r.settled_revision=i.prior_revision+1 AND r.claim_token=i.claim_token AND r.npc_guid=i.npc_guid AND r.item_guid=i.item_guid AND r.item_entry=i.item_entry AND r.slot=i.slot AND r.before_money=i.before_money AND r.cost=i.cost AND r.before_durability=i.before_durability AND r.after_durability=i.after_durability AND r.prepared_at=i.prepared_at')" = 1
-test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid=77 AND revision=2) OR (guid BETWEEN 78 AND 80 AND revision=1)')" = 4
-test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_cost_profile WHERE (guid=79 AND repair_quarters=11) OR (guid IN (77,78,80) AND repair_quarters=10)')" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE (guid IN (77,81) AND money=750) OR (guid BETWEEN 78 AND 80 AND money=1000)')" = 5
+test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid IN (937,941) AND durability=100) OR (guid BETWEEN 938 AND 940 AND durability=0)')" = 5
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE guid BETWEEN 77 AND 81')" = 5
+test "$(snapshot "SELECT COUNT(*) FROM repair_fixture_quote v JOIN repair_fixture_intent i ON i.attempt_id=v.attempt_id JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id WHERE i.guid BETWEEN 77 AND 81 AND j.guid=i.guid AND j.service_kind=4 AND j.offer_id=0 AND j.quantity=1 AND j.npc_guid=i.npc_guid AND j.copper=i.cost AND j.balance_before=i.before_money AND j.prepared_at=i.prepared_at AND j.resolution=0 AND j.open_guid=i.guid AND v.request_id=i.guid+9100 AND v.attachment_generation=2 AND v.activated_at=1 AND v.npc_entry=123 AND v.map_id=0 AND v.instance_id=0 AND v.profile_image=BINARY '2:1:0:4:5:6:7:8:9:10'")" = 5
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 77 AND 81')" = 5
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid BETWEEN 77 AND 81')" = 2
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt r JOIN repair_fixture_intent i ON i.attempt_id=r.attempt_id WHERE r.guid IN (77,81) AND r.guid=i.guid AND r.account_id=i.account_id AND r.epoch=i.epoch AND r.prior_revision=i.prior_revision AND r.settled_revision=i.prior_revision+1 AND r.claim_token=i.claim_token AND r.npc_guid=i.npc_guid AND r.item_guid=i.item_guid AND r.item_entry=i.item_entry AND r.slot=i.slot AND r.before_money=i.before_money AND r.cost=i.cost AND r.before_durability=i.before_durability AND r.after_durability=i.after_durability AND r.prepared_at=i.prepared_at')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid IN (77,81) AND revision=2) OR (guid BETWEEN 78 AND 80 AND revision=1)')" = 5
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_cost_profile WHERE (guid=79 AND repair_quarters=11) OR (guid IN (77,78,80,81) AND repair_quarters=10)')" = 5
 test "$(mysql_root -N -B -e "SELECT COUNT(*) FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO=1644 AND MESSAGE_TEXT='fixture canonical late durability failure'")" != 0
 echo 'PASS independent canonical effect, exact receipt and retained original journal; refused/late-failed effects unchanged'
