@@ -19,4 +19,4 @@ jobs:
         with:
           fetch-depth: 0
       - name: Verify exact default-OFF source and pre-removal dispatch
-        run: python3 tests/cosmic_f14_pass_source/test_f14_before_map_removal_source.py
+        run: python3 tests/cosmic_f14_pass_source/test_f14_before_map_removal_source.py ${{ github.event_name == 'pull_request' && '--current-source' || '' }}
