@@ -1,5 +1,8 @@
 """Core17 F14 session-rebind hook is guarded, insertion-only and ordered before client visibility rebuild."""
 import pathlib, subprocess
+import sys
+
+CURRENT = '--current-source' in sys.argv[1:]
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PARENT = "9e30516cccfe095f95948ceb0ac1d6ca265c54e4"
@@ -17,14 +20,16 @@ expected = sorted([
     "tests/cosmic_f14_session_rebind/test_f14_session_rebind_source.py",
 ])
 actual = subprocess.check_output(["git","diff","--name-only",PARENT,"HEAD"], cwd=ROOT, text=True).splitlines()
-require(sorted(actual) == expected, "unexpected Core17 path scope")
+if not CURRENT:
+    require(sorted(actual) == expected, "unexpected Core17 path scope")
 
-for path in expected:
-    if path.startswith(".github/") or path.startswith("tests/"):
-        continue
-    diff = subprocess.check_output(["git","diff","-U0",PARENT,"HEAD","--",path], cwd=ROOT, text=True)
-    removed = [line for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")]
-    require(not removed, "Core17 runtime source must be insertion-only: " + path)
+if not CURRENT:
+    for path in expected:
+        if path.startswith(".github/") or path.startswith("tests/"):
+            continue
+        diff = subprocess.check_output(["git","diff","-U0",PARENT,"HEAD","--",path], cwd=ROOT, text=True)
+        removed = [line for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")]
+        require(not removed, "Core17 runtime source must be insertion-only: " + path)
 
 ch = (ROOT / "src/server/game/Handlers/CharacterHandler.cpp").read_text()
 segment = ch.split("if (!sWorld->getBoolConfig(CONFIG_ENABLE_LOGIN_AFTER_DC))",1)[1].split("std::shared_ptr<LoginQueryHolder>",1)[0]
