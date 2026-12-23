@@ -22,7 +22,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -525,6 +525,40 @@ namespace Acore::CharacterWriteOrdering
                 FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) &&
                 MatchesSessionAttachment(p.fence,session) && quote.attachmentGeneration==session.generation &&
                 _leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation);
+        }
+
+        // Consume reconciliation authority once, using the original local
+        // operation for the lease, never the generated database attempt.
+        bool ClaimFrozenRepairReconciliation(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            if (!MatchesFrozenRepairEffectHeld(quote,operation,attempt,session)) return false;
+            FindKey(quote.preimage.fence.key)->state=State::FrozenRepairReconciling;
+            return true;
+        }
+
+        bool MatchesFrozenRepairReconciliation(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            return e && e->state==State::FrozenRepairReconciling && e->saveDelivery &&
+                e->frozenRepairQuote && e->fence && SameFence(*e->fence,p.fence) &&
+                operation && e->generatedRepairOperation==operation && attempt &&
+                e->generatedRepairAttempt && e->generatedRepairAttempt->value_or(0)==attempt &&
+                FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) &&
+                MatchesSessionAttachment(p.fence,session) && quote.attachmentGeneration==session.generation &&
+                _leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation);
+        }
+
+        bool FinishFrozenRepairReconciliationHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session,bool exactLocalPostimage)
+        {
+            if (!MatchesFrozenRepairReconciliation(quote,operation,attempt,session)) return false;
+            FindKey(quote.preimage.fence.key)->state=exactLocalPostimage?State::FrozenRepairReconciledHeld:State::Blocked;
+            // Neither result resolves the lease, consumes delivery, advances
+            // the local fence or settles the original Challenge journal.
+            return exactLocalPostimage;
         }
 
         // Only returns the exact retained identity after ORIGINAL positive
