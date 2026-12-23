@@ -781,13 +781,13 @@ static void FrozenRepairEffectCases()
     auto commit=[](CharacterDatabaseTransaction tx)
     { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
     uint64 firstId=0;
-    for (uint32 guid=77;guid<=80;++guid)
+    for (uint32 guid=77;guid<=81;++guid)
     {
         uint32 account=guid-35;
         uint64 operation=guid+9000;
         DurableClaimKey key{guid,account,guid==77?"C1111111111111111111111111111112":
             guid==78?"C2222222222222222222222222222223":
-            guid==79?"C3333333333333333333333333333334":"C4444444444444444444444444444445"};
+            guid==79?"C3333333333333333333333333333334":guid==80?"C4444444444444444444444444444445":"C5555555555555555555555555555556"};
         ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
         ManagedSessionAttachment other{std::make_shared<ManagedSessionToken const>(),2};
         auto attached=initial; ++attached.generation;
@@ -833,7 +833,7 @@ static void FrozenRepairEffectCases()
             }
             assert(c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
             assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
-            Wait(c,guid,guid==77?C::State::FrozenRepairEffectHeld:C::State::Blocked);
+            Wait(c,guid,(guid==77 || guid==81)?C::State::FrozenRepairEffectHeld:C::State::Blocked);
             if (guid==77)
             {
                 firstId=*id;
@@ -855,6 +855,18 @@ static void FrozenRepairEffectCases()
                 assert(!c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,true));
                 assert(Predicate(Q::EffectProof(q,*id)));
                 std::puts("PASS canonical single-use reconciliation authority; original local operation and durable hold retained");
+            }
+            else if (guid==81)
+            {
+                assert(Predicate(Q::EffectProof(q,*id)));
+                assert(c.ClaimFrozenRepairReconciliation(q,operation,*id,attached));
+                assert(!c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,false));
+                assert(c.Status(guid)==C::State::Blocked);
+                assert(!c.ClaimFrozenRepairReconciliation(q,operation,*id,attached));
+                assert(!c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,true));
+                assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
+                assert(Predicate(Q::EffectProof(q,*id)));
+                std::puts("PASS failed local reconciliation retains committed effect and blocks repeat");
             }
             else
             {
