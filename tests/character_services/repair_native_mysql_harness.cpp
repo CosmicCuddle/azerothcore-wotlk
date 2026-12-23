@@ -923,6 +923,19 @@ static void ProducerOwnerCases()
     wrongImage=image; wrongImage.owner.key.token=b.token;
     assert(!Predicate(P::Predicate(wrongImage)));
     std::puts("PASS equipped producer preimage exact durable owner, item, slot and durability");
+    // Each negative fixture differs from a valid equipped image only by
+    // an independently seeded conflicting membership record.
+    for (uint32 item=943;item<=945;++item)
+    {
+        P::Image conflict{*fa,item,1234,30,static_cast<uint8>(item-931)};
+        assert(Predicate(ManagedCharacterAdmissionSql::Current(*fa)));
+        assert(Predicate(Acore::StringFormat(
+            "EXISTS (SELECT 1 FROM item_instance i JOIN character_inventory v ON v.item=i.guid WHERE i.guid={} AND i.itemEntry=1234 AND i.owner_guid=82 AND i.durability=30 AND v.guid=82 AND v.bag=0 AND v.slot={})",
+            item,static_cast<unsigned>(conflict.slot))));
+        assert(!Predicate(P::Predicate(conflict)));
+    }
+    assert(Predicate(P::Predicate(image)));
+    std::puts("PASS conflicting mail, auction and guild membership refused; clean equipped item remains valid");
     A::Owner oa{82,47,fa->epoch,fa->revision}, ob{83,48,fb->epoch,fb->revision};
     A::Mutation transfer{A::Kind::TransferOwned,{942},oa,ob};
     A::Mutation update{A::Kind::UpdateOwned,{942},oa,oa};
