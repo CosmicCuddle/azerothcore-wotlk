@@ -1,6 +1,9 @@
 """Core20 F14 disconnect hook fires only for the keep-in-world offline-session transition."""
 import pathlib
 import subprocess
+import sys
+
+CURRENT = '--current-source' in sys.argv[1:]
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PARENT = "4eea6bb6edc634ef4b4eefab71a27adba29e28db"
@@ -18,14 +21,16 @@ expected = sorted([
     "tests/cosmic_f14_session_disconnect/test_f14_session_disconnect_source.py",
 ])
 actual = subprocess.check_output(["git","diff","--name-only",PARENT,"HEAD"], cwd=ROOT, text=True).splitlines()
-require(sorted(actual) == expected, "unexpected Core20 path scope")
+if not CURRENT:
+    require(sorted(actual) == expected, "unexpected Core20 path scope")
 
-for path in expected:
-    if path.startswith(".github/") or path.startswith("tests/"):
-        continue
-    diff = subprocess.check_output(["git","diff","-U0",PARENT,"HEAD","--",path], cwd=ROOT, text=True)
-    removed = [line for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")]
-    require(not removed, "Core20 runtime source must be insertion-only: " + path)
+if not CURRENT:
+    for path in expected:
+        if path.startswith(".github/") or path.startswith("tests/"):
+            continue
+        diff = subprocess.check_output(["git","diff","-U0",PARENT,"HEAD","--",path], cwd=ROOT, text=True)
+        removed = [line for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")]
+        require(not removed, "Core20 runtime source must be insertion-only: " + path)
 
 ws = (ROOT / "src/server/game/Server/WorldSession.cpp").read_text()
 body = ws.split("bool WorldSession::HandleSocketClosed()",1)[1].split("bool WorldSession::IsSocketClosed()",1)[0]

@@ -20,6 +20,9 @@
 
 #include "ByteBuffer.h"
 #include "ConditionMgr.h"
+#include "LootGroupPreimage.h"
+#include "LootReferenceClosure.h"
+#include "CreatureDeathLootOverflow.h"
 #include "ObjectGuid.h"
 #include "RefMgr.h"
 #include "SharedDefines.h"
@@ -253,7 +256,17 @@ public:
     // Adds an entry to the group (at loading stage)
     void AddEntry(LootStoreItem* item);
     // Rolls for every item in the template and adds the rolled items the the loot
-    void Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId = 0, bool isTopLevel = true) const;
+    void Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId = 0, bool isTopLevel = true, uint8 replacedTopLevelGroup = 0,
+        std::vector<LootStoreItem const*> const* fixedRateRows = nullptr) const;
+    // Inspect an exact, unconditional, single-count group without changing its loot.
+    [[nodiscard]] bool MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
+        std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected) const;
+    // Resolve exact direct rows; reject duplicates in any other reachable row.
+    [[nodiscard]] bool FindFixedRateRows(uint16 lootMode, std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected,
+        std::vector<LootStoreItem const*>& matched) const;
+    // Inspect all reachable ordinary, quest and reference entries conservatively.
+    // The caller must validate any excluded root group against its exact preimage.
+    [[nodiscard]] bool HasDisjointLootClosure(LootIdSet const& forbidden, uint8 excludedRootGroup = 0) const;
     void CopyConditions(ConditionList conditions);
     bool CopyConditions(LootItem* li, uint32 conditionLootId = 0) const;
 
@@ -269,6 +282,7 @@ public:
     [[nodiscard]] bool isReference(uint32 id) const;
 
 private:
+    bool CollectClosureRows(uint8 excludedGroup, std::vector<Acore::LootPolicy::ClosureRow>& rows) const;
     LootStoreItemList Entries;                          // not grouped only
     LootGroups        Groups;                           // groups have own (optimised) processing, grouped entries go there
 
@@ -359,6 +373,7 @@ struct Loot
         quest_items.clear();
         gold = 0;
         unlootedCount = 0;
+        _deathLootOverflow.Reset();
         roundRobinPlayer.Clear();
         i_LootValidatorRefMgr.clearReferences();
         loot_type = LOOT_NONE;
@@ -374,7 +389,7 @@ struct Loot
     void RemoveLooter(ObjectGuid GUID) { PlayersLooting.erase(GUID); }
 
     void generateMoneyLoot(uint32 minAmount, uint32 maxAmount);
-    bool FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError = false, uint16 lootMode = LOOT_MODE_DEFAULT, WorldObject* lootSource = nullptr);
+    bool FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError = false, uint16 lootMode = LOOT_MODE_DEFAULT, WorldObject* lootSource = nullptr, bool creatureDeath = false);
 
     // Inserts the item into the loot (called by LootTemplate processors)
     void AddItem(LootStoreItem const& item);
@@ -387,6 +402,7 @@ struct Loot
     void FillNotNormalLootFor(Player* player);
 
 private:
+    Acore::LootPolicy::CreatureDeathLootOverflow _deathLootOverflow;
     QuestItemList* FillFFALoot(Player* player);
     QuestItemList* FillQuestLoot(Player* player);
     QuestItemList* FillNonQuestNonFFAConditionalLoot(Player* player);

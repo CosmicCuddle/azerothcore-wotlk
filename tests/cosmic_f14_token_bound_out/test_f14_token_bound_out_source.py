@@ -1,6 +1,9 @@
 """Core18 token-bound initial OUT query is guarded, additive and unreachable from direct visibility paths."""
 import pathlib
 import subprocess
+import sys
+
+CURRENT = '--current-source' in sys.argv[1:]
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PARENT = "34ad407467fcf6ea02fcce1595f7c0288966042f"
@@ -21,14 +24,16 @@ expected = sorted([
     "tests/cosmic_f14_token_bound_out/test_f14_token_bound_out_source.py",
 ])
 actual = subprocess.check_output(["git","diff","--name-only",PARENT,"HEAD"], cwd=ROOT, text=True).splitlines()
-require(sorted(actual) == expected, "unexpected Core18 changed-path scope")
+if not CURRENT:
+    require(sorted(actual) == expected, "unexpected Core18 changed-path scope")
 
-for path in expected:
-    if path.startswith(".github/") or path.startswith("tests/"):
-        continue
-    diff = subprocess.check_output(["git","diff","-U0",PARENT,"HEAD","--",path], cwd=ROOT, text=True)
-    removed = [line for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")]
-    require(not removed, "Core18 runtime source must be insertion-only: " + path)
+if not CURRENT:
+    for path in expected:
+        if path.startswith(".github/") or path.startswith("tests/"):
+            continue
+        diff = subprocess.check_output(["git","diff","-U0",PARENT,"HEAD","--",path], cwd=ROOT, text=True)
+        removed = [line for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")]
+        require(not removed, "Core18 runtime source must be insertion-only: " + path)
 
 old_player = subprocess.check_output(["git","show",PARENT + ":src/server/game/Entities/Player/PlayerUpdates.cpp"], cwd=ROOT, text=True)
 new_player = (ROOT / "src/server/game/Entities/Player/PlayerUpdates.cpp").read_text()

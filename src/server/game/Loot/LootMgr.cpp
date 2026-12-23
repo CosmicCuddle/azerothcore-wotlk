@@ -17,6 +17,8 @@
 
 #include "LootMgr.h"
 #include "Containers.h"
+#include "Creature.h"
+#include "CreatureDeathLootPlan.h"
 #include "DisableMgr.h"
 #include "Group.h"
 #include "ItemEnchantmentMgr.h"
@@ -91,6 +93,20 @@ private:
     uint16 _lootMode;
 };
 
+namespace
+{
+bool AppendClosureRows(LootStoreItemList const& entries, std::vector<Acore::LootPolicy::ClosureRow>& rows)
+{
+    for (auto const* entry : entries)
+    {
+        if (!entry || rows.size() >= 4096)
+            return false;
+        rows.push_back({entry->itemid, entry->reference});
+    }
+    return true;
+}
+}
+
 class LootTemplate::LootGroup                               // A set of loot definitions for items (refs are not allowed)
 {
 public:
@@ -110,6 +126,15 @@ public:
     void CheckLootRefs(LootStore const& lootstore, uint32 Id, LootIdSet* ref_set) const;
     LootStoreItemList* GetExplicitlyChancedItemList() { return &ExplicitlyChanced; }
     LootStoreItemList* GetEqualChancedItemList() { return &EqualChanced; }
+    bool CollectClosureRows(std::vector<Acore::LootPolicy::ClosureRow>& rows) const
+    {
+        return AppendClosureRows(ExplicitlyChanced, rows) && AppendClosureRows(EqualChanced, rows);
+    }
+    bool MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
+        std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected) const
+    {
+        return Acore::LootPolicy::MatchesExactPlainGroup(ExplicitlyChanced, EqualChanced, groupId, lootMode, expected);
+    }
     void CopyConditions(ConditionList conditions);
 private:
     LootStoreItemList ExplicitlyChanced;                // Entries with chances defined in DB
@@ -490,7 +515,8 @@ void Loot::AddItem(LootStoreItem const& item)
     std::vector<LootItem>& lootItems = item.needs_quest ? quest_items : items;
     uint32 limit = item.needs_quest ? MAX_NR_QUEST_ITEMS : MAX_NR_LOOT_ITEMS;
 
-    for (uint32 i = 0; i < stacks && lootItems.size() < limit; ++i)
+    uint32 inserted = 0;
+    for (; inserted < stacks && lootItems.size() < limit; ++inserted)
     {
         LootItem generatedLoot(item);
         generatedLoot.count = std::min(count, proto->GetMaxStackSize());
@@ -534,10 +560,11 @@ void Loot::AddItem(LootStoreItem const& item)
         if (!item.needs_quest && item.conditions.empty() && !proto->HasFlag(ITEM_FLAG_MULTI_DROP))
             ++unlootedCount;
     }
+    _deathLootOverflow.Record(item.needs_quest, stacks, inserted);
 }
 
 // Calls processor of corresponding LootTemplate (which handles everything including references)
-bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError, uint16 lootMode /*= LOOT_MODE_DEFAULT*/, WorldObject* lootSource /*= nullptr*/)
+bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bool personal, bool noEmptyError, uint16 lootMode /*= LOOT_MODE_DEFAULT*/, WorldObject* lootSource /*= nullptr*/, bool creatureDeath /*= false*/)
 {
     // Must be provided
     if (!lootOwner)
@@ -557,10 +584,97 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
     items.reserve(MAX_NR_LOOT_ITEMS);
     quest_items.reserve(MAX_NR_QUEST_ITEMS);
 
-    // Initial group is 0, top level set to True
-    tab->Process(*this, store, lootMode, lootOwner, 0, true);          // Processing is done there, callback via Loot::AddItem()
+    // Only the reward-authorized creature-death call site may offer a plan.
+    // All checks precede mutation; rejected or absent offers retain the original processor.
+    _deathLootOverflow.Reset();
+    uint8 replacedGroup = 0;
+    uint32 ordinaryRare = 0;
+    std::vector<LootStoreItem const*> fixedRateRows;
+    if (creatureDeath && &store == &LootTemplates_Creature && lootSource)
+    {
+        Creature* creature = lootSource->ToCreature();
+        if (creature && Acore::LootPolicy::EligibleCreatureDeathSource(creatureDeath, true, personal,
+            lootMode == LOOT_MODE_DEFAULT && creature->GetLootMode() == lootMode,
+            this == &creature->loot && creature->GetCreatureTemplate()->lootid == lootId &&
+                sourceWorldObjectGUID == creature->GetGUID(),
+            creature->GetSpawnId() != 0, creature->IsSummon(), creature->IsPet(),
+            items.empty() && quest_items.empty() && gold == 0 && unlootedCount == 0))
+        {
+            std::vector<Acore::LootPolicy::CreatureDeathLootPlan> offers;
+            sScriptMgr->BuildCreatureDeathLootPlans(creature, lootOwner, lootId, lootMode, offers);
+            auto checkItem = [](uint32 id)
+            {
+                ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
+                return proto && (proto->Class == ITEM_CLASS_WEAPON || proto->Class == ITEM_CLASS_ARMOR) &&
+                    (proto->Quality == ITEM_QUALITY_UNCOMMON || proto->Quality == ITEM_QUALITY_RARE) &&
+                    proto->Bonding == BIND_WHEN_PICKED_UP && proto->GetMaxStackSize() == 1 &&
+                    !proto->StartQuest && !proto->HasFlag(ITEM_FLAG_MULTI_DROP) &&
+                    !sDisableMgr->IsDisabledFor(DISABLE_TYPE_LOOT, id, nullptr);
+            };
+            auto checkGroup = [&](uint8 group, std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected)
+            {
+                return tab->MatchesExactPlainGroup(group, lootMode, expected);
+            };
+            if (Acore::LootPolicy::ValidateCreatureDeathLootPlan(offers, checkItem, checkGroup))
+            {
+                auto const& plan = offers.front();
+                AddItem(LootStoreItem(plan.primary, 0, 100.0f, false, lootMode, 0, 1, 1));
+                if (plan.secondary)
+                    AddItem(LootStoreItem(plan.secondary, 0, 100.0f, false, lootMode, 0, 1, 1));
+                replacedGroup = plan.replacedGroup;
+                // Count only subsequent ordinary stacks refused by the native cap.
+                _deathLootOverflow.Begin();
+            }
+            else
+            {
+                auto checkFixedItem = [](uint32 id)
+                {
+                    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
+                    return proto && proto->Class == ITEM_CLASS_ARMOR &&
+                        proto->Quality == ITEM_QUALITY_UNCOMMON && proto->Bonding == BIND_WHEN_EQUIPPED &&
+                        proto->GetMaxStackSize() == 1 && !proto->StartQuest &&
+                        !proto->HasFlag(ITEM_FLAG_MULTI_DROP) &&
+                        !sDisableMgr->IsDisabledFor(DISABLE_TYPE_LOOT, id, nullptr);
+                };
+                auto checkFixedRows = [&](std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected)
+                {
+                    return tab->FindFixedRateRows(lootMode, expected, fixedRateRows);
+                };
+                if (!Acore::LootPolicy::ValidateCreatureDeathFixedRates(offers, checkFixedItem, checkFixedRows))
+                    fixedRateRows.clear();
+                else if (uint32 id = offers.front().ordinaryRare)
+                {
+                    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
+                    if (proto && (proto->Class == ITEM_CLASS_WEAPON || proto->Class == ITEM_CLASS_ARMOR) &&
+                        proto->Quality == ITEM_QUALITY_RARE && proto->Bonding == BIND_WHEN_EQUIPPED &&
+                        proto->GetMaxStackSize() == 1 && !proto->StartQuest &&
+                        !proto->RandomProperty && !proto->RandomSuffix &&
+                        !proto->HasFlag(ITEM_FLAG_MULTI_DROP) &&
+                        !sDisableMgr->IsDisabledFor(DISABLE_TYPE_LOOT, id, nullptr) &&
+                        tab->HasDisjointLootClosure(LootIdSet{id}))
+                        ordinaryRare = id;
+                }
+            }
+        }
+    }
+
+    // Dedicated items take capacity first; native incidental and quest rolls follow.
+    tab->Process(*this, store, lootMode, lootOwner, 0, true, replacedGroup,
+        fixedRateRows.empty() ? nullptr : &fixedRateRows);
+
+    // Ordinary rare bonus follows native loot: never displace existing loot
+    // or use a direct-to-character delivery path. Native capacity still applies.
+    if (ordinaryRare)
+    {
+        _deathLootOverflow.Begin();
+        AddItem(LootStoreItem(ordinaryRare, 0, 100.0f, false, lootMode, 0, 1, 1));
+    }
 
     sScriptMgr->OnAfterLootTemplateProcess(this, tab, store, lootOwner, personal, noEmptyError, lootMode);
+
+    // One aggregate diagnostic per planned generation, never one per refused stack.
+    if (uint32 lostStacks = _deathLootOverflow.Finish())
+        LOG_WARN("loot", "Creature death loot plan: loot template {} omitted {} ordinary stacks at the native capacity limit.", lootId, lostStacks);
 
     // Setting access rights for group loot case
     Group* group = lootOwner->GetGroup();
@@ -1263,6 +1377,12 @@ LootStoreItem const* LootTemplate::LootGroup::Roll(Loot& loot, Player const* pla
 {
     LootStoreItemList possibleLoot = ExplicitlyChanced;
     possibleLoot.remove_if(LootGroupInvalidSelector(loot, lootMode));
+    // Grouped and reference-reachable reserved items cannot use a root-row authorization.
+    if (&store == &LootTemplates_Creature)
+        possibleLoot.remove_if([](LootStoreItem const* row)
+        {
+            return !row->reference && !sScriptMgr->CanRollCreatureFixedRateItem(row->itemid, false);
+        });
 
     if (!possibleLoot.empty())                             // First explicitly chanced entries are checked
     {
@@ -1290,6 +1410,12 @@ LootStoreItem const* LootTemplate::LootGroup::Roll(Loot& loot, Player const* pla
 
     possibleLoot = EqualChanced;
     possibleLoot.remove_if(LootGroupInvalidSelector(loot, lootMode));
+    // Grouped and reference-reachable reserved items cannot use a root-row authorization.
+    if (&store == &LootTemplates_Creature)
+        possibleLoot.remove_if([](LootStoreItem const* row)
+        {
+            return !row->reference && !sScriptMgr->CanRollCreatureFixedRateItem(row->itemid, false);
+        });
     if (!possibleLoot.empty())                              // If nothing selected yet - an item is taken from equal-chanced part
         return Acore::Containers::SelectRandomContainerElement(possibleLoot);
 
@@ -1663,8 +1789,87 @@ bool LootTemplate::CopyConditions(LootItem* li, uint32 conditionLootId) const
     return false;
 }
 
+bool LootTemplate::MatchesExactPlainGroup(uint8 groupId, uint16 lootMode,
+    std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected) const
+{
+    if (!groupId || groupId > Groups.size() || !Groups[groupId - 1])
+        return false;
+    return Groups[groupId - 1]->MatchesExactPlainGroup(groupId, lootMode, expected);
+}
+
+bool LootTemplate::CollectClosureRows(uint8 excludedGroup, std::vector<Acore::LootPolicy::ClosureRow>& rows) const
+{
+    if (excludedGroup && (excludedGroup > Groups.size() || !Groups[excludedGroup - 1]))
+        return false;
+    if (!AppendClosureRows(Entries, rows))
+        return false;
+    for (std::size_t i = 0; i < Groups.size(); ++i)
+        if (Groups[i] && i + 1 != excludedGroup && !Groups[i]->CollectClosureRows(rows))
+            return false;
+    return true;
+}
+
+bool LootTemplate::HasDisjointLootClosure(LootIdSet const& forbidden, uint8 excludedRootGroup) const
+{
+    using Rows = std::vector<Acore::LootPolicy::ClosureRow>;
+    Rows root;
+    if (!CollectClosureRows(excludedRootGroup, root))
+        return false;
+    auto lookup = [](uint32 id) -> std::optional<Rows>
+    {
+        LootTemplate const* ref = LootTemplates_Reference.GetLootFor(id);
+        Rows rows;
+        if (!ref || !ref->CollectClosureRows(0, rows))
+            return std::nullopt;
+        return rows;
+    };
+    return Acore::LootPolicy::IsDisjointLootClosure(root, forbidden, lookup);
+}
+
+
+bool LootTemplate::FindFixedRateRows(uint16 lootMode,
+    std::vector<Acore::LootPolicy::ExpectedPlainRow> const& expected,
+    std::vector<LootStoreItem const*>& matched) const
+{
+    matched.clear();
+    std::vector<LootStoreItem const*> candidate;
+    if (!Acore::LootPolicy::MatchFixedRateRows(Entries, expected, lootMode, candidate))
+        return false;
+
+    // Exclude only the validated direct rows from the conservative closure.
+    // Any duplicate in other direct/group/reference rows refuses the offer.
+    using Rows = std::vector<Acore::LootPolicy::ClosureRow>;
+    Rows root;
+    if (!CollectClosureRows(0, root))
+        return false;
+    LootIdSet forbidden;
+    for (auto const* row : candidate)
+    {
+        forbidden.insert(row->itemid);
+        auto it = std::find_if(root.begin(), root.end(), [&](auto const& entry)
+        {
+            return !entry.reference && entry.item == row->itemid;
+        });
+        if (it == root.end())
+            return false;
+        root.erase(it);
+    }
+    auto lookup = [](uint32 id) -> std::optional<Rows>
+    {
+        LootTemplate const* ref = LootTemplates_Reference.GetLootFor(id);
+        Rows rows;
+        if (!ref || !ref->CollectClosureRows(0, rows))
+            return std::nullopt;
+        return rows;
+    };
+    if (!Acore::LootPolicy::IsDisjointLootClosure(root, forbidden, lookup))
+        return false;
+    matched = std::move(candidate);
+    return true;
+}
+
 // Rolls for every item in the template and adds the rolled items the the loot
-void LootTemplate::Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId, bool isTopLevel) const
+void LootTemplate::Process(Loot& loot, LootStore const& store, uint16 lootMode, Player const* player, uint8 groupId, bool isTopLevel, uint8 replacedTopLevelGroup, std::vector<LootStoreItem const*> const* fixedRateRows) const
 {
     bool rate = store.IsRatesAllowed();
 
@@ -1694,7 +1899,14 @@ void LootTemplate::Process(Loot& loot, LootStore const& store, uint16 lootMode, 
         LootStoreItem* item = *i;
         if (!(item->lootmode & lootMode))                         // Do not add if mode mismatch
             continue;
-        if (!item->Roll(rate, player, loot, store))
+        // Preserve OnItemRoll and native item/quest delivery. Only exact matched
+        // direct rows in the authorized root bypass the quality multiplier.
+        bool const fixed = isTopLevel && fixedRateRows &&
+            std::find(fixedRateRows->begin(), fixedRateRows->end(), item) != fixedRateRows->end();
+        if (&store == &LootTemplates_Creature && !item->reference &&
+            !sScriptMgr->CanRollCreatureFixedRateItem(item->itemid, fixed))
+            continue;
+        if (!item->Roll(rate && !fixed, player, loot, store))
             continue;                                           // Bad luck for the entry
 
         if (item->reference)                                    // References processing
@@ -1721,6 +1933,9 @@ void LootTemplate::Process(Loot& loot, LootStore const& store, uint16 lootMode, 
     for (LootGroups::const_iterator i = Groups.begin(); i != Groups.end(); ++i)
         if (LootGroup* group = *i)
         {
+            if (isTopLevel && replacedTopLevelGroup &&
+                replacedTopLevelGroup <= Groups.size() && i == Groups.begin() + (replacedTopLevelGroup - 1))
+                continue;
             // Rate.Drop.Item.GroupAmount is only in effect for the top loot template level
             if (isTopLevel)
             {

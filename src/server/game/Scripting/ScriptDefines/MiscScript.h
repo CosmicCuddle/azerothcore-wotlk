@@ -18,6 +18,7 @@
 #ifndef SCRIPT_OBJECT_MISC_SCRIPT_H_
 #define SCRIPT_OBJECT_MISC_SCRIPT_H_
 
+#include "CreatureDeathLootPlan.h"
 #include "ObjectGuid.h"
 #include "ScriptObject.h"
 #include <vector>
@@ -42,6 +43,8 @@ enum MiscHook
     MISCHOOK_ON_PLAYER_SET_PHASE,
     MISCHOOK_ON_INSTANCE_SAVE,
     MISCHOOK_GET_DIALOG_STATUS,
+    MISCHOOK_BUILD_CREATURE_DEATH_LOOT_PLANS,
+    MISCHOOK_CAN_ROLL_CREATURE_FIXED_RATE_ITEM,
     MISCHOOK_END
 };
 
@@ -80,6 +83,13 @@ public:
     virtual void ValidateSpellAtCastSpell(Player* /*player*/, uint32& /*oldSpellId*/, uint32& /*spellId*/, uint8& /*castCount*/, uint8& /*castFlags*/) { }
 
     virtual void ValidateSpellAtCastSpellResult(Player* /*player*/, Unit* /*mover*/, Spell* /*spell*/, uint32 /*oldSpellId*/, uint32 /*spellId*/) { }
+
+    // Providers append a complete proposal; no proposal or competing proposals retain native loot.
+    virtual void BuildCreatureDeathLootPlans(Creature const* /*source*/, Player const* /*owner*/,
+        uint32 /*lootId*/, uint16 /*lootMode*/, std::vector<Acore::LootPolicy::CreatureDeathLootPlan>& /*offers*/) { }
+
+    // Optional reservation: ordinary creature loot must have an authorized exact row.
+    virtual bool CanRollCreatureFixedRateItem(uint32 /*itemId*/, bool /*authorizedRow*/) { return true; }
 
     virtual void OnAfterLootTemplateProcess(Loot* /*loot*/, LootTemplate const* /*tab*/, LootStore const& /*store*/, Player* /*lootOwner*/, bool /*personal*/, bool /*noEmptyError*/, uint16 /*lootMode*/) { }
 
