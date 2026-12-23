@@ -5,6 +5,7 @@
  * and drain, not infer them from this process-local coordinator.
  */
 #pragma once
+#include "RepairProducerAttribution.h"
 #include "ManagedCharacterSaveSql.h"
 #include "ManagedRepairFixtureSql.h"
 #include "SharedServiceAdmissionFixtureSql.h"
@@ -213,6 +214,30 @@ namespace Acore::CharacterWriteOrdering
             auto* e=FindKey(fence.key);
             return e && e->state==State::Attached && e->fence && SameFence(*e->fence,fence) &&
                 _leases.MayAdmitOrdinaryWork(Identity(fence),fence.revision);
+        }
+
+        // Dormant owner-context observation only. Every supplied attachment
+        // must match the existing coordinator; no new lease or publication.
+        struct RepairAttributionOwner
+        {
+            DurableCharacterFence fence;
+            ManagedSessionAttachment session;
+        };
+
+        bool MatchesRepairProducerOwners(
+            std::vector<RepairAttribution::Mutation> const& mutations,
+            std::vector<RepairAttributionOwner> const& owners)
+        {
+            std::vector<RepairAttribution::Owner> current;
+            for (auto const& owner : owners)
+            {
+                auto const& f=owner.fence;
+                auto observed=ReadAttachedFence(f.key.guid,f.key.account,owner.session);
+                if (!observed || !SameFence(*observed,f)) return false;
+                current.push_back({observed->key.guid,observed->key.account,
+                    observed->epoch,observed->revision});
+            }
+            return RepairAttribution::Matches(mutations,current);
         }
 
         // Bind later owner decisions to the exact immutable SQL predicates
