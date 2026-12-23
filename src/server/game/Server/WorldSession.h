@@ -46,7 +46,8 @@
 #include <chrono>
 #include <utility>
 
-namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; struct ManagedRepairFixture; }
+namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; struct ManagedRepairFixture;
+    struct FrozenRepairQuoteFixture; }
 
 class Creature;
 class GameObject;
@@ -1366,6 +1367,8 @@ private:
         bool exclusiveWriterDrainAndQuoteVerified);
     bool DecideManagedRepairIntentFixture(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
         bool exclusiveWritersAndQuoteStillVerified);
+    bool ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+        uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksVerified);
     bool ReconcileManagedRepairFixtureHeld(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
         bool exclusiveWritersAndHooksVerified);
     bool QueueManagedReferenceRequest(uint8 requestedMode,bool (*eligible)(Player*));

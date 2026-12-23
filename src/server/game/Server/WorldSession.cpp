@@ -1714,6 +1714,68 @@ bool WorldSession::ReconcileManagedRepairFixtureHeld(Acore::CharacterWriteOrderi
     }
 }
 
+bool WorldSession::ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 operation,uint64 attempt,
+    bool exclusiveWritersAndHooksVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto plan=quote.preimage;
+    plan.attempt=attempt;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveWritersAndHooksVerified || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->ClaimFrozenRepairReconciliation(quote,operation,attempt,attachment)) return false;
+
+    // Permission is now consumed, even on exception or partial local
+    // mutation. The committed DB transaction is never retried/refunded.
+    auto stillOwned=[&]()
+    {
+        return MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) &&
+            coordinator->MatchesFrozenRepairReconciliation(quote,operation,attempt,attachment);
+    };
+    auto fail=[&]()
+    {
+        coordinator->FinishFrozenRepairReconciliationHeld(quote,operation,attempt,attachment,false);
+        return false;
+    };
+    try
+    {
+        uint32 const afterMoney=plan.beforeMoney-plan.cost;
+        // Apply the exact already-committed amount, not ModifyMoney,
+        // whose mutable pricing hook could charge a second time/change
+        // the confirmed amount. MoneyChanged/achievement effects remain
+        // native; coverage of those hooks is required before binding.
+        player->SetMoney(afterMoney);
+        if (!stillOwned() ||
+            !player->MatchesManagedRepairFixtureLocalImage(plan,afterMoney,plan.durability))
+            return fail();
+
+        Item* item=player->GetItemByPos(INVENTORY_SLOT_BAG_0,plan.slot);
+        if (!item) return fail();
+        item->SetUInt32Value(ITEM_FIELD_DURABILITY,plan.maximum);
+        // Stock repair restores item contributions only on a broken
+        // (zero durability) to repaired transition. Do not call the
+        // charging repair routine, and do not clear/consume dirty state.
+        if (!plan.durability)
+            player->_ApplyItemMods(item,plan.slot,true);
+
+        if (!stillOwned() ||
+            !player->MatchesManagedRepairFixtureLocalImage(plan,afterMoney,plan.maximum))
+            return fail();
+        // Local comparison is NOT proof of all secondary quest/stat/aura
+        // effects. Keep the lane and original Challenge hold even here.
+        return coordinator->FinishFrozenRepairReconciliationHeld(quote,operation,attempt,attachment,true);
+    }
+    catch (...)
+    {
+        return fail();
+    }
+}
+
 bool WorldSession::SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
     uint64 saveId,uint32 expectedPersistedMoney,bool exclusiveWriterAndMoneyHoldVerified)
 {
