@@ -1,6 +1,9 @@
 """Guarded pre-removal hook: exact insertion-only source regression."""
 import pathlib
 import subprocess
+import sys
+
+CURRENT = '--current-source' in sys.argv[1:]
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PARENT = "ee13e1edfdbccd56895f3adefc2b32df94ef19e9"
@@ -47,7 +50,11 @@ for path, replacements in PATHS.items():
         require(expected.count(old) == 1, "unexpected exact parent anchor " + path)
         expected = expected.replace(old, new, 1)
     current = (ROOT / path).read_text()
-    require(current == expected, "non-exact guarded insertion " + path)
+    if CURRENT:
+        for _, new in replacements:
+            require(current.count(new) == 1, "missing or duplicated guarded insertion " + path)
+    else:
+        require(current == expected, "non-exact guarded insertion " + path)
 
 mapcpp = (ROOT / "src/server/game/Maps/Map.cpp").read_text()
 body = mapcpp.split("void Map::RemovePlayerFromMap(Player* player, bool remove)", 1)[1].split("void Map::AfterPlayerUnlinkFromMap", 1)[0]
