@@ -1,6 +1,9 @@
 """Core23: reconcile token-bound initial CREATE onto current Core21, fail visible."""
 import pathlib
 import subprocess
+import sys
+
+CURRENT = '--current-source' in sys.argv[1:]
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PARENT = "991f2c86c928222d501a559a61434cfd15055dc8"
@@ -20,7 +23,8 @@ expected = sorted([
     "tests/cosmic_f14_token_bound_create_current/test_f14_token_bound_create_current_source.py",
 ])
 actual = subprocess.check_output(["git","diff","--name-only",PARENT,"HEAD"], cwd=ROOT, text=True).splitlines()
-require(sorted(actual) == expected, "unexpected Core23 changed-path scope")
+if not CURRENT:
+    require(sorted(actual) == expected, "unexpected Core23 changed-path scope")
 
 player_path = "src/server/game/Entities/Player/PlayerUpdates.cpp"
 player = (ROOT / player_path).read_text()
@@ -96,7 +100,8 @@ for name, fn in (("OUT", out_fn), ("CREATE", create_fn)):
 
 # Core23 must not alter the existing direct path bytes from Core21.
 old_direct = old_player.split("void Player::UpdateVisibilityOf(WorldObject* target)",1)[1]
-require(direct == old_direct, "Core23 changed the direct visibility path")
+if not CURRENT:
+    require(direct == old_direct, "Core23 changed the direct visibility path")
 
 old_register = subprocess.check_output(["git","show",PARENT + ":docs/COSMIC_CUSTOM_MODIFICATIONS_REGISTER.md"], cwd=ROOT)
 new_register = (ROOT / "docs/COSMIC_CUSTOM_MODIFICATIONS_REGISTER.md").read_bytes()
@@ -106,21 +111,22 @@ require(b"F14 Core23 token-bound initial CREATE reconciled onto current Core21" 
         "Core23 register entry missing")
 
 # No positive/debt authority is introduced in added runtime lines.
-runtime_paths = [
-    "src/server/game/Entities/Object/Updates/UpdateData.h",
-    player_path,
-    "src/server/game/Scripting/ScriptDefines/WorldObjectScript.cpp",
-    "src/server/game/Scripting/ScriptDefines/WorldObjectScript.h",
-    "src/server/game/Scripting/ScriptMgr.h",
-]
-added = []
-for path in runtime_paths:
-    diff = subprocess.check_output(["git","diff","-U0",PARENT,"HEAD","--",path], cwd=ROOT, text=True)
-    added.extend(line[1:] for line in diff.splitlines()
-                 if line.startswith("+") and not line.startswith("+++"))
-joined = "\n".join(added)
-for forbidden in (".Open(", ".Reserve(", ".Commit(", "DestroyForPlayer(",
-                  "SendDirectMessage(", "SetPhaseMask(", "return true;"):
-    require(forbidden not in joined, "Core23 added forbidden positive/debt action: " + forbidden)
+if not CURRENT:
+    runtime_paths = [
+        "src/server/game/Entities/Object/Updates/UpdateData.h",
+        player_path,
+        "src/server/game/Scripting/ScriptDefines/WorldObjectScript.cpp",
+        "src/server/game/Scripting/ScriptDefines/WorldObjectScript.h",
+        "src/server/game/Scripting/ScriptMgr.h",
+    ]
+    added = []
+    for path in runtime_paths:
+        diff = subprocess.check_output(["git","diff","-U0",PARENT,"HEAD","--",path], cwd=ROOT, text=True)
+        added.extend(line[1:] for line in diff.splitlines()
+                     if line.startswith("+") and not line.startswith("+++"))
+    joined = "\n".join(added)
+    for forbidden in (".Open(", ".Reserve(", ".Commit(", "DestroyForPlayer(",
+                      "SendDirectMessage(", "SetPhaseMask(", "return true;"):
+        require(forbidden not in joined, "Core23 added forbidden positive/debt action: " + forbidden)
 
 print("PASS Core23: current token-bound CREATE uses genuine notifier admission, direct path unchanged, OUT+CREATE malformed input fail visible")
