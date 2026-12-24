@@ -775,7 +775,7 @@ static void FrozenRepairCoordinatorCases()
     std::puts("PASS same coordinator lane exact frozen quote and generated identity, downgrade/mismatch refused, stale profile held, no effect or release");
 }
 
-static void FrozenRepairEffectCases(bool evidenceFailure=false)
+static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=false)
 {
     using Q=FrozenRepairQuoteFixtureSql;
     C c(97507);
@@ -865,6 +865,22 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false)
                 assert(Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
                 assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
                 std::puts("PASS synthetic reconciliation evidence acknowledged and independently verified; retained hold");
+                if (terminal)
+                {
+                    uint64 const resolvedAt=q.preimage.prepared+1;
+                    assert(!c.SubmitRepairTerminalFixture(q,operation,*id,other,resolvedAt));
+                    assert(!c.SubmitRepairTerminalFixture(q,operation+1,*id,attached,resolvedAt));
+                    assert(!c.SubmitRepairTerminalFixture(q,operation,*id+1,attached,resolvedAt));
+                    assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,0));
+                    assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                    assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                    Wait(c,guid,C::State::RepairTerminalHeld);
+                    assert(!Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
+                    assert(Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,resolvedAt)));
+                    assert(!Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,resolvedAt+1)));
+                    assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                    std::puts("PASS terminal settlement exact readback and duplicate refusal; hold retained");
+                }
             }
             else if (guid==81)
             {
@@ -983,7 +999,7 @@ int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -1012,6 +1028,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--frozen-coordinator") FrozenRepairCoordinatorCases();
         else if (std::string_view(argv[2])=="--frozen-effect") FrozenRepairEffectCases();
         else if (std::string_view(argv[2])=="--evidence-failure") FrozenRepairEffectCases(true);
+        else if (std::string_view(argv[2])=="--terminal") FrozenRepairEffectCases(false,true);
         else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
         else if (std::string_view(argv[2])=="--evidence-restart")
         {
