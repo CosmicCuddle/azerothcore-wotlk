@@ -11,6 +11,7 @@
 #include "SharedServiceAdmissionFixtureSql.h"
 #include "GeneratedRepairReservationFixtureSql.h"
 #include "FrozenRepairQuoteFixtureSql.h"
+#include "RepairReconciliationEvidenceFixtureSql.h"
 #include "BoundLoginSnapshot.h"
 #include "ManagedSessionAttachment.h"
 #include "OrderedCharacterTransactionDispatcher.h"
@@ -586,6 +587,29 @@ namespace Acore::CharacterWriteOrdering
             return exactLocalPostimage;
         }
 
+    private:
+        // Dormant builder gate: no publication until a continuation of
+        // the retained ordered delivery is implemented and tested.
+        CharacterDatabaseTransaction BuildReconciliationEvidenceHeld(
+            FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!OnOwner() || _pumping || !e ||
+                e->state!=State::FrozenRepairReconciledHeld || !e->saveDelivery ||
+                !e->frozenRepairQuote || !e->fence || !SameFence(*e->fence,p.fence) ||
+                !operation || e->generatedRepairOperation!=operation || !attempt ||
+                !e->generatedRepairAttempt || e->generatedRepairAttempt->value_or(0)!=attempt ||
+                !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
+                !MatchesSessionAttachment(p.fence,session) ||
+                quote.attachmentGeneration!=session.generation ||
+                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation))
+                return {};
+            return RepairReconciliationEvidenceFixtureSql::Build(quote,attempt);
+        }
+
+    public:
         // Only returns the exact retained identity after ORIGINAL positive
         // ack and dispatcher-bound async readback. Not an effect permit.
         std::optional<uint64> ReadGeneratedRepairAttemptHeld(ManagedRepairFixture const& plan,uint64 operation,
