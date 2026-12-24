@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = c01688c8b0682eb007f5179dd0c14cfb4e939253
+test "$(git -C core rev-parse HEAD)" = a6228056b502854c1c2a13eae0c41a98b408a9b7
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -488,6 +488,17 @@ test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal')" = 1
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 1
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal t JOIN repair_fixture_reconciliation e ON e.attempt_id=t.evidence_attempt JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=t.attempt_id AND p.guid=e.guid WHERE e.guid=77 AND p.resolution=4 AND p.open_guid IS NULL AND p.reviewer_guid IS NULL AND p.review_note IS NULL AND p.resolved_at=t.resolved_at AND t.resolved_at=p.prepared_at+1')" = 1
 echo 'PASS independent terminal evidence and retained owner hold'
+terminal_before="$(snapshot 'SELECT * FROM repair_fixture_terminal ORDER BY attempt_id')"
+evidence_before="$(snapshot 'SELECT * FROM repair_fixture_reconciliation ORDER BY attempt_id')"
+owners_before="$(snapshot 'SELECT * FROM cosmic_character_owner_active ORDER BY guid')"
+payments_before="$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --terminal-restart || { diagnostic; exit 1; }
+test "$terminal_before" = "$(snapshot 'SELECT * FROM repair_fixture_terminal ORDER BY attempt_id')"
+test "$evidence_before" = "$(snapshot 'SELECT * FROM repair_fixture_reconciliation ORDER BY attempt_id')"
+test "$owners_before" = "$(snapshot 'SELECT * FROM cosmic_character_owner_active ORDER BY guid')"
+test "$payments_before" = "$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
+echo 'PASS fresh process terminal observer left all four tables unchanged'
+
 test "$effect_old" = "$(effect_old_state)"
 test "$effect_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 test "$effect_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
