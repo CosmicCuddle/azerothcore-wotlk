@@ -856,6 +856,15 @@ static void FrozenRepairEffectCases()
                 assert(!c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,true));
                 assert(Predicate(Q::EffectProof(q,*id)));
                 std::puts("PASS canonical single-use reconciliation authority; original local operation and durable hold retained");
+                assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,other));
+                assert(!c.SubmitRepairEvidenceFixture(q,operation+1,*id,attached));
+                assert(!c.SubmitRepairEvidenceFixture(q,operation,*id+1,attached));
+                assert(c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                Wait(c,guid,C::State::RepairEvidenceHeld);
+                assert(Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
+                assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                std::puts("PASS synthetic reconciliation evidence acknowledged and independently verified; retained hold");
             }
             else if (guid==81)
             {
@@ -868,6 +877,8 @@ static void FrozenRepairEffectCases()
                 assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
                 assert(Predicate(Q::EffectProof(q,*id)));
                 std::puts("PASS failed local reconciliation retains committed effect and blocks repeat");
+                assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                assert(!Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
             }
             else
             {
