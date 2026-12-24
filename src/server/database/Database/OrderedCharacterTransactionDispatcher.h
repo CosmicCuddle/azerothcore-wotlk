@@ -24,10 +24,10 @@ namespace Acore::CharacterWriteOrdering
         Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
-    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence };
+    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence, RepairTerminal };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
-    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified, RepairReconciliationEvidenceVerified };
+    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified, RepairReconciliationEvidenceVerified, RepairTerminalVerified };
 
     struct RecoveryRequest
     {
@@ -248,6 +248,47 @@ namespace Acore::CharacterWriteOrdering
             entry.readbackVerified.reset();
             entry.deliveryTaken=false;
             entry.purchasePhase=PurchasePhase::RepairReconciliationEvidence;
+            ++entry.generation;
+            entry.observation=Observation::Waiting;
+            entry.preparing=true;
+            return PreparationPermit{delivery.request.ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.purchasePhase};
+        }
+
+        bool AcceptVerifiedRepairTerminalHeld(RecoveryRequest const& request)
+        {
+            if (!OnOwner() || _pumping || _order.State(request.ticket)!=Phase::Uncertain) return false;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second)) return false;
+            auto& entry=it->second;
+            if (entry.snapshot || !entry.generation ||
+                entry.purchasePhase!=PurchasePhase::RepairTerminal ||
+                entry.observation!=Observation::Acknowledged ||
+                entry.readbackVerified!=PurchasePhaseProof::RepairTerminalVerified ||
+                !_order.Reconciled(request.ticket,ReconciledOutcome::VerifiedCommit)) return false;
+            entry.verified=ReconciledOutcome::VerifiedCommit;
+            entry.deliveryTaken=false;
+            return true;
+        }
+
+        // Dormant continuation: original held reconciliation evidence delivery only.
+        // Caller must establish exact durable reconciliation evidence.
+        std::optional<PreparationPermit> ContinueRepairTerminal(Delivery const& delivery)
+        {
+            if (!OnOwner() || _pumping) return std::nullopt;
+            auto it=_pending.find(delivery.request.ticket);
+            if (it==_pending.end() || !Matches(delivery.request,it->second)) return std::nullopt;
+            auto& entry=it->second;
+            if (entry.snapshot || entry.purchasePhase!=PurchasePhase::RepairReconciliationEvidence ||
+                !entry.deliveryTaken || entry.verified!=ReconciledOutcome::VerifiedCommit ||
+                delivery.outcome!=ReconciledOutcome::VerifiedCommit ||
+                entry.observation!=Observation::Acknowledged ||
+                entry.readbackVerified!=PurchasePhaseProof::RepairReconciliationEvidenceVerified ||
+                !entry.generation || entry.generation==std::numeric_limits<std::uint64_t>::max() ||
+                !_order.ContinueHeldDelivery(delivery.request.ticket)) return std::nullopt;
+            entry.verified.reset();
+            entry.readbackVerified.reset();
+            entry.deliveryTaken=false;
+            entry.purchasePhase=PurchasePhase::RepairTerminal;
             ++entry.generation;
             entry.observation=Observation::Waiting;
             entry.preparing=true;
@@ -627,7 +668,7 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             auto it = _pending.find(delivery.request.ticket);
             if (it == _pending.end() || !Matches(delivery.request,it->second) ||
-                it->second.snapshot || (it->second.purchasePhase==PurchasePhase::RepairEffect || it->second.purchasePhase==PurchasePhase::RepairReconciliationEvidence) ||
+                it->second.snapshot || (it->second.purchasePhase==PurchasePhase::RepairEffect || it->second.purchasePhase==PurchasePhase::RepairReconciliationEvidence || it->second.purchasePhase==PurchasePhase::RepairTerminal) ||
                 !it->second.deliveryTaken || it->second.verified != delivery.outcome)
                 return false;
             return FinishDelivery(delivery.request.ticket,it->second,ownerStateReconciled);
@@ -729,6 +770,7 @@ namespace Acore::CharacterWriteOrdering
                 case PurchasePhase::RepairReservation: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairReservationVerified;
                 case PurchasePhase::RepairEffect: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairEffectVerified;
                 case PurchasePhase::RepairReconciliationEvidence: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairReconciliationEvidenceVerified;
+                case PurchasePhase::RepairTerminal: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairTerminalVerified;
                 case PurchasePhase::Reservation: return kind==PurchasePhaseProof::ReservationVerified || kind==PurchasePhaseProof::ReservationAbsentCandidate;
                 case PurchasePhase::ReservationCancellation: return kind==PurchasePhaseProof::ReservationCancelled ||
                     kind==PurchasePhaseProof::ReservationWonCancellationRace;
