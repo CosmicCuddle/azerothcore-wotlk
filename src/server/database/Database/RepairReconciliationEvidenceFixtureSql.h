@@ -9,7 +9,8 @@ namespace Acore::CharacterWriteOrdering
     // No caller, publication, terminal transition or release is provided.
     class RepairReconciliationEvidenceFixtureSql
     {
-    public:
+    private:
+        friend class ManagedCharacterCoordinator;
         static CharacterDatabaseTransaction Build(FrozenRepairQuoteFixture const& q,uint64 attempt)
         {
             auto proof=FrozenRepairQuoteFixtureSql::EffectProof(q,attempt);
@@ -23,6 +24,7 @@ namespace Acore::CharacterWriteOrdering
             return tx;
         }
 
+    public:
         static std::string Proof(FrozenRepairQuoteFixture const& q,uint64 attempt)
         {
             auto proof=FrozenRepairQuoteFixtureSql::EffectProof(q,attempt);
