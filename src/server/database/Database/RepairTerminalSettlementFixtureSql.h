@@ -34,5 +34,19 @@ namespace Acore::CharacterWriteOrdering
                 " WHERE attempt_id={}",attempt));
             return tx;
         }
+
+    public:
+        static std::string Proof(FrozenRepairQuoteFixture const& q,uint64 attempt,uint64 resolvedAt)
+        {
+            auto const& f=q.preimage.fence;
+            return FrozenRepairQuoteFixtureSql::TerminalEffectProof(q,attempt,resolvedAt)+
+                Acore::StringFormat(
+                    " AND EXISTS (SELECT 1 FROM repair_fixture_terminal t"
+                    " JOIN repair_fixture_reconciliation e ON e.attempt_id=t.evidence_attempt"
+                    " WHERE t.attempt_id={} AND t.evidence_attempt={} AND t.resolved_at={}"
+                    " AND e.guid={} AND e.account_id={} AND e.epoch={}"
+                    " AND e.settled_revision={} AND e.request_id={})",
+                    attempt,attempt,resolvedAt,f.key.guid,f.key.account,f.epoch,f.revision+1,q.request);
+        }
     };
 }
