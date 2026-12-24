@@ -970,7 +970,7 @@ int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -999,6 +999,20 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--frozen-coordinator") FrozenRepairCoordinatorCases();
         else if (std::string_view(argv[2])=="--frozen-effect") FrozenRepairEffectCases();
         else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
+        else if (std::string_view(argv[2])=="--evidence-restart")
+        {
+            assert(Predicate("(SELECT COUNT(*) FROM repair_fixture_reconciliation)=1"
+                " AND EXISTS (SELECT 1 FROM repair_fixture_reconciliation e"
+                " JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id"
+                " JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision"
+                " JOIN naxx_challenge_payment_attempt p ON p.attempt_id=e.attempt_id AND p.guid=e.guid"
+                " WHERE e.guid=77 AND e.account_id=42 AND p.resolution=0)"
+                " AND NOT EXISTS (SELECT 1 FROM repair_fixture_reconciliation WHERE guid=81)"));
+            assert(InspectSharedAdmissionFixture(77,42)==SharedAdmissionObservation::MultipleHolds);
+            assert(!MayLoadWithoutSharedHoldFixture(77,42));
+            assert(!MayLoadWithoutSharedHoldFixture(81,46));
+            std::puts("PASS fresh process durable evidence and retained open payment; no release");
+        }
         else InspectRestartAdmission();
         CharacterDatabase.Close(); MySQL::Library_End(); return 0;
     }
