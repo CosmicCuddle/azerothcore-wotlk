@@ -156,6 +156,23 @@ namespace Acore::CharacterWriteOrdering
                 S::ClearPurchase(p)+" AND "+S::ExactImage(p,true)+" AND "+S::Receipt(p)+" AND "+EffectGuard(q,p);
         }
 
+        // Terminal proof uses the same exact effect, but requires the
+        // machine outcome instead of the original open journal predicate.
+        static std::string TerminalEffectProof(FrozenRepairQuoteFixture const& q,uint64 attempt,uint64 resolvedAt)
+        {
+            using S=ManagedRepairFixtureSql;
+            auto p=BoundPlan(q,attempt);
+            if (!resolvedAt || resolvedAt<p.prepared) throw std::invalid_argument("invalid settlement time");
+            return ManagedCharacterAdmissionSql::Current(S::Next(p))+" AND "+
+                StringFormat("EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt"
+                    " WHERE attempt_id={} AND guid={} AND service_kind=4 AND npc_guid={} AND offer_id=0"
+                    " AND quantity=1 AND copper={} AND balance_before={} AND prepared_at={}"
+                    " AND resolution=4 AND resolved_at={} AND open_guid IS NULL"
+                    " AND reviewer_guid IS NULL AND review_note IS NULL)",
+                    attempt,p.fence.key.guid,p.npc,p.cost,p.beforeMoney,p.prepared,resolvedAt)
+                +" AND "+S::ClearPurchase(p)+" AND "+S::ExactImage(p,true)+" AND "+S::Receipt(p)+" AND "+EffectGuard(q,p);
+        }
+
     private:
         static ManagedRepairFixture BoundPlan(FrozenRepairQuoteFixture const& q,uint64 attempt)
         {
