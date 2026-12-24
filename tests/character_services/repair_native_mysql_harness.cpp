@@ -775,7 +775,7 @@ static void FrozenRepairCoordinatorCases()
     std::puts("PASS same coordinator lane exact frozen quote and generated identity, downgrade/mismatch refused, stale profile held, no effect or release");
 }
 
-static void FrozenRepairEffectCases()
+static void FrozenRepairEffectCases(bool evidenceFailure=false)
 {
     using Q=FrozenRepairQuoteFixtureSql;
     C c(97507);
@@ -870,6 +870,18 @@ static void FrozenRepairEffectCases()
             {
                 assert(Predicate(Q::EffectProof(q,*id)));
                 assert(c.ClaimFrozenRepairReconciliation(q,operation,*id,attached));
+                if (evidenceFailure)
+                {
+                    assert(c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,true));
+                    assert(c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                    Wait(c,guid,C::State::Blocked);
+                    assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                    assert(Predicate(Q::EffectProof(q,*id)));
+                    assert(!Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
+                    std::puts("PASS injected evidence failure retains original effect and blocks repeat");
+                }
+                else
+                {
                 assert(!c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,false));
                 assert(c.Status(guid)==C::State::Blocked);
                 assert(!c.ClaimFrozenRepairReconciliation(q,operation,*id,attached));
@@ -879,6 +891,7 @@ static void FrozenRepairEffectCases()
                 std::puts("PASS failed local reconciliation retains committed effect and blocks repeat");
                 assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
                 assert(!Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
+                }
             }
             else
             {
@@ -970,7 +983,7 @@ int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -998,6 +1011,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--frozen-quote") FrozenRepairQuoteCases();
         else if (std::string_view(argv[2])=="--frozen-coordinator") FrozenRepairCoordinatorCases();
         else if (std::string_view(argv[2])=="--frozen-effect") FrozenRepairEffectCases();
+        else if (std::string_view(argv[2])=="--evidence-failure") FrozenRepairEffectCases(true);
         else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
         else if (std::string_view(argv[2])=="--evidence-restart")
         {
