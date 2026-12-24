@@ -1,0 +1,27 @@
+name: Cosmic held continuation focused regression
+on:
+  push:
+    branches: [test/alt-progression-disposable-mysql-20261216]
+    paths: [.github/workflows/cosmic-held-continuation-check-20261224.yml]
+permissions:
+  contents: read
+jobs:
+  ordering:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 232516f8b5a2ede3ad0147db18a7b347cd3cd90b
+          persist-credentials: false
+      - name: Compile and execute exact standalone regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 232516f8b5a2ede3ad0147db18a7b347cd3cd90b
+          for compiler in g++ clang++; do
+            "$compiler" -std=c++17 -Wall -Wextra -Werror -pedantic -UNDEBUG -pthread tests/character_services/repair_held_continuation.cpp -o "$RUNNER_TEMP/held-continuation"
+            "$RUNNER_TEMP/held-continuation"
+            echo "PASS $compiler held continuation ordering"
+          done
