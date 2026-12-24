@@ -12,6 +12,7 @@
 #include "GeneratedRepairReservationFixtureSql.h"
 #include "FrozenRepairQuoteFixtureSql.h"
 #include "RepairReconciliationEvidenceFixtureSql.h"
+#include "RepairTerminalSettlementFixtureSql.h"
 #include "BoundLoginSnapshot.h"
 #include "ManagedSessionAttachment.h"
 #include "OrderedCharacterTransactionDispatcher.h"
@@ -24,7 +25,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -631,6 +632,39 @@ namespace Acore::CharacterWriteOrdering
             catch (...) { if (e) e->state=State::Blocked; return false; }
         }
 
+        // Disposable fixture only. No runtime caller or release authority.
+        bool SubmitRepairTerminalFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session,uint64 resolvedAt)
+        {
+            if (!OnOwner() || _pumping) return false;
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!e || e->state!=State::RepairEvidenceHeld || !e->saveDelivery ||
+                !e->frozenRepairQuote || !e->fence || !SameFence(*e->fence,p.fence) ||
+                !operation || e->generatedRepairOperation!=operation || !attempt ||
+                !e->generatedRepairAttempt || e->generatedRepairAttempt->value_or(0)!=attempt ||
+                !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
+                !MatchesSessionAttachment(p.fence,session) ||
+                quote.attachmentGeneration!=session.generation ||
+                !resolvedAt || resolvedAt<p.prepared ||
+                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation))
+                return false;
+            try
+            {
+                auto tx=RepairTerminalSettlementFixtureSql::Build(quote,attempt,resolvedAt);
+                auto permit=_dispatcher.ContinueRepairTerminal(*e->saveDelivery);
+                if (!permit) return false;
+                e->saveDelivery.reset();
+                e->purchaseProofResult.reset();
+                e->repairResolvedAt=resolvedAt;
+                e->state=State::Blocked;
+                if (!_dispatcher.SubmitPrepared(*permit,std::move(tx))) return false;
+                e->state=State::RepairTerminalSaving;
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
         // Only returns the exact retained identity after ORIGINAL positive
         // ack and dispatcher-bound async readback. Not an effect permit.
         std::optional<uint64> ReadGeneratedRepairAttemptHeld(ManagedRepairFixture const& plan,uint64 operation,
@@ -920,6 +954,7 @@ namespace Acore::CharacterWriteOrdering
             std::optional<ManagedRepairFixture> repairFixture;
             bool durableRepairIntent=false;
             uint64 generatedRepairOperation=0;
+            uint64 repairResolvedAt=0;
             std::optional<FrozenRepairQuoteFixture> frozenRepairQuote;
             std::shared_ptr<std::optional<uint64>> generatedRepairAttempt;
             std::optional<Delivery> saveDelivery;
@@ -1261,6 +1296,23 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
                     e.state=e.saveDelivery?State::RepairEvidenceHeld:State::Blocked;
+                    return;
+                case State::RepairTerminalSaving:
+                    if (!request || !e.frozenRepairQuote || !e.generatedRepairAttempt) return;
+                    if (request->observation!=Observation::Acknowledged ||
+                        request->operationId!=e.generatedRepairOperation || !e.generatedRepairAttempt->value_or(0) ||
+                        !e.repairResolvedAt)
+                    { e.state=State::Blocked; return; }
+                    if (StartPurchaseProof(e,*request,PurchasePhaseProof::RepairTerminalVerified,
+                        RepairTerminalSettlementFixtureSql::Proof(*e.frozenRepairQuote,e.generatedRepairAttempt->value(),e.repairResolvedAt)))
+                        e.state=State::RepairTerminalProof;
+                    return;
+                case State::RepairTerminalProof:
+                    if (!request || !e.purchaseProofResult || !e.purchaseProofResult->has_value()) return;
+                    if (!e.purchaseProofResult->value() || !_dispatcher.AcceptVerifiedRepairTerminalHeld(*request))
+                    { e.state=State::Blocked; return; }
+                    e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
+                    e.state=e.saveDelivery?State::RepairTerminalHeld:State::Blocked;
                     return;
                 case State::RepairIntentEffectProof:
                     if (!request || !e.purchaseProofResult || !e.purchaseProofResult->has_value()) return;
