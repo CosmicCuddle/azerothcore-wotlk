@@ -159,6 +159,21 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Continue a held delivery without erasing its ticket or keys.
+        // The dispatcher must independently authorize the exact phase,
+        // original delivery and owner reconciliation before calling this.
+        bool ContinueHeldDelivery(Ticket ticket)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it = _entries.find(ticket);
+            if (it == _entries.end() || it->second.phase != Phase::Delivering ||
+                it->second.outcome != ReconciledOutcome::VerifiedCommit)
+                return false;
+            it->second.outcome.reset();
+            it->second.phase = Phase::Running;
+            return true;
+        }
+
         // Still hold all keys while the owner-thread callback reconciles
         // Player state. A callback failure holds them for explicit recovery.
         // The future integration must provide exactly-once callback ownership.
