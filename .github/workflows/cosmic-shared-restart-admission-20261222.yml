@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 58089d86911f5ec6f962a1630ccba24b6c273ee9
+          ref: f5edcd72950ad0147245382a31ce27053ae7a913
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -49,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = 58089d86911f5ec6f962a1630ccba24b6c273ee9
+          test "$(git -C core rev-parse HEAD)" = f5edcd72950ad0147245382a31ce27053ae7a913
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           sudo apt-get update
