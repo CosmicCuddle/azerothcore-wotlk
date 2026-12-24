@@ -27,7 +27,7 @@ namespace Acore::CharacterWriteOrdering
     enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
-    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified };
+    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified, RepairReconciliationEvidenceVerified };
 
     struct RecoveryRequest
     {
@@ -205,6 +205,24 @@ namespace Acore::CharacterWriteOrdering
             if (entry.snapshot || !entry.generation || entry.purchasePhase!=PurchasePhase::RepairEffect ||
                 entry.observation!=Observation::Acknowledged ||
                 entry.readbackVerified!=PurchasePhaseProof::RepairEffectVerified ||
+                !_order.Reconciled(request.ticket,ReconciledOutcome::VerifiedCommit)) return false;
+            entry.verified=ReconciledOutcome::VerifiedCommit;
+            entry.deliveryTaken=false;
+            return true;
+        }
+
+        // Evidence is a separate positively acknowledged phase. Keep the
+        // delivery held; ordinary completion cannot release this phase.
+        bool AcceptVerifiedRepairEvidenceHeld(RecoveryRequest const& request)
+        {
+            if (!OnOwner() || _pumping || _order.State(request.ticket)!=Phase::Uncertain) return false;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second)) return false;
+            auto& entry=it->second;
+            if (entry.snapshot || !entry.generation ||
+                entry.purchasePhase!=PurchasePhase::RepairReconciliationEvidence ||
+                entry.observation!=Observation::Acknowledged ||
+                entry.readbackVerified!=PurchasePhaseProof::RepairReconciliationEvidenceVerified ||
                 !_order.Reconciled(request.ticket,ReconciledOutcome::VerifiedCommit)) return false;
             entry.verified=ReconciledOutcome::VerifiedCommit;
             entry.deliveryTaken=false;
@@ -710,6 +728,7 @@ namespace Acore::CharacterWriteOrdering
                 case PurchasePhase::AdmissionClaim: return !entry.snapshot && kind==PurchasePhaseProof::AdmissionClaimVerified;
                 case PurchasePhase::RepairReservation: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairReservationVerified;
                 case PurchasePhase::RepairEffect: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairEffectVerified;
+                case PurchasePhase::RepairReconciliationEvidence: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairReconciliationEvidenceVerified;
                 case PurchasePhase::Reservation: return kind==PurchasePhaseProof::ReservationVerified || kind==PurchasePhaseProof::ReservationAbsentCandidate;
                 case PurchasePhase::ReservationCancellation: return kind==PurchasePhaseProof::ReservationCancelled ||
                     kind==PurchasePhaseProof::ReservationWonCancellationRace;
