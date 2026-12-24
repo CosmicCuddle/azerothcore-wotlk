@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 22b3c82b1f842389ae8b717308c3711a6593b182
+test "$(git -C core rev-parse HEAD)" = 58089d86911f5ec6f962a1630ccba24b6c273ee9
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -481,7 +481,12 @@ effect_old_state() {
 effect_old="$(effect_old_state)"
 effect_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 effect_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+mysql_root "$db" < core/tests/character_services/repair_reconciliation_evidence_fixture.sql
 timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --frozen-effect || { diagnostic; exit 1; }
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation e JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=e.attempt_id AND p.guid=e.guid WHERE e.guid=77 AND p.resolution=0')" = 1
+echo 'PASS independent durable evidence and original open payment/owner hold'
+
 test "$effect_old" = "$(effect_old_state)"
 test "$effect_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 test "$effect_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
