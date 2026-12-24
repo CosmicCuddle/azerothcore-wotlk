@@ -24,7 +24,7 @@ namespace Acore::CharacterWriteOrdering
         Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
-    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect };
+    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
     enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified };
@@ -209,6 +209,31 @@ namespace Acore::CharacterWriteOrdering
             entry.verified=ReconciledOutcome::VerifiedCommit;
             entry.deliveryTaken=false;
             return true;
+        }
+
+        // Dormant continuation: original held effect delivery only.
+        // Caller must establish exact successful local reconciliation.
+        std::optional<PreparationPermit> ContinueRepairEvidence(Delivery const& delivery)
+        {
+            if (!OnOwner() || _pumping) return std::nullopt;
+            auto it=_pending.find(delivery.request.ticket);
+            if (it==_pending.end() || !Matches(delivery.request,it->second)) return std::nullopt;
+            auto& entry=it->second;
+            if (entry.snapshot || entry.purchasePhase!=PurchasePhase::RepairEffect ||
+                !entry.deliveryTaken || entry.verified!=ReconciledOutcome::VerifiedCommit ||
+                delivery.outcome!=ReconciledOutcome::VerifiedCommit ||
+                entry.observation!=Observation::Acknowledged ||
+                entry.readbackVerified!=PurchasePhaseProof::RepairEffectVerified ||
+                !entry.generation || entry.generation==std::numeric_limits<std::uint64_t>::max() ||
+                !_order.ContinueHeldDelivery(delivery.request.ticket)) return std::nullopt;
+            entry.verified.reset();
+            entry.readbackVerified.reset();
+            entry.deliveryTaken=false;
+            entry.purchasePhase=PurchasePhase::RepairReconciliationEvidence;
+            ++entry.generation;
+            entry.observation=Observation::Waiting;
+            entry.preparing=true;
+            return PreparationPermit{delivery.request.ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.purchasePhase};
         }
 
         // Admission claims cannot use ordinary write delivery to release the
@@ -584,7 +609,7 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             auto it = _pending.find(delivery.request.ticket);
             if (it == _pending.end() || !Matches(delivery.request,it->second) ||
-                it->second.snapshot || it->second.purchasePhase==PurchasePhase::RepairEffect ||
+                it->second.snapshot || (it->second.purchasePhase==PurchasePhase::RepairEffect || it->second.purchasePhase==PurchasePhase::RepairReconciliationEvidence) ||
                 !it->second.deliveryTaken || it->second.verified != delivery.outcome)
                 return false;
             return FinishDelivery(delivery.request.ticket,it->second,ownerStateReconciled);
