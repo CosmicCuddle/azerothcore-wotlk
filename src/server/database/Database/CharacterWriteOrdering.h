@@ -167,7 +167,7 @@ namespace Acore::CharacterWriteOrdering
             std::lock_guard<std::mutex> lock(_mutex);
             auto it = _entries.find(ticket);
             if (it == _entries.end() || it->second.phase != Phase::Delivering ||
-                it->second.outcome != ReconciledOutcome::VerifiedCommit)
+                it->second.outcome != DatabaseOutcome::Committed)
                 return false;
             it->second.outcome.reset();
             it->second.phase = Phase::Running;
