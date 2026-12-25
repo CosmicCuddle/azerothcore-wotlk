@@ -765,6 +765,17 @@ void WorldSession::HandleRepairItemOpcode(WorldPacket& recvData)
 
     recvData >> npcGUID >> itemGUID >> guildBank;
 
+    // Refuse at the request boundary before feign-death removal, pricing
+    // hooks, personal/guild debit, or item effects. Normal repairs keep
+    // their existing behavior when no managed interval is held.
+    auto legacyRepair=_repairRequestInterlock.TryEnterLegacy();
+    if (!legacyRepair)
+    {
+        if (auto* player=GetPlayer())
+            player->SendSystemMessage("A protected repair is still pending. No new repair was charged.");
+        return;
+    }
+
     Creature* unit = GetPlayer()->GetNPCIfCanInteractWith(npcGUID, UNIT_NPC_FLAG_REPAIR);
     if (!unit)
     {

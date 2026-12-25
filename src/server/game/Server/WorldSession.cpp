@@ -1969,8 +1969,20 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     if (!afterQuote || *afterQuote!=*poolStamp || _repairOfferStageInterrupted ||
         IsLoggingOut() || std::chrono::steady_clock::now()>=expires) return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    // Exclude the actual ordinary NPC repair request before entering the
+    // original ordered lane. This is only ONE producer boundary and does
+    // not replace the independent complete-writer coverage requirement.
+    if (!_repairRequestInterlock.TryHold(operation,attachment.generation)) return false;
     auto reserved=coordinator->BeginFrozenRepairFixture(quote.preimage.fence.key,operation,attachment,true);
-    if (!reserved) return false;
+    if (!reserved)
+    {
+        // Begin may have retained a failed preparation. Release the
+        // interlock only when the coordinator still has the exact original
+        // Attached fence and no hold. Otherwise leave it for recovery.
+        if (coordinator->MatchesAttachedFence(quote.preimage.fence))
+            _repairRequestInterlock.Release(operation,attachment.generation);
+        return false;
+    }
     // Only a failure BEFORE the first SQL submission may request local
     // cancellation. No fallback or retry, and no cancellation if original
     // observations have changed. A failed submission below is ambiguous.
@@ -2038,11 +2050,14 @@ bool WorldSession::ConfirmUnpublishedRepairCancellationFixture(bool exclusiveWri
     // Hold the existing submission gate only across local observation
     // and release, never across SQL or hooks. No re-arm/reset of stamps.
     bool const exact=gate.owns_lock() && !changed && exclusiveWritersStillVerified &&
+        _repairRequestInterlock.Matches(observation.operation,attachment.generation) &&
         observation.generation==attachment.generation &&
         player->_repairProducerActivity.Unchanged(observation.playerStamp) &&
         player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability) &&
         player->_repairProducerActivity.Unchanged(observation.playerStamp);
-    return coordinator->ConfirmUnpublishedFrozenRepairCancellationFixture(quote,observation.operation,attachment,exact);
+    if (!coordinator->ConfirmUnpublishedFrozenRepairCancellationFixture(quote,observation.operation,attachment,exact))
+        return false;
+    return _repairRequestInterlock.Release(observation.operation,attachment.generation);
 }
 
 bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
@@ -2338,6 +2353,7 @@ bool WorldSession::ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWri
     // No database calls or gameplay hooks may run under it.
     bool exact=publicationGate.owns_lock() && !publicationChanged &&
         exclusiveWritersAndHooksStillVerified && activityUnchanged &&
+        _repairRequestInterlock.Matches(operation,attachment.generation) &&
         player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum);
     if (exact)
     {
@@ -2351,7 +2367,9 @@ bool WorldSession::ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWri
     }
     auto const money=player->GetMoney();
     exact=exact && player->_repairProducerActivity.Unchanged(observation.stamp);
-    return coordinator->ConfirmRepairTerminalReleaseFixture(quote,operation,attempt,attachment,local,money,exact);
+    if (!coordinator->ConfirmRepairTerminalReleaseFixture(quote,operation,attempt,attachment,local,money,exact))
+        return false;
+    return _repairRequestInterlock.Release(operation,attachment.generation);
 }
 
 bool WorldSession::SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,

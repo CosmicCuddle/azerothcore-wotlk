@@ -36,6 +36,7 @@
 #include "ManagedSessionAttachment.h"
 #include "ControlledRelogOffer.h"
 #include "ManagedRepairConfirmation.h"
+#include "ManagedRepairRequestInterlock.h"
 #include "Packet.h"
 #include "SharedDefines.h"
 #include "World.h"
@@ -1382,6 +1383,7 @@ private:
     bool ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc,bool exclusiveDrainAndQuoteVerified);
     Acore::CharacterWriteOrdering::ManagedRepairConfirmation<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture> _repairConfirmation;
     bool _repairOfferStageActive=false,_repairOfferStageInterrupted=false;
+    Acore::CharacterWriteOrdering::ManagedRepairRequestInterlock _repairRequestInterlock;
     bool SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,std::chrono::steady_clock::time_point expires,bool exclusiveDrainAndQuoteVerified);
     bool DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
