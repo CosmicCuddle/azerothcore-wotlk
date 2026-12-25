@@ -886,7 +886,26 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
             {
                 assert(Predicate(Q::EffectProof(q,*id)));
                 assert(c.ClaimFrozenRepairReconciliation(q,operation,*id,attached));
-                if (evidenceFailure)
+                if (terminal)
+                {
+                    // This fixture deliberately fails the journal UPDATE after the
+                    // terminal evidence INSERT. Preserve the original paid effect,
+                    // independently verified reconciliation, and open journal.
+                    assert(c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,true));
+                    assert(c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                    Wait(c,guid,C::State::RepairEvidenceHeld);
+                    assert(Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
+                    uint64 const resolvedAt=q.preimage.prepared+1;
+                    assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                    Wait(c,guid,C::State::Blocked);
+                    assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                    assert(Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
+                    assert(!Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,resolvedAt)));
+                    assert(Predicate(Acore::StringFormat(
+                        "NOT EXISTS (SELECT 1 FROM repair_fixture_terminal WHERE attempt_id={})",*id)));
+                    std::puts("PASS injected terminal journal failure rolls back terminal reference, retains effect/evidence/open journal and refuses retry");
+                }
+                else if (evidenceFailure)
                 {
                     assert(c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,true));
                     assert(c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
@@ -1041,7 +1060,12 @@ int main(int argc,char** argv)
                 " WHERE e.guid=77 AND e.account_id=42 AND p.resolution=4 AND p.open_guid IS NULL"
                 " AND p.reviewer_guid IS NULL AND p.review_note IS NULL AND p.resolved_at=t.resolved_at"
                 " AND t.resolved_at=p.prepared_at+1)"
-                " AND NOT EXISTS (SELECT 1 FROM repair_fixture_reconciliation WHERE guid=81)"));
+                " AND EXISTS (SELECT 1 FROM repair_fixture_reconciliation e"
+                " JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id"
+                " JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision"
+                " JOIN naxx_challenge_payment_attempt p ON p.attempt_id=e.attempt_id AND p.guid=e.guid"
+                " WHERE e.guid=81 AND e.account_id=46 AND p.resolution=0 AND p.open_guid=e.guid"
+                " AND NOT EXISTS (SELECT 1 FROM repair_fixture_terminal t WHERE t.attempt_id=e.attempt_id))"));
             assert(!MayLoadWithoutSharedHoldFixture(77,42));
             assert(!MayLoadWithoutSharedHoldFixture(81,46));
             std::puts("PASS fresh process terminal evidence and retained admission protection");
