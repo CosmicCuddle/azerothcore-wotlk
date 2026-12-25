@@ -19,6 +19,7 @@
 #define _DATABASEWORKERPOOL_H
 
 #include "CharacterWriteFence.h"
+#include "RepairProducerActivityObservation.h"
 #include "DatabaseEnvFwd.h"
 #include "Define.h"
 #include "StringFormat.h"
@@ -48,6 +49,7 @@ template <typename T>
 class ProducerConsumerQueue;
 
 class SQLOperation;
+class WorldSession;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
 namespace IndividualProgressionNokhorRouteRead { struct Preimage; }
@@ -353,6 +355,10 @@ public:
     [[nodiscard]] bool BlocksCharacterAdmission(uint32 guid) const;
     [[nodiscard]] CharacterWriteDiagnostics DescribeCharacterWriteDiagnostics() const;
 
+    // Diagnostic only: arm a non-reused pool publication stamp when no
+    // tracked operation is outstanding. Not an ownership or write token.
+    [[nodiscard]] std::optional<uint64> TryObserveRepairReleasePoolIdle();
+
     //! Token-carrying forms for producers of protected state of a character.
     void CommitCharacterTransaction(SQLTransaction<T> transaction, std::vector<CharacterWriteToken> const& tokens);
     TransactionCallback AsyncCommitCharacterTransaction(SQLTransaction<T> transaction,
@@ -411,6 +417,13 @@ private:
     bool AdmitDirectCharacterWrite(std::vector<Acore::CharacterWriteOrdering::Fence::Element> const& elements,
         std::vector<CharacterWriteToken> const& tokens, char const* api);
     void FinishDirectCharacterWrite();
+    void ObserveDirectCharacterAccess();
+
+    // Only the exact native terminal release callback may hold this short
+    // gate across local completion. No SQL, hooks or other pool calls while
+    // the returned lock is owned. Never waits for a worker or connection.
+    friend class WorldSession;
+    [[nodiscard]] std::unique_lock<std::mutex> TryAcquireRepairReleasePoolGate(uint64 stamp,bool& changed);
     void LogRawEffect(Acore::CharacterWriteOrdering::Fence::Publication const& decision, char const* api);
     // Character pool: classify every holder statement, then publish.
     bool PublishHolder(SQLQueryHolderTask* task, SQLQueryHolderBase const* holder, char const* api);
@@ -432,6 +445,9 @@ private:
     // Serialize only CharacterDatabase task publication versus a short
     // exclusive idle attempt. The shared counter outlives canceled tasks.
     std::mutex _characterSubmissionGate;
+    // All routed publications, including unclassified prepared statements
+    // and read-only tasks, are conservatively observed. Never a new registry.
+    Acore::CharacterWriteOrdering::RepairProducerActivityObservation _repairReleasePublication;
     std::shared_ptr<std::atomic<std::size_t>> _characterOutstanding =
         std::make_shared<std::atomic<std::size_t>>(0);
     // Lock order: _characterSubmissionGate, then the registry's own mutex.

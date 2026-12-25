@@ -49,6 +49,45 @@ static C::Holder Holder(uint32 guid)
     assert(holder->SetPreparedQuery(0,stmt));
     return holder;
 }
+static uint64 WaitPoolIdleObservation()
+{
+    auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    do
+    {
+        if (auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle()) return *stamp;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now()<end);
+    std::abort();
+}
+static void PoolPublicationCases()
+{
+    auto initial=WaitPoolIdleObservation();
+    bool done=false,verified=false;
+    auto proof=CharacterDatabase.AsyncQuery("SELECT 1");
+    proof.WithCallback([&](QueryResult row)
+    {
+        verified=ManagedCharacterSaveSql::DecodeProof(std::move(row));
+        done=true;
+    });
+    auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (!done && std::chrono::steady_clock::now()<end)
+    {
+        proof.InvokeIfReady();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(done && verified);
+    auto afterProof=WaitPoolIdleObservation();
+    assert(afterProof==initial+1);
+    assert(Predicate("1=1"));
+    auto afterDirect=WaitPoolIdleObservation();
+    assert(afterDirect==afterProof+1);
+    auto tx=CharacterDatabase.BeginTransaction();
+    // Deliberately no rows modified; raw publication itself must be seen.
+    tx->Append("UPDATE characters SET money=money WHERE guid=0");
+    assert(CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get());
+    assert(WaitPoolIdleObservation()==afterDirect+1);
+    std::puts("PASS real character pool idle publication stamps observe proof, direct query and raw transaction");
+}
 static void Wait(C& c,uint32 guid,C::State target)
 {
     auto end=std::chrono::steady_clock::now()+std::chrono::seconds(20);
@@ -1226,7 +1265,7 @@ int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm" && std::string_view(argv[2])!="--pool-publication") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -1258,6 +1297,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--terminal") FrozenRepairEffectCases(false,true);
         else if (std::string_view(argv[2])=="--terminal-gm") FrozenRepairEffectCases(false,true,true);
         else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
+        else if (std::string_view(argv[2])=="--pool-publication") PoolPublicationCases();
         else if (std::string_view(argv[2])=="--terminal-restart")
         {
             assert(Predicate("(SELECT COUNT(*) FROM repair_fixture_terminal)=1"

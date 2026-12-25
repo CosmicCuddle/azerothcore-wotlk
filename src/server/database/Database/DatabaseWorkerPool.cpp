@@ -300,6 +300,11 @@ QueryResult DatabaseWorkerPool<T>::Query(std::string_view sql)
         auto element = ClassifyCharacterRawSql(sql);
         if (!FenceNeutral(element))
             fenced = AdmitDirectCharacterWrite({element}, {}, "Query(raw)");
+        else
+        {
+            ObserveDirectCharacterAccess();
+            fenced=true;
+        }
     }
 
     auto connection = GetFreeConnection();
@@ -334,6 +339,13 @@ PreparedQueryResult DatabaseWorkerPool<T>::Query(PreparedStatement<T>* stmt)
                 return PreparedQueryResult(nullptr); // refused: reported as no result
             }
             fenced = true;
+        }
+        else
+        {
+            // Unclassified prepared statements are not proof of read-only
+            // access. Observe and track without changing fence acceptance.
+            ObserveDirectCharacterAccess();
+            fenced=true;
         }
     }
 
@@ -739,6 +751,9 @@ typename DatabaseWorkerPool<T>::ExclusiveIdleResult DatabaseWorkerPool<T>::Exclu
             auto const value=f[0].template Get<uint32>();
             return value<=1?static_cast<int>(value):-1;
         };
+        // Count the direct exclusive lane as a publication too; it bypasses
+        // the normal worker-queue and direct-write entry points.
+        _repairReleasePublication.Record();
         // No gameplay callback, hook, or new pool submission under these
         // locks. The transaction itself must repeat its guarded preimage.
         try
@@ -1445,6 +1460,7 @@ bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<
         return false;
     }
     LogRawEffect(decision, api);
+    _repairReleasePublication.Record();
     op->TrackOutstanding(_characterOutstanding);
     _queue->Push(op);
     return true;
@@ -1463,6 +1479,7 @@ bool DatabaseWorkerPool<T>::AdmitDirectCharacterWrite(std::vector<Fence::Element
         return false;
     }
     LogRawEffect(decision, api);
+    _repairReleasePublication.Record();
     _characterOutstanding->fetch_add(1);
     return true;
 }
@@ -1473,6 +1490,55 @@ void DatabaseWorkerPool<T>::LogRawEffect(Fence::Publication const& decision, cha
     if (decision.tainted || decision.quarantined)
         LOG_ERROR("sql.sql", "Character write fence: raw character SQL via {} while a purchase is unresolved; {} purchase(s) may now only cancel, {} debited buyer(s) quarantined for reconciliation",
             api, decision.tainted, decision.quarantined);
+}
+
+template <class T>
+std::optional<uint64> DatabaseWorkerPool<T>::TryObserveRepairReleasePoolIdle()
+{
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+        return std::nullopt;
+    else
+    {
+        std::unique_lock<std::mutex> gate(_characterSubmissionGate,std::try_to_lock);
+        if (!gate.owns_lock() || _characterOutstanding->load()!=0 || !_queue->Empty() ||
+            _connections[IDX_SYNCH].empty() || _connections[IDX_ASYNC].empty())
+            return std::nullopt;
+        auto const stamp=_repairReleasePublication.Arm();
+        if (stamp>=std::numeric_limits<uint64>::max()-1) return std::nullopt;
+        return stamp;
+    }
+}
+
+template <class T>
+std::unique_lock<std::mutex> DatabaseWorkerPool<T>::TryAcquireRepairReleasePoolGate(uint64 stamp,bool& changed)
+{
+    changed=false;
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+    { changed=true; return {}; }
+    else
+    {
+        std::unique_lock<std::mutex> gate(_characterSubmissionGate,std::try_to_lock);
+        if (!gate.owns_lock()) return {};
+        // The sole allowed publication is the exact coordinator's fresh
+        // async proof submitted between these two observations. Even an
+        // unrelated query makes the interval uncertain. Fail closed.
+        if (!stamp || stamp>=std::numeric_limits<uint64>::max()-1 ||
+            !_repairReleasePublication.Unchanged(stamp+1))
+        { changed=true; return {}; }
+        // The proof future can be ready before its worker task is destroyed.
+        // Busy is retryable only as a local observation, never another SQL
+        // submission. The same stamp must still match on the next attempt.
+        if (_characterOutstanding->load()!=0 || !_queue->Empty()) return {};
+        return gate;
+    }
+}
+
+template <class T>
+void DatabaseWorkerPool<T>::ObserveDirectCharacterAccess()
+{
+    std::lock_guard<std::mutex> gate(_characterSubmissionGate);
+    _repairReleasePublication.Record();
+    _characterOutstanding->fetch_add(1);
 }
 
 template <class T>
@@ -1622,6 +1688,7 @@ void DatabaseWorkerPool<T>::Enqueue(SQLOperation* op)
     if constexpr (std::is_same_v<T,CharacterDatabaseConnection>)
     {
         std::lock_guard<std::mutex> gate(_characterSubmissionGate);
+        _repairReleasePublication.Record();
         op->TrackOutstanding(_characterOutstanding);
         _queue->Push(op);
     }

@@ -1908,9 +1908,11 @@ bool WorldSession::BeginFrozenRepairTerminalReleaseFixture(Acore::CharacterWrite
         coordinator->BlockRepairTerminalReleaseHeld(quote,operation,attempt,attachment);
         return false;
     }
+    auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!poolStamp) return false; // previous routed operations have not drained
     if (!coordinator->BeginRepairTerminalReleaseFixture(quote,operation,attempt,attachment))
         return false;
-    _repairTerminalObservation={operation,attempt,attachment.generation,stamp};
+    _repairTerminalObservation={operation,attempt,attachment.generation,stamp,*poolStamp};
     return true;
 }
 
@@ -1932,6 +1934,10 @@ bool WorldSession::ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWri
     if (!coordinator->MatchesRepairTerminalReleaseReady(quote,operation,attempt,attachment))
         return false;
     auto const observation=_repairTerminalObservation;
+    bool publicationChanged=false;
+    auto publicationGate=CharacterDatabase.TryAcquireRepairReleasePoolGate(observation.poolStamp,publicationChanged);
+    if (!publicationGate.owns_lock() && !publicationChanged)
+        return false; // only retry observation; never resubmit the proof
     _repairTerminalObservation={};
     bool const activityUnchanged=observation.operation==operation && observation.attempt==attempt &&
         observation.generation==attachment.generation &&
@@ -1942,7 +1948,10 @@ bool WorldSession::ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWri
     // only its exact release-ready operation. No synthetic positive
     // postimage, even when a caller supplies a true coverage flag.
     W::RepairProducerPreimageSql::Image local{plan.fence,0,0,0,0};
-    bool exact=exclusiveWritersAndHooksStillVerified && activityUnchanged &&
+    // Gate remains owned through local-only lease/delivery completion.
+    // No database calls or gameplay hooks may run under it.
+    bool exact=publicationGate.owns_lock() && !publicationChanged &&
+        exclusiveWritersAndHooksStillVerified && activityUnchanged &&
         player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum);
     if (exact)
     {
