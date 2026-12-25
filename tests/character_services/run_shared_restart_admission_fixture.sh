@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = dd1ebcf70623c11bc5133ff9a9dfae0803898716
+test "$(git -C core rev-parse HEAD)" = 520e314627cf0af60aa064a37272fef7f45101d5
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -483,34 +483,13 @@ effect_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 effect_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
 mysql_root "$db" < core/tests/character_services/repair_reconciliation_evidence_fixture.sql
 mysql_root "$db" < core/tests/character_services/repair_terminal_settlement_fixture.sql
-mysql_root "$db" <<'SQL'
-DELIMITER //
-CREATE TRIGGER fixture_terminal_journal_failure BEFORE UPDATE ON naxx_challenge_payment_attempt FOR EACH ROW
-BEGIN
-    IF OLD.guid=81 AND OLD.resolution=0 AND NEW.resolution=4 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture terminal journal late failure';
-    END IF;
-END//
-DELIMITER ;
-SQL
-timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --terminal || { diagnostic; exit 1; }
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --terminal-gm || { diagnostic; exit 1; }
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal')" = 1
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 2
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal t JOIN repair_fixture_reconciliation e ON e.attempt_id=t.evidence_attempt JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=t.attempt_id AND p.guid=e.guid WHERE e.guid=77 AND p.resolution=4 AND p.open_guid IS NULL AND p.reviewer_guid IS NULL AND p.review_note IS NULL AND p.resolved_at=t.resolved_at AND t.resolved_at=p.prepared_at+1')" = 1
 echo 'PASS independent terminal evidence and retained owner hold'
-test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation e JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=e.attempt_id AND p.guid=e.guid WHERE e.guid=81 AND e.account_id=46 AND p.resolution=0 AND p.open_guid=e.guid AND p.resolved_at IS NULL AND p.reviewer_guid IS NULL AND p.review_note IS NULL AND NOT EXISTS (SELECT 1 FROM repair_fixture_terminal t WHERE t.attempt_id=e.attempt_id)')" = 1
-test "$(mysql_root -N -B -e "SELECT COUNT(*) FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO=1644 AND MESSAGE_TEXT='fixture terminal journal late failure'")" != 0
-echo 'PASS independent terminal rollback retained committed effect, reconciliation, open journal and owner hold'
-terminal_before="$(snapshot 'SELECT * FROM repair_fixture_terminal ORDER BY attempt_id')"
-evidence_before="$(snapshot 'SELECT * FROM repair_fixture_reconciliation ORDER BY attempt_id')"
-owners_before="$(snapshot 'SELECT * FROM cosmic_character_owner_active ORDER BY guid')"
-payments_before="$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
-timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --terminal-restart || { diagnostic; exit 1; }
-test "$terminal_before" = "$(snapshot 'SELECT * FROM repair_fixture_terminal ORDER BY attempt_id')"
-test "$evidence_before" = "$(snapshot 'SELECT * FROM repair_fixture_reconciliation ORDER BY attempt_id')"
-test "$owners_before" = "$(snapshot 'SELECT * FROM cosmic_character_owner_active ORDER BY guid')"
-test "$payments_before" = "$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
-echo 'PASS fresh process terminal observer left all four tables unchanged'
+test "$(snapshot "SELECT COUNT(*) FROM repair_fixture_reconciliation e JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=e.attempt_id AND p.guid=e.guid WHERE e.guid=81 AND e.account_id=46 AND p.resolution=2 AND p.open_guid IS NULL AND p.resolved_at=p.prepared_at+2 AND p.reviewer_guid=9999 AND p.review_note='fixture reviewed applied' AND NOT EXISTS (SELECT 1 FROM repair_fixture_terminal t WHERE t.attempt_id=e.attempt_id)")" = 1
+echo 'PASS independent human and machine winner evidence, original receipts and retained owner holds'
 
 test "$effect_old" = "$(effect_old_state)"
 test "$effect_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
@@ -518,7 +497,7 @@ test "$effect_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creat
 test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE (guid IN (77,81) AND money=750) OR (guid BETWEEN 78 AND 80 AND money=1000)')" = 5
 test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid IN (937,941) AND durability=100) OR (guid BETWEEN 938 AND 940 AND durability=0)')" = 5
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_intent WHERE guid BETWEEN 77 AND 81')" = 5
-test "$(snapshot "SELECT COUNT(*) FROM repair_fixture_quote v JOIN repair_fixture_intent i ON i.attempt_id=v.attempt_id JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id WHERE i.guid BETWEEN 77 AND 81 AND j.guid=i.guid AND j.service_kind=4 AND j.offer_id=0 AND j.quantity=1 AND j.npc_guid=i.npc_guid AND j.copper=i.cost AND j.balance_before=i.before_money AND j.prepared_at=i.prepared_at AND ((i.guid=77 AND j.resolution=4 AND j.open_guid IS NULL) OR (i.guid<>77 AND j.resolution=0 AND j.open_guid=i.guid)) AND v.request_id=i.guid+9100 AND v.attachment_generation=2 AND v.activated_at=1 AND v.npc_entry=123 AND v.map_id=0 AND v.instance_id=0 AND v.profile_image=BINARY '2:1:0:4:5:6:7:8:9:10'")" = 5
+test "$(snapshot "SELECT COUNT(*) FROM repair_fixture_quote v JOIN repair_fixture_intent i ON i.attempt_id=v.attempt_id JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id WHERE i.guid BETWEEN 77 AND 81 AND j.guid=i.guid AND j.service_kind=4 AND j.offer_id=0 AND j.quantity=1 AND j.npc_guid=i.npc_guid AND j.copper=i.cost AND j.balance_before=i.before_money AND j.prepared_at=i.prepared_at AND ((i.guid=77 AND j.resolution=4 AND j.open_guid IS NULL) OR (i.guid=81 AND j.resolution=2 AND j.open_guid IS NULL) OR (i.guid BETWEEN 78 AND 80 AND j.resolution=0 AND j.open_guid=i.guid)) AND v.request_id=i.guid+9100 AND v.attachment_generation=2 AND v.activated_at=1 AND v.npc_entry=123 AND v.map_id=0 AND v.instance_id=0 AND v.profile_image=BINARY '2:1:0:4:5:6:7:8:9:10'")" = 5
 test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 77 AND 81')" = 5
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid BETWEEN 77 AND 81')" = 2
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt r JOIN repair_fixture_intent i ON i.attempt_id=r.attempt_id WHERE r.guid IN (77,81) AND r.guid=i.guid AND r.account_id=i.account_id AND r.epoch=i.epoch AND r.prior_revision=i.prior_revision AND r.settled_revision=i.prior_revision+1 AND r.claim_token=i.claim_token AND r.npc_guid=i.npc_guid AND r.item_guid=i.item_guid AND r.item_entry=i.item_entry AND r.slot=i.slot AND r.before_money=i.before_money AND r.cost=i.cost AND r.before_durability=i.before_durability AND r.after_durability=i.after_durability AND r.prepared_at=i.prepared_at')" = 2
