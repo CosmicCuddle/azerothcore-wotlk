@@ -115,6 +115,15 @@ namespace
         return element;
     }
 
+    // Only exact, reviewed prepared SELECT definitions in CharacterDatabase.cpp.
+    // Do not derive a read-only exemption from CHAR_SEL_ naming or the
+    // legacy fence's Unprotected classification. Raw SQL is never exempt.
+    bool IsReviewedRepairReleaseRead(PreparedStatementBase const* statement)
+    {
+        return statement && (statement->GetIndex()==CHAR_SEL_CHAR_SETTINGS ||
+            statement->GetIndex()==CHAR_SEL_CHARACTER_NAME_DATA);
+    }
+
     // Raw text is never attributed. Plainly read-only text has no effect on
     // the fence; anything else counts as a possible character write.
     Fence::Element ClassifyCharacterRawSql(std::string_view sql)
@@ -292,79 +301,60 @@ bool DatabaseWorkerPool<T>::PrepareStatements()
 template <class T>
 QueryResult DatabaseWorkerPool<T>::Query(std::string_view sql)
 {
-    // Character pool: text that is not plainly read-only is a possible raw
-    // write and goes through the fence (never refused, may taint).
-    bool fenced = false;
+    // Preserve outstanding accounting and connection unlock on every
+    // exit, including exceptions after successful admission.
+    struct DirectQuery
+    {
+        DatabaseWorkerPool* pool=nullptr;
+        T* connection=nullptr;
+        ~DirectQuery() { if (connection) connection->Unlock(); if (pool) pool->FinishDirectCharacterWrite(); }
+    } guard;
     if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
     {
         auto element = ClassifyCharacterRawSql(sql);
         if (!FenceNeutral(element))
-            fenced = AdmitDirectCharacterWrite({element}, {}, "Query(raw)");
-        else
         {
-            ObserveDirectCharacterAccess();
-            fenced=true;
+            if (!AdmitDirectCharacterWrite({element}, {}, "Query(raw)"))
+                return QueryResult(nullptr);
         }
+        else
+            ObserveDirectCharacterAccess();
+        guard.pool=this;
     }
-
-    auto connection = GetFreeConnection();
-
-    ResultSet* result = connection->Query(sql);
-    connection->Unlock();
-    if (fenced)
-        FinishDirectCharacterWrite();
-
+    guard.connection=GetFreeConnection();
+    std::unique_ptr<ResultSet> result(guard.connection->Query(sql));
     if (!result || !result->GetRowCount() || !result->NextRow())
-    {
-        delete result;
         return QueryResult(nullptr);
-    }
-
-    return QueryResult(result);
+    return QueryResult(result.release());
 }
 
 template <class T>
 PreparedQueryResult DatabaseWorkerPool<T>::Query(PreparedStatement<T>* stmt)
 {
-    // A protected statement run through Query is a write like any other.
-    bool fenced = false;
+    std::unique_ptr<PreparedStatement<T>> statement(stmt);
+    struct DirectQuery
+    {
+        DatabaseWorkerPool* pool=nullptr;
+        T* connection=nullptr;
+        ~DirectQuery() { if (connection) connection->Unlock(); if (pool) pool->FinishDirectCharacterWrite(); }
+    } guard;
     if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
     {
-        auto element = ClassifyCharacterStatement(stmt);
+        auto element=ClassifyCharacterStatement(stmt);
         if (!FenceNeutral(element))
         {
             if (!AdmitDirectCharacterWrite({element}, {}, "Query(prepared)"))
-            {
-                delete stmt;
-                return PreparedQueryResult(nullptr); // refused: reported as no result
-            }
-            fenced = true;
+                return PreparedQueryResult(nullptr);
         }
         else
-        {
-            // Unclassified prepared statements are not proof of read-only
-            // access. Observe and track without changing fence acceptance.
-            ObserveDirectCharacterAccess();
-            fenced=true;
-        }
+            ObserveDirectCharacterAccess(IsReviewedRepairReleaseRead(stmt));
+        guard.pool=this;
     }
-
-    auto connection = GetFreeConnection();
-    PreparedResultSet* ret = connection->Query(stmt);
-    connection->Unlock();
-    if (fenced)
-        FinishDirectCharacterWrite();
-
-    //! Delete proxy-class. Not needed anymore
-    delete stmt;
-
-    if (!ret || !ret->GetRowCount())
-    {
-        delete ret;
+    guard.connection=GetFreeConnection();
+    std::unique_ptr<PreparedResultSet> result(guard.connection->Query(statement.get()));
+    if (!result || !result->GetRowCount())
         return PreparedQueryResult(nullptr);
-    }
-
-    return PreparedQueryResult(ret);
+    return PreparedQueryResult(result.release());
 }
 
 template <class T>
@@ -397,7 +387,8 @@ QueryCallback DatabaseWorkerPool<T>::AsyncQuery(PreparedStatement<T>* stmt)
         auto element = ClassifyCharacterStatement(stmt);
         auto task = std::make_unique<PreparedStatementTask>(stmt, true);
         PreparedQueryResultFuture result = task->GetFuture();
-        if (!PublishCharacterWrite(task.get(), {element}, {}, "AsyncQuery(prepared)"))
+        if (!PublishCharacterWrite(task.get(), {element}, {}, "AsyncQuery(prepared)",
+            FenceNeutral(element) && IsReviewedRepairReleaseRead(stmt)))
         {
             // Refused: the task deletes its statement; report no result.
             PreparedQueryResultPromise refused;
@@ -1449,7 +1440,7 @@ typename DatabaseWorkerPool<T>::CharacterWriteDiagnostics DatabaseWorkerPool<T>:
 
 template <class T>
 bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<Fence::Element> const& elements,
-    std::vector<CharacterWriteToken> const& tokens, char const* api)
+    std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly)
 {
     std::lock_guard<std::mutex> gate(_characterSubmissionGate);
     auto decision = _characterFence.CheckPublication(elements, tokens);
@@ -1460,7 +1451,7 @@ bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<
         return false;
     }
     LogRawEffect(decision, api);
-    _repairReleasePublication.Record();
+    if (!reviewedReadOnly) _repairReleasePublication.Record();
     op->TrackOutstanding(_characterOutstanding);
     _queue->Push(op);
     return true;
@@ -1520,8 +1511,9 @@ std::unique_lock<std::mutex> DatabaseWorkerPool<T>::TryAcquireRepairReleasePoolG
         std::unique_lock<std::mutex> gate(_characterSubmissionGate,std::try_to_lock);
         if (!gate.owns_lock()) return {};
         // The sole allowed publication is the exact coordinator's fresh
-        // async proof submitted between these two observations. Even an
-        // unrelated query makes the interval uncertain. Fail closed.
+        // async proof submitted between these two observations. Only
+        // explicitly reviewed pure reads/pings are exempt from this stamp;
+        // all outstanding tasks must still drain. Unknown activity blocks.
         if (!stamp || stamp>=std::numeric_limits<uint64>::max()-1 ||
             !_repairReleasePublication.Unchanged(stamp+1))
         { changed=true; return {}; }
@@ -1534,10 +1526,10 @@ std::unique_lock<std::mutex> DatabaseWorkerPool<T>::TryAcquireRepairReleasePoolG
 }
 
 template <class T>
-void DatabaseWorkerPool<T>::ObserveDirectCharacterAccess()
+void DatabaseWorkerPool<T>::ObserveDirectCharacterAccess(bool reviewedReadOnly)
 {
     std::lock_guard<std::mutex> gate(_characterSubmissionGate);
-    _repairReleasePublication.Record();
+    if (!reviewedReadOnly) _repairReleasePublication.Record();
     _characterOutstanding->fetch_add(1);
 }
 
@@ -1584,7 +1576,7 @@ void DatabaseWorkerPool<T>::KeepAlive()
     auto const count = _connections[IDX_ASYNC].size();
 
     for (uint8 i = 0; i < count; ++i)
-        Enqueue(new PingOperation);
+        Enqueue(new PingOperation,true);
 }
 
 /**
@@ -1683,12 +1675,12 @@ unsigned long DatabaseWorkerPool<T>::EscapeString(char* to, char const* from, un
 }
 
 template <class T>
-void DatabaseWorkerPool<T>::Enqueue(SQLOperation* op)
+void DatabaseWorkerPool<T>::Enqueue(SQLOperation* op,bool keepAliveOnly)
 {
     if constexpr (std::is_same_v<T,CharacterDatabaseConnection>)
     {
         std::lock_guard<std::mutex> gate(_characterSubmissionGate);
-        _repairReleasePublication.Record();
+        if (!keepAliveOnly) _repairReleasePublication.Record();
         op->TrackOutstanding(_characterOutstanding);
         _queue->Push(op);
     }

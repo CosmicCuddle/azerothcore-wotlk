@@ -22,6 +22,14 @@ using namespace Acore::CharacterWriteOrdering;
 using C=ManagedCharacterCoordinator;
 using S=ManagedRepairFixtureSql;
 
+// Access only in this disposable connector executable. No public production
+// gate or arbitrary caller-controlled read-only exemption is introduced.
+struct RepairReleasePoolFixtureAccess
+{
+    static std::unique_lock<std::mutex> Acquire(uint64 stamp,bool& changed)
+    { return CharacterDatabase.TryAcquireRepairReleasePoolGate(stamp,changed); }
+};
+
 static bool Env(char const* key,std::string_view expected)
 {
     auto* value=std::getenv(key);
@@ -78,15 +86,49 @@ static void PoolPublicationCases()
     assert(done && verified);
     auto afterProof=WaitPoolIdleObservation();
     assert(afterProof==initial+1);
+    // Only reviewed exact prepared SELECTs and internal pings are exempt.
+    auto* stmt=CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_SETTINGS);
+    stmt->SetData(0,uint32(86));
+    (void)CharacterDatabase.Query(stmt);
+    assert(WaitPoolIdleObservation()==afterProof);
+    stmt=CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_SETTINGS);
+    stmt->SetData(0,uint32(86));
+    done=false;
+    auto read=CharacterDatabase.AsyncQuery(stmt);
+    read.WithPreparedCallback([&](PreparedQueryResult){done=true;});
+    end=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (!done && std::chrono::steady_clock::now()<end)
+    {
+        read.InvokeIfReady();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(done && WaitPoolIdleObservation()==afterProof);
+    CharacterDatabase.KeepAlive();
+    assert(WaitPoolIdleObservation()==afterProof);
+    bool changed=true;
+    auto gate=RepairReleasePoolFixtureAccess::Acquire(initial,changed);
+    assert(gate.owns_lock() && !changed);
+    // Contention is not a changed stamp and cannot grant release. Call
+    // from a distinct thread, never recursively try_lock the same mutex.
+    std::thread contender([&]
+    {
+        bool intervened=true;
+        auto other=RepairReleasePoolFixtureAccess::Acquire(initial,intervened);
+        assert(!other.owns_lock() && !intervened);
+    });
+    contender.join();
+    gate.unlock();
     assert(Predicate("1=1"));
     auto afterDirect=WaitPoolIdleObservation();
     assert(afterDirect==afterProof+1);
+    auto stale=RepairReleasePoolFixtureAccess::Acquire(initial,changed);
+    assert(!stale.owns_lock() && changed);
     auto tx=CharacterDatabase.BeginTransaction();
     // Deliberately no rows modified; raw publication itself must be seen.
     tx->Append("UPDATE characters SET money=money WHERE guid=0");
     assert(CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get());
     assert(WaitPoolIdleObservation()==afterDirect+1);
-    std::puts("PASS real character pool idle publication stamps observe proof, direct query and raw transaction");
+    std::puts("PASS real pool gate exact stamp, reviewed prepared reads and pings drain, contention busy, unknown activity blocks");
 }
 static void Wait(C& c,uint32 guid,C::State target)
 {
