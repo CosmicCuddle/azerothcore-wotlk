@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4ceb98833ad7963ea1098d519b59926df3ba6271
+          ref: 14b9027a77cc497111af6466a6027921da1a5745
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = 4ceb98833ad7963ea1098d519b59926df3ba6271
+          test "$(git -C core rev-parse HEAD)" = 14b9027a77cc497111af6466a6027921da1a5745
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
@@ -140,7 +140,8 @@ jobs:
           entries=json.loads((build/"compile_commands.json").read_text())
           sources=["src/server/game/Entities/Player/PlayerStorage.cpp",
                    "src/server/game/Server/WorldSession.cpp",
-                   "src/server/game/Entities/Player/Player.cpp"]
+                   "src/server/game/Entities/Player/Player.cpp",
+                   "src/server/game/Entities/Item/Item.cpp"]
           def check(relative):
               matches=[e for e in entries if pathlib.Path(e["file"]).resolve()==(root/relative).resolve()]
               assert len(matches)==1,(relative,len(matches))
@@ -163,3 +164,6 @@ jobs:
           if any(code for _,code,_,_ in results): raise SystemExit(1)
           print("PASS focused native reconciliation syntax; no game object build, link, installation or execution",flush=True)
           PY
+          clang++-18 -std=c++20 -pthread -Wall -Wextra -Werror -I core/src/server/database/Database \
+            core/tests/character_services/repair_producer_activity_observation_test.cpp -o "$RUNNER_TEMP/repair-producer-activity-test"
+          "$RUNNER_TEMP/repair-producer-activity-test"
