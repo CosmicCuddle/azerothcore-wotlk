@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = aa5b59a0ada5acfa2330925b428c2655bd76ec86
+test "$(git -C core rev-parse HEAD)" = ac278eeb70ce0dce54205f0e19ddfa79c861bd96
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -487,9 +487,9 @@ timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_n
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal')" = 1
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 2
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal t JOIN repair_fixture_reconciliation e ON e.attempt_id=t.evidence_attempt JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=t.attempt_id AND p.guid=e.guid WHERE e.guid=77 AND p.resolution=4 AND p.open_guid IS NULL AND p.reviewer_guid IS NULL AND p.review_note IS NULL AND p.resolved_at=t.resolved_at AND t.resolved_at=p.prepared_at+1')" = 1
-echo 'PASS independent terminal evidence and retained owner hold'
+echo 'PASS independent terminal evidence and retained durable owner claim'
 test "$(snapshot "SELECT COUNT(*) FROM repair_fixture_reconciliation e JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=e.attempt_id AND p.guid=e.guid WHERE e.guid=81 AND e.account_id=46 AND p.resolution=2 AND p.open_guid IS NULL AND p.resolved_at=p.prepared_at+2 AND p.reviewer_guid=9999 AND p.review_note='fixture reviewed applied' AND NOT EXISTS (SELECT 1 FROM repair_fixture_terminal t WHERE t.attempt_id=e.attempt_id)")" = 1
-echo 'PASS independent human and machine winner evidence, original receipts and retained owner holds'
+echo 'PASS independent human and machine winner evidence, original receipts and retained durable owner claims'
 
 test "$effect_old" = "$(effect_old_state)"
 test "$effect_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
