@@ -1367,6 +1367,14 @@ private:
         bool exclusiveWriterDrainAndQuoteVerified);
     bool DecideManagedRepairIntentFixture(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
         bool exclusiveWritersAndQuoteStillVerified);
+    bool MatchesFrozenRepairQuoteLocalContext(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+        uint64 localIdentity);
+    bool SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+        uint64 operation,bool exclusiveDrainAndQuoteVerified);
+    bool DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+        uint64 operation,uint64 attempt,bool exclusiveWritersAndQuoteStillVerified);
+    bool ReconcileFrozenRepairAndSubmitEvidenceFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+        uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksVerified);
     bool ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksVerified);
     bool ReconcileManagedRepairFixtureHeld(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,

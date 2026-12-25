@@ -27,6 +27,7 @@
 #include "ExclusiveReferencePreference.h"
 #include "CharacterPurchaseAdmissionGuard.h"
 #include "Config.h"
+#include "Creature.h"
 #include <limits>
 #include "AccountMgr.h"
 #include "BattlegroundMgr.h"
@@ -1714,6 +1715,64 @@ bool WorldSession::ReconcileManagedRepairFixtureHeld(Acore::CharacterWriteOrderi
     }
 }
 
+// Private canonical quote bridge. These checks do not establish pricing
+// authority, expiry, external producer drain or a live feature gate.
+// The caller must be the exact owner callback and must separately prove them.
+bool WorldSession::MatchesFrozenRepairQuoteLocalContext(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 localIdentity)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!localIdentity || !coordinator || !W::FrozenRepairQuoteFixtureSql::Valid(quote) ||
+        quote.attachmentGeneration!=_altOwnerAttachmentGeneration ||
+        !MatchesManagedCharacterAttachment(*coordinator,quote.preimage.fence,player) ||
+        player->GetMapId()!=quote.map || player->GetInstanceId()!=quote.instance)
+        return false;
+    auto* npc=player->GetNPCIfCanInteractWith(ObjectGuid(quote.preimage.npc),UNIT_NPC_FLAG_REPAIR);
+    if (!npc || npc->GetEntry()!=quote.npcEntry) return false;
+    // The persisted quote intentionally has no generated attempt yet.
+    // The local-image validator needs a nonzero identity, not a DB ID.
+    // Never change the canonical quote or pass this temporary copy to SQL.
+    auto local=quote.preimage;
+    local.attempt=localIdentity;
+    return player->MatchesManagedRepairFixtureLocalImage(local,local.beforeMoney,local.durability);
+}
+
+bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 operation,bool exclusiveDrainAndQuoteVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!exclusiveDrainAndQuoteVerified || !coordinator ||
+        !MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
+        !coordinator->MatchesAttachedFence(quote.preimage.fence))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto reserved=coordinator->BeginFrozenRepairFixture(quote.preimage.fence.key,operation,attachment,true);
+    if (!reserved) return false;
+    // After reservation, refusal deliberately retains the hold. No
+    // fallback to unprotected repair or change of the immutable quote.
+    if (!MatchesFrozenRepairQuoteLocalContext(quote,operation)) return false;
+    return coordinator->SubmitFrozenRepairFixture(quote,operation,attachment);
+}
+
+bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 operation,uint64 attempt,bool exclusiveWritersAndQuoteStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,quote.preimage.fence,GetPlayer()))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto id=coordinator->ReadFrozenRepairAttemptHeld(quote,operation,attachment);
+    if (!id || *id!=attempt) return false;
+    // An exact retained reservation that has become stale is explicitly
+    // blocked, never re-quoted or replaced under the same attempt.
+    bool const valid=exclusiveWritersAndQuoteStillVerified && MatchesFrozenRepairQuoteLocalContext(quote,attempt);
+    return coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,valid);
+}
+
 bool WorldSession::ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
     uint64 operation,uint64 attempt,
     bool exclusiveWritersAndHooksVerified)
@@ -1774,6 +1833,25 @@ bool WorldSession::ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrderin
     {
         return fail();
     }
+}
+
+// Owner-context continuation only. No opcode or poller invokes this.
+// Reconciliation is single-use; evidence submission never releases the lane.
+bool WorldSession::ReconcileFrozenRepairAndSubmitEvidenceFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    if (!ReconcileFrozenRepairFixtureHeld(quote,operation,attempt,exclusiveWritersAndHooksVerified))
+        return false;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto plan=quote.preimage;
+    plan.attempt=attempt;
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum))
+        return false; // retain original held reconciliation, never retry effects
+    return coordinator->SubmitRepairEvidenceFixture(quote,operation,attempt,
+        W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration});
 }
 
 bool WorldSession::SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
