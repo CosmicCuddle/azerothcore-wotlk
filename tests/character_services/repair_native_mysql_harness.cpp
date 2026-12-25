@@ -1108,9 +1108,9 @@ static void ProducerOwnerCases()
     assert(c.Status(84)==C::State::RepairProducerPreparing && c.Status(85)==C::State::RepairProducerPreparing);
     std::puts("PASS all-owner producer reservation blocks overlapping repair, ordinary save and purchase; no partial hold or publication");
     using U=RepairProducerUpdateFixtureSql;
-    for (uint32 guid=86;guid<=88;++guid)
+    for (uint32 guid=86;guid<=89;++guid)
     {
-        DurableClaimKey key{guid,guid-35,guid==86?"D5555555555555555555555555555556":guid==87?"D6666666666666666666666666666667":"D7777777777777777777777777777778"};
+        DurableClaimKey key{guid,guid-35,guid==86?"D5555555555555555555555555555556":guid==87?"D6666666666666666666666666666667":guid==88?"D7777777777777777777777777777778":"D8888888888888888888888888888889"};
         ManagedSessionAttachment session{std::make_shared<ManagedSessionToken const>(),1};
         assert(c.BeginAdmission(key,guid+1100,Holder(guid),true,session));
         Wait(c,guid,C::State::Ready);
@@ -1126,10 +1126,50 @@ static void ProducerOwnerCases()
         assert(!c.SubmitRepairProducerUpdateFixture(altered,session));
         assert(!c.SubmitRepairProducerUpdateFixture(plan,sa));
         assert(c.SubmitRepairProducerUpdateFixture(plan,session));
-        if (guid==86)
+        if (guid==86 || guid==89)
         {
             Wait(c,guid,C::State::RepairProducerHeld);
             assert(Predicate(U::Proof(plan)));
+            auto local=plan.before; local.durability=plan.after;
+            assert(!c.ConfirmRepairProducerReleaseFixture(plan,session,local,true));
+            assert(!c.BeginRepairProducerReleaseFixture(altered,session));
+            assert(!c.BeginRepairProducerReleaseFixture(plan,sa));
+            if (guid==89)
+            {
+                // Independent fixture-only writer violates the assumed
+                // exclusion after the original verified delivery.
+                auto tx=CharacterDatabase.BeginTransaction();
+                tx->Append(Acore::StringFormat("UPDATE item_instance SET durability=19 WHERE guid={} AND durability=20",plan.before.item));
+                assert(CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get());
+                assert(!Predicate(U::Proof(plan)));
+            }
+            assert(c.BeginRepairProducerReleaseFixture(plan,session));
+            assert(!c.BeginRepairProducerReleaseFixture(plan,session));
+            assert(!c.ConfirmRepairProducerReleaseFixture(plan,session,local,true));
+            if (guid==86)
+            {
+                Wait(c,guid,C::State::RepairProducerReleaseReady);
+                assert(!c.ConfirmRepairProducerReleaseFixture(altered,session,local,true));
+                assert(!c.ConfirmRepairProducerReleaseFixture(plan,sa,local,true));
+                assert(!c.BeginMoneySave(key,9399));
+                assert(c.ConfirmRepairProducerReleaseFixture(plan,session,local,true));
+                assert(!c.ConfirmRepairProducerReleaseFixture(plan,session,local,true));
+                assert(!c.BeginRepairProducerReleaseFixture(plan,session));
+                assert(!c.MatchesAttachedFence(*fence));
+                auto next=c.ReadAttachedFence(guid,guid-35,session);
+                assert(next && next->epoch==fence->epoch && next->revision==fence->revision+1);
+                auto admitted=c.BeginMoneySave(key,9399);
+                assert(admitted && admitted->revision==next->revision);
+                std::puts("PASS exact producer release once, old fence refused, next managed save admitted");
+                continue;
+            }
+            auto end=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+            while (c.Status(guid)!=C::State::Blocked && std::chrono::steady_clock::now()<end)
+            { assert(c.Pump()); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            assert(c.Status(guid)==C::State::Blocked);
+            assert(!c.ConfirmRepairProducerReleaseFixture(plan,session,local,true));
+            assert(c.Leases().HasOrdinarySaveHold({guid,guid-35,fence->epoch},fence->revision,plan.operation));
+            std::puts("PASS fresh producer release readback detects independent changed durability, retains hold");
         }
         else
         {

@@ -26,7 +26,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -332,6 +332,52 @@ namespace Acore::CharacterWriteOrdering
             catch (...) { _dispatcher.AbandonPreparation(permit); e->savePermit.reset(); }
             e->state=State::Blocked;
             return false;
+        }
+
+        // Disposable fixture only. Re-observe durable state AFTER the
+        // original verified delivery, while retaining the same ordered lane.
+        // No player pointer, no live writer coverage, no automatic release.
+        bool BeginRepairProducerReleaseFixture(RepairProducerUpdateFixture const& plan,
+            ManagedSessionAttachment const& session)
+        {
+            if (!MatchesRepairProducerReleaseFixture(plan,session,State::RepairProducerHeld)) return false;
+            auto* e=FindKey(plan.before.owner.key);
+            try
+            {
+                StartProof(*e,RepairProducerUpdateFixtureSql::ReadProof(*e->producerUpdate),State::RepairProducerReleaseProof);
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
+        // Local postimage and complete exclusion/dirty-state evidence must
+        // be supplied by the exact owner AFTER fresh readback, and remain
+        // true through completion. Synthetic fixture attestation is not
+        // native Player evidence. No general or repair-terminal release.
+        bool ConfirmRepairProducerReleaseFixture(RepairProducerUpdateFixture const& plan,
+            ManagedSessionAttachment const& session,RepairProducerPreimageSql::Image const& localPostimage,
+            bool ownerStateRecoveredAndExclusiveWritersVerified)
+        {
+            if (!MatchesRepairProducerReleaseFixture(plan,session,State::RepairProducerReleaseReady)) return false;
+            auto const& f=plan.before.owner;
+            auto* e=FindKey(f.key);
+            if (!ownerStateRecoveredAndExclusiveWritersVerified ||
+                !SameFence(localPostimage.owner,f) || localPostimage.item!=plan.before.item ||
+                localPostimage.entry!=plan.before.entry || localPostimage.slot!=plan.before.slot ||
+                localPostimage.durability!=plan.after || !e->proofResult || !e->proofResult->value_or(false))
+            { e->state=State::Blocked; return false; }
+            auto next=f; ++next.revision;
+            // No callbacks or producer execution between these two owner-thread
+            // transitions. Any failure retains a blocked coordinator entry.
+            if (!_leases.ResolveSave({Identity(f),f.revision,plan.operation,next.revision,
+                MutationOutcome::VerifiedCommit,true,true,true}) ||
+                !_dispatcher.CompleteDelivery(*e->saveDelivery,true))
+            { e->state=State::Blocked; return false; }
+            e->fence=std::move(next);
+            e->producerUpdate.reset(); e->saveDelivery.reset(); e->proofResult.reset();
+            e->ticket=0;
+            e->state=State::Attached;
+            return true;
         }
 
         // Bind later owner decisions to the exact immutable SQL predicates
@@ -1110,6 +1156,21 @@ namespace Acore::CharacterWriteOrdering
             return e && SameKey(e->key,key)?const_cast<Entry*>(e):nullptr;
         }
 
+        bool MatchesRepairProducerReleaseFixture(RepairProducerUpdateFixture const& plan,
+            ManagedSessionAttachment const& session,State expected)
+        {
+            auto const& f=plan.before.owner;
+            auto* e=FindKey(f.key);
+            if (!e || e->state!=expected || !e->producerUpdate || !e->saveDelivery ||
+                !e->fence || !SameFence(*e->fence,f) || !MatchesSessionAttachment(f,session) ||
+                !RepairProducerUpdateFixtureSql::Same(*e->producerUpdate,plan) ||
+                !_leases.HasOrdinarySaveHold(Identity(f),f.revision,plan.operation)) return false;
+            auto const& d=*e->saveDelivery;
+            return d.request.ticket==e->ticket && d.request.operationId==plan.operation &&
+                d.request.purchasePhase==PurchasePhase::Single && !d.request.snapshot &&
+                d.request.observation==Observation::Acknowledged && d.outcome==ReconciledOutcome::VerifiedCommit;
+        }
+
         void StartProof(Entry& e,QueryCallback query,State state)
         {
             e.proofResult=std::make_shared<std::optional<bool>>();
@@ -1484,6 +1545,10 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
                     e.state=e.saveDelivery?State::RepairProducerHeld:State::Blocked;
+                    return;
+                case State::RepairProducerReleaseProof:
+                    if (!PollProof(e)) return;
+                    e.state=State::RepairProducerReleaseReady;
                     return;
                 case State::ReferenceSaving:
                     if (!request || !e.reference) return;
