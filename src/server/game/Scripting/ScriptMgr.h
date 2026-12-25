@@ -333,6 +333,15 @@ public: /* PlayerScript */
     void OnPlayerBeforeLootMoney(Player* player, Loot* loot);
     void OnPlayerBeforeSendLoot(Player* player, ObjectGuid lootGuid, Loot* loot);
     void OnPlayerGiveXP(Player* player, uint32& amount, Unit* victim, uint8 xpSource);
+    void OnPlayerLimitXPLevel(Player* player, uint32& maxLevel);
+    bool OnPlayerCanLoadPersistentState(Player* player, uint32 savedHealth, uint32 savedFlags);
+    bool OnPlayerCanContinueSpiritHealerInteraction(Player* player, Creature* healer);
+    bool OnPlayerCanContinueGossipSelection(Player* player, ObjectGuid const& sender, uint32 menuId, uint32 optionId, bool hasExtraData);
+    bool OnPlayerFinalTrainerPrice(Player const* player, Creature const* trainer, uint32 trainerType, uint32 spellId, int32& cost);
+    bool OnPlayerFinalVendorPrice(Player const* player, Creature const* vendor, ItemTemplate const* item, uint32 extendedCost, uint32& bundlePrice, bool& useBundlePrice);
+    bool OnPlayerFinalTaxiFares(Player const* player, Creature const* flightmaster, std::vector<uint32>& legCosts, bool& useQuotedFares);
+    bool OnPlayerCanUseRepairFunding(Player const* player, bool guildBank);
+    bool OnPlayerFinalRepairPrice(Player const* player, Item const* item, bool guildBank, uint32& copper);
     bool OnPlayerReputationChange(Player* player, uint32 factionID, int32& standing, bool incremental);
     void OnPlayerReputationRankChange(Player* player, uint32 factionID, ReputationRank newRank, ReputationRank oldRank, bool increased);
     void OnPlayerGiveReputation(Player* player, int32 factionID, float& amount, ReputationSource repSource);

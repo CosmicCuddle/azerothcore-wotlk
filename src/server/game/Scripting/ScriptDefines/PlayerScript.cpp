@@ -169,7 +169,28 @@ void ScriptMgr::OnPlayerBeforeSendLoot(Player* player, ObjectGuid lootGuid, Loot
 
 void ScriptMgr::OnPlayerGiveXP(Player* player, uint32& amount, Unit* victim, uint8 xpSource)
 {
-    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GIVE_EXP, script->OnPlayerGiveXP(player, amount, victim, xpSource));
+    uint32 const baseAmount = amount;
+    for (auto const& modifier : ScriptRegistry<PlayerScript>::EnabledHooks[PLAYERHOOK_ON_GIVE_EXP])
+    {
+        uint32 const before = amount;
+        modifier->OnPlayerGiveXP(player, amount, victim, xpSource);
+        CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_AFTER_XP_MODIFIER,
+            script->OnPlayerAfterXPModifier(player, modifier->GetName(), before, amount));
+    }
+    // Preserve all existing module decisions before applying final rule restrictions.
+    if (!amount)
+        return;
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_FINAL_XP, script->OnPlayerFinalXP(player, baseAmount, amount, victim, xpSource));
+}
+
+void ScriptMgr::OnPlayerLimitXPLevel(Player* player, uint32& maxLevel)
+{
+    for (auto const& script : ScriptRegistry<PlayerScript>::EnabledHooks[PLAYERHOOK_LIMIT_XP_LEVEL])
+    {
+        uint32 proposed = maxLevel;
+        script->OnPlayerLimitXPLevel(player, proposed);
+        maxLevel = std::min(maxLevel, proposed);
+    }
 }
 
 bool ScriptMgr::OnPlayerReputationChange(Player* player, uint32 factionID, int32& standing, bool incremental)
@@ -260,6 +281,12 @@ void ScriptMgr::OnPlayerUpdate(Player* player, uint32 p_time)
 void ScriptMgr::OnPlayerLogin(Player* player)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LOGIN, script->OnPlayerLogin(player));
+}
+
+bool ScriptMgr::OnPlayerCanLoadPersistentState(Player* player, uint32 savedHealth, uint32 savedFlags)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_LOAD_PERSISTENT_STATE,
+        !script->OnPlayerCanLoadPersistentState(player, savedHealth, savedFlags));
 }
 
 void ScriptMgr::OnPlayerLoadFromDB(Player* player)
@@ -1011,6 +1038,18 @@ bool ScriptMgr::OnPlayerCanResurrect(Player* player)
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_RESURRECT, !script->OnPlayerCanResurrect(player));
 }
 
+bool ScriptMgr::OnPlayerCanContinueSpiritHealerInteraction(Player* player, Creature* healer)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_CONTINUE_SPIRIT_HEALER_INTERACTION,
+        !script->OnPlayerCanContinueSpiritHealerInteraction(player, healer));
+}
+
+bool ScriptMgr::OnPlayerCanContinueGossipSelection(Player* player, ObjectGuid const& sender, uint32 menuId, uint32 optionId, bool hasExtraData)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_CONTINUE_GOSSIP_SELECTION,
+        !script->OnPlayerCanContinueGossipSelection(player, sender, menuId, optionId, hasExtraData));
+}
+
 bool ScriptMgr::OnPlayerCanGiveLevel(Player* player, uint8 newLevel)
 {
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_CAN_GIVE_LEVEL, !script->OnPlayerCanGiveLevel(player, newLevel));
@@ -1081,6 +1120,36 @@ void ScriptMgr::OnPlayerBeforeReceiveSpellListFromTrainer(Player* player, Creatu
 void ScriptMgr::OnPlayerModifyTrainerOffer(Player const* player, Creature const* trainer, uint32 spellId, uint32 baseCost, bool buying, bool& allowed, int32& cost, bool& verifyDirectLearning)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_MODIFY_TRAINER_OFFER, script->OnPlayerModifyTrainerOffer(player, trainer, spellId, baseCost, buying, allowed, cost, verifyDirectLearning));
+}
+
+bool ScriptMgr::OnPlayerFinalTrainerPrice(Player const* player, Creature const* trainer, uint32 trainerType, uint32 spellId, int32& cost)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_FINAL_TRAINER_PRICE,
+        !script->OnPlayerFinalTrainerPrice(player, trainer, trainerType, spellId, cost));
+}
+
+bool ScriptMgr::OnPlayerFinalVendorPrice(Player const* player, Creature const* vendor, ItemTemplate const* item, uint32 extendedCost, uint32& bundlePrice, bool& useBundlePrice)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_FINAL_VENDOR_PRICE,
+        !script->OnPlayerFinalVendorPrice(player, vendor, item, extendedCost, bundlePrice, useBundlePrice));
+}
+
+bool ScriptMgr::OnPlayerFinalTaxiFares(Player const* player, Creature const* flightmaster, std::vector<uint32>& legCosts, bool& useQuotedFares)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_FINAL_TAXI_FARES,
+        !script->OnPlayerFinalTaxiFares(player, flightmaster, legCosts, useQuotedFares));
+}
+
+bool ScriptMgr::OnPlayerCanUseRepairFunding(Player const* player, bool guildBank)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_CAN_USE_REPAIR_FUNDING,
+        !script->OnPlayerCanUseRepairFunding(player, guildBank));
+}
+
+bool ScriptMgr::OnPlayerFinalRepairPrice(Player const* player, Item const* item, bool guildBank, uint32& copper)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_FINAL_REPAIR_PRICE,
+        !script->OnPlayerFinalRepairPrice(player, item, guildBank, copper));
 }
 
 void ScriptMgr::OnPlayerGetTrainerSpellState(Player const* player, uint32 trainerId, uint32 spellId, Trainer::SpellState& state)

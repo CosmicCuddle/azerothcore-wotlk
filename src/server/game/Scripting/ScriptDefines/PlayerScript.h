@@ -39,6 +39,7 @@ namespace WorldPackets::NPC
 }
 
 struct ReputationRewardContext;
+struct ItemTemplate;
 
 #define COSMIC_PLAYER_PRE_QUEST_REWARD_API_VERSION 1
 
@@ -256,6 +257,17 @@ enum PlayerHook
     PLAYERHOOK_ON_CAN_REWARD_QUEST,
     PLAYERHOOK_ON_PERSONAL_CAP_QUEST_MONEY,
     PLAYERHOOK_ON_ALT_NATURAL_ORIGIN_OBSERVATION,
+    PLAYERHOOK_ON_FINAL_XP,
+    PLAYERHOOK_AFTER_XP_MODIFIER,
+    PLAYERHOOK_LIMIT_XP_LEVEL,
+    PLAYERHOOK_CAN_LOAD_PERSISTENT_STATE,
+    PLAYERHOOK_FINAL_TRAINER_PRICE,
+    PLAYERHOOK_FINAL_VENDOR_PRICE,
+    PLAYERHOOK_FINAL_TAXI_FARES,
+    PLAYERHOOK_CAN_USE_REPAIR_FUNDING,
+    PLAYERHOOK_FINAL_REPAIR_PRICE,
+    PLAYERHOOK_CAN_CONTINUE_SPIRIT_HEALER_INTERACTION,
+    PLAYERHOOK_CAN_CONTINUE_GOSSIP_SELECTION,
     PLAYERHOOK_END
 };
 
@@ -265,6 +277,51 @@ protected:
     PlayerScript(char const* name, std::vector<uint16> enabledHooks = std::vector<uint16>());
 
 public:
+    // Shared-core convergence candidate: retain Challenge domain hook contracts.
+    // Native callers and persistence are reviewed separately.
+    // Final rule stage, after ordinary XP hooks. A zero amount cannot be restored.
+    virtual void OnPlayerFinalXP(Player* /*player*/, uint32 /*baseAmount*/, uint32& /*amount*/,
+        Unit* /*victim*/, uint8 /*xpSource*/) { }
+
+    // Inspect an ordinary modifier's contribution without executing it twice.
+    // Default leaves all existing module ordering and rates untouched.
+    virtual void OnPlayerAfterXPModifier(Player* /*player*/, std::string const& /*modifier*/,
+        uint32 /*before*/, uint32& /*amount*/) { }
+
+    // Reduce the effective cap for XP awards; does not affect GM level commands.
+    virtual void OnPlayerLimitXPLevel(Player* /*player*/, uint32& /*maxLevel*/) { }
+
+
+    // Before map recovery, automatic resurrection or inventory loading.
+    // Saved values are supplied explicitly; the Player is not fully loaded.
+    virtual bool OnPlayerCanLoadPersistentState(Player* /*player*/, uint32 /*savedHealth*/, uint32 /*savedFlags*/) { return true; }
+
+
+    // Validated native Spirit Healer interaction. False consumes the request
+    // before ordinary gossip/AI or resurrection; it does not authorize revival.
+    virtual bool OnPlayerCanContinueSpiritHealerInteraction(Player* /*player*/, Creature* /*healer*/) { return true; }
+    // Early packet interception for server-owned menus. Implementations must
+    // validate the complete sender/menu/option context; false consumes.
+    virtual bool OnPlayerCanContinueGossipSelection(Player* /*player*/, ObjectGuid const& /*sender*/, uint32 /*menuId*/, uint32 /*optionId*/, bool /*hasExtraData*/) { return true; }
+
+
+    // Final effective copper price, shared by trainer list and debit. A veto
+    // must not be undone. Does not replace existing offer/eligibility hooks.
+    virtual bool OnPlayerFinalTrainerPrice(Player const* /*player*/, Creature const* /*trainer*/, uint32 /*trainerType*/, uint32 /*spellId*/, int32& /*cost*/) { return true; }
+
+    // Final per-BuyCount vendor quote. Opt in to quote-times-quantity debit only
+    // for explicitly handled characters; return false to refuse the offer.
+    virtual bool OnPlayerFinalVendorPrice(Player const* /*player*/, Creature const* /*vendor*/, ItemTemplate const* /*item*/, uint32 /*extendedCost*/, uint32& /*bundlePrice*/, bool& /*useBundlePrice*/) { return true; }
+
+    // NPC taxi only: one effective discounted copper value per leg.
+    // Opt in to frozen leg fares for both initial debit and resumed routes.
+    virtual bool OnPlayerFinalTaxiFares(Player const* /*player*/, Creature const* /*flightmaster*/, std::vector<uint32>& /*legCosts*/, bool& /*useQuotedFares*/) { return true; }
+
+    // Paid durability repair only. A funding veto is checked before any
+    // guild withdrawal or item modification, including repair-all.
+    virtual bool OnPlayerCanUseRepairFunding(Player const* /*player*/, bool /*guildBank*/) { return true; }
+    virtual bool OnPlayerFinalRepairPrice(Player const* /*player*/, Item const* /*item*/, bool /*guildBank*/, uint32& /*copper*/) { return true; }
+
     // Called when a player dies
     virtual void OnPlayerJustDied(Player* /*player*/) { }
 
