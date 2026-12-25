@@ -1755,6 +1755,12 @@ bool WorldSession::MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::
     {
         return GetPlayer()==player && MatchesFrozenRepairQuoteLocalContext(quote,localIdentity);
     };
+    // Require actual module evidence before accepting even a numerically
+    // identical 1x price. No provider, incomplete ledger or earned benefit
+    // outside the neutral first scope means refusal, not a cheaper fallback.
+    auto const profile=sScriptMgr->ReadManagedRepairProfileEvidence(player);
+    if (!Acore::ManagedRepairProfileEvidence::Matches(profile,quote) || !sameContext())
+        return false;
     auto const npcGuid=ObjectGuid(p.npc);
     auto const* npc=player->GetNPCIfCanInteractWith(npcGuid,UNIT_NPC_FLAG_REPAIR);
     auto const* item=player->GetItemByPos(INVENTORY_SLOT_BAG_0,p.slot);
@@ -1780,21 +1786,37 @@ bool WorldSession::MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::
     // against the final registered price hook. No absent/doubled/stale
     // multiplier, repricing, client amount, or unauthorised boon accepted.
     constexpr uint32 cap=std::min<uint32>(MAX_MONEY_AMOUNT,std::numeric_limits<int32>::max());
-    return Acore::ManagedRepairQuotePrice::Matches(nativeCopper,quote.quarters[6],
-        finalCopper,p.cost,player->GetMoney(),cap);
+    // Recheck profile after potentially mutating legacy price hooks.
+    auto const afterProfile=sScriptMgr->ReadManagedRepairProfileEvidence(player);
+    return Acore::ManagedRepairProfileEvidence::Matches(afterProfile,quote) && sameContext() &&
+        Acore::ManagedRepairQuotePrice::Matches(nativeCopper,quote.quarters[6],
+            finalCopper,p.cost,player->GetMoney(),cap);
 }
 
 uint64 WorldSession::StageFrozenRepairConfirmationFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture quote,
-    uint64 operation,bool exclusiveProfileAndHooksVerified)
+    bool exclusiveProfileAndHooksVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
-    if (!exclusiveProfileAndHooksVerified || !operation || quote.request || !coordinator ||
+    if (!exclusiveProfileAndHooksVerified || quote.request || !coordinator ||
         !MatchesManagedCharacterAttachment(*coordinator,quote.preimage.fence,player) ||
         !coordinator->MatchesAttachedFence(quote.preimage.fence) || HasControlledRelogSavePending() ||
         quote.attachmentGeneration!=_altOwnerAttachmentGeneration)
         return 0;
+    // Candidate dispatcher ID, never a durable attempt ID. The existing
+    // ordered lane rejects concurrent duplicate operations; the original
+    // journal AUTO_INCREMENT and unique owner revision remain the durable
+    // authority. No retry on allocator failure or stale attachment.
+    auto const beforeAllocation=player->_repairProducerActivity.Arm();
+    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+    if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull())
+        return 0;
+    auto const operation=ids->Fetch()[0].Get<uint64>();
+    if (!operation || GetPlayer()!=player ||
+        !MatchesManagedCharacterAttachment(*coordinator,quote.preimage.fence,player) ||
+        !coordinator->MatchesAttachedFence(quote.preimage.fence) ||
+        !player->_repairProducerActivity.Unchanged(beforeAllocation)) return 0;
     auto const now=GameTime::GetGameTime().count();
     if (now<=0) return 0;
     quote.preimage.prepared=static_cast<uint64>(now);

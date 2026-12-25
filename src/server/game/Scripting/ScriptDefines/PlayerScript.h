@@ -19,6 +19,7 @@
 #define SCRIPT_OBJECT_PLAYER_SCRIPT_H_
 
 #include "AltProgressionNaturalOrigin.h"
+#include "ManagedRepairProfileEvidence.h"
 #include "ScriptObject.h"
 #include "SharedDefines.h"
 #include "DBCStructure.h"
@@ -268,6 +269,7 @@ enum PlayerHook
     PLAYERHOOK_FINAL_REPAIR_PRICE,
     PLAYERHOOK_CAN_CONTINUE_SPIRIT_HEALER_INTERACTION,
     PLAYERHOOK_CAN_CONTINUE_GOSSIP_SELECTION,
+    PLAYERHOOK_READ_MANAGED_REPAIR_PROFILE_EVIDENCE,
     PLAYERHOOK_END
 };
 
@@ -321,6 +323,10 @@ public:
     // guild withdrawal or item modification, including repair-all.
     virtual bool OnPlayerCanUseRepairFunding(Player const* /*player*/, bool /*guildBank*/) { return true; }
     virtual bool OnPlayerFinalRepairPrice(Player const* /*player*/, Item const* /*item*/, bool /*guildBank*/, uint32& /*copper*/) { return true; }
+    // Proposed dormant provider. Only independently verified exact active
+    // runtime profile AND complete neutral Soul evidence may claim success.
+    // Unknown or earned benefits must never be represented as neutral.
+    virtual Acore::ManagedRepairProfileEvidence::Image ReadManagedRepairProfileEvidence(Player const* /*player*/) { return {}; }
 
     // Called when a player dies
     virtual void OnPlayerJustDied(Player* /*player*/) { }

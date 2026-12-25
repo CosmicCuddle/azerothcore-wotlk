@@ -1152,6 +1152,22 @@ bool ScriptMgr::OnPlayerFinalRepairPrice(Player const* player, Item const* item,
         !script->OnPlayerFinalRepairPrice(player, item, guildBank, copper));
 }
 
+Acore::ManagedRepairProfileEvidence::Image ScriptMgr::ReadManagedRepairProfileEvidence(Player const* player)
+{
+    using namespace Acore::ManagedRepairProfileEvidence;
+    Selection selection;
+    for (auto const& script : ScriptRegistry<PlayerScript>::EnabledHooks[PLAYERHOOK_READ_MANAGED_REPAIR_PROFILE_EVIDENCE])
+        if (!selection.Add(script->ReadManagedRepairProfileEvidence(player)))
+        {
+            Image refused;
+            refused.status=Status::Refused;
+            return refused;
+        }
+    if (auto const* selected=selection.Get())
+        return *selected;
+    return {};
+}
+
 void ScriptMgr::OnPlayerGetTrainerSpellState(Player const* player, uint32 trainerId, uint32 spellId, Trainer::SpellState& state)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_GET_TRAINER_SPELL_STATE, script->OnPlayerGetTrainerSpellState(player, trainerId, spellId, state));

@@ -1373,9 +1373,10 @@ private:
     bool MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 localIdentity);
     // Private, dormant server-only offer boundary. The caller must supply
-    // an authoritative immutable profile and server operation candidate.
+    // an authoritative immutable profile; Core allocates a server-side
+    // dispatcher candidate, distinct from the durable generated attempt.
     uint64 StageFrozenRepairConfirmationFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture quote,
-        uint64 operation,bool exclusiveProfileAndHooksVerified);
+        bool exclusiveProfileAndHooksVerified);
     bool ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc,bool exclusiveDrainAndQuoteVerified);
     Acore::CharacterWriteOrdering::ManagedRepairConfirmation<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture> _repairConfirmation;
     bool SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,

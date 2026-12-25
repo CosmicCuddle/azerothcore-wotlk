@@ -342,6 +342,7 @@ public: /* PlayerScript */
     bool OnPlayerFinalTaxiFares(Player const* player, Creature const* flightmaster, std::vector<uint32>& legCosts, bool& useQuotedFares);
     bool OnPlayerCanUseRepairFunding(Player const* player, bool guildBank);
     bool OnPlayerFinalRepairPrice(Player const* player, Item const* item, bool guildBank, uint32& copper);
+    Acore::ManagedRepairProfileEvidence::Image ReadManagedRepairProfileEvidence(Player const* player);
     bool OnPlayerReputationChange(Player* player, uint32 factionID, int32& standing, bool incremental);
     void OnPlayerReputationRankChange(Player* player, uint32 factionID, ReputationRank newRank, ReputationRank oldRank, bool increased);
     void OnPlayerGiveReputation(Player* player, int32 factionID, float& amount, ReputationSource repSource);
