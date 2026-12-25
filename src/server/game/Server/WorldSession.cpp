@@ -1751,7 +1751,8 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
         return false;
     auto const playerStamp=player->_repairProducerActivity.Arm();
     auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
-    if (!poolStamp || *poolStamp>=std::numeric_limits<uint64>::max()-3 ||
+    if (!poolStamp || *poolStamp>=std::numeric_limits<uint64>::max()-10 ||
+        playerStamp>=std::numeric_limits<uint64>::max()-1 ||
         !player->_repairProducerActivity.Unchanged(playerStamp)) return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     auto reserved=coordinator->BeginFrozenRepairFixture(quote.preimage.fence.key,operation,attachment,true);
@@ -1761,7 +1762,7 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     if (!MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
         !player->_repairProducerActivity.Unchanged(playerStamp)) return false;
     if (!coordinator->SubmitFrozenRepairFixture(quote,operation,attachment,poolStamp)) return false;
-    _repairReservationObservation={operation,attachment.generation,playerStamp,*poolStamp};
+    _repairLifecycleObservation={operation,attachment.generation,playerStamp,*poolStamp,0,RepairObservedPhase::Reservation};
     return true;
 }
 
@@ -1778,25 +1779,29 @@ bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     // Exactly two routed publications are expected: original reservation
     // transaction and independent generated-attempt readback. No re-arming
     // across an intervening observed producer. Busy only defers observation.
-    auto const observation=_repairReservationObservation;
+    auto const observation=_repairLifecycleObservation;
     bool const localValid=exclusiveWritersAndQuoteStillVerified &&
         observation.operation==operation && observation.generation==attachment.generation &&
-        observation.poolStamp && observation.poolStamp<std::numeric_limits<uint64>::max()-3 &&
+        observation.phase==RepairObservedPhase::Reservation && !observation.attempt &&
+        observation.poolStamp && observation.poolStamp<std::numeric_limits<uint64>::max()-10 &&
         GetPlayer()->_repairProducerActivity.Unchanged(observation.playerStamp) &&
         MatchesFrozenRepairQuoteLocalContext(quote,attempt);
     if (!localValid)
     {
-        _repairReservationObservation={};
+        _repairLifecycleObservation={};
         return coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,false);
     }
     auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
     if (!poolStamp) return false;
     bool const valid=*poolStamp==observation.poolStamp+2 &&
         GetPlayer()->_repairProducerActivity.Unchanged(observation.playerStamp);
-    _repairReservationObservation={};
+    _repairLifecycleObservation={};
     // The pool atomically checks this same stamp at effect publication.
     // A refusal leaves the original operation held; no legacy fallback.
-    return coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,valid,poolStamp);
+    if (!coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,valid,poolStamp))
+        return false;
+    _repairLifecycleObservation={operation,attachment.generation,observation.playerStamp,*poolStamp,attempt,RepairObservedPhase::Effect};
+    return true;
 }
 
 bool WorldSession::ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
@@ -1808,12 +1813,31 @@ bool WorldSession::ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrderin
     plan.attempt=attempt;
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
-    if (!exclusiveWritersAndHooksVerified || !coordinator ||
-        !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
-        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability))
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player))
         return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->MatchesFrozenRepairEffectHeld(quote,operation,attempt,attachment)) return false;
+    auto const observation=_repairLifecycleObservation;
+    auto block=[&]()
+    {
+        _repairLifecycleObservation={};
+        coordinator->BlockFrozenRepairEffectHeld(quote,operation,attempt,attachment);
+        return false;
+    };
+    if (!exclusiveWritersAndHooksVerified || observation.operation!=operation ||
+        observation.attempt!=attempt || observation.generation!=attachment.generation ||
+        observation.phase!=RepairObservedPhase::Effect || !observation.poolStamp ||
+        observation.poolStamp>=std::numeric_limits<uint64>::max()-3 ||
+        observation.playerStamp>=std::numeric_limits<uint64>::max()-1 ||
+        !player->_repairProducerActivity.Unchanged(observation.playerStamp) ||
+        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability))
+        return block();
+    auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!poolStamp) return false; // wait only for the existing proof/task to drain
+    if (*poolStamp!=observation.poolStamp+2 ||
+        !player->_repairProducerActivity.Unchanged(observation.playerStamp)) return block();
     if (!coordinator->ClaimFrozenRepairReconciliation(quote,operation,attempt,attachment)) return false;
+    _repairLifecycleObservation={};
 
     // Permission is now consumed, even on exception or partial local
     // mutation. The committed DB transaction is never retried/refunded.
@@ -1835,7 +1859,9 @@ bool WorldSession::ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrderin
         // the confirmed amount. MoneyChanged/achievement effects remain
         // native; coverage of those hooks is required before binding.
         player->SetMoney(afterMoney);
-        if (!stillOwned() ||
+        // SetMoney itself records exactly one selected producer operation.
+        // Additional observed hook/producer activity is not exempt.
+        if (!stillOwned() || !player->_repairProducerActivity.Unchanged(observation.playerStamp+1) ||
             !player->MatchesManagedRepairFixtureLocalImage(plan,afterMoney,plan.durability))
             return fail();
 
@@ -1848,12 +1874,15 @@ bool WorldSession::ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrderin
         if (!plan.durability)
             player->_ApplyItemMods(item,plan.slot,true);
 
-        if (!stillOwned() ||
+        if (!stillOwned() || !player->_repairProducerActivity.Unchanged(observation.playerStamp+1) ||
             !player->MatchesManagedRepairFixtureLocalImage(plan,afterMoney,plan.maximum))
             return fail();
         // Local comparison is NOT proof of all secondary quest/stat/aura
         // effects. Keep the lane and original Challenge hold even here.
-        return coordinator->FinishFrozenRepairReconciliationHeld(quote,operation,attempt,attachment,true);
+        if (!coordinator->FinishFrozenRepairReconciliationHeld(quote,operation,attempt,attachment,true))
+            return false;
+        _repairLifecycleObservation={operation,attachment.generation,observation.playerStamp+1,*poolStamp,attempt,RepairObservedPhase::Reconciled};
+        return true;
     }
     catch (...)
     {
@@ -1873,11 +1902,26 @@ bool WorldSession::ReconcileFrozenRepairAndSubmitEvidenceFixture(Acore::Characte
     auto* player=GetPlayer();
     auto plan=quote.preimage;
     plan.attempt=attempt;
-    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->MatchesFrozenRepairReconciledHeld(quote,operation,attempt,attachment)) return false;
+    auto const observation=_repairLifecycleObservation;
+    _repairLifecycleObservation={};
+    if (observation.operation!=operation || observation.attempt!=attempt ||
+        observation.generation!=attachment.generation || observation.phase!=RepairObservedPhase::Reconciled ||
+        !observation.poolStamp || !player->_repairProducerActivity.Unchanged(observation.playerStamp) ||
         !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum))
-        return false; // retain original held reconciliation, never retry effects
-    return coordinator->SubmitRepairEvidenceFixture(quote,operation,attempt,
-        W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration});
+    {
+        coordinator->BlockFrozenRepairReconciledHeld(quote,operation,attempt,attachment);
+        return false;
+    }
+    // Same pre-reconciliation pool stamp; no new idle observation can
+    // hide SQL or hook publications made during the local effect.
+    if (!coordinator->SubmitRepairEvidenceFixture(quote,operation,attempt,attachment,observation.poolStamp))
+        return false;
+    _repairLifecycleObservation={operation,attachment.generation,observation.playerStamp,observation.poolStamp,attempt,RepairObservedPhase::Evidence};
+    return true;
 }
 
 // Private owner continuation after the evidence phase. An NPC may have
@@ -1897,16 +1941,34 @@ bool WorldSession::SubmitFrozenRepairTerminalFixture(Acore::CharacterWriteOrderi
     auto plan=quote.preimage;
     plan.attempt=attempt;
     auto const now=GameTime::GetGameTime().count();
-    if (!exclusiveWritersAndHooksStillVerified ||
+    auto const observation=_repairLifecycleObservation;
+    if (!exclusiveWritersAndHooksStillVerified || observation.operation!=operation ||
+        observation.attempt!=attempt || observation.generation!=attachment.generation ||
+        observation.phase!=RepairObservedPhase::Evidence || !observation.poolStamp ||
+        observation.poolStamp>=std::numeric_limits<uint64>::max()-3 ||
+        !player->_repairProducerActivity.Unchanged(observation.playerStamp) ||
         !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum) ||
         now<=0 || static_cast<uint64>(now)<plan.prepared)
+    {
+        _repairLifecycleObservation={};
+        coordinator->BlockRepairEvidenceHeld(quote,operation,attempt,attachment);
+        return false;
+    }
+    auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!poolStamp) return false;
+    _repairLifecycleObservation={};
+    if (*poolStamp!=observation.poolStamp+2 ||
+        !player->_repairProducerActivity.Unchanged(observation.playerStamp))
     {
         coordinator->BlockRepairEvidenceHeld(quote,operation,attempt,attachment);
         return false;
     }
     // Use server time, not a client or module supplied settlement timestamp.
     // A successful submission is not a verified outcome or permission to release.
-    return coordinator->SubmitRepairTerminalFixture(quote,operation,attempt,attachment,static_cast<uint64>(now));
+    if (!coordinator->SubmitRepairTerminalFixture(quote,operation,attempt,attachment,static_cast<uint64>(now),poolStamp))
+        return false;
+    _repairLifecycleObservation={operation,attachment.generation,observation.playerStamp,*poolStamp,attempt,RepairObservedPhase::Terminal};
+    return true;
 }
 
 // Dormant private owner continuation. Recheck the real attached Player
@@ -1926,16 +1988,27 @@ bool WorldSession::BeginFrozenRepairTerminalReleaseFixture(Acore::CharacterWrite
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     if (!coordinator->ReadRepairTerminalHeld(quote,operation,attempt,attachment))
         return false;
-    auto const stamp=player->_repairProducerActivity.Arm();
-    if (!exclusiveWritersAndHooksStillVerified ||
+    auto const observation=_repairLifecycleObservation;
+    auto const stamp=observation.playerStamp;
+    if (!exclusiveWritersAndHooksStillVerified || observation.operation!=operation ||
+        observation.attempt!=attempt || observation.generation!=attachment.generation ||
+        observation.phase!=RepairObservedPhase::Terminal || !observation.poolStamp ||
+        observation.poolStamp>=std::numeric_limits<uint64>::max()-3 ||
         !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum) ||
         !player->_repairProducerActivity.Unchanged(stamp))
     {
+        _repairLifecycleObservation={};
         coordinator->BlockRepairTerminalReleaseHeld(quote,operation,attempt,attachment);
         return false;
     }
     auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
     if (!poolStamp) return false; // previous routed operations have not drained
+    _repairLifecycleObservation={};
+    if (*poolStamp!=observation.poolStamp+2 || !player->_repairProducerActivity.Unchanged(stamp))
+    {
+        coordinator->BlockRepairTerminalReleaseHeld(quote,operation,attempt,attachment);
+        return false;
+    }
     if (!coordinator->BeginRepairTerminalReleaseFixture(quote,operation,attempt,attachment))
         return false;
     _repairTerminalObservation={operation,attempt,attachment.generation,stamp,*poolStamp};

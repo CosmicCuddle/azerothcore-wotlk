@@ -981,6 +981,8 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
             {
                 firstId=*id;
                 assert(c.MatchesFrozenRepairEffectHeld(q,operation,*id,attached));
+                assert(!c.BlockFrozenRepairEffectHeld(q,operation,*id,other));
+                assert(!c.BlockFrozenRepairEffectHeld(q,operation+1,*id,attached));
                 assert(Predicate(Q::EffectProof(q,*id)));
                 assert(!c.MatchesFrozenRepairEffectHeld(q,operation,*id,other));
                 assert(!c.MatchesFrozenRepairEffectHeld(q,operation+1,*id,attached));
@@ -1001,9 +1003,23 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                 assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,other));
                 assert(!c.SubmitRepairEvidenceFixture(q,operation+1,*id,attached));
                 assert(!c.SubmitRepairEvidenceFixture(q,operation,*id+1,attached));
-                assert(c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
-                assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
-                Wait(c,guid,C::State::RepairEvidenceHeld);
+                if (gmOrdering)
+                {
+                    auto idle=WaitPoolIdleObservation();
+                    assert(!c.BlockFrozenRepairReconciledHeld(q,operation,*id,other));
+                    assert(!c.BlockFrozenRepairReconciledHeld(q,operation+1,*id,attached));
+                    assert(c.SubmitRepairEvidenceFixture(q,operation,*id,attached,idle));
+                    assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached,idle));
+                    Wait(c,guid,C::State::RepairEvidenceHeld);
+                    assert(WaitPoolIdleObservation()==idle+2);
+                    std::puts("PASS guarded reconciliation evidence publication and independent proof use exactly two publications");
+                }
+                else
+                {
+                    assert(c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                    assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                    Wait(c,guid,C::State::RepairEvidenceHeld);
+                }
                 assert(Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
                 assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
                 std::puts("PASS synthetic reconciliation evidence acknowledged and independently verified; retained hold");
@@ -1019,9 +1035,21 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                     assert(!c.SubmitRepairTerminalFixture(q,operation+1,*id,attached,resolvedAt));
                     assert(!c.SubmitRepairTerminalFixture(q,operation,*id+1,attached,resolvedAt));
                     assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,0));
-                    assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
-                    assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
-                    Wait(c,guid,C::State::RepairTerminalHeld);
+                    if (gmOrdering)
+                    {
+                        auto idle=WaitPoolIdleObservation();
+                        assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt,idle));
+                        assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt,idle));
+                        Wait(c,guid,C::State::RepairTerminalHeld);
+                        assert(WaitPoolIdleObservation()==idle+2);
+                        std::puts("PASS guarded terminal settlement publication and independent proof use exactly two publications");
+                    }
+                    else
+                    {
+                        assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                        assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                        Wait(c,guid,C::State::RepairTerminalHeld);
+                    }
                     assert(c.ReadRepairTerminalHeld(q,operation,*id,attached)==resolvedAt);
                     assert(!c.ReadRepairTerminalHeld(q,operation+1,*id,attached));
                     assert(!c.ReadRepairTerminalHeld(q,operation,*id+1,attached));

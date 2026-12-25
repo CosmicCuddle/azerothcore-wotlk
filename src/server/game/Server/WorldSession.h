@@ -1377,12 +1377,14 @@ private:
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksVerified);
     bool SubmitFrozenRepairTerminalFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksStillVerified);
-    // Exact reservation interval observation, never a writer permit.
-    struct RepairReservationObservation
+    // Continuous value-only lifecycle observation, never a writer permit.
+    enum class RepairObservedPhase : uint8 { None,Reservation,Effect,Reconciled,Evidence,Terminal };
+    struct RepairLifecycleObservation
     {
-        uint64 operation=0,generation=0,playerStamp=0,poolStamp=0;
+        uint64 operation=0,generation=0,playerStamp=0,poolStamp=0,attempt=0;
+        RepairObservedPhase phase=RepairObservedPhase::None;
     };
-    RepairReservationObservation _repairReservationObservation;
+    RepairLifecycleObservation _repairLifecycleObservation;
     // Value-only observation identity, never a writer permit.
     struct RepairTerminalObservation
     {

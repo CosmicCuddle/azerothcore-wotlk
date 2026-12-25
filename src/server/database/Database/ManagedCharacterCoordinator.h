@@ -728,24 +728,43 @@ namespace Acore::CharacterWriteOrdering
             return exactLocalPostimage;
         }
 
-    private:
-        // Dormant builder gate: no publication until a continuation of
-        // the retained ordered delivery is implemented and tested.
-        CharacterDatabaseTransaction BuildReconciliationEvidenceHeld(
-            FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+        bool BlockFrozenRepairEffectHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            if (!MatchesFrozenRepairEffectHeld(quote,operation,attempt,session)) return false;
+            FindKey(quote.preimage.fence.key)->state=State::Blocked;
+            return true;
+        }
+
+        bool MatchesFrozenRepairReconciledHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
             ManagedSessionAttachment const& session)
         {
             auto const& p=quote.preimage;
             auto* e=FindKey(p.fence.key);
-            if (!OnOwner() || _pumping || !e ||
-                e->state!=State::FrozenRepairReconciledHeld || !e->saveDelivery ||
-                !e->frozenRepairQuote || !e->fence || !SameFence(*e->fence,p.fence) ||
-                !operation || e->generatedRepairOperation!=operation || !attempt ||
-                !e->generatedRepairAttempt || e->generatedRepairAttempt->value_or(0)!=attempt ||
-                !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
-                !MatchesSessionAttachment(p.fence,session) ||
-                quote.attachmentGeneration!=session.generation ||
-                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation))
+            return e && e->state==State::FrozenRepairReconciledHeld && e->saveDelivery &&
+                e->frozenRepairQuote && e->fence && SameFence(*e->fence,p.fence) &&
+                operation && e->generatedRepairOperation==operation && attempt &&
+                e->generatedRepairAttempt && e->generatedRepairAttempt->value_or(0)==attempt &&
+                FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) &&
+                MatchesSessionAttachment(p.fence,session) && quote.attachmentGeneration==session.generation &&
+                _leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation);
+        }
+
+        bool BlockFrozenRepairReconciledHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            if (!MatchesFrozenRepairReconciledHeld(quote,operation,attempt,session)) return false;
+            FindKey(quote.preimage.fence.key)->state=State::Blocked;
+            return true;
+        }
+
+    private:
+        // Exact held evidence builder.
+        CharacterDatabaseTransaction BuildReconciliationEvidenceHeld(
+            FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            if (!OnOwner() || _pumping || !MatchesFrozenRepairReconciledHeld(quote,operation,attempt,session))
                 return {};
             return RepairReconciliationEvidenceFixtureSql::Build(quote,attempt);
         }
@@ -753,7 +772,7 @@ namespace Acore::CharacterWriteOrdering
     public:
         // Isolated fixture only. No live caller or release authority.
         bool SubmitRepairEvidenceFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
-            ManagedSessionAttachment const& session)
+            ManagedSessionAttachment const& session,std::optional<uint64> expectedIdlePublication=std::nullopt)
         {
             auto* e=FindKey(quote.preimage.fence.key);
             try
@@ -765,7 +784,7 @@ namespace Acore::CharacterWriteOrdering
                 e->saveDelivery.reset();
                 e->purchaseProofResult.reset();
                 e->state=State::Blocked;
-                if (!_dispatcher.SubmitPrepared(*permit,std::move(tx))) return false;
+                if (!_dispatcher.SubmitPrepared(*permit,std::move(tx),expectedIdlePublication)) return false;
                 e->state=State::RepairEvidenceSaving;
                 return true;
             }
@@ -890,7 +909,7 @@ namespace Acore::CharacterWriteOrdering
 
         // Disposable fixture only. No runtime activation or automatic release.
         bool SubmitRepairTerminalFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
-            ManagedSessionAttachment const& session,uint64 resolvedAt)
+            ManagedSessionAttachment const& session,uint64 resolvedAt,std::optional<uint64> expectedIdlePublication=std::nullopt)
         {
             if (!MatchesRepairEvidenceHeld(quote,operation,attempt,session) ||
                 !resolvedAt || resolvedAt<quote.preimage.prepared)
@@ -905,7 +924,7 @@ namespace Acore::CharacterWriteOrdering
                 e->purchaseProofResult.reset();
                 e->repairResolvedAt=resolvedAt;
                 e->state=State::Blocked;
-                if (!_dispatcher.SubmitPrepared(*permit,std::move(tx))) return false;
+                if (!_dispatcher.SubmitPrepared(*permit,std::move(tx),expectedIdlePublication)) return false;
                 e->state=State::RepairTerminalSaving;
                 return true;
             }
