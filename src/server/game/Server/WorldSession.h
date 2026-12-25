@@ -1377,6 +1377,12 @@ private:
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksVerified);
     bool SubmitFrozenRepairTerminalFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksStillVerified);
+    // Exact reservation interval observation, never a writer permit.
+    struct RepairReservationObservation
+    {
+        uint64 operation=0,generation=0,playerStamp=0,poolStamp=0;
+    };
+    RepairReservationObservation _repairReservationObservation;
     // Value-only observation identity, never a writer permit.
     struct RepairTerminalObservation
     {

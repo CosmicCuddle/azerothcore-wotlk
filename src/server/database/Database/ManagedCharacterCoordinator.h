@@ -610,7 +610,8 @@ namespace Acore::CharacterWriteOrdering
             return fence;
         }
 
-        bool SubmitFrozenRepairFixture(FrozenRepairQuoteFixture quote,uint64 operation,ManagedSessionAttachment const& session)
+        bool SubmitFrozenRepairFixture(FrozenRepairQuoteFixture quote,uint64 operation,ManagedSessionAttachment const& session,
+            std::optional<uint64> expectedIdlePublication=std::nullopt)
         {
             auto const& plan=quote.preimage;
             auto* e=FindKey(plan.fence.key);
@@ -627,7 +628,7 @@ namespace Acore::CharacterWriteOrdering
                 e->repairFixture=plan;
                 e->frozenRepairQuote=std::move(quote);
                 e->savePermit.reset();
-                if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                if (_dispatcher.SubmitPrepared(permit,std::move(tx),expectedIdlePublication))
                 { e->state=State::FrozenRepairReserving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(permit); e->savePermit.reset(); }
@@ -655,7 +656,8 @@ namespace Acore::CharacterWriteOrdering
         // the retained reservation. Owner revalidation is a prerequisite,
         // not an attestation of real gameplay coverage in this fixture.
         bool DecideFrozenRepairFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
-            ManagedSessionAttachment const& session,bool exactLiveQuoteAndCoverage)
+            ManagedSessionAttachment const& session,bool exactLiveQuoteAndCoverage,
+            std::optional<uint64> expectedIdlePublication=std::nullopt)
         {
             auto id=ReadFrozenRepairAttemptHeld(quote,operation,session);
             if (!id || *id!=attempt) return false;
@@ -668,7 +670,7 @@ namespace Acore::CharacterWriteOrdering
             try
             {
                 auto tx=FrozenRepairQuoteFixtureSql::BuildEffect(*e->frozenRepairQuote,attempt);
-                if (_dispatcher.SubmitPrepared(*permit,std::move(tx)))
+                if (_dispatcher.SubmitPrepared(*permit,std::move(tx),expectedIdlePublication))
                 { e->state=State::FrozenRepairEffectSaving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(*permit); }

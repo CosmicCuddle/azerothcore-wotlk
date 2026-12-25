@@ -127,7 +127,19 @@ static void PoolPublicationCases()
     // Deliberately no rows modified; raw publication itself must be seen.
     tx->Append("UPDATE characters SET money=money WHERE guid=0");
     assert(CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get());
-    assert(WaitPoolIdleObservation()==afterDirect+1);
+    auto const afterRaw=WaitPoolIdleObservation();
+    assert(afterRaw==afterDirect+1);
+    auto blocked=CharacterDatabase.BeginTransaction();
+    blocked->Append("UPDATE characters SET money=money+1 WHERE guid=86");
+    assert(!CharacterDatabase.AsyncCommitTransactionOnce(std::move(blocked),afterDirect).m_future.get());
+    assert(WaitPoolIdleObservation()==afterRaw); // no task was published
+    assert(Predicate("EXISTS (SELECT 1 FROM characters WHERE guid=86 AND money=1000)"));
+    auto exact=WaitPoolIdleObservation();
+    auto allowed=CharacterDatabase.BeginTransaction();
+    allowed->Append("UPDATE characters SET money=money WHERE guid=0");
+    assert(CharacterDatabase.AsyncCommitTransactionOnce(std::move(allowed),exact).m_future.get());
+    assert(WaitPoolIdleObservation()==exact+1);
+    std::puts("PASS atomic observed publication refuses stale stamp without enqueue or mutation, exact idle stamp admits");
     std::puts("PASS real pool gate exact stamp, reviewed prepared reads and pings drain, contention busy, unknown activity blocks");
 }
 static void Wait(C& c,uint32 guid,C::State target)
@@ -897,8 +909,19 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
             operation+100,attached.generation,1,123,0,0,2,1,0,
             {4,5,6,7,8,9,10},{}};
         assert(!c.DecideFrozenRepairFixture(q,operation,operation,attached,true));
-        assert(c.SubmitFrozenRepairFixture(q,operation,attached));
-        Wait(c,guid,C::State::FrozenRepairReservedHeld);
+        if (gmOrdering && guid==77)
+        {
+            auto idle=WaitPoolIdleObservation();
+            assert(c.SubmitFrozenRepairFixture(q,operation,attached,idle));
+            Wait(c,guid,C::State::FrozenRepairReservedHeld);
+            assert(WaitPoolIdleObservation()==idle+2);
+            std::puts("PASS guarded reservation publication and generated identity proof use exactly two publications");
+        }
+        else
+        {
+            assert(c.SubmitFrozenRepairFixture(q,operation,attached));
+            Wait(c,guid,C::State::FrozenRepairReservedHeld);
+        }
         auto id=c.ReadFrozenRepairAttemptHeld(q,operation,attached);
         assert(id && *id!=operation && Q::ReadBound(q,true)==id);
         assert(!c.DecideFrozenRepairFixture(q,operation+1,*id,attached,true));
@@ -914,7 +937,22 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
         assert(!c.MatchesFrozenRepairEffectHeld(q,operation,*id,attached));
         if (guid==78)
         {
-            assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,false));
+            if (gmOrdering)
+            {
+                auto idle=WaitPoolIdleObservation();
+                assert(Predicate("1=1")); // deliberately invalidates prior observation
+                auto after=WaitPoolIdleObservation();
+                assert(after==idle+1);
+                assert(c.DecideFrozenRepairFixture(q,operation,*id,attached,true,idle));
+                Wait(c,guid,C::State::Blocked);
+                assert(WaitPoolIdleObservation()==after);
+                assert(Predicate(S::ExactImage(legacy,false)+" AND "+
+                    ManagedCharacterAdmissionSql::Current(*f)+Acore::StringFormat(
+                    " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",*id)));
+                std::puts("PASS stale guarded debit refused before publication, exact original reservation and preimage retained");
+            }
+            else
+                assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,false));
             assert(c.Status(guid)==C::State::Blocked);
             assert(Q::ReadBound(q,true)==id);
         }
@@ -927,7 +965,16 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                 assert(commit(std::move(tx)));
                 assert(!Q::ReadBound(q,true));
             }
-            assert(c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
+            if (gmOrdering && guid==77)
+            {
+                auto idle=WaitPoolIdleObservation();
+                assert(c.DecideFrozenRepairFixture(q,operation,*id,attached,true,idle));
+                Wait(c,guid,C::State::FrozenRepairEffectHeld);
+                assert(WaitPoolIdleObservation()==idle+2);
+                std::puts("PASS guarded debit publication and independent effect proof use exactly two publications");
+            }
+            else
+                assert(c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
             assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
             Wait(c,guid,(guid==77 || guid==81)?C::State::FrozenRepairEffectHeld:C::State::Blocked);
             if (guid==77)

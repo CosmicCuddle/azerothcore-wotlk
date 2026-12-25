@@ -1744,17 +1744,25 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
 {
     namespace W=Acore::CharacterWriteOrdering;
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
     if (!exclusiveDrainAndQuoteVerified || !coordinator ||
         !MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
         !coordinator->MatchesAttachedFence(quote.preimage.fence))
         return false;
+    auto const playerStamp=player->_repairProducerActivity.Arm();
+    auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!poolStamp || *poolStamp>=std::numeric_limits<uint64>::max()-3 ||
+        !player->_repairProducerActivity.Unchanged(playerStamp)) return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     auto reserved=coordinator->BeginFrozenRepairFixture(quote.preimage.fence.key,operation,attachment,true);
     if (!reserved) return false;
     // After reservation, refusal deliberately retains the hold. No
     // fallback to unprotected repair or change of the immutable quote.
-    if (!MatchesFrozenRepairQuoteLocalContext(quote,operation)) return false;
-    return coordinator->SubmitFrozenRepairFixture(quote,operation,attachment);
+    if (!MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
+        !player->_repairProducerActivity.Unchanged(playerStamp)) return false;
+    if (!coordinator->SubmitFrozenRepairFixture(quote,operation,attachment,poolStamp)) return false;
+    _repairReservationObservation={operation,attachment.generation,playerStamp,*poolStamp};
+    return true;
 }
 
 bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
@@ -1767,10 +1775,28 @@ bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     auto id=coordinator->ReadFrozenRepairAttemptHeld(quote,operation,attachment);
     if (!id || *id!=attempt) return false;
-    // An exact retained reservation that has become stale is explicitly
-    // blocked, never re-quoted or replaced under the same attempt.
-    bool const valid=exclusiveWritersAndQuoteStillVerified && MatchesFrozenRepairQuoteLocalContext(quote,attempt);
-    return coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,valid);
+    // Exactly two routed publications are expected: original reservation
+    // transaction and independent generated-attempt readback. No re-arming
+    // across an intervening observed producer. Busy only defers observation.
+    auto const observation=_repairReservationObservation;
+    bool const localValid=exclusiveWritersAndQuoteStillVerified &&
+        observation.operation==operation && observation.generation==attachment.generation &&
+        observation.poolStamp && observation.poolStamp<std::numeric_limits<uint64>::max()-3 &&
+        GetPlayer()->_repairProducerActivity.Unchanged(observation.playerStamp) &&
+        MatchesFrozenRepairQuoteLocalContext(quote,attempt);
+    if (!localValid)
+    {
+        _repairReservationObservation={};
+        return coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,false);
+    }
+    auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!poolStamp) return false;
+    bool const valid=*poolStamp==observation.poolStamp+2 &&
+        GetPlayer()->_repairProducerActivity.Unchanged(observation.playerStamp);
+    _repairReservationObservation={};
+    // The pool atomically checks this same stamp at effect publication.
+    // A refusal leaves the original operation held; no legacy fallback.
+    return coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,valid,poolStamp);
 }
 
 bool WorldSession::ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,

@@ -196,7 +196,8 @@ public:
 
     //! Explicit opt-in, no automatic transaction retry. Only reviewed
     //! transactional DML; caller must reconcile durable effects.
-    TransactionCallback AsyncCommitTransactionOnce(SQLTransaction<T> transaction);
+    TransactionCallback AsyncCommitTransactionOnce(SQLTransaction<T> transaction,
+        std::optional<uint64> expectedIdlePublication=std::nullopt);
 
     //! Directly executes a collection of one-way SQL operations (can be both adhoc and prepared). The order in which these operations
     //! were appended to the transaction will be respected during execution.
@@ -410,7 +411,7 @@ private:
     // Character pool: classify and publish atomically under the gate.
     // Returns false (nothing published) if the fence refuses the write.
     bool PublishCharacterWrite(SQLOperation* op, std::vector<Acore::CharacterWriteOrdering::Fence::Element> const& elements,
-        std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly=false);
+        std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly=false,std::optional<uint64> expectedIdlePublication=std::nullopt);
     // Direct (synchronous) writes and possibly-writing sync queries: check
     // under the gate and count as outstanding until finished, so an
     // exclusive step cannot overlap them.

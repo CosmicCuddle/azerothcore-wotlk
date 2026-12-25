@@ -430,7 +430,8 @@ namespace Acore::CharacterWriteOrdering
         // another producer or be submitted through the ordinary pool API.
         // False is not proof of no effect: the key remains held for
         // recovery, including owner dirty-state reconciliation.
-        bool SubmitPrepared(PreparationPermit const& permit, Transaction tx)
+        bool SubmitPrepared(PreparationPermit const& permit, Transaction tx,
+            std::optional<std::uint64_t> expectedIdlePublication=std::nullopt)
         {
             Entry* entry = MatchPreparation(permit);
             if (!entry)
@@ -446,8 +447,24 @@ namespace Acore::CharacterWriteOrdering
                     return false;
                 }
                 attempted = true;
-                auto result = _pool.AsyncCommitTransactionOnce(std::move(tx));
-                entry->future = std::move(result.m_future);
+                if (expectedIdlePublication)
+                {
+                    if constexpr (requires { _pool.AsyncCommitTransactionOnce(std::move(tx),expectedIdlePublication); })
+                    {
+                        auto result=_pool.AsyncCommitTransactionOnce(std::move(tx),expectedIdlePublication);
+                        entry->future=std::move(result.m_future);
+                    }
+                    else
+                    {
+                        HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
+                        return false;
+                    }
+                }
+                else
+                {
+                    auto result=_pool.AsyncCommitTransactionOnce(std::move(tx));
+                    entry->future=std::move(result.m_future);
+                }
                 if (entry->future.valid())
                     return true;
             }

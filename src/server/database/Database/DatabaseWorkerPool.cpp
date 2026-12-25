@@ -598,7 +598,8 @@ TransactionCallback DatabaseWorkerPool<T>::AsyncCommitCharacterTransaction(SQLTr
 }
 
 template <class T>
-TransactionCallback DatabaseWorkerPool<T>::AsyncCommitTransactionOnce(SQLTransaction<T> transaction)
+TransactionCallback DatabaseWorkerPool<T>::AsyncCommitTransactionOnce(SQLTransaction<T> transaction,
+    std::optional<uint64> expectedIdlePublication)
 {
     std::vector<Fence::Element> elements;
     if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
@@ -609,11 +610,14 @@ TransactionCallback DatabaseWorkerPool<T>::AsyncCommitTransactionOnce(SQLTransac
     TransactionFuture result = task->GetFuture();
     if constexpr (std::is_same_v<T, CharacterDatabaseConnection>)
     {
-        if (!PublishCharacterWrite(task.get(), elements, {}, "AsyncCommitTransactionOnce"))
+        if (!PublishCharacterWrite(task.get(), elements, {}, "AsyncCommitTransactionOnce",false,expectedIdlePublication))
             return RefusedTransaction();
     }
     else
+    {
+        if (expectedIdlePublication) return RefusedTransaction();
         Enqueue(task.get());
+    }
     task.release(); // existing worker owns it once queued
     return TransactionCallback(std::move(result));
 }
@@ -1440,9 +1444,17 @@ typename DatabaseWorkerPool<T>::CharacterWriteDiagnostics DatabaseWorkerPool<T>:
 
 template <class T>
 bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<Fence::Element> const& elements,
-    std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly)
+    std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly,
+    std::optional<uint64> expectedIdlePublication)
 {
     std::lock_guard<std::mutex> gate(_characterSubmissionGate);
+    // Validate the original idle observation under the SAME gate as queue
+    // publication. No intervening routed write or outstanding task can
+    // sneak between the check and submission. This is not a lifetime lock.
+    if (expectedIdlePublication &&
+        (!_repairReleasePublication.Unchanged(*expectedIdlePublication) ||
+            _characterOutstanding->load()!=0 || !_queue->Empty()))
+        return false;
     auto decision = _characterFence.CheckPublication(elements, tokens);
     if (!decision.allowed)
     {
