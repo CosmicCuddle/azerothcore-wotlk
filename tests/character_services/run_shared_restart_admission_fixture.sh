@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 421a1ffcb0d1b625e5d82ce588bbce8a66962f73
+test "$(git -C core rev-parse HEAD)" = 2016e103bf92f81a0c5e2270a169a59b9a090f9e
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -600,3 +600,30 @@ echo 'PASS independent conflicting membership records unchanged'
 
 # Real pool publication observation; no character data mutation.
 timeout 60 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --pool-publication || { diagnostic; exit 1; }
+
+# Negative unpublished cancellation cases use distinct synthetic owners,
+# after all preceding independent snapshots have been checked.
+mysql_root "$db" <<'SQL'
+INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
+    VALUES (90,55,'CancelDrift',1000,'',0,1),(91,56,'CancelOwner',1000,'',0,1),(92,57,'CancelLate',1000,'',0,1);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+    VALUES (951,1234,90,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'unpublished preproof drift'),
+           (952,1234,91,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'unpublished owner refusal'),
+           (953,1234,92,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'unpublished postproof drift');
+INSERT INTO character_inventory VALUES (90,0,15,951),(91,0,15,952),(92,0,15,953);
+SQL
+negative_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+negative_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+negative_payments="$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
+negative_intents="$(snapshot 'SELECT * FROM repair_fixture_intent ORDER BY attempt_id')"
+negative_receipts="$(snapshot 'SELECT * FROM repair_fixture_receipt ORDER BY attempt_id')"
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --unpublished-negative || { diagnostic; exit 1; }
+test "$negative_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+test "$negative_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+test "$negative_payments" = "$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
+test "$negative_intents" = "$(snapshot 'SELECT * FROM repair_fixture_intent ORDER BY attempt_id')"
+test "$negative_receipts" = "$(snapshot 'SELECT * FROM repair_fixture_receipt ORDER BY attempt_id')"
+test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid BETWEEN 90 AND 92 AND money=1000')" = 3
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 90 AND 92 AND account_id=guid-35 AND revision=1')" = 3
+test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid IN (951,953) AND durability=29) OR (guid=952 AND durability=30)')" = 3
+echo 'PASS independent negative unpublished cancellation: original owner revisions, no payment, only injected durability changes'
