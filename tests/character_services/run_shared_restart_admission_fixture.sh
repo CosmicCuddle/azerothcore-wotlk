@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 6a120d11842c4a0fa4b2e6a608139475f72d3cc6
+test "$(git -C core rev-parse HEAD)" = 853ef83cfda62fd24ff10638e15bd2c9a62997cb
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -483,7 +483,31 @@ effect_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 effect_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
 mysql_root "$db" < core/tests/character_services/repair_reconciliation_evidence_fixture.sql
 mysql_root "$db" < core/tests/character_services/repair_terminal_settlement_fixture.sql
-timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --terminal-gm || { diagnostic; exit 1; }
+# Fresh hosted schema only. Observe actual distinct InnoDB row-lock waiters,
+# not sleeps or sequential transactions. Narrow read-only metadata grants.
+mysql_root <<'SQL'
+GRANT SELECT ON performance_schema.data_locks TO 'repairnative'@'127.0.0.1','repairnative'@'localhost';
+GRANT SELECT ON performance_schema.data_lock_waits TO 'repairnative'@'127.0.0.1','repairnative'@'localhost';
+SQL
+mysql_root "$db" <<'SQL'
+DELIMITER //
+CREATE TRIGGER fixture_terminal_race_gate AFTER UPDATE ON naxx_challenge_payment_attempt FOR EACH ROW
+BEGIN
+    IF OLD.resolution=0 AND ((OLD.guid=77 AND NEW.resolution=4) OR (OLD.guid=81 AND NEW.resolution=2)) THEN
+        IF COALESCE(GET_LOCK('cosmic_fixture_terminal_race_gate',15),0)<>1 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture terminal race gate timeout';
+        END IF;
+        DO RELEASE_LOCK('cosmic_fixture_terminal_race_gate');
+    END IF;
+END//
+DELIMITER ;
+SQL
+timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --terminal-race || { diagnostic; exit 1; }
+mysql_root "$db" -e 'DROP TRIGGER fixture_terminal_race_gate'
+mysql_root <<'SQL'
+REVOKE SELECT ON performance_schema.data_locks FROM 'repairnative'@'127.0.0.1','repairnative'@'localhost';
+REVOKE SELECT ON performance_schema.data_lock_waits FROM 'repairnative'@'127.0.0.1','repairnative'@'localhost';
+SQL
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal')" = 1
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 2
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal t JOIN repair_fixture_reconciliation e ON e.attempt_id=t.evidence_attempt JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=t.attempt_id AND p.guid=e.guid WHERE e.guid=77 AND p.resolution=4 AND p.open_guid IS NULL AND p.reviewer_guid IS NULL AND p.review_note IS NULL AND p.resolved_at=t.resolved_at AND t.resolved_at=p.prepared_at+1')" = 1
