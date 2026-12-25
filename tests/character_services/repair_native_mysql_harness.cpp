@@ -957,6 +957,7 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
             assert(original && original->revision==1);
             FrozenRepairQuoteFixture cancelled{{*original,0,999,20,guid+860,1234,1000,250,0,100,15},
                 cancelOperation+100,attached.generation,1,123,0,0,2,1,0,{4,5,6,7,8,9,10},{}};
+            assert(!c.MatchesUnpublishedFrozenRepairCancellationReady(cancelled,cancelOperation,attached));
             assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,attached,true));
             assert(!c.BeginUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation+1,attached));
             assert(!c.BeginUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,other));
@@ -968,6 +969,9 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
             Wait(c,guid,C::State::FrozenRepairUnpublishedReady);
             assert(WaitPoolIdleObservation()==idle+1);
             auto wrong=cancelled; ++wrong.request;
+            assert(c.MatchesUnpublishedFrozenRepairCancellationReady(cancelled,cancelOperation,attached));
+            assert(!c.MatchesUnpublishedFrozenRepairCancellationReady(wrong,cancelOperation,attached));
+            assert(!c.MatchesUnpublishedFrozenRepairCancellationReady(cancelled,cancelOperation,other));
             assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(wrong,cancelOperation,attached,true));
             assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,other,true));
             assert(c.ConfirmUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,attached,true));

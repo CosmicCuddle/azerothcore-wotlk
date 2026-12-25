@@ -1523,6 +1523,7 @@ void WorldSession::SetPlayer(Player* player)
         _defaultReferenceChecked=false;
         ClearControlledRelogOffer();
         _repairConfirmation.Clear();
+        _unpublishedRepairCancellation={}; // coordinator retains any original hold
         if (_repairOfferStageActive) _repairOfferStageInterrupted=true;
         _controlledQuoteEpoch=0;
         if (!(_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !player))
@@ -1970,14 +1971,78 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     auto reserved=coordinator->BeginFrozenRepairFixture(quote.preimage.fence.key,operation,attachment,true);
     if (!reserved) return false;
-    // After reservation, refusal deliberately retains the hold. No
-    // fallback to unprotected repair or change of the immutable quote.
+    // Only a failure BEFORE the first SQL submission may request local
+    // cancellation. No fallback or retry, and no cancellation if original
+    // observations have changed. A failed submission below is ambiguous.
     if (_repairOfferStageInterrupted || IsLoggingOut() || std::chrono::steady_clock::now()>=expires ||
         !MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
-        !player->_repairProducerActivity.Unchanged(playerStamp)) return false;
+        GetPlayer()!=player || !player->_repairProducerActivity.Unchanged(playerStamp))
+    {
+        BeginUnpublishedRepairCancellationFixture(quote,operation,playerStamp,*poolStamp,
+            exclusiveDrainAndQuoteVerified);
+        return false;
+    }
     if (!coordinator->SubmitFrozenRepairFixture(quote,operation,attachment,poolStamp)) return false;
     _repairLifecycleObservation={operation,attachment.generation,playerStamp,*poolStamp,0,RepairObservedPhase::Reservation,expires};
     return true;
+}
+
+// Dormant continuation for local preparation only. NPC interaction and
+// consent expiry are not authority to release; only the same untouched
+// preimage, original observations and independent exclusion can qualify.
+bool WorldSession::BeginUnpublishedRepairCancellationFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 operation,uint64 playerStamp,uint64 poolStamp,bool exclusiveWritersVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto plan=quote.preimage;
+    plan.attempt=operation;
+    if (_unpublishedRepairCancellation.quote || !exclusiveWritersVerified || !operation ||
+        !poolStamp || poolStamp>=std::numeric_limits<uint64>::max()-1 ||
+        !coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        !player->_repairProducerActivity.Unchanged(playerStamp) ||
+        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability))
+        return false;
+    auto const observed=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!observed || *observed!=poolStamp ||
+        !player->_repairProducerActivity.Unchanged(playerStamp)) return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    // Allocate before initiating proof so no post-submission allocation
+    // failure loses the exact value needed by the continuation.
+    auto immutable=std::make_shared<W::FrozenRepairQuoteFixture const>(quote);
+    if (!coordinator->BeginUnpublishedFrozenRepairCancellationFixture(*immutable,operation,attachment))
+        return false;
+    _unpublishedRepairCancellation={std::move(immutable),operation,attachment.generation,playerStamp,poolStamp};
+    return true;
+}
+
+bool WorldSession::ConfirmUnpublishedRepairCancellationFixture(bool exclusiveWritersStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto const observation=_unpublishedRepairCancellation;
+    if (!observation.quote) return false;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto const& quote=*observation.quote;
+    auto plan=quote.preimage;
+    plan.attempt=observation.operation;
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player)) return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->MatchesUnpublishedFrozenRepairCancellationReady(quote,observation.operation,attachment))
+        return false;
+    bool changed=false;
+    auto gate=CharacterDatabase.TryAcquireRepairReleasePoolGate(observation.poolStamp,changed);
+    if (!gate.owns_lock() && !changed) return false; // proof task may still be draining
+    _unpublishedRepairCancellation={};
+    // Hold the existing submission gate only across local observation
+    // and release, never across SQL or hooks. No re-arm/reset of stamps.
+    bool const exact=gate.owns_lock() && !changed && exclusiveWritersStillVerified &&
+        observation.generation==attachment.generation &&
+        player->_repairProducerActivity.Unchanged(observation.playerStamp) &&
+        player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability) &&
+        player->_repairProducerActivity.Unchanged(observation.playerStamp);
+    return coordinator->ConfirmUnpublishedFrozenRepairCancellationFixture(quote,observation.operation,attachment,exact);
 }
 
 bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,

@@ -1405,6 +1405,17 @@ private:
         uint64 operation=0,attempt=0,generation=0,stamp=0,poolStamp=0;
     };
     RepairTerminalObservation _repairTerminalObservation;
+    // Only the exact never-submitted local preparation may use this.
+    // Retain immutable values, never a Player or coordinator pointer.
+    struct UnpublishedRepairCancellationObservation
+    {
+        std::shared_ptr<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const> quote;
+        uint64 operation=0,generation=0,playerStamp=0,poolStamp=0;
+    };
+    UnpublishedRepairCancellationObservation _unpublishedRepairCancellation;
+    bool BeginUnpublishedRepairCancellationFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+        uint64 operation,uint64 playerStamp,uint64 poolStamp,bool exclusiveWritersVerified);
+    bool ConfirmUnpublishedRepairCancellationFixture(bool exclusiveWritersStillVerified);
     bool BeginFrozenRepairTerminalReleaseFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksStillVerified);
     bool ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,

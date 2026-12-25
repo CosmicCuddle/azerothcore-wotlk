@@ -645,8 +645,8 @@ namespace Acore::CharacterWriteOrdering
         // also prove actual unchanged local owner state and continued
         // exclusion across the readback and completion, not infer these
         // from the fresh SQL result or from an expired offer.
-        bool ConfirmUnpublishedFrozenRepairCancellationFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,
-            ManagedSessionAttachment const& session,bool unchangedOwnerAndExclusiveWritersVerified)
+        bool MatchesUnpublishedFrozenRepairCancellationReady(FrozenRepairQuoteFixture const& quote,uint64 operation,
+            ManagedSessionAttachment const& session)
         {
             auto const& p=quote.preimage;
             auto* e=FindKey(p.fence.key);
@@ -659,6 +659,15 @@ namespace Acore::CharacterWriteOrdering
                 !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
                 !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation) ||
                 !_dispatcher.MatchesUnpublishedRepairPreparation(*e->savePermit)) return false;
+            return true;
+        }
+
+        bool ConfirmUnpublishedFrozenRepairCancellationFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,
+            ManagedSessionAttachment const& session,bool unchangedOwnerAndExclusiveWritersVerified)
+        {
+            if (!MatchesUnpublishedFrozenRepairCancellationReady(quote,operation,session)) return false;
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
             if (!unchangedOwnerAndExclusiveWritersVerified ||
                 !e->proofResult || !e->proofResult->value_or(false))
             { e->state=State::Blocked; return false; }
