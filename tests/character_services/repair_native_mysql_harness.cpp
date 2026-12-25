@@ -879,6 +879,11 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                 assert(Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
                 assert(!c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
                 std::puts("PASS synthetic reconciliation evidence acknowledged and independently verified; retained hold");
+                assert(c.MatchesRepairEvidenceHeld(q,operation,*id,attached));
+                assert(!c.MatchesRepairEvidenceHeld(q,operation+1,*id,attached));
+                assert(!c.MatchesRepairEvidenceHeld(q,operation,*id,other));
+                assert(!c.BlockRepairEvidenceHeld(q,operation,*id,other));
+                assert(!c.ReadRepairTerminalHeld(q,operation,*id,attached));
                 if (terminal)
                 {
                     uint64 const resolvedAt=q.preimage.prepared+1;
@@ -889,6 +894,14 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                     assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
                     assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
                     Wait(c,guid,C::State::RepairTerminalHeld);
+                    assert(c.ReadRepairTerminalHeld(q,operation,*id,attached)==resolvedAt);
+                    assert(!c.ReadRepairTerminalHeld(q,operation+1,*id,attached));
+                    assert(!c.ReadRepairTerminalHeld(q,operation,*id+1,attached));
+                    assert(!c.ReadRepairTerminalHeld(q,operation,*id,other));
+                    auto changedQuote=q; ++changedQuote.request;
+                    assert(!c.ReadRepairTerminalHeld(changedQuote,operation,*id,attached));
+                    assert(!c.MatchesRepairEvidenceHeld(q,operation,*id,attached));
+                    assert(!c.BlockRepairEvidenceHeld(q,operation,*id,attached));
                     assert(!Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
                     assert(Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,resolvedAt)));
                     assert(!Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,resolvedAt+1)));

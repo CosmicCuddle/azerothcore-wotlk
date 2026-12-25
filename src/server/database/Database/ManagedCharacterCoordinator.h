@@ -632,23 +632,59 @@ namespace Acore::CharacterWriteOrdering
             catch (...) { if (e) e->state=State::Blocked; return false; }
         }
 
-        // Disposable fixture only. No runtime caller or release authority.
-        bool SubmitRepairTerminalFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
-            ManagedSessionAttachment const& session,uint64 resolvedAt)
+        // Exact retained, acknowledged and independently verified evidence.
+        // This is an owner-context observation, never release authority.
+        bool MatchesRepairEvidenceHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
         {
-            if (!OnOwner() || _pumping) return false;
             auto const& p=quote.preimage;
             auto* e=FindKey(p.fence.key);
-            if (!e || e->state!=State::RepairEvidenceHeld || !e->saveDelivery ||
+            return e && e->state==State::RepairEvidenceHeld && e->saveDelivery &&
+                e->frozenRepairQuote && e->fence && SameFence(*e->fence,p.fence) &&
+                operation && e->generatedRepairOperation==operation && attempt &&
+                e->generatedRepairAttempt && e->generatedRepairAttempt->value_or(0)==attempt &&
+                FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) &&
+                MatchesSessionAttachment(p.fence,session) && quote.attachmentGeneration==session.generation &&
+                _leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation);
+        }
+
+        // An exact owner observing stale local state may quarantine this
+        // phase, but a stale/foreign identity cannot block another operation.
+        bool BlockRepairEvidenceHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            if (!MatchesRepairEvidenceHeld(quote,operation,attempt,session)) return false;
+            FindKey(quote.preimage.fence.key)->state=State::Blocked;
+            return true;
+        }
+
+        // Historical terminal proof only. Keep the original local fence and
+        // lease; the durable revision has advanced but release is not armed.
+        std::optional<uint64> ReadRepairTerminalHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!e || e->state!=State::RepairTerminalHeld || !e->saveDelivery ||
                 !e->frozenRepairQuote || !e->fence || !SameFence(*e->fence,p.fence) ||
                 !operation || e->generatedRepairOperation!=operation || !attempt ||
                 !e->generatedRepairAttempt || e->generatedRepairAttempt->value_or(0)!=attempt ||
                 !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
-                !MatchesSessionAttachment(p.fence,session) ||
-                quote.attachmentGeneration!=session.generation ||
-                !resolvedAt || resolvedAt<p.prepared ||
-                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation))
+                !MatchesSessionAttachment(p.fence,session) || quote.attachmentGeneration!=session.generation ||
+                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation) ||
+                !e->repairResolvedAt || e->repairResolvedAt<p.prepared)
+                return std::nullopt;
+            return e->repairResolvedAt;
+        }
+
+        // Disposable fixture only. No runtime activation or release authority.
+        bool SubmitRepairTerminalFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session,uint64 resolvedAt)
+        {
+            if (!MatchesRepairEvidenceHeld(quote,operation,attempt,session) ||
+                !resolvedAt || resolvedAt<quote.preimage.prepared)
                 return false;
+            auto* e=FindKey(quote.preimage.fence.key);
             try
             {
                 auto tx=RepairTerminalSettlementFixtureSql::Build(quote,attempt,resolvedAt);

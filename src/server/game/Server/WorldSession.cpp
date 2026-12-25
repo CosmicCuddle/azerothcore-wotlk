@@ -1854,6 +1854,35 @@ bool WorldSession::ReconcileFrozenRepairAndSubmitEvidenceFixture(Acore::Characte
         W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration});
 }
 
+// Private owner continuation after the evidence phase. An NPC may have
+// disappeared since payment; never re-run price/interaction or repair hooks.
+// This only settles the original committed effect under its retained hold.
+bool WorldSession::SubmitFrozenRepairTerminalFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,quote.preimage.fence,player))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->MatchesRepairEvidenceHeld(quote,operation,attempt,attachment))
+        return false;
+    auto plan=quote.preimage;
+    plan.attempt=attempt;
+    auto const now=GameTime::GetGameTime().count();
+    if (!exclusiveWritersAndHooksStillVerified ||
+        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum) ||
+        now<=0 || static_cast<uint64>(now)<plan.prepared)
+    {
+        coordinator->BlockRepairEvidenceHeld(quote,operation,attempt,attachment);
+        return false;
+    }
+    // Use server time, not a client or module supplied settlement timestamp.
+    // A successful submission is not a verified outcome or permission to release.
+    return coordinator->SubmitRepairTerminalFixture(quote,operation,attempt,attachment,static_cast<uint64>(now));
+}
+
 bool WorldSession::SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
     uint64 saveId,uint32 expectedPersistedMoney,bool exclusiveWriterAndMoneyHoldVerified)
 {
