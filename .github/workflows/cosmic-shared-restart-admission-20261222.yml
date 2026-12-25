@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 41aebf7207fcaabea4fecbd5c311bed6bce2a9af
+          ref: 1d90128d084c15d360cdc3320bb1f5dac3159306
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = 41aebf7207fcaabea4fecbd5c311bed6bce2a9af
+          test "$(git -C core rev-parse HEAD)" = 1d90128d084c15d360cdc3320bb1f5dac3159306
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
