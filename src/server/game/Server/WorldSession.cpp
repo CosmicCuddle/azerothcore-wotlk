@@ -1906,7 +1906,7 @@ std::shared_ptr<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const>
 WorldSession::ReadPublishedFrozenRepairOfferFixture(uint64 request,ObjectGuid npc)
 {
     auto* player=GetPlayer();
-    if (_repairOfferStageActive || !IsAltProgressionOwnerCallback(player)) return {};
+    if (_repairOfferStageActive || IsLoggingOut() || !IsAltProgressionOwnerCallback(player)) return {};
     auto offer=_repairConfirmation.Published(request,_altOwnerAttachmentGeneration,npc.GetRawValue(),
         std::chrono::steady_clock::now());
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
@@ -1931,7 +1931,13 @@ bool WorldSession::ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc
     if (!IsAltProgressionOwnerCallback(player)) return false;
     auto confirmed=_repairConfirmation.Take(request,_altOwnerAttachmentGeneration,npc.GetRawValue(),
         std::chrono::steady_clock::now());
-    if (!confirmed || !exclusiveDrainAndQuoteVerified || HasControlledRelogSavePending()) return false;
+    if (!confirmed || !exclusiveDrainAndQuoteVerified || IsLoggingOut() || HasControlledRelogSavePending()) return false;
+    // Guard the pricing callbacks in the consumed confirmation as well as
+    // the original stage. A reentrant replacement/confirm invalidates the
+    // pending consent and interrupts the outer call before publication.
+    _repairOfferStageActive=true;
+    _repairOfferStageInterrupted=false;
+    struct ResetStage { bool& active; ~ResetStage() { active=false; } } reset{_repairOfferStageActive};
     // Single-use even on busy/refusal. Never retry the same confirmation,
     // never fall back to the ordinary charging repair path.
     return SubmitFrozenRepairQuoteFixture(*confirmed->quote,confirmed->operation,confirmed->expires,true);
@@ -1944,6 +1950,7 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!exclusiveDrainAndQuoteVerified || !coordinator ||
+        !_repairOfferStageActive || _repairOfferStageInterrupted || IsLoggingOut() ||
         std::chrono::steady_clock::now()>=expires ||
         !MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
         !coordinator->MatchesAttachedFence(quote.preimage.fence))
@@ -1958,13 +1965,14 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
         GetPlayer()!=player || !player->_repairProducerActivity.Unchanged(playerStamp))
         return false;
     auto const afterQuote=CharacterDatabase.TryObserveRepairReleasePoolIdle();
-    if (!afterQuote || *afterQuote!=*poolStamp || std::chrono::steady_clock::now()>=expires) return false;
+    if (!afterQuote || *afterQuote!=*poolStamp || _repairOfferStageInterrupted ||
+        IsLoggingOut() || std::chrono::steady_clock::now()>=expires) return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     auto reserved=coordinator->BeginFrozenRepairFixture(quote.preimage.fence.key,operation,attachment,true);
     if (!reserved) return false;
     // After reservation, refusal deliberately retains the hold. No
     // fallback to unprotected repair or change of the immutable quote.
-    if (std::chrono::steady_clock::now()>=expires ||
+    if (_repairOfferStageInterrupted || IsLoggingOut() || std::chrono::steady_clock::now()>=expires ||
         !MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
         !player->_repairProducerActivity.Unchanged(playerStamp)) return false;
     if (!coordinator->SubmitFrozenRepairFixture(quote,operation,attachment,poolStamp)) return false;
