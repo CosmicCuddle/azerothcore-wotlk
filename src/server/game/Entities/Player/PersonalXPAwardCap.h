@@ -1,4 +1,4 @@
-// CosmicCuddle - personal XP award cap, used only for a reduced ceiling.
+// CosmicCuddle - personal XP award cap and bounded legacy level loop.
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -35,6 +35,32 @@ namespace Acore::PersonalXPAwardCap
         if (double(award)>=double(std::numeric_limits<std::uint32_t>::max()))
             return std::numeric_limits<std::uint32_t>::max();
         return static_cast<std::uint32_t>(award);
+    }
+
+    // Preserve the unreduced path's existing uint32 total, initial hook
+    // level, normal level progression and remainder at the realm cap.
+    // Only malformed zero thresholds or a non-advancing grant stop early.
+    // Retain unspent XP up to the current level's last valid XP point;
+    // never repeatedly fire a vetoed GiveLevel or subtract a zero threshold.
+    template<class ReadLevel,class ReadThreshold,class GrantLevel>
+    std::uint32_t ApplyLegacyBounded(std::uint32_t remaining,std::uint32_t initialLevel,
+        std::uint32_t cap,ReadLevel level,ReadThreshold threshold,GrantLevel grant)
+    {
+        auto current=initialLevel;
+        while (current<cap)
+        {
+            auto const required=threshold();
+            if (!required) return 0;
+            if (remaining<required) break;
+            auto const before=level();
+            grant(current+1);
+            auto const after=level();
+            if (after<=before || after<=current)
+                return std::min(remaining,required-1u);
+            remaining-=required;
+            current=after;
+        }
+        return remaining;
     }
 
     // Level/threshold reads reflect the actual Player after each grant.

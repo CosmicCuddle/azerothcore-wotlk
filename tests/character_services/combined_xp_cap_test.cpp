@@ -33,5 +33,28 @@ int main()
     level=40;
     assert(Apply(0u,std::numeric_limits<U>::max(),RecruitBonus(std::numeric_limits<U>::max()),cap,getLevel,threshold,grant)==0);
     assert(level==40);
-    std::puts("PASS composed realm/trial/IP/Challenge cap never raises prior ceiling; no reduced-cap overflow or repeated veto");
+    // Existing ordinary awards retain their original remainder and grant
+    // sequence; only a veto or invalid threshold changes legacy behavior.
+    level=38;
+    unsigned grants=0;
+    auto countedGrant=[&](U target){++grants; level=target;};
+    assert(ApplyLegacyBounded(250u,38u,80u,getLevel,threshold,countedGrant)==50);
+    assert(level==40 && grants==2);
+    level=39; grants=0;
+    assert(ApplyLegacyBounded(250u,39u,40u,getLevel,threshold,countedGrant)==150);
+    assert(level==40 && grants==1);
+    level=39; grants=0;
+    auto veto=[&](U){++grants;};
+    assert(ApplyLegacyBounded(std::numeric_limits<U>::max(),39u,80u,getLevel,threshold,veto)==99);
+    assert(level==39 && grants==1);
+    grants=0;
+    assert(ApplyLegacyBounded(250u,39u,80u,getLevel,[]{return 0u;},countedGrant)==0);
+    assert(level==39 && grants==0);
+    assert(ApplyLegacyBounded(50u,39u,80u,getLevel,threshold,countedGrant)==50);
+    assert(level==39 && grants==0);
+    // The original level-selection hook still supplies the initial target.
+    level=40; grants=0;
+    assert(ApplyLegacyBounded(150u,39u,80u,getLevel,threshold,countedGrant)==99);
+    assert(level==40 && grants==1);
+    std::puts("PASS composed realm/trial/IP/Challenge cap and bounded legacy level loop; veto and zero threshold stop once");
 }

@@ -2500,22 +2500,15 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
         return;
     }
 
-    // Unreduced path retains the original legacy arithmetic and hooks.
-    uint32 nextLvlXP = GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
-    uint32 newXP = curXP + xp + bonus_xp;
-
-    while (newXP >= nextLvlXP && level < maxLevel)
-    {
-        newXP -= nextLvlXP;
-
-        if (level < maxLevel)
-            GiveLevel(level + 1);
-
-        level = GetLevel();
-        nextLvlXP = GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
-    }
-
-    SetUInt32Value(PLAYER_XP, newXP);
+    // Preserve legacy arithmetic and ordinary cap remainder. A malformed
+    // threshold or a vetoed/non-advancing level grant must not repeatedly
+    // consume the same award or run an unbounded loop.
+    uint32 const newXP = curXP + xp + bonus_xp;
+    auto const remaining=Acore::PersonalXPAwardCap::ApplyLegacyBounded(newXP,level,maxLevel,
+        [this] { return GetLevel(); },
+        [this] { return GetUInt32Value(PLAYER_NEXT_LEVEL_XP); },
+        [this](uint32 target) { GiveLevel(static_cast<uint8>(target)); });
+    SetUInt32Value(PLAYER_XP, remaining);
 }
 
 // Update player to next level
