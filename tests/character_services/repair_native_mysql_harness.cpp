@@ -1107,6 +1107,47 @@ static void ProducerOwnerCases()
     assert(c.Pump());
     assert(c.Status(84)==C::State::RepairProducerPreparing && c.Status(85)==C::State::RepairProducerPreparing);
     std::puts("PASS all-owner producer reservation blocks overlapping repair, ordinary save and purchase; no partial hold or publication");
+    using U=RepairProducerUpdateFixtureSql;
+    for (uint32 guid=86;guid<=88;++guid)
+    {
+        DurableClaimKey key{guid,guid-35,guid==86?"D5555555555555555555555555555556":guid==87?"D6666666666666666666666666666667":"D7777777777777777777777777777778"};
+        ManagedSessionAttachment session{std::make_shared<ManagedSessionToken const>(),1};
+        assert(c.BeginAdmission(key,guid+1100,Holder(guid),true,session));
+        Wait(c,guid,C::State::Ready);
+        assert(c.TakeReadySnapshot(key,session)); ++session.generation;
+        assert(c.ConfirmAttachment(key,true,true,session));
+        auto fence=c.ReadAttachedFence(guid,guid-35,session);
+        assert(fence);
+        RepairProducerUpdateFixture plan{{*fence,guid+861,1234,static_cast<uint16>(guid==87?31:30),15},guid+9200,20};
+        auto invalid=plan; invalid.after=40;
+        assert(!c.BeginRepairProducerUpdateFixture(invalid,session,true));
+        assert(c.BeginRepairProducerUpdateFixture(plan,session,true));
+        auto altered=plan; ++altered.after;
+        assert(!c.SubmitRepairProducerUpdateFixture(altered,session));
+        assert(!c.SubmitRepairProducerUpdateFixture(plan,sa));
+        assert(c.SubmitRepairProducerUpdateFixture(plan,session));
+        if (guid==86)
+        {
+            Wait(c,guid,C::State::RepairProducerHeld);
+            assert(Predicate(U::Proof(plan)));
+        }
+        else
+        {
+            // Stale original image or injected late durability failure.
+            auto end=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+            while (c.Status(guid)!=C::State::Blocked && std::chrono::steady_clock::now()<end)
+            { assert(c.Pump()); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            assert(c.Status(guid)==C::State::Blocked);
+            assert(!Predicate(U::Proof(plan)));
+            assert(Predicate(ManagedCharacterAdmissionSql::Current(*fence)));
+            assert(Predicate(Acore::StringFormat("NOT EXISTS (SELECT 1 FROM repair_producer_update_fixture WHERE operation_id={})",plan.operation)));
+            assert(Predicate(Acore::StringFormat("EXISTS (SELECT 1 FROM item_instance WHERE guid={} AND durability=30)",plan.before.item)));
+        }
+        assert(!c.SubmitRepairProducerUpdateFixture(plan,session));
+        assert(!c.BeginMoneySave(key,guid+9300));
+        assert(c.BlocksLegacyAdmission(guid-35,guid));
+    }
+    std::puts("PASS typed producer damage update exact receipt, stale preimage and late rollback, retained owner holds");
 }
 
 int main(int argc,char** argv)
