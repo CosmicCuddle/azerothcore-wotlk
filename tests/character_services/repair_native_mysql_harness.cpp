@@ -868,7 +868,52 @@ static void FrozenRepairCoordinatorCases()
     std::puts("PASS same coordinator lane exact frozen quote and generated identity, downgrade/mismatch refused, stale profile held, no effect or release");
 }
 
-static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=false,bool gmOrdering=false)
+// Hosted-only deterministic contention: the sole synchronous connection
+// owns a named gate; the first async worker owns the journal row and waits
+// in the fixture trigger; the second worker must demonstrably wait on it.
+static void WaitJournalLockPredicate(std::string const& sql)
+{
+    auto end=std::chrono::steady_clock::now()+std::chrono::seconds(4);
+    do
+    {
+        if (Predicate(sql)) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now()<end);
+    std::fprintf(stderr,"expected journal row-lock observation did not arrive\n");
+    std::abort();
+}
+static void ArmJournalRaceGate()
+{
+    assert(Predicate("GET_LOCK('cosmic_fixture_terminal_race_gate',0)=1"));
+}
+static void ReleaseJournalRaceGate()
+{
+    assert(Predicate("RELEASE_LOCK('cosmic_fixture_terminal_race_gate')=1"));
+}
+static void WaitJournalExclusiveLock(uint64 id)
+{
+    WaitJournalLockPredicate(Acore::StringFormat(
+        "EXISTS (SELECT 1 FROM performance_schema.data_locks l"
+        " WHERE l.OBJECT_SCHEMA='cosmic_repair_native_proof'"
+        " AND l.OBJECT_NAME='naxx_challenge_payment_attempt' AND l.INDEX_NAME='PRIMARY'"
+        " AND l.LOCK_TYPE='RECORD' AND l.LOCK_STATUS='GRANTED'"
+        " AND l.LOCK_MODE LIKE 'X%' AND l.LOCK_DATA='{}')",id));
+}
+static void WaitJournalContender(uint64 id)
+{
+    WaitJournalLockPredicate(Acore::StringFormat(
+        "EXISTS (SELECT 1 FROM performance_schema.data_lock_waits w"
+        " JOIN performance_schema.data_locks b ON b.ENGINE=w.ENGINE"
+        " AND b.ENGINE_LOCK_ID=w.BLOCKING_ENGINE_LOCK_ID"
+        " JOIN performance_schema.data_locks r ON r.ENGINE=w.ENGINE"
+        " AND r.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID"
+        " WHERE b.OBJECT_SCHEMA='cosmic_repair_native_proof'"
+        " AND b.OBJECT_NAME='naxx_challenge_payment_attempt' AND b.INDEX_NAME='PRIMARY'"
+        " AND b.LOCK_DATA='{}' AND b.LOCK_STATUS='GRANTED' AND b.LOCK_MODE LIKE 'X%'"
+        " AND r.LOCK_STATUS='WAITING' AND r.THREAD_ID<>b.THREAD_ID)",id));
+}
+
+static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=false,bool gmOrdering=false,bool race=false)
 {
     using Q=FrozenRepairQuoteFixtureSql;
     C c(97507);
@@ -876,7 +921,7 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
     { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
     // Synthetic reviewed outcome only: Challenge has no released GM mutation
     // command. This exercises the proposed exact open-journal CAS boundary.
-    auto humanResolve=[&](FrozenRepairQuoteFixture const& q,uint64 id)
+    auto humanTransaction=[&](FrozenRepairQuoteFixture const& q,uint64 id)
     {
         auto const& p=q.preimage;
         auto tx=CharacterDatabase.BeginTransaction();
@@ -886,8 +931,10 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
             " AND copper={} AND balance_before={} AND prepared_at={} AND resolution=0 AND open_guid={}"
             " AND resolved_at IS NULL AND reviewer_guid IS NULL AND review_note IS NULL",
             p.prepared+2,id,p.fence.key.guid,p.npc,p.cost,p.beforeMoney,p.prepared,p.fence.key.guid));
-        return commit(std::move(tx));
+        return tx;
     };
+    auto humanResolve=[&](FrozenRepairQuoteFixture const& q,uint64 id)
+    { return commit(humanTransaction(q,id)); };
     uint64 firstId=0;
     for (uint32 guid=77;guid<=81;++guid)
     {
@@ -1035,7 +1082,20 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                     assert(!c.SubmitRepairTerminalFixture(q,operation+1,*id,attached,resolvedAt));
                     assert(!c.SubmitRepairTerminalFixture(q,operation,*id+1,attached,resolvedAt));
                     assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,0));
-                    if (gmOrdering)
+                    if (race)
+                    {
+                        ArmJournalRaceGate();
+                        auto idle=WaitPoolIdleObservation();
+                        assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt,idle));
+                        WaitJournalExclusiveLock(*id);
+                        auto human=CharacterDatabase.AsyncCommitTransactionOnce(humanTransaction(q,*id));
+                        WaitJournalContender(*id);
+                        ReleaseJournalRaceGate();
+                        assert(human.m_future.get());
+                        Wait(c,guid,C::State::RepairTerminalHeld);
+                        std::puts("PASS machine-first simultaneous journal contention: observed exclusive row and distinct waiting worker, human CAS cannot replace machine");
+                    }
+                    else if (gmOrdering)
                     {
                         auto idle=WaitPoolIdleObservation();
                         assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt,idle));
@@ -1083,8 +1143,22 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                     assert(c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
                     Wait(c,guid,C::State::RepairEvidenceHeld);
                     assert(Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
-                    // Human resolution wins before the queued machine write.
-                    assert(humanResolve(q,*id));
+                    // Race branch keeps the human transaction uncommitted
+                    // while the real coordinator's machine worker waits.
+                    if (race)
+                    {
+                        ArmJournalRaceGate();
+                        auto human=CharacterDatabase.AsyncCommitTransactionOnce(humanTransaction(q,*id));
+                        WaitJournalExclusiveLock(*id);
+                        assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,q.preimage.prepared+1));
+                        WaitJournalContender(*id);
+                        ReleaseJournalRaceGate();
+                        assert(human.m_future.get());
+                        Wait(c,guid,C::State::Blocked);
+                        std::puts("PASS human-first simultaneous journal contention: observed exclusive row and distinct waiting worker, machine held without terminal reference");
+                    }
+                    else
+                        assert(humanResolve(q,*id));
                     auto humanProof=Acore::StringFormat(
                         "EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt p"
                         " JOIN repair_fixture_reconciliation e ON e.attempt_id=p.attempt_id"
@@ -1097,8 +1171,11 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                     assert(Predicate(humanProof));
                     assert(!Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
                     uint64 const resolvedAt=q.preimage.prepared+1;
-                    assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
-                    Wait(c,guid,C::State::Blocked);
+                    if (!race)
+                    {
+                        assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                        Wait(c,guid,C::State::Blocked);
+                    }
                     assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
                     assert(Predicate(humanProof));
                     assert(!Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,resolvedAt)));
@@ -1382,7 +1459,7 @@ int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm" && std::string_view(argv[2])!="--pool-publication") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm" && std::string_view(argv[2])!="--pool-publication" && std::string_view(argv[2])!="--terminal-race") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -1413,6 +1490,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--evidence-failure") FrozenRepairEffectCases(true);
         else if (std::string_view(argv[2])=="--terminal") FrozenRepairEffectCases(false,true);
         else if (std::string_view(argv[2])=="--terminal-gm") FrozenRepairEffectCases(false,true,true);
+        else if (std::string_view(argv[2])=="--terminal-race") FrozenRepairEffectCases(false,true,true,true);
         else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
         else if (std::string_view(argv[2])=="--pool-publication") PoolPublicationCases();
         else if (std::string_view(argv[2])=="--terminal-restart")
