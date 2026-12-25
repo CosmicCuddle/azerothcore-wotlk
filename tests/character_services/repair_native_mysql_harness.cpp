@@ -775,12 +775,26 @@ static void FrozenRepairCoordinatorCases()
     std::puts("PASS same coordinator lane exact frozen quote and generated identity, downgrade/mismatch refused, stale profile held, no effect or release");
 }
 
-static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=false)
+static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=false,bool gmOrdering=false)
 {
     using Q=FrozenRepairQuoteFixtureSql;
     C c(97507);
     auto commit=[](CharacterDatabaseTransaction tx)
     { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
+    // Synthetic reviewed outcome only: Challenge has no released GM mutation
+    // command. This exercises the proposed exact open-journal CAS boundary.
+    auto humanResolve=[&](FrozenRepairQuoteFixture const& q,uint64 id)
+    {
+        auto const& p=q.preimage;
+        auto tx=CharacterDatabase.BeginTransaction();
+        tx->Append(Acore::StringFormat(
+            "UPDATE naxx_challenge_payment_attempt SET resolution=2,resolved_at={},reviewer_guid=9999,review_note='fixture reviewed applied'"
+            " WHERE attempt_id={} AND guid={} AND service_kind=4 AND npc_guid={} AND offer_id=0 AND quantity=1"
+            " AND copper={} AND balance_before={} AND prepared_at={} AND resolution=0 AND open_guid={}"
+            " AND resolved_at IS NULL AND reviewer_guid IS NULL AND review_note IS NULL",
+            p.prepared+2,id,p.fence.key.guid,p.npc,p.cost,p.beforeMoney,p.prepared,p.fence.key.guid));
+        return commit(std::move(tx));
+    };
     uint64 firstId=0;
     for (uint32 guid=77;guid<=81;++guid)
     {
@@ -880,13 +894,48 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                     assert(!Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,resolvedAt+1)));
                     assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
                     std::puts("PASS terminal settlement exact readback and duplicate refusal; hold retained");
+                    if (gmOrdering)
+                    {
+                        // The later human CAS executes successfully but cannot
+                        // replace a committed machine outcome or its evidence.
+                        assert(humanResolve(q,*id));
+                        assert(Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,resolvedAt)));
+                        std::puts("PASS machine-first outcome refuses later human CAS without changing terminal proof");
+                    }
                 }
             }
             else if (guid==81)
             {
                 assert(Predicate(Q::EffectProof(q,*id)));
                 assert(c.ClaimFrozenRepairReconciliation(q,operation,*id,attached));
-                if (terminal)
+                if (gmOrdering)
+                {
+                    assert(c.FinishFrozenRepairReconciliationHeld(q,operation,*id,attached,true));
+                    assert(c.SubmitRepairEvidenceFixture(q,operation,*id,attached));
+                    Wait(c,guid,C::State::RepairEvidenceHeld);
+                    assert(Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
+                    // Human resolution wins before the queued machine write.
+                    assert(humanResolve(q,*id));
+                    auto humanProof=Acore::StringFormat(
+                        "EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt p"
+                        " JOIN repair_fixture_reconciliation e ON e.attempt_id=p.attempt_id"
+                        " JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id"
+                        " JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision"
+                        " WHERE p.attempt_id={} AND p.guid=81 AND p.resolution=2 AND p.open_guid IS NULL"
+                        " AND p.resolved_at={} AND p.reviewer_guid=9999 AND p.review_note='fixture reviewed applied'"
+                        " AND NOT EXISTS (SELECT 1 FROM repair_fixture_terminal t WHERE t.attempt_id=p.attempt_id))",
+                        *id,q.preimage.prepared+2);
+                    assert(Predicate(humanProof));
+                    assert(!Predicate(RepairReconciliationEvidenceFixtureSql::Proof(q,*id)));
+                    uint64 const resolvedAt=q.preimage.prepared+1;
+                    assert(c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                    Wait(c,guid,C::State::Blocked);
+                    assert(!c.SubmitRepairTerminalFixture(q,operation,*id,attached,resolvedAt));
+                    assert(Predicate(humanProof));
+                    assert(!Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,resolvedAt)));
+                    std::puts("PASS human-first outcome retained; machine write refused, original evidence and owner hold retained");
+                }
+                else if (terminal)
                 {
                     // This fixture deliberately fails the journal UPDATE after the
                     // terminal evidence INSERT. Preserve the original paid effect,
@@ -1018,7 +1067,7 @@ int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -1048,6 +1097,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--frozen-effect") FrozenRepairEffectCases();
         else if (std::string_view(argv[2])=="--evidence-failure") FrozenRepairEffectCases(true);
         else if (std::string_view(argv[2])=="--terminal") FrozenRepairEffectCases(false,true);
+        else if (std::string_view(argv[2])=="--terminal-gm") FrozenRepairEffectCases(false,true,true);
         else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
         else if (std::string_view(argv[2])=="--terminal-restart")
         {
