@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a034b35b58af91a5e39e08c070a6c315339abb2f
+          ref: 68ada7cf481a34d7dfd55be90c5f83d6c930a798
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = a034b35b58af91a5e39e08c070a6c315339abb2f
+          test "$(git -C core rev-parse HEAD)" = 68ada7cf481a34d7dfd55be90c5f83d6c930a798
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
@@ -174,3 +174,6 @@ jobs:
           clang++-18 -std=c++20 -Wall -Wextra -Werror -I core/src/server/game/Entities/Player \
             core/tests/character_services/managed_repair_quote_price_test.cpp -o "$RUNNER_TEMP/managed-repair-quote-price-test"
           "$RUNNER_TEMP/managed-repair-quote-price-test"
+          clang++-18 -std=c++20 -Wall -Wextra -Werror -I core/src/server/game/Server \
+            core/tests/character_services/managed_repair_confirmation_test.cpp -o "$RUNNER_TEMP/managed-repair-confirmation-test"
+          "$RUNNER_TEMP/managed-repair-confirmation-test"
