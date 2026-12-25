@@ -739,6 +739,24 @@ namespace Acore::CharacterWriteOrdering
         }
 
     private:
+        friend class ManagedCharacterCoordinator;
+        // Only the coordinator's exact, freshly verified terminal release
+        // may consume this phase. Ordinary delivery remains forbidden.
+        bool CompleteRepairTerminalDelivery(Delivery const& delivery)
+        {
+            if (!OnOwner() || _pumping || _order.State(delivery.request.ticket)!=Phase::Delivering)
+                return false;
+            auto it=_pending.find(delivery.request.ticket);
+            if (it==_pending.end() || !Matches(delivery.request,it->second)) return false;
+            auto& entry=it->second;
+            if (entry.snapshot || entry.purchasePhase!=PurchasePhase::RepairTerminal ||
+                entry.observation!=Observation::Acknowledged ||
+                entry.readbackVerified!=PurchasePhaseProof::RepairTerminalVerified ||
+                !entry.deliveryTaken || entry.verified!=ReconciledOutcome::VerifiedCommit ||
+                delivery.outcome!=ReconciledOutcome::VerifiedCommit) return false;
+            return FinishDelivery(delivery.request.ticket,entry,true);
+        }
+
         struct Entry
         {
             std::uint64_t operationId = 0;

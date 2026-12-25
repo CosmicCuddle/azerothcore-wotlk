@@ -1004,8 +1004,40 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
         assert(!c.BeginPurchase(key,operation+3000));
         assert(!c.BeginRetirement(key,operation+4000,true));
         assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
+        if (gmOrdering && guid==77)
+        {
+            auto const& p=q.preimage;
+            RepairProducerPreimageSql::Image local{p.fence,p.item,p.entry,p.maximum,p.slot};
+            assert(!c.ConfirmRepairTerminalReleaseFixture(q,operation,*id,attached,local,750,true));
+            assert(!c.BeginRepairTerminalReleaseFixture(q,operation,*id,other));
+            assert(!c.BeginRepairTerminalReleaseFixture(q,operation+1,*id,attached));
+            assert(!c.BeginRepairTerminalReleaseFixture(q,operation,*id+1,attached));
+            assert(c.BeginRepairTerminalReleaseFixture(q,operation,*id,attached));
+            assert(!c.BeginRepairTerminalReleaseFixture(q,operation,*id,attached));
+            assert(!c.ConfirmRepairTerminalReleaseFixture(q,operation,*id,attached,local,750,true));
+            Wait(c,guid,C::State::RepairTerminalReleaseReady);
+            assert(!c.ConfirmRepairTerminalReleaseFixture(q,operation,*id,other,local,750,true));
+            assert(!c.ConfirmRepairTerminalReleaseFixture(q,operation+1,*id,attached,local,750,true));
+            assert(!c.BeginMoneySave(key,operation+5000,true));
+            assert(c.ConfirmRepairTerminalReleaseFixture(q,operation,*id,attached,local,750,true));
+            assert(!c.ConfirmRepairTerminalReleaseFixture(q,operation,*id,attached,local,750,true));
+            assert(!c.BeginRepairTerminalReleaseFixture(q,operation,*id,attached));
+            assert(!c.MatchesAttachedFence(*f));
+            auto next=c.ReadAttachedFence(guid,account,attached);
+            assert(next && next->epoch==f->epoch && next->revision==f->revision+1);
+            assert(Predicate(RepairTerminalSettlementFixtureSql::Proof(q,*id,p.prepared+1)));
+            auto admitted=c.BeginMoneySave(key,operation+5000,true);
+            assert(admitted && admitted->revision==next->revision);
+            std::puts("PASS exact repair terminal release once, stale revision refused, next managed save admitted");
+        }
+        else if (gmOrdering && guid==81)
+        {
+            // Human resolution is not machine terminal evidence.
+            assert(!c.BeginRepairTerminalReleaseFixture(q,operation,*id,attached));
+            std::puts("PASS human settlement cannot release machine repair lane");
+        }
     }
-    std::puts("PASS canonical frozen effect same lane exact debit/durability/receipt, negative decision, stale profile and late failure rollback; no release");
+    std::puts("PASS canonical frozen effect same lane exact debit/durability/receipt, negative decision, stale profile and late failure rollback");
 }
 
 static void ProducerOwnerCases()

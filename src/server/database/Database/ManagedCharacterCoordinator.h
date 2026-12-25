@@ -26,7 +26,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -815,7 +815,60 @@ namespace Acore::CharacterWriteOrdering
             return e->repairResolvedAt;
         }
 
-        // Disposable fixture only. No runtime activation or release authority.
+        // Exact terminal release is deliberately separate from settlement.
+        // The original delivery, owner fence and lease remain held during
+        // the fresh independent database readback. No live caller exists.
+        bool BeginRepairTerminalReleaseFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            if (!MatchesRepairTerminalReleaseFixture(quote,operation,attempt,session,State::RepairTerminalHeld))
+                return false;
+            auto* e=FindKey(quote.preimage.fence.key);
+            try
+            {
+                auto proof=RepairTerminalSettlementFixtureSql::Proof(quote,attempt,e->repairResolvedAt)+" AND "+
+                    ManagedCharacterAdmissionSql::ClearSharedChallengeHold(quote.preimage.fence.key.guid);
+                StartProof(*e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",proof)),State::RepairTerminalReleaseProof);
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
+        // Fixture attestation only. Native owner reconciliation, independent
+        // writer exclusion and actual Player dirty-state proof are still
+        // mandatory before any live caller may use this boundary.
+        bool ConfirmRepairTerminalReleaseFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session,RepairProducerPreimageSql::Image const& localPostimage,
+            uint32 localMoney,bool ownerStateRecoveredAndExclusiveWritersVerified)
+        {
+            if (!MatchesRepairTerminalReleaseFixture(quote,operation,attempt,session,State::RepairTerminalReleaseReady))
+                return false;
+            auto const& p=quote.preimage;
+            auto const& f=p.fence;
+            auto* e=FindKey(f.key);
+            if (!ownerStateRecoveredAndExclusiveWritersVerified ||
+                !SameFence(localPostimage.owner,f) || localPostimage.item!=p.item ||
+                localPostimage.entry!=p.entry || localPostimage.slot!=p.slot ||
+                localPostimage.durability!=p.maximum || localMoney!=p.beforeMoney-p.cost ||
+                !e->proofResult || !e->proofResult->value_or(false))
+            { e->state=State::Blocked; return false; }
+            auto next=f; ++next.revision;
+            // No owner callback or new producer between local transitions.
+            // Any failed transition retains a blocked coordinator entry.
+            if (!_leases.ResolveSave({Identity(f),f.revision,operation,next.revision,
+                MutationOutcome::VerifiedCommit,true,true,true}) ||
+                !_dispatcher.CompleteRepairTerminalDelivery(*e->saveDelivery))
+            { e->state=State::Blocked; return false; }
+            e->fence=std::move(next);
+            e->frozenRepairQuote.reset(); e->repairFixture.reset(); e->generatedRepairAttempt.reset();
+            e->generatedRepairOperation=0; e->repairResolvedAt=0;
+            e->saveDelivery.reset(); e->proofResult.reset(); e->purchaseProofResult.reset();
+            e->ticket=0;
+            e->state=State::Attached;
+            return true;
+        }
+
+        // Disposable fixture only. No runtime activation or automatic release.
         bool SubmitRepairTerminalFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
             ManagedSessionAttachment const& session,uint64 resolvedAt)
         {
@@ -1154,6 +1207,25 @@ namespace Acore::CharacterWriteOrdering
         {
             auto const* e=Find(key.guid);
             return e && SameKey(e->key,key)?const_cast<Entry*>(e):nullptr;
+        }
+
+        bool MatchesRepairTerminalReleaseFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session,State expected)
+        {
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!e || e->state!=expected || !e->saveDelivery || !e->frozenRepairQuote ||
+                !e->fence || !SameFence(*e->fence,p.fence) || !operation ||
+                e->generatedRepairOperation!=operation || !attempt || !e->generatedRepairAttempt ||
+                e->generatedRepairAttempt->value_or(0)!=attempt ||
+                !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
+                !MatchesSessionAttachment(p.fence,session) || quote.attachmentGeneration!=session.generation ||
+                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation) ||
+                !e->repairResolvedAt || e->repairResolvedAt<p.prepared) return false;
+            auto const& d=*e->saveDelivery;
+            return d.request.ticket==e->ticket && d.request.operationId==operation &&
+                d.request.purchasePhase==PurchasePhase::RepairTerminal && !d.request.snapshot &&
+                d.request.observation==Observation::Acknowledged && d.outcome==ReconciledOutcome::VerifiedCommit;
         }
 
         bool MatchesRepairProducerReleaseFixture(RepairProducerUpdateFixture const& plan,
@@ -1503,6 +1575,10 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
                     e.state=e.saveDelivery?State::RepairTerminalHeld:State::Blocked;
+                    return;
+                case State::RepairTerminalReleaseProof:
+                    if (!PollProof(e)) return;
+                    e.state=State::RepairTerminalReleaseReady;
                     return;
                 case State::RepairIntentEffectProof:
                     if (!request || !e.purchaseProofResult || !e.purchaseProofResult->has_value()) return;
