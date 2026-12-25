@@ -5,6 +5,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <optional>
 
 namespace Acore::CharacterWriteOrdering
 {
@@ -31,6 +32,17 @@ namespace Acore::CharacterWriteOrdering
                 if (_state.compare_exchange_weak(state,state+1))
                     return LegacyScope(this);
             return LegacyScope(nullptr);
+        }
+
+        // Explicit admission result for reviewed direct repair callers.
+        // nullopt means not admitted; a present zero is the original
+        // repair return value, NOT proof that an item was repaired.
+        template<class Repair>
+        [[nodiscard]] std::optional<std::uint32_t> TryRunLegacyRepair(Repair repair)
+        {
+            auto scope=TryEnterLegacy();
+            if (!scope) return std::nullopt;
+            return repair();
         }
 
         // Owner-context only. These do not authorize a managed transaction.

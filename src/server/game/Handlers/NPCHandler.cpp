@@ -797,12 +797,13 @@ void WorldSession::HandleRepairItemOpcode(WorldPacket& recvData)
         LOG_DEBUG("network", "ITEM: Repair item, item {}, npc {}", itemGUID.ToString(), npcGUID.ToString());
 
         Item* item = _player->GetItemByGuid(itemGUID);
-        if (item)
-            _player->DurabilityRepair(item->GetPos(), true, discountMod, guildBank);
+        if (item && !_player->TryDurabilityRepair(item->GetPos(), true, discountMod, guildBank))
+            _player->SendSystemMessage("Repair could not be admitted. No new repair was charged.");
     }
     else
     {
         LOG_DEBUG("network", "ITEM: Repair all items, npc {}", npcGUID.ToString());
-        _player->DurabilityRepairAll(true, discountMod, guildBank);
+        if (!_player->TryDurabilityRepairAll(true, discountMod, guildBank))
+            _player->SendSystemMessage("Repair could not be admitted. No new repair was charged.");
     }
 }

@@ -2138,6 +2138,10 @@ public:
     void DurabilityPointLossForEquipSlot(EquipmentSlots slot);
     uint32 DurabilityRepairAll(bool cost, float discountMod, bool guildBank);
     uint32 DurabilityRepair(uint16 pos, bool cost, float discountMod, bool guildBank);
+    // Explicit admission, not a success or exact payment receipt. Callers
+    // must handle nullopt before any irreversible companion effect.
+    [[nodiscard]] std::optional<uint32> TryDurabilityRepair(uint16 pos, bool cost, float discountMod, bool guildBank);
+    [[nodiscard]] std::optional<uint32> TryDurabilityRepairAll(bool cost, float discountMod, bool guildBank);
 
     void UpdateMirrorTimers();
     void StopMirrorTimers()

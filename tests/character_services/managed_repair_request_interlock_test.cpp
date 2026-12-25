@@ -18,6 +18,9 @@ int main()
     }
     assert(gate.TryHold(11,2));
     assert(gate.Matches(11,2));
+    unsigned calls=0;
+    auto freeRepair=[&]()->std::uint32_t { ++calls; return 0; };
+    assert(!gate.TryRunLegacyRepair(freeRepair) && calls==0);
     assert(!gate.TryHold(12,2));
     assert(!gate.Release(12,2));
     assert(!gate.Release(11,3));
@@ -26,6 +29,18 @@ int main()
     { auto independent=other.TryEnterLegacy(); assert(independent); }
     assert(gate.Release(11,2));
     assert(!gate.Release(11,2));
+    auto freeResult=gate.TryRunLegacyRepair(freeRepair);
+    assert(freeResult.has_value() && *freeResult==0 && calls==1);
+    auto batch=gate.TryRunLegacyRepair([&]()->std::uint32_t {
+        assert(!gate.TryHold(14,2)); // entire batch admitted
+        ++calls;
+        return 123;
+    });
+    assert(batch && *batch==123 && calls==2);
+    try { (void)gate.TryRunLegacyRepair([]()->std::uint32_t { throw 1; }); }
+    catch (int) {}
+    assert(gate.TryHold(15,2));
+    assert(gate.Release(15,2));
     std::atomic<bool> entered=false,finish=false;
     std::thread active([&]{
         auto scope=gate.TryEnterLegacy();
