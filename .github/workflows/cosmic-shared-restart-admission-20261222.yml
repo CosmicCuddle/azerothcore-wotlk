@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 853ef83cfda62fd24ff10638e15bd2c9a62997cb
+          ref: 80542dba0e073435b2fe0b565b9df2c303314856
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -96,12 +96,12 @@ jobs:
           ref: 01879fc14136eb7e922d80d90ce9cf7916038b7a
           path: pb
           persist-credentials: false
-      - name: Check native Player and session reconciliation syntax only
+      - name: Check isolated combined scripting hook interface syntax only
         shell: bash
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = 853ef83cfda62fd24ff10638e15bd2c9a62997cb
+          test "$(git -C core rev-parse HEAD)" = 80542dba0e073435b2fe0b565b9df2c303314856
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
@@ -141,7 +141,8 @@ jobs:
           sources=["src/server/game/Entities/Player/PlayerStorage.cpp",
                    "src/server/game/Server/WorldSession.cpp",
                    "src/server/game/Entities/Player/Player.cpp",
-                   "src/server/game/Entities/Item/Item.cpp"]
+                   "src/server/game/Entities/Item/Item.cpp",
+                   "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp"]
           def check(relative):
               matches=[e for e in entries if pathlib.Path(e["file"]).resolve()==(root/relative).resolve()]
               assert len(matches)==1,(relative,len(matches))
