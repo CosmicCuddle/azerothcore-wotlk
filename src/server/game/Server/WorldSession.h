@@ -35,6 +35,7 @@
 #include "CharacterLoadLease.h"
 #include "ManagedSessionAttachment.h"
 #include "ControlledRelogOffer.h"
+#include "ManagedRepairConfirmation.h"
 #include "Packet.h"
 #include "SharedDefines.h"
 #include "World.h"
@@ -1371,8 +1372,14 @@ private:
         uint64 localIdentity);
     bool MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 localIdentity);
+    // Private, dormant server-only offer boundary. The caller must supply
+    // an authoritative immutable profile and server operation candidate.
+    uint64 StageFrozenRepairConfirmationFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture quote,
+        uint64 operation,bool exclusiveProfileAndHooksVerified);
+    bool ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc,bool exclusiveDrainAndQuoteVerified);
+    Acore::CharacterWriteOrdering::ManagedRepairConfirmation<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture> _repairConfirmation;
     bool SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
-        uint64 operation,bool exclusiveDrainAndQuoteVerified);
+        uint64 operation,std::chrono::steady_clock::time_point expires,bool exclusiveDrainAndQuoteVerified);
     bool DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,uint64 attempt,bool exclusiveWritersAndQuoteStillVerified);
     bool ReconcileFrozenRepairAndSubmitEvidenceFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
@@ -1385,6 +1392,7 @@ private:
     {
         uint64 operation=0,generation=0,playerStamp=0,poolStamp=0,attempt=0;
         RepairObservedPhase phase=RepairObservedPhase::None;
+        std::chrono::steady_clock::time_point confirmationExpires{};
     };
     RepairLifecycleObservation _repairLifecycleObservation;
     // Value-only observation identity, never a writer permit.

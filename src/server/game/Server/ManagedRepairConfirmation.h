@@ -1,0 +1,66 @@
+// CosmicCuddle - dormant, owner-context, value-only single repair offer.
+// This is consent state, not a writer permit or a durable operation ID.
+#pragma once
+#include <chrono>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <utility>
+
+namespace Acore::CharacterWriteOrdering
+{
+    template<class Quote>
+    class ManagedRepairConfirmation
+    {
+    public:
+        using Clock=std::chrono::steady_clock;
+        // Proposed bounded fixture expiry; no live UI/config activation.
+        static constexpr auto Lifetime=std::chrono::seconds(30);
+        struct Offer
+        {
+            std::shared_ptr<Quote const> quote;
+            std::uint64_t operation;
+            Clock::time_point expires;
+        };
+
+        void Clear() { _pending.reset(); } // never reset the request sequence
+
+        std::uint64_t Stage(Quote quote,std::uint64_t operation,Clock::time_point now)
+        {
+            Clear();
+            if (!operation || quote.request || !quote.attachmentGeneration ||
+                !quote.preimage.npc || _sequence==std::numeric_limits<std::uint64_t>::max())
+                return 0;
+            quote.request=++_sequence;
+            auto const request=quote.request;
+            _pending=Offer{std::make_shared<Quote const>(std::move(quote)),operation,now+Lifetime};
+            return request;
+        }
+
+        std::optional<Offer> Take(std::uint64_t request,std::uint64_t generation,
+            std::uint64_t npc,Clock::time_point now)
+        {
+            if (!_pending) return std::nullopt;
+            if (now>=_pending->expires) { Clear(); return std::nullopt; }
+            auto const& quote=*_pending->quote;
+            if (!request || quote.request!=request || quote.attachmentGeneration!=generation ||
+                quote.preimage.npc!=npc)
+                return std::nullopt;
+            auto result=std::move(_pending);
+            Clear(); // consume BEFORE any native validation/SQL/callback
+            return result;
+        }
+
+        // Owner-only preview for stage validation/display. Never a second
+        // consumption path. The caller must not retain it as authority.
+        std::shared_ptr<Quote const> Preview(std::uint64_t request) const
+        {
+            return _pending && _pending->quote->request==request?_pending->quote:nullptr;
+        }
+
+    private:
+        std::uint64_t _sequence=0;
+        std::optional<Offer> _pending;
+    };
+}

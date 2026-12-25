@@ -1522,6 +1522,7 @@ void WorldSession::SetPlayer(Player* player)
         _exclusiveReferenceChoice={};
         _defaultReferenceChecked=false;
         ClearControlledRelogOffer();
+        _repairConfirmation.Clear();
         _controlledQuoteEpoch=0;
         if (!(_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !player))
             CancelControlledRelogSave();
@@ -1783,13 +1784,59 @@ bool WorldSession::MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::
         finalCopper,p.cost,player->GetMoney(),cap);
 }
 
+uint64 WorldSession::StageFrozenRepairConfirmationFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture quote,
+    uint64 operation,bool exclusiveProfileAndHooksVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveProfileAndHooksVerified || !operation || quote.request || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,quote.preimage.fence,player) ||
+        !coordinator->MatchesAttachedFence(quote.preimage.fence) || HasControlledRelogSavePending() ||
+        quote.attachmentGeneration!=_altOwnerAttachmentGeneration)
+        return 0;
+    auto const now=GameTime::GetGameTime().count();
+    if (now<=0) return 0;
+    quote.preimage.prepared=static_cast<uint64>(now);
+    // No charge or reservation at offer stage. Validate exact price and
+    // local owner context before the request can be presented to a player.
+    auto const playerStamp=player->_repairProducerActivity.Arm();
+    auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!poolStamp || !player->_repairProducerActivity.Unchanged(playerStamp)) return 0;
+    auto const request=_repairConfirmation.Stage(std::move(quote),operation,std::chrono::steady_clock::now());
+    auto const staged=_repairConfirmation.Preview(request);
+    if (!staged || !MatchesFrozenRepairQuotePrice(*staged,request) || GetPlayer()!=player ||
+        !player->_repairProducerActivity.Unchanged(playerStamp))
+    { _repairConfirmation.Clear(); return 0; }
+    auto const after=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!after || *after!=*poolStamp || _repairConfirmation.Preview(request)!=staged ||
+        !coordinator->MatchesAttachedFence(staged->preimage.fence))
+    { _repairConfirmation.Clear(); return 0; }
+    return request;
+}
+
+bool WorldSession::ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc,bool exclusiveDrainAndQuoteVerified)
+{
+    // The future validated native UI caller supplies only the selected
+    // request and sender. No client-supplied price, profile or operation.
+    auto* player=GetPlayer();
+    if (!IsAltProgressionOwnerCallback(player)) return false;
+    auto confirmed=_repairConfirmation.Take(request,_altOwnerAttachmentGeneration,npc.GetRawValue(),
+        std::chrono::steady_clock::now());
+    if (!confirmed || !exclusiveDrainAndQuoteVerified || HasControlledRelogSavePending()) return false;
+    // Single-use even on busy/refusal. Never retry the same confirmation,
+    // never fall back to the ordinary charging repair path.
+    return SubmitFrozenRepairQuoteFixture(*confirmed->quote,confirmed->operation,confirmed->expires,true);
+}
+
 bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
-    uint64 operation,bool exclusiveDrainAndQuoteVerified)
+    uint64 operation,std::chrono::steady_clock::time_point expires,bool exclusiveDrainAndQuoteVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!exclusiveDrainAndQuoteVerified || !coordinator ||
+        std::chrono::steady_clock::now()>=expires ||
         !MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
         !coordinator->MatchesAttachedFence(quote.preimage.fence))
         return false;
@@ -1803,16 +1850,17 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
         GetPlayer()!=player || !player->_repairProducerActivity.Unchanged(playerStamp))
         return false;
     auto const afterQuote=CharacterDatabase.TryObserveRepairReleasePoolIdle();
-    if (!afterQuote || *afterQuote!=*poolStamp) return false;
+    if (!afterQuote || *afterQuote!=*poolStamp || std::chrono::steady_clock::now()>=expires) return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     auto reserved=coordinator->BeginFrozenRepairFixture(quote.preimage.fence.key,operation,attachment,true);
     if (!reserved) return false;
     // After reservation, refusal deliberately retains the hold. No
     // fallback to unprotected repair or change of the immutable quote.
-    if (!MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
+    if (std::chrono::steady_clock::now()>=expires ||
+        !MatchesFrozenRepairQuoteLocalContext(quote,operation) ||
         !player->_repairProducerActivity.Unchanged(playerStamp)) return false;
     if (!coordinator->SubmitFrozenRepairFixture(quote,operation,attachment,poolStamp)) return false;
-    _repairLifecycleObservation={operation,attachment.generation,playerStamp,*poolStamp,0,RepairObservedPhase::Reservation};
+    _repairLifecycleObservation={operation,attachment.generation,playerStamp,*poolStamp,0,RepairObservedPhase::Reservation,expires};
     return true;
 }
 
@@ -1831,6 +1879,7 @@ bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     // across an intervening observed producer. Busy only defers observation.
     auto const observation=_repairLifecycleObservation;
     bool const localValid=exclusiveWritersAndQuoteStillVerified &&
+        std::chrono::steady_clock::now()<observation.confirmationExpires &&
         observation.operation==operation && observation.generation==attachment.generation &&
         observation.phase==RepairObservedPhase::Reservation && !observation.attempt &&
         observation.poolStamp && observation.poolStamp<std::numeric_limits<uint64>::max()-10 &&
@@ -1850,7 +1899,8 @@ bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     bool const valid=*poolStamp==observation.poolStamp+2 &&
         player->_repairProducerActivity.Unchanged(observation.playerStamp) &&
         MatchesFrozenRepairQuotePrice(quote,attempt) && GetPlayer()==player &&
-        player->_repairProducerActivity.Unchanged(observation.playerStamp);
+        player->_repairProducerActivity.Unchanged(observation.playerStamp) &&
+        std::chrono::steady_clock::now()<observation.confirmationExpires;
     _repairLifecycleObservation={};
     // The pool atomically checks this same stamp at effect publication.
     // A refusal leaves the original operation held; no legacy fallback.
