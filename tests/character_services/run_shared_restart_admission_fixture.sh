@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = a6228056b502854c1c2a13eae0c41a98b408a9b7
+test "$(git -C core rev-parse HEAD)" = dd1ebcf70623c11bc5133ff9a9dfae0803898716
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -483,11 +483,24 @@ effect_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 effect_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
 mysql_root "$db" < core/tests/character_services/repair_reconciliation_evidence_fixture.sql
 mysql_root "$db" < core/tests/character_services/repair_terminal_settlement_fixture.sql
+mysql_root "$db" <<'SQL'
+DELIMITER //
+CREATE TRIGGER fixture_terminal_journal_failure BEFORE UPDATE ON naxx_challenge_payment_attempt FOR EACH ROW
+BEGIN
+    IF OLD.guid=81 AND OLD.resolution=0 AND NEW.resolution=4 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture terminal journal late failure';
+    END IF;
+END//
+DELIMITER ;
+SQL
 timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --terminal || { diagnostic; exit 1; }
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal')" = 1
-test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 2
 test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal t JOIN repair_fixture_reconciliation e ON e.attempt_id=t.evidence_attempt JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=t.attempt_id AND p.guid=e.guid WHERE e.guid=77 AND p.resolution=4 AND p.open_guid IS NULL AND p.reviewer_guid IS NULL AND p.review_note IS NULL AND p.resolved_at=t.resolved_at AND t.resolved_at=p.prepared_at+1')" = 1
 echo 'PASS independent terminal evidence and retained owner hold'
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation e JOIN repair_fixture_receipt r ON r.attempt_id=e.attempt_id JOIN cosmic_character_owner_active o ON o.guid=e.guid AND o.account_id=e.account_id AND o.epoch=e.epoch AND o.revision=e.settled_revision JOIN naxx_challenge_payment_attempt p ON p.attempt_id=e.attempt_id AND p.guid=e.guid WHERE e.guid=81 AND e.account_id=46 AND p.resolution=0 AND p.open_guid=e.guid AND p.resolved_at IS NULL AND p.reviewer_guid IS NULL AND p.review_note IS NULL AND NOT EXISTS (SELECT 1 FROM repair_fixture_terminal t WHERE t.attempt_id=e.attempt_id)')" = 1
+test "$(mysql_root -N -B -e "SELECT COUNT(*) FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO=1644 AND MESSAGE_TEXT='fixture terminal journal late failure'")" != 0
+echo 'PASS independent terminal rollback retained committed effect, reconciliation, open journal and owner hold'
 terminal_before="$(snapshot 'SELECT * FROM repair_fixture_terminal ORDER BY attempt_id')"
 evidence_before="$(snapshot 'SELECT * FROM repair_fixture_reconciliation ORDER BY attempt_id')"
 owners_before="$(snapshot 'SELECT * FROM cosmic_character_owner_active ORDER BY guid')"
