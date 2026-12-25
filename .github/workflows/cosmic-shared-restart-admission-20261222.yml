@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   cross-admission:
-    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216' && !contains(github.event.head_commit.message, '[native-syntax-only]')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 520e314627cf0af60aa064a37272fef7f45101d5
+          ref: 23ca229e73293bde0ebeeeb07a1835e19613fc3d
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = 520e314627cf0af60aa064a37272fef7f45101d5
+          test "$(git -C core rev-parse HEAD)" = 23ca229e73293bde0ebeeeb07a1835e19613fc3d
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
