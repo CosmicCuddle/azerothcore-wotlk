@@ -950,6 +950,36 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
         Wait(c,guid,C::State::Ready);
         assert(c.TakeReadySnapshot(key,initial));
         assert(c.ConfirmAttachment(key,true,true,attached));
+        if (gmOrdering && guid==77)
+        {
+            uint64 const cancelOperation=operation+10000;
+            auto original=c.BeginFrozenRepairFixture(key,cancelOperation,attached,true);
+            assert(original && original->revision==1);
+            FrozenRepairQuoteFixture cancelled{{*original,0,999,20,guid+860,1234,1000,250,0,100,15},
+                cancelOperation+100,attached.generation,1,123,0,0,2,1,0,{4,5,6,7,8,9,10},{}};
+            assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,attached,true));
+            assert(!c.BeginUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation+1,attached));
+            assert(!c.BeginUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,other));
+            auto idle=WaitPoolIdleObservation();
+            assert(c.BeginUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,attached));
+            assert(!c.SubmitFrozenRepairFixture(cancelled,cancelOperation,attached));
+            assert(!c.BeginUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,attached));
+            assert(!c.BeginMoneySave(key,cancelOperation+1,true));
+            Wait(c,guid,C::State::FrozenRepairUnpublishedReady);
+            assert(WaitPoolIdleObservation()==idle+1);
+            auto wrong=cancelled; ++wrong.request;
+            assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(wrong,cancelOperation,attached,true));
+            assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,other,true));
+            assert(c.ConfirmUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,attached,true));
+            assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,attached,true));
+            assert(!c.SubmitFrozenRepairFixture(cancelled,cancelOperation,attached));
+            auto unchanged=c.ReadAttachedFence(guid,account,attached);
+            assert(unchanged && unchanged->epoch==original->epoch && unchanged->revision==original->revision);
+            assert(Predicate(S::ExactImage(cancelled.preimage,false)+" AND "+
+                ManagedCharacterAdmissionSql::Current(*original)+" AND "+
+                ManagedCharacterAdmissionSql::ClearSharedChallengeHold(guid)));
+            std::puts("PASS never-submitted repair preparation cancellation after fresh proof; unchanged revision, no debit, successor admitted");
+        }
         auto f=c.BeginFrozenRepairFixture(key,operation,attached,true);
         assert(f && f->revision==1);
         FrozenRepairQuoteFixture q{{*f,0,999,20,guid+860,1234,1000,250,0,100,15},
@@ -971,6 +1001,8 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
         }
         auto id=c.ReadFrozenRepairAttemptHeld(q,operation,attached);
         assert(id && *id!=operation && Q::ReadBound(q,true)==id);
+        assert(!c.BeginUnpublishedFrozenRepairCancellationFixture(q,operation,attached));
+        assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(q,operation,attached,true));
         assert(!c.DecideFrozenRepairFixture(q,operation+1,*id,attached,true));
         assert(!c.DecideFrozenRepairFixture(q,operation,operation,attached,true));
         assert(!c.DecideFrozenRepairFixture(q,operation,*id,other,true));

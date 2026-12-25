@@ -389,6 +389,19 @@ namespace Acore::CharacterWriteOrdering
         bool Drained() const { return OnOwner() && _leases.empty(); }
 
     private:
+        friend class ManagedCharacterCoordinator;
+        // The coordinator alone proves the original dispatcher permit was
+        // never submitted, the durable owner/preimage is unchanged and no
+        // local mutation occurred. This is NOT a durable no-effect result.
+        // The original revision stays unchanged.
+        bool CancelUnpublishedRepairHold(SessionIdentity id,std::uint64_t fence,std::uint64_t operation)
+        {
+            if (!HasOrdinarySaveHold(id,fence,operation)) return false;
+            auto* entry=Match(id);
+            entry->saveId=0;
+            return true;
+        }
+
         struct Entry
         {
             SessionIdentity identity;

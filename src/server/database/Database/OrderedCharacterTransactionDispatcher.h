@@ -757,6 +757,24 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         friend class ManagedCharacterCoordinator;
+        // Only the ORIGINAL repair preparation (before any publication
+        // or phase transition). Never cancel a refused/uncertain future.
+        bool MatchesUnpublishedRepairPreparation(PreparationPermit const& permit)
+        {
+            auto* entry=MatchPreparation(permit);
+            return entry && permit.generation==1 && permit.purchasePhase==PurchasePhase::RepairReservation &&
+                entry->observation==Observation::Waiting && !entry->future.valid() &&
+                !entry->builder && !entry->readbackPoll && !entry->readbackVerified &&
+                !entry->effectAttempted && !entry->verified && !entry->deliveryTaken;
+        }
+        bool CancelUnpublishedRepairPreparation(PreparationPermit const& permit)
+        {
+            if (!MatchesUnpublishedRepairPreparation(permit) ||
+                !_order.CancelNeverSubmittedPreparation(permit.ticket)) return false;
+            _pending.erase(permit.ticket);
+            return true;
+        }
+
         // Only the coordinator's exact, freshly verified terminal release
         // may consume this phase. Ordinary delivery remains forbidden.
         bool CompleteRepairTerminalDelivery(Delivery const& delivery)

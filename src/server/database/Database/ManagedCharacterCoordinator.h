@@ -26,7 +26,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -608,6 +608,73 @@ namespace Acore::CharacterWriteOrdering
             if (!fence) return std::nullopt;
             FindKey(key)->state=State::FrozenRepairPreparing;
             return fence;
+        }
+
+        // Cancellation of a LOCAL preparation only. The original SQL
+        // transaction must never have been submitted. No timer, uncertain
+        // ack, reserved journal or committed effect may enter this path.
+        bool BeginUnpublishedFrozenRepairCancellationFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,
+            ManagedSessionAttachment const& session)
+        {
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!e || e->state!=State::FrozenRepairPreparing || !e->fence || !e->savePermit ||
+                e->frozenRepairQuote || e->repairFixture || e->generatedRepairAttempt || e->saveDelivery ||
+                !operation || e->generatedRepairOperation!=operation ||
+                e->savePermit->operationId!=operation || e->savePermit->ticket!=e->ticket ||
+                !SameFence(*e->fence,p.fence) || !MatchesSessionAttachment(p.fence,session) ||
+                quote.attachmentGeneration!=session.generation ||
+                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation) ||
+                !_dispatcher.MatchesUnpublishedRepairPreparation(*e->savePermit) ||
+                !FrozenRepairQuoteFixtureSql::Valid(quote)) return false;
+            try
+            {
+                auto proof=ManagedCharacterAdmissionSql::Current(p.fence)+" AND "+
+                    ManagedRepairFixtureSql::ExactImage(p,false)+" AND "+
+                    ManagedRepairFixtureSql::ClearPurchase(p)+" AND "+
+                    ManagedCharacterAdmissionSql::ClearSharedChallengeHold(p.fence.key.guid);
+                e->frozenRepairQuote=quote;
+                StartProof(*e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",proof)),
+                    State::FrozenRepairUnpublishedProof);
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
+        // Dormant fixture-only confirmation. A future native caller must
+        // also prove actual unchanged local owner state and continued
+        // exclusion across the readback and completion, not infer these
+        // from the fresh SQL result or from an expired offer.
+        bool ConfirmUnpublishedFrozenRepairCancellationFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,
+            ManagedSessionAttachment const& session,bool unchangedOwnerAndExclusiveWritersVerified)
+        {
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!e || e->state!=State::FrozenRepairUnpublishedReady || !e->fence || !e->savePermit ||
+                !e->frozenRepairQuote || e->repairFixture || e->generatedRepairAttempt || e->saveDelivery ||
+                !operation || e->generatedRepairOperation!=operation ||
+                e->savePermit->operationId!=operation || e->savePermit->ticket!=e->ticket ||
+                !SameFence(*e->fence,p.fence) || !MatchesSessionAttachment(p.fence,session) ||
+                quote.attachmentGeneration!=session.generation ||
+                !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
+                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation) ||
+                !_dispatcher.MatchesUnpublishedRepairPreparation(*e->savePermit)) return false;
+            if (!unchangedOwnerAndExclusiveWritersVerified ||
+                !e->proofResult || !e->proofResult->value_or(false))
+            { e->state=State::Blocked; return false; }
+            // Local-only transitions with no callbacks or SQL. No durable
+            // revision increment, no journal mutation and no payment retry.
+            if (!_dispatcher.CancelUnpublishedRepairPreparation(*e->savePermit) ||
+                !_leases.CancelUnpublishedRepairHold(Identity(p.fence),p.fence.revision,operation))
+            { e->state=State::Blocked; return false; }
+            e->savePermit.reset();
+            e->frozenRepairQuote.reset();
+            e->proofResult.reset();
+            e->generatedRepairOperation=0;
+            e->durableRepairIntent=false;
+            e->ticket=0;
+            e->state=State::Attached;
+            return true;
         }
 
         bool SubmitFrozenRepairFixture(FrozenRepairQuoteFixture quote,uint64 operation,ManagedSessionAttachment const& session,
@@ -1614,6 +1681,10 @@ namespace Acore::CharacterWriteOrdering
                     { e.state=State::Blocked; return; }
                     e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
                     e.state=e.saveDelivery?State::RepairTerminalHeld:State::Blocked;
+                    return;
+                case State::FrozenRepairUnpublishedProof:
+                    if (!PollProof(e)) return;
+                    e.state=State::FrozenRepairUnpublishedReady;
                     return;
                 case State::RepairTerminalReleaseProof:
                     if (!PollProof(e)) return;

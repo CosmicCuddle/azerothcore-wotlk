@@ -213,6 +213,20 @@ namespace Acore::CharacterWriteOrdering
         }
 
     private:
+        template<class Pool> friend class TransactionDispatcher;
+        // Running means reserved by the dispatcher, not necessarily SQL
+        // submitted. Only its exact never-submitted preparation check may
+        // use this path. No recovery/uncertain/delivering ticket is erased.
+        bool CancelNeverSubmittedPreparation(Ticket ticket)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it=_entries.find(ticket);
+            if (it==_entries.end() || it->second.phase!=Phase::Running || it->second.outcome)
+                return false;
+            _entries.erase(it);
+            return true;
+        }
+
         struct Entry
         {
             Keys keys;
