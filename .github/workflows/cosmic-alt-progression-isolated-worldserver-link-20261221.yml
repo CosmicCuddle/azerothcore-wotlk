@@ -15,8 +15,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
-      PIN_CORE: 527175e6a95668fe18000e3592c0c0606a7aec53
-      PIN_IP: 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
+      PIN_CORE: 853ef83cfda62fd24ff10638e15bd2c9a62997cb
+      PIN_IP: 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
       PIN_CS: e152c2b02b0b4edb15943215d74aa870deee6ecc
       PIN_PB: 01879fc14136eb7e922d80d90ce9cf7916038b7a
     steps:
@@ -30,14 +30,14 @@ jobs:
       - name: Checkout exact Core
         uses: actions/checkout@v4
         with:
-          ref: 527175e6a95668fe18000e3592c0c0606a7aec53
+          ref: 853ef83cfda62fd24ff10638e15bd2c9a62997cb
           path: core
           persist-credentials: false
       - name: Checkout exact Individual Progression
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
-          ref: 0fc398c3a349230bde5e261f1e9ae79cdb77d7d1
+          ref: 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           path: ip
           persist-credentials: false
       - name: Checkout exact Character Services
@@ -73,8 +73,22 @@ jobs:
           codec=core/src/server/game/Entities/Player/AltProgressionCodec
           cmp "$codec/IndividualProgressionForwardBaseline.h" ip/src/IndividualProgressionForwardBaseline.h
           cmp "$codec/IndividualProgressionReceiptPolicy.h" ip/src/IndividualProgressionReceiptPolicy.h
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build make gcc g++ clang-18 lld-18 binutils file libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev
+          packages=(cmake ninja-build make gcc g++ clang-18 lld-18 binutils file libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-all-dev libjemalloc-dev zlib1g-dev)
+          missing=()
+          for package in "${packages[@]}"; do
+            if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo timeout 120 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update
+            sudo apt-get -s --no-install-recommends --no-upgrade install "${missing[@]}" | tee "$RUNNER_TEMP/link-dependency-plan.txt"
+            if grep -Eq '^Inst (mysql-server|mysql-client|libmysqlclient|libssl|openssl)([^ ]*) \[' "$RUNNER_TEMP/link-dependency-plan.txt"; then
+              echo 'Refusing unrelated installed database/TLS package upgrades' >&2
+              exit 1
+            fi
+            sudo timeout 300 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y --no-install-recommends --no-upgrade "${missing[@]}"
+          fi
           clang++-18 --version
           free -h
           df -h "$RUNNER_TEMP"
@@ -130,6 +144,9 @@ jobs:
                   pb_enabled.add(f)
           for rel in (
               "src/server/game/Entities/Player/PlayerStorage.cpp",
+              "src/server/database/Database/DatabaseWorkerPool.cpp",
+              "src/server/game/Entities/Item/Item.cpp",
+              "src/server/game/Server/WorldSession.cpp",
               "src/server/game/Handlers/QuestHandler.cpp",
               "src/server/game/Entities/Player/KillRewarder.cpp",
               "src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_cthun.cpp",
