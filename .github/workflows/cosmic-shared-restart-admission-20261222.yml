@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 184608beb62469b89ddd1e02657dac4d81d16de9
+          ref: a034b35b58af91a5e39e08c070a6c315339abb2f
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = 184608beb62469b89ddd1e02657dac4d81d16de9
+          test "$(git -C core rev-parse HEAD)" = a034b35b58af91a5e39e08c070a6c315339abb2f
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
@@ -171,3 +171,6 @@ jobs:
           clang++-18 -std=c++20 -Wall -Wextra -Werror -I core/src/server/game/Entities/Player \
             core/tests/character_services/combined_xp_cap_test.cpp -o "$RUNNER_TEMP/combined-xp-cap-test"
           "$RUNNER_TEMP/combined-xp-cap-test"
+          clang++-18 -std=c++20 -Wall -Wextra -Werror -I core/src/server/game/Entities/Player \
+            core/tests/character_services/managed_repair_quote_price_test.cpp -o "$RUNNER_TEMP/managed-repair-quote-price-test"
+          "$RUNNER_TEMP/managed-repair-quote-price-test"
