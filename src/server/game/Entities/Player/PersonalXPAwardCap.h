@@ -6,6 +6,18 @@
 
 namespace Acore::PersonalXPAwardCap
 {
+    // Compose two independent award ceilings without letting a later hook
+    // raise the earlier realm/trial/Individual Progression restriction.
+    // Quest-money compensation remains a separate IP policy.
+    template<class PersonalCap,class ChallengeCap>
+    std::uint32_t Compose(std::uint32_t realmOrTrialCap,PersonalCap personal,ChallengeCap challenge)
+    {
+        auto const personalLimit=std::min(realmOrTrialCap,personal(realmOrTrialCap));
+        auto challengeLimit=personalLimit;
+        challenge(challengeLimit);
+        return std::min(personalLimit,challengeLimit);
+    }
+
     // The client XP packet stores a 32-bit total. Keep the award
     // arithmetic wide and cap only the displayed bonus on this path.
     constexpr std::uint64_t RecruitBonus(std::uint32_t award)

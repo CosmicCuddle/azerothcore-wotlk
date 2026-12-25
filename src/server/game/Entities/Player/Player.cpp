@@ -2443,7 +2443,9 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
             maxLevel = std::min(maxLevel, trialLevelCap);
 
     uint32 const originalMaxLevel = maxLevel;
-    maxLevel = sScriptMgr->GetPlayerXPAwardLevelCap(this, maxLevel);
+    maxLevel = Acore::PersonalXPAwardCap::Compose(maxLevel,
+        [this](uint32 cap) { return sScriptMgr->GetPlayerXPAwardLevelCap(this,cap); },
+        [this](uint32& cap) { sScriptMgr->OnPlayerLimitXPLevel(this,cap); });
     bool const personalCapApplied = maxLevel < originalMaxLevel;
     if (personalCapApplied)
     {
