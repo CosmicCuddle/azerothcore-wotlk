@@ -17,6 +17,7 @@
 
 #include "Player.h"
 #include "PersonalXPAwardCap.h"
+#include "ManagedRepairQuotePrice.h"
 #include "AccountMgr.h"
 #include "AchievementMgr.h"
 #include "AreaDefines.h"
@@ -5018,6 +5019,27 @@ uint32 Player::DurabilityRepairAll(bool cost, float discountMod, bool guildBank)
         for (uint8 i = 0; i < MAX_BAG_SIZE; i++)
             TotalCost += DurabilityRepair(((j << 8) | i), cost, discountMod, guildBank);
     return TotalCost;
+}
+
+// Read-only pricing adapter for the first managed single-item repair.
+// Keep legacy DurabilityRepair/repair-all and free/guild behaviour untouched.
+bool Player::CalculateManagedRepairFixtureBasePrice(Item const* item,float discountMod,uint32& copper) const
+{
+    copper=0;
+    if (!item || !item->GetTemplate() || !item->IsEquipped() || item->GetOwnerGUID()!=GetGUID())
+        return false;
+    auto const* proto=item->GetTemplate();
+    auto const* costs=sDurabilityCostsStore.LookupEntry(proto->ItemLevel);
+    auto const* quality=sDurabilityQualityStore.LookupEntry((proto->Quality+1)*2);
+    if (!costs || !quality) return false;
+    auto const index=ItemSubClassToDurabilityMultiplierId(proto->Class,proto->SubClass);
+    if (index>=sizeof(costs->multiplier)/sizeof(costs->multiplier[0])) return false;
+    auto const price=Acore::ManagedRepairQuotePrice::NativeCopper(
+        item->GetUInt32Value(ITEM_FIELD_DURABILITY),item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY),
+        costs->multiplier[index],quality->quality_mod,discountMod,sWorld->getRate(RATE_REPAIRCOST),MAX_MONEY_AMOUNT);
+    if (!price) return false;
+    copper=*price;
+    return true;
 }
 
 uint32 Player::DurabilityRepair(uint16 pos, bool cost, float discountMod, bool guildBank)

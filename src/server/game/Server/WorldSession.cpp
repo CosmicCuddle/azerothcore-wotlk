@@ -24,6 +24,7 @@
 #include "WorldSessionMgr.h"
 #include "CharacterOwnerCallbackContext.h"
 #include "ManagedCharacterCoordinator.h"
+#include "ManagedRepairQuotePrice.h"
 #include "ExclusiveReferencePreference.h"
 #include "CharacterPurchaseAdmissionGuard.h"
 #include "Config.h"
@@ -1727,7 +1728,8 @@ bool WorldSession::MatchesFrozenRepairQuoteLocalContext(Acore::CharacterWriteOrd
     if (!localIdentity || !coordinator || !W::FrozenRepairQuoteFixtureSql::Valid(quote) ||
         quote.attachmentGeneration!=_altOwnerAttachmentGeneration ||
         !MatchesManagedCharacterAttachment(*coordinator,quote.preimage.fence,player) ||
-        player->GetMapId()!=quote.map || player->GetInstanceId()!=quote.instance)
+        player->GetMapId()!=quote.map || player->GetInstanceId()!=quote.instance ||
+        !player->IsAlive() || player->IsInFlight())
         return false;
     auto* npc=player->GetNPCIfCanInteractWith(ObjectGuid(quote.preimage.npc),UNIT_NPC_FLAG_REPAIR);
     if (!npc || npc->GetEntry()!=quote.npcEntry) return false;
@@ -1737,6 +1739,48 @@ bool WorldSession::MatchesFrozenRepairQuoteLocalContext(Acore::CharacterWriteOrd
     auto local=quote.preimage;
     local.attempt=localIdentity;
     return player->MatchesManagedRepairFixtureLocalImage(local,local.beforeMoney,local.durability);
+}
+
+// Price evidence only. Caller still needs the original exact server
+// confirmation, immutable profile and exclusive hook/writer coverage.
+// Never call the legacy charging repair path or reprice after debit.
+bool WorldSession::MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 localIdentity)
+{
+    if (!MatchesFrozenRepairQuoteLocalContext(quote,localIdentity)) return false;
+    auto* player=GetPlayer();
+    auto const& p=quote.preimage;
+    auto sameContext=[&]()
+    {
+        return GetPlayer()==player && MatchesFrozenRepairQuoteLocalContext(quote,localIdentity);
+    };
+    auto const npcGuid=ObjectGuid(p.npc);
+    auto const* npc=player->GetNPCIfCanInteractWith(npcGuid,UNIT_NPC_FLAG_REPAIR);
+    auto const* item=player->GetItemByPos(INVENTORY_SLOT_BAG_0,p.slot);
+    if (!npc || !item) return false;
+    auto const itemGuid=item->GetGUID();
+    float discount=player->GetReputationPriceDiscount(npc);
+    sScriptMgr->OnPlayerBeforeDurabilityRepair(player,npcGuid,itemGuid,discount,0);
+    if (!sameContext()) return false;
+    if (!sScriptMgr->OnPlayerCanUseRepairFunding(player,false) || !sameContext())
+        return false;
+
+    // Reacquire the exact item after every potentially mutating hook.
+    item=player->GetItemByPos(INVENTORY_SLOT_BAG_0,p.slot);
+    uint32 nativeCopper=0;
+    if (!item || item->GetGUID()!=itemGuid ||
+        !player->CalculateManagedRepairFixtureBasePrice(item,discount,nativeCopper))
+        return false;
+    uint32 finalCopper=nativeCopper;
+    if (!sScriptMgr->OnPlayerFinalRepairPrice(player,item,false,finalCopper) ||
+        !sameContext()) return false;
+
+    // Independently check the neutral Soul-tier Cost of Living profile
+    // against the final registered price hook. No absent/doubled/stale
+    // multiplier, repricing, client amount, or unauthorised boon accepted.
+    constexpr uint32 cap=std::min<uint32>(MAX_MONEY_AMOUNT,std::numeric_limits<int32>::max());
+    return Acore::ManagedRepairQuotePrice::Matches(nativeCopper,quote.quarters[6],
+        finalCopper,p.cost,player->GetMoney(),cap);
 }
 
 bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
@@ -1754,6 +1798,12 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     if (!poolStamp || *poolStamp>=std::numeric_limits<uint64>::max()-10 ||
         playerStamp>=std::numeric_limits<uint64>::max()-1 ||
         !player->_repairProducerActivity.Unchanged(playerStamp)) return false;
+    // Arm before pricing. Do not reset the observation after a hook.
+    if (!MatchesFrozenRepairQuotePrice(quote,operation) ||
+        GetPlayer()!=player || !player->_repairProducerActivity.Unchanged(playerStamp))
+        return false;
+    auto const afterQuote=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!afterQuote || *afterQuote!=*poolStamp) return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     auto reserved=coordinator->BeginFrozenRepairFixture(quote.preimage.fence.key,operation,attachment,true);
     if (!reserved) return false;
@@ -1793,8 +1843,14 @@ bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     }
     auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
     if (!poolStamp) return false;
+    auto* const player=GetPlayer();
+    // Revalidate server-side price before the first debit, not after it.
+    // Existing observation must survive; the atomic publication below
+    // also rejects any routed SQL issued by the pricing hooks.
     bool const valid=*poolStamp==observation.poolStamp+2 &&
-        GetPlayer()->_repairProducerActivity.Unchanged(observation.playerStamp);
+        player->_repairProducerActivity.Unchanged(observation.playerStamp) &&
+        MatchesFrozenRepairQuotePrice(quote,attempt) && GetPlayer()==player &&
+        player->_repairProducerActivity.Unchanged(observation.playerStamp);
     _repairLifecycleObservation={};
     // The pool atomically checks this same stamp at effect publication.
     // A refusal leaves the original operation held; no legacy fallback.

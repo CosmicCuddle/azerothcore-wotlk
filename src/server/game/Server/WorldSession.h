@@ -1369,6 +1369,8 @@ private:
         bool exclusiveWritersAndQuoteStillVerified);
     bool MatchesFrozenRepairQuoteLocalContext(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 localIdentity);
+    bool MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+        uint64 localIdentity);
     bool SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,bool exclusiveDrainAndQuoteVerified);
     bool DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,

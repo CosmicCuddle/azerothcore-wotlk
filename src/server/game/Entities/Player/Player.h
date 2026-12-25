@@ -2660,6 +2660,7 @@ public:
 private:
     [[nodiscard]] bool AnyVendorOptionAvailable(uint32 menuId, Creature const* creature) const;
     // Used only by the dormant first-repair owner-context candidate.
+    [[nodiscard]] bool CalculateManagedRepairFixtureBasePrice(Item const* item,float discountMod,uint32& copper) const;
     [[nodiscard]] bool MatchesManagedRepairFixtureLocalImage(
         Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,uint32 money,uint32 durability) const;
 public:
