@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 41bb2319d2b17dc61f2102de932fcec45e2f6dd4
+test "$(git -C core rev-parse HEAD)" = e872afabdaea7d87a8d5c08abf4d282847a53d8b
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -510,13 +510,19 @@ echo 'PASS independent canonical effect, exact receipt and retained original jou
 mysql_root "$db" <<'SQL'
 INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
  VALUES (82,47,'OwnerProofA',1000,'',0,1),(83,48,'OwnerProofB',1000,'',0,1),
- (84,49,'OwnerProofC',1000,'',0,1),(85,50,'OwnerProofD',1000,'',0,1);
+ (84,49,'OwnerProofC',1000,'',0,1),(85,50,'OwnerProofD',1000,'',0,1),
+ (86,51,'ProducerProofA',1000,'',0,1),(87,52,'ProducerProofB',1000,'',0,1),(88,53,'ProducerProofC',1000,'',0,1);
 INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
  VALUES (942,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'producer preimage');
 INSERT INTO character_inventory VALUES (82,0,15,942);
 INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
  VALUES (946,1234,84,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'group producer preimage');
 INSERT INTO character_inventory VALUES (84,0,15,946);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+ VALUES (947,1234,86,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'typed producer'),
+ (948,1234,87,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'stale producer'),
+ (949,1234,88,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'late failure producer');
+INSERT INTO character_inventory VALUES (86,0,15,947),(87,0,15,948),(88,0,15,949);
 INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
  VALUES (943,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'mail conflict'),
  (944,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'auction conflict'),
@@ -526,19 +532,38 @@ INSERT INTO mail_items(mail_id,item_guid,receiver) VALUES (943,943,83);
 INSERT INTO auctionhouse(id,itemguid,itemowner) VALUES (944,944,82);
 INSERT INTO guild_bank_item(guildid,TabId,SlotId,item_guid) VALUES (945,0,0,945);
 SQL
+mysql_root "$db" < core/tests/character_services/repair_producer_update_fixture.sql
+mysql_root "$db" <<'SQL'
+DELIMITER //
+CREATE TRIGGER fixture_producer_late_failure BEFORE UPDATE ON item_instance FOR EACH ROW
+BEGIN
+    IF OLD.guid=949 AND NEW.durability<>OLD.durability THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture producer late durability failure';
+    END IF;
+END//
+DELIMITER ;
+SQL
 owner_mail="$(snapshot 'SELECT * FROM mail_items ORDER BY item_guid')"
 owner_auction="$(snapshot 'SELECT * FROM auctionhouse ORDER BY id')"
 owner_guild="$(snapshot 'SELECT * FROM guild_bank_item ORDER BY guildid,TabId,SlotId')"
-owner_items="$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
+owner_items="$(snapshot 'SELECT * FROM item_instance WHERE guid<>947 ORDER BY guid')"
+owner_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
 owner_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 owner_journal="$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
 timeout 60 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --producer-owners || { diagnostic; exit 1; }
-test "$owner_items" = "$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
+test "$owner_items" = "$(snapshot 'SELECT * FROM item_instance WHERE guid<>947 ORDER BY guid')"
+test "$owner_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE guid=947 AND durability=20')" = 1
 test "$owner_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 test "$owner_journal" = "$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
 test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE ((guid=82 AND account_id=47) OR (guid=83 AND account_id=48) OR (guid=84 AND account_id=49) OR (guid=85 AND account_id=50)) AND revision=1')" = 4
-test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid IN (82,83,84,85) AND money=1000')" = 4
-echo 'PASS independent owner observation and group reservation leave items, inventory, money and journal unchanged'
+test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid BETWEEN 82 AND 88 AND money=1000')" = 7
+test "$(snapshot 'SELECT COUNT(*) FROM repair_producer_update_fixture')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM repair_producer_update_fixture p JOIN cosmic_character_owner_active o ON o.guid=p.guid AND o.account_id=p.account_id AND o.epoch=p.epoch AND o.revision=p.settled_revision JOIN cosmic_character_owner_epoch e ON e.epoch=p.epoch AND e.claim_token=p.claim_token WHERE p.operation_id=9286 AND p.guid=86 AND p.account_id=51 AND p.prior_revision=1 AND p.settled_revision=2 AND p.item_guid=947 AND p.item_entry=1234 AND p.slot=15 AND p.before_durability=30 AND p.after_durability=20')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid=86 AND account_id=51 AND revision=2) OR (guid=87 AND account_id=52 AND revision=1) OR (guid=88 AND account_id=53 AND revision=1)')" = 3
+test "$(mysql_root -N -B -e "SELECT COUNT(*) FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO=1644 AND MESSAGE_TEXT='fixture producer late durability failure'")" != 0
+echo 'PASS independent producer exact durability receipt and late rollback, other item fields unchanged'
+echo 'PASS independent group reservation and producer update preserve unrelated items, inventory, money and payment journal'
 
 test "$owner_mail" = "$(snapshot 'SELECT * FROM mail_items ORDER BY item_guid')"
 test "$owner_auction" = "$(snapshot 'SELECT * FROM auctionhouse ORDER BY id')"
