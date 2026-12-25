@@ -506,12 +506,13 @@ test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_cost_profile WHERE (guid=7
 test "$(mysql_root -N -B -e "SELECT COUNT(*) FROM performance_schema.events_statements_history_long WHERE CURRENT_SCHEMA='cosmic_repair_native_proof' AND MYSQL_ERRNO=1644 AND MESSAGE_TEXT='fixture canonical late durability failure'")" != 0
 echo 'PASS independent canonical effect, exact receipt and retained original journal; refused/late-failed effects unchanged'
 
-# Owner observation only: no item mutation or publication.
+# Owner reservations and bounded damage-only producer fixture.
+# All synthetic names must fit the unchanged characters.name schema.
 mysql_root "$db" <<'SQL'
 INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
  VALUES (82,47,'OwnerProofA',1000,'',0,1),(83,48,'OwnerProofB',1000,'',0,1),
  (84,49,'OwnerProofC',1000,'',0,1),(85,50,'OwnerProofD',1000,'',0,1),
- (86,51,'ProducerProofA',1000,'',0,1),(87,52,'ProducerProofB',1000,'',0,1),(88,53,'ProducerProofC',1000,'',0,1);
+ (86,51,'ProdProofA',1000,'',0,1),(87,52,'ProdProofB',1000,'',0,1),(88,53,'ProdProofC',1000,'',0,1);
 INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
  VALUES (942,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'producer preimage');
 INSERT INTO character_inventory VALUES (82,0,15,942);
