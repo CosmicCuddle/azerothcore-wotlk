@@ -17,8 +17,9 @@ namespace Acore::CharacterWriteOrdering
         {
             friend class ManagedRepairRequestInterlock;
             explicit LegacyScope(ManagedRepairRequestInterlock* owner):_owner(owner) {}
-            ManagedRepairRequestInterlock* _owner;
+            ManagedRepairRequestInterlock* _owner=nullptr;
         public:
+            LegacyScope()=default; // invalid/refused scope only
             LegacyScope(LegacyScope const&)=delete;
             LegacyScope& operator=(LegacyScope const&)=delete;
             ~LegacyScope() { if (_owner) _owner->_state.fetch_sub(1); }

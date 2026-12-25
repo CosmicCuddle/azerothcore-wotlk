@@ -8,6 +8,8 @@ using Acore::CharacterWriteOrdering::ManagedRepairRequestInterlock;
 int main()
 {
     ManagedRepairRequestInterlock gate,other;
+    ManagedRepairRequestInterlock::LegacyScope refused;
+    assert(!refused);
     assert(!gate.TryHold(0,1));
     assert(!gate.TryHold(1,0));
     {

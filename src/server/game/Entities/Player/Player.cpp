@@ -5002,8 +5002,9 @@ std::optional<uint32> Player::TryDurabilityRepair(uint16 pos,bool cost,float dis
 {
     auto* session=GetSession();
     if (!session || session->GetPlayer()!=this) return std::nullopt;
-    return session->_repairRequestInterlock.TryRunLegacyRepair([&]
-    { return DurabilityRepair(pos,cost,discountMod,guildBank); });
+    auto scope=session->TryEnterLegacyRepair(this);
+    if (!scope) return std::nullopt;
+    return DurabilityRepair(pos,cost,discountMod,guildBank);
 }
 
 std::optional<uint32> Player::TryDurabilityRepairAll(bool cost,float discountMod,bool guildBank)
@@ -5012,8 +5013,9 @@ std::optional<uint32> Player::TryDurabilityRepairAll(bool cost,float discountMod
     if (!session || session->GetPlayer()!=this) return std::nullopt;
     // Hold admission across the WHOLE existing batch; no per-item busy
     // refusal after part of the batch has already executed.
-    return session->_repairRequestInterlock.TryRunLegacyRepair([&]
-    { return DurabilityRepairAll(cost,discountMod,guildBank); });
+    auto scope=session->TryEnterLegacyRepair(this);
+    if (!scope) return std::nullopt;
+    return DurabilityRepairAll(cost,discountMod,guildBank);
 }
 
 uint32 Player::DurabilityRepairAll(bool cost, float discountMod, bool guildBank)

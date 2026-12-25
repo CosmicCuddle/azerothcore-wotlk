@@ -63,8 +63,14 @@ public:
             return false;
         }
 
-        // Repair items
-        target->GetConnectedPlayer()->DurabilityRepairAll(false, 0, false);
+        // Admit the whole ordinary free repair before reporting success.
+        // A busy protected payment must not be mistaken for zero cost.
+        if (!target->GetConnectedPlayer()->TryDurabilityRepairAll(false, 0, false))
+        {
+            handler->SendSysMessage("Character repair could not be admitted. No repair was performed.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
 
         std::string nameLink = handler->playerLink(target->GetName());
 

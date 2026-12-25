@@ -529,6 +529,17 @@ public:
     void InitRBACDataForTest();
     uint32 GetAccountId() const { return _accountId; }
     Player* GetPlayer() const { return _player; }
+
+    // Synchronous ordinary repair admission only, for audited producers.
+    // Keep the scope alive through all related effects; never store it
+    // across asynchronous callbacks, detachment or session destruction.
+    // This exposes neither the protected marker nor managed release.
+    [[nodiscard]] Acore::CharacterWriteOrdering::ManagedRepairRequestInterlock::LegacyScope
+        TryEnterLegacyRepair(Player const* owner)
+    {
+        if (!owner || GetPlayer()!=owner) return {};
+        return _repairRequestInterlock.TryEnterLegacy();
+    }
     std::string const& GetPlayerName() const;
     std::string GetPlayerInfo() const;
 
