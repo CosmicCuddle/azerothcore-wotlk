@@ -1309,6 +1309,80 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
     std::puts("PASS canonical frozen effect same lane exact debit/durability/receipt, negative decision, stale profile and late failure rollback");
 }
 
+// Hosted-only negative recovery cases on three independent synthetic owners.
+static void UnpublishedCancellationNegativeCases()
+{
+    C c(97510);
+    for (uint32 guid=90;guid<=92;++guid)
+    {
+        uint32 const account=guid-35;
+        uint64 const operation=guid+19000;
+        DurableClaimKey key{guid,account,guid==90?"E1111111111111111111111111111112":
+            guid==91?"E2222222222222222222222222222223":"E3333333333333333333333333333334"};
+        ManagedSessionAttachment session{std::make_shared<ManagedSessionToken const>(),1};
+        assert(c.BeginAdmission(key,operation+1000,Holder(guid),true,session));
+        Wait(c,guid,C::State::Ready);
+        assert(c.TakeReadySnapshot(key,session));
+        ++session.generation;
+        assert(c.ConfirmAttachment(key,true,true,session));
+        auto fence=c.BeginFrozenRepairFixture(key,operation,session,true);
+        assert(fence && fence->revision==1);
+        FrozenRepairQuoteFixture q{{*fence,0,999,20,guid+861,1234,1000,250,30,100,15},
+            operation+100,session.generation,1,123,0,0,2,1,0,{4,5,6,7,8,9,10},{}};
+        auto drift=[&]()
+        {
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append(Acore::StringFormat("UPDATE item_instance SET durability=29 WHERE guid={} AND owner_guid={} AND durability=30",q.preimage.item,guid));
+            assert(CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get());
+        };
+        if (guid==90) drift(); // before the independent readback
+        auto idle=WaitPoolIdleObservation();
+        assert(c.BeginUnpublishedFrozenRepairCancellationFixture(q,operation,session));
+        if (guid==90)
+        {
+            Wait(c,guid,C::State::Blocked);
+            assert(!c.MatchesUnpublishedFrozenRepairCancellationReady(q,operation,session));
+            assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(q,operation,session,true));
+            std::puts("PASS unpublished cancellation changed durable preimage refuses independent proof");
+        }
+        else
+        {
+            Wait(c,guid,C::State::FrozenRepairUnpublishedReady);
+            assert(WaitPoolIdleObservation()==idle+1);
+            bool changed=false;
+            if (guid==92) drift(); // after successful readback, before final gate
+            auto drained=WaitPoolIdleObservation();
+            assert(drained==idle+(guid==92?2:1));
+            auto gate=RepairReleasePoolFixtureAccess::Acquire(idle,changed);
+            if (guid==92)
+                assert(!gate.owns_lock() && changed);
+            else
+                assert(gate.owns_lock() && !changed);
+            // Negative attestation even with valid SQL for owner91;
+            // changed publication gate for owner92. Never release either.
+            assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(q,operation,session,false));
+            if (gate.owns_lock()) gate.unlock();
+            assert(c.Status(guid)==C::State::Blocked);
+            std::puts(guid==91?"PASS unpublished cancellation negative owner attestation retains hold":
+                "PASS unpublished cancellation post-proof drift changes publication gate and retains hold");
+        }
+        assert(c.BlocksLegacyAdmission(account,guid));
+        assert(!c.ReadAttachedFence(guid,account,session));
+        assert(!c.BeginMoneySave(key,operation+1,true));
+        assert(!c.BeginFrozenRepairFixture(key,operation+1,session,true));
+        assert(!c.SubmitFrozenRepairFixture(q,operation,session));
+        assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(q,operation,session,true));
+        assert(Predicate(ManagedCharacterAdmissionSql::Current(*fence)+Acore::StringFormat(
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid={} AND money=1000)"
+            " AND EXISTS (SELECT 1 FROM item_instance WHERE guid={} AND durability={})"
+            " AND NOT EXISTS (SELECT 1 FROM repair_fixture_intent WHERE guid={})"
+            " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE guid={})"
+            " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={})",
+            guid,q.preimage.item,guid==91?30:29,guid,guid,guid)));
+    }
+    std::puts("PASS all negative unpublished cancellation cases retain original owner revision and no payment");
+}
+
 static void ProducerOwnerCases()
 {
     namespace A=RepairAttribution;
@@ -1495,7 +1569,7 @@ int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm" && std::string_view(argv[2])!="--pool-publication" && std::string_view(argv[2])!="--terminal-race") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm" && std::string_view(argv[2])!="--pool-publication" && std::string_view(argv[2])!="--terminal-race" && std::string_view(argv[2])!="--unpublished-negative") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -1527,6 +1601,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--terminal") FrozenRepairEffectCases(false,true);
         else if (std::string_view(argv[2])=="--terminal-gm") FrozenRepairEffectCases(false,true,true);
         else if (std::string_view(argv[2])=="--terminal-race") FrozenRepairEffectCases(false,true,true,true);
+        else if (std::string_view(argv[2])=="--unpublished-negative") UnpublishedCancellationNegativeCases();
         else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
         else if (std::string_view(argv[2])=="--pool-publication") PoolPublicationCases();
         else if (std::string_view(argv[2])=="--terminal-restart")
