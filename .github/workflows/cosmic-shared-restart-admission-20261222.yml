@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 276bae74cd2fff1cc61f845495b501255586c173
+          ref: 41bb2319d2b17dc61f2102de932fcec45e2f6dd4
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -49,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = 276bae74cd2fff1cc61f845495b501255586c173
+          test "$(git -C core rev-parse HEAD)" = 41bb2319d2b17dc61f2102de932fcec45e2f6dd4
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           sudo apt-get update
@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 276bae74cd2fff1cc61f845495b501255586c173
+          ref: 41bb2319d2b17dc61f2102de932fcec45e2f6dd4
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = 276bae74cd2fff1cc61f845495b501255586c173
+          test "$(git -C core rev-parse HEAD)" = 41bb2319d2b17dc61f2102de932fcec45e2f6dd4
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a

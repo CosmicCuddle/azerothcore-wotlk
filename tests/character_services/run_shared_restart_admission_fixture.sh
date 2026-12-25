@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = 276bae74cd2fff1cc61f845495b501255586c173
+test "$(git -C core rev-parse HEAD)" = 41bb2319d2b17dc61f2102de932fcec45e2f6dd4
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -509,10 +509,14 @@ echo 'PASS independent canonical effect, exact receipt and retained original jou
 # Owner observation only: no item mutation or publication.
 mysql_root "$db" <<'SQL'
 INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
- VALUES (82,47,'OwnerProofA',1000,'',0,1),(83,48,'OwnerProofB',1000,'',0,1);
+ VALUES (82,47,'OwnerProofA',1000,'',0,1),(83,48,'OwnerProofB',1000,'',0,1),
+ (84,49,'OwnerProofC',1000,'',0,1),(85,50,'OwnerProofD',1000,'',0,1);
 INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
  VALUES (942,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'producer preimage');
 INSERT INTO character_inventory VALUES (82,0,15,942);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+ VALUES (946,1234,84,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'group producer preimage');
+INSERT INTO character_inventory VALUES (84,0,15,946);
 INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
  VALUES (943,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'mail conflict'),
  (944,1234,82,17,1,'0 0 0 0 0',8,'1 2 3',30,99,'auction conflict'),
@@ -532,9 +536,9 @@ timeout 60 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_na
 test "$owner_items" = "$(snapshot 'SELECT * FROM item_instance ORDER BY guid')"
 test "$owner_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
 test "$owner_journal" = "$(snapshot 'SELECT * FROM naxx_challenge_payment_attempt ORDER BY attempt_id')"
-test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE ((guid=82 AND account_id=47) OR (guid=83 AND account_id=48)) AND revision=1')" = 2
-test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid IN (82,83) AND money=1000')" = 2
-echo 'PASS independent owner observation leaves items, inventory, money and journal unchanged'
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE ((guid=82 AND account_id=47) OR (guid=83 AND account_id=48) OR (guid=84 AND account_id=49) OR (guid=85 AND account_id=50)) AND revision=1')" = 4
+test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid IN (82,83,84,85) AND money=1000')" = 4
+echo 'PASS independent owner observation and group reservation leave items, inventory, money and journal unchanged'
 
 test "$owner_mail" = "$(snapshot 'SELECT * FROM mail_items ORDER BY item_guid')"
 test "$owner_auction" = "$(snapshot 'SELECT * FROM auctionhouse ORDER BY id')"
