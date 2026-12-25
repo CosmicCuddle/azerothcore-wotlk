@@ -25,7 +25,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -240,6 +240,57 @@ namespace Acore::CharacterWriteOrdering
                     observed->epoch,observed->revision});
             }
             return RepairAttribution::Matches(mutations,current);
+        }
+
+        // Bounded preparation-only producer fixture: reserve every affected
+        // owner in the existing dispatcher before any producer may prepare
+        // an item mutation. No raw SQL, publication, or release API.
+        // Caller attests external writer drain separately; this fixture
+        // does not establish coverage of legacy producers or scripts.
+        bool BeginRepairProducerPreparationFixture(
+            std::vector<RepairAttribution::Mutation> const& mutations,
+            std::vector<RepairAttributionOwner> const& owners,uint64 operation,
+            bool exclusiveDrainVerified)
+        {
+            if (!OnOwner() || _pumping || !exclusiveDrainVerified || !operation ||
+                owners.empty() || owners.size()>32 || mutations.size()>32 ||
+                !MatchesRepairProducerOwners(mutations,owners))
+                return false;
+            Keys keys;
+            std::vector<std::pair<SessionIdentity,uint64>> leases;
+            std::vector<Entry*> entries;
+            for (auto const& owner:owners)
+            {
+                auto const& f=owner.fence;
+                // Reject extra owners, not just missing owners.
+                if (!std::any_of(mutations.begin(),mutations.end(),[&](auto const& m)
+                    { return m.before.guid==f.key.guid || m.after.guid==f.key.guid; }))
+                    return false;
+                auto* entry=FindKey(f.key);
+                if (!entry || f.revision==std::numeric_limits<uint64>::max()) return false;
+                keys.push_back(f.key.guid);
+                leases.emplace_back(Identity(f),f.revision);
+                entries.push_back(entry);
+            }
+            // No producer callback or mutation before all keys are reserved.
+            auto permit=_dispatcher.TryReservePreparation(std::move(keys),operation);
+            if (!permit) return false;
+            if (!_leases.HoldSaveGroup(leases,operation))
+            {
+                // Unexpected mismatch after reservation: retain the entire
+                // ordered lane and quarantine every affected entry.
+                _dispatcher.AbandonPreparation(*permit);
+                for (auto* e:entries) { e->ticket=permit->ticket; e->state=State::Blocked; }
+                return false;
+            }
+            for (auto* e:entries)
+            {
+                e->ticket=permit->ticket;
+                e->savePermit=*permit;
+                e->state=State::RepairProducerPreparing;
+            }
+            // Held-only test. No caller receives a publishable permit.
+            return true;
         }
 
         // Bind later owner decisions to the exact immutable SQL predicates

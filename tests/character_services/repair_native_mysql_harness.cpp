@@ -1067,13 +1067,46 @@ static void ProducerOwnerCases()
     assert(!c.MatchesRepairProducerOwners({transfer},{{*fa,sa},{stale,sb}}));
     auto wrong=*fb; wrong.key.token=a.token;
     assert(!c.MatchesRepairProducerOwners({transfer},{{*fa,sa},{wrong,sb}}));
+    assert(!c.BeginRepairProducerPreparationFixture({transfer},{{*fa,sa}},9084,true));
+    assert(!c.BeginRepairProducerPreparationFixture({transfer},{{*fa,sa},{*fb,sb}},9084,false));
+    assert(!c.BeginRepairProducerPreparationFixture({update},{{*fa,sa},{*fb,sb}},9084,true));
     assert(c.BeginFrozenRepairFixture(b,9083,sb,true));
+    assert(!c.BeginRepairProducerPreparationFixture({transfer},{{*fa,sa},{*fb,sb}},9084,true));
+    assert(c.MatchesAttachedFence(*fa)); // failed group never partially holds A
     assert(!c.MatchesRepairProducerOwners({transfer},{{*fa,sa},{*fb,sb}}));
     assert(c.MatchesRepairProducerOwners({update},{{*fa,sa}}));
     assert(c.BeginFrozenRepairFixture(a,9082,sa,true));
     assert(!c.MatchesRepairProducerOwners({update},{{*fa,sa}}));
     assert(c.BlocksLegacyAdmission(47,82) && c.BlocksLegacyAdmission(48,83));
     std::puts("PASS attached producer owner observation; missing/stale/wrong-session/held owners refused; no publication");
+    DurableClaimKey d{84,49,"D3333333333333333333333333333334"};
+    DurableClaimKey e{85,50,"D4444444444444444444444444444445"};
+    ManagedSessionAttachment sd{std::make_shared<ManagedSessionToken const>(),1};
+    ManagedSessionAttachment se{std::make_shared<ManagedSessionToken const>(),1};
+    assert(c.BeginAdmission(d,1084,Holder(84),true,sd));
+    Wait(c,84,C::State::Ready);
+    assert(c.TakeReadySnapshot(d,sd)); ++sd.generation;
+    assert(c.ConfirmAttachment(d,true,true,sd));
+    assert(c.BeginAdmission(e,1085,Holder(85),true,se));
+    Wait(c,85,C::State::Ready);
+    assert(c.TakeReadySnapshot(e,se)); ++se.generation;
+    assert(c.ConfirmAttachment(e,true,true,se));
+    auto fd=c.ReadAttachedFence(84,49,sd), fe=c.ReadAttachedFence(85,50,se);
+    assert(fd && fe);
+    A::Owner od{84,49,fd->epoch,fd->revision}, oe{85,50,fe->epoch,fe->revision};
+    A::Mutation group{A::Kind::TransferOwned,{946},od,oe};
+    assert(c.BeginRepairProducerPreparationFixture({group},{{*fe,se},{*fd,sd}},9085,true));
+    assert(c.Status(84)==C::State::RepairProducerPreparing && c.Status(85)==C::State::RepairProducerPreparing);
+    assert(c.Leases().HasOrdinarySaveHold({84,49,fd->epoch},fd->revision,9085));
+    assert(c.Leases().HasOrdinarySaveHold({85,50,fe->epoch},fe->revision,9085));
+    assert(!c.BeginMoneySave(d,9086) && !c.BeginMoneySave(e,9087));
+    assert(!c.BeginFrozenRepairFixture(d,9088,sd,true) && !c.BeginFrozenRepairFixture(e,9089,se,true));
+    assert(!c.BeginPurchase(d,9090) && !c.BeginPurchase(e,9091));
+    assert(!c.BeginRepairProducerPreparationFixture({group},{{*fd,sd},{*fe,se}},9092,true));
+    assert(c.BlocksLegacyAdmission(49,84) && c.BlocksLegacyAdmission(50,85));
+    assert(c.Pump());
+    assert(c.Status(84)==C::State::RepairProducerPreparing && c.Status(85)==C::State::RepairProducerPreparing);
+    std::puts("PASS all-owner producer reservation blocks overlapping repair, ordinary save and purchase; no partial hold or publication");
 }
 
 int main(int argc,char** argv)

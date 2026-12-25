@@ -11,6 +11,8 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <vector>
+#include <utility>
 
 #define COSMIC_PURCHASE_RECONCILIATION_COMPLETION_API_VERSION 1
 #include <thread>
@@ -293,6 +295,30 @@ namespace Acore::CharacterWriteOrdering
             auto* entry = Match(id);
             entry->saveId = saveId;
             entry->finalSaveInFlight = finalSave;
+            return true;
+        }
+
+        // All-or-none owner-thread hold. Validate every lease before
+        // mutating any; no callback or allocation between validation and
+        // application. The dispatcher must already reserve the same keys.
+        bool HoldSaveGroup(std::vector<std::pair<SessionIdentity,std::uint64_t>> const& owners,
+            std::uint64_t saveId)
+        {
+            if (!OnOwner() || !saveId || owners.empty() || owners.size()>32) return false;
+            for (std::size_t i=0;i<owners.size();++i)
+            {
+                auto const& [id,fence]=owners[i];
+                if (fence==std::numeric_limits<std::uint64_t>::max() ||
+                    !MayAdmitOrdinaryWork(id,fence)) return false;
+                for (std::size_t j=0;j<i;++j)
+                    if (owners[j].first.guid==id.guid) return false;
+            }
+            for (auto const& [id,fence]:owners)
+            {
+                auto* entry=Match(id);
+                entry->saveId=saveId;
+                entry->finalSaveInFlight=false;
+            }
             return true;
         }
 
