@@ -1523,6 +1523,7 @@ void WorldSession::SetPlayer(Player* player)
         _defaultReferenceChecked=false;
         ClearControlledRelogOffer();
         _repairConfirmation.Clear();
+        if (_repairOfferStageActive) _repairOfferStageInterrupted=true;
         _controlledQuoteEpoch=0;
         if (!(_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !player))
             CancelControlledRelogSave();
@@ -1746,7 +1747,7 @@ bool WorldSession::MatchesFrozenRepairQuoteLocalContext(Acore::CharacterWriteOrd
 // confirmation, immutable profile and exclusive hook/writer coverage.
 // Never call the legacy charging repair path or reprice after debit.
 bool WorldSession::MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
-    uint64 localIdentity)
+    uint64 localIdentity,uint32* capturedCopper)
 {
     if (!MatchesFrozenRepairQuoteLocalContext(quote,localIdentity)) return false;
     auto* player=GetPlayer();
@@ -1788,54 +1789,133 @@ bool WorldSession::MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::
     constexpr uint32 cap=std::min<uint32>(MAX_MONEY_AMOUNT,std::numeric_limits<int32>::max());
     // Recheck profile after potentially mutating legacy price hooks.
     auto const afterProfile=sScriptMgr->ReadManagedRepairProfileEvidence(player);
-    return Acore::ManagedRepairProfileEvidence::Matches(afterProfile,quote) && sameContext() &&
-        Acore::ManagedRepairQuotePrice::Matches(nativeCopper,quote.quarters[6],
-            finalCopper,p.cost,player->GetMoney(),cap);
+    if (!Acore::ManagedRepairProfileEvidence::Matches(afterProfile,quote) || !sameContext())
+        return false;
+    auto const expected=Acore::ManagedRepairQuotePrice::NeutralProfileCopper(nativeCopper,quote.quarters[6],cap);
+    if (!expected || finalCopper!=*expected || player->GetMoney()<*expected) return false;
+    if (capturedCopper)
+    {
+        *capturedCopper=*expected;
+        return true;
+    }
+    return p.cost==*expected;
 }
 
-uint64 WorldSession::StageFrozenRepairConfirmationFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture quote,
+void WorldSession::CancelFrozenRepairOfferFixture()
+{
+    if (!IsAltProgressionOwnerCallback(GetPlayer())) return;
+    _repairConfirmation.Clear();
+    if (_repairOfferStageActive) _repairOfferStageInterrupted=true;
+    // Never clear a reserved/effect/uncertain writer operation here.
+}
+
+uint64 WorldSession::StageFrozenRepairConfirmationFixture(ObjectGuid npcGuid,ObjectGuid itemGuid,
     bool exclusiveProfileAndHooksVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
-    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
-    if (!exclusiveProfileAndHooksVerified || quote.request || !coordinator ||
-        !MatchesManagedCharacterAttachment(*coordinator,quote.preimage.fence,player) ||
-        !coordinator->MatchesAttachedFence(quote.preimage.fence) || HasControlledRelogSavePending() ||
-        quote.attachmentGeneration!=_altOwnerAttachmentGeneration)
+    if (!IsAltProgressionOwnerCallback(player)) return 0;
+    // Every valid owner replacement attempt invalidates old consent, even
+    // if allocation, pricing or subsequent validation refuses the new one.
+    CancelFrozenRepairOfferFixture();
+    if (_repairOfferStageActive) return 0;
+    _repairOfferStageActive=true;
+    _repairOfferStageInterrupted=false;
+    struct ResetStage { bool& active; ~ResetStage() { active=false; } } reset{_repairOfferStageActive};
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!exclusiveProfileAndHooksVerified || !coordinator || !_managedSessionToken ||
+        HasControlledRelogSavePending() || IsLoggingOut() ||
+        !player->IsAlive() || player->IsInFlight() || !npcGuid || !itemGuid)
         return 0;
-    // Candidate dispatcher ID, never a durable attempt ID. The existing
-    // ordered lane rejects concurrent duplicate operations; the original
-    // journal AUTO_INCREMENT and unique owner revision remain the durable
-    // authority. No retry on allocator failure or stale attachment.
-    auto const beforeAllocation=player->_repairProducerActivity.Arm();
+    auto const generation=_altOwnerAttachmentGeneration;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,generation};
+    auto fence=coordinator->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),attachment);
+    if (!fence || !MatchesManagedCharacterAttachment(*coordinator,*fence,player)) return 0;
+
+    // Candidate dispatcher ID only, before idle observation. No durable
+    // payment attempt is allocated here. Never retry on allocator failure.
+    auto const stamp=player->_repairProducerActivity.Arm();
     auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
     if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull())
         return 0;
     auto const operation=ids->Fetch()[0].Get<uint64>();
-    if (!operation || GetPlayer()!=player ||
-        !MatchesManagedCharacterAttachment(*coordinator,quote.preimage.fence,player) ||
-        !coordinator->MatchesAttachedFence(quote.preimage.fence) ||
-        !player->_repairProducerActivity.Unchanged(beforeAllocation)) return 0;
-    auto const now=GameTime::GetGameTime().count();
-    if (now<=0) return 0;
-    quote.preimage.prepared=static_cast<uint64>(now);
-    // No charge or reservation at offer stage. Validate exact price and
-    // local owner context before the request can be presented to a player.
-    auto const playerStamp=player->_repairProducerActivity.Arm();
+    auto sameOwner=[&]()
+    {
+        return !_repairOfferStageInterrupted && GetPlayer()==player &&
+            MatchesManagedCharacterAttachment(*coordinator,*fence,player) &&
+            coordinator->MatchesAttachedFence(*fence) &&
+            player->_repairProducerActivity.Unchanged(stamp);
+    };
+    if (!operation || !sameOwner()) return 0;
     auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
-    if (!poolStamp || !player->_repairProducerActivity.Unchanged(playerStamp)) return 0;
-    auto const request=_repairConfirmation.Stage(std::move(quote),operation,std::chrono::steady_clock::now());
-    auto const staged=_repairConfirmation.Preview(request);
-    if (!staged || !MatchesFrozenRepairQuotePrice(*staged,request) || GetPlayer()!=player ||
-        !player->_repairProducerActivity.Unchanged(playerStamp))
-    { _repairConfirmation.Clear(); return 0; }
+    if (!poolStamp) return 0;
+
+    auto const profile=sScriptMgr->ReadManagedRepairProfileEvidence(player);
+    if (!sameOwner() || profile.status!=Acore::ManagedRepairProfileEvidence::Status::VerifiedNeutral ||
+        profile.overrides.size()>128) return 0;
+    auto const* npc=player->GetNPCIfCanInteractWith(npcGuid,UNIT_NPC_FLAG_REPAIR);
+    auto const* item=player->GetItemByGuid(itemGuid);
+    if (!npc || !item || item->GetGUID()!=itemGuid || !item->IsEquipped() ||
+        item->GetOwnerGUID()!=player->GetGUID() || item->GetBagSlot()!=INVENTORY_SLOT_BAG_0 ||
+        !player->IsEquipmentPos(INVENTORY_SLOT_BAG_0,item->GetSlot())) return 0;
+    auto const durability=item->GetUInt32Value(ITEM_FIELD_DURABILITY);
+    auto const maximum=item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY);
+    auto const now=GameTime::GetGameTime().count();
+    if (now<=0 || durability>=maximum || maximum>std::numeric_limits<uint16>::max() ||
+        !player->GetMoney() || itemGuid.GetCounter()>std::numeric_limits<uint32>::max()) return 0;
+
+    W::FrozenRepairQuoteFixture quote{};
+    // Cost=1 and request=operation are TEMPORARY local validation inputs
+    // only, so the existing preimage validator can check the exact item
+    // and money during price callbacks. Never stage, display or submit
+    // these provisional values. The independently computed price replaces
+    // cost and the confirmation object assigns the actual request.
+    quote.preimage={*fence,0,npcGuid.GetRawValue(),static_cast<uint64>(now),
+        static_cast<uint32>(itemGuid.GetCounter()),item->GetEntry(),player->GetMoney(),1,
+        static_cast<uint16>(durability),static_cast<uint16>(maximum),item->GetSlot()};
+    quote.request=operation;
+    quote.attachmentGeneration=generation;
+    quote.activatedAt=profile.activatedAt;
+    quote.npcEntry=npc->GetEntry();
+    quote.map=player->GetMapId();
+    quote.instance=player->GetInstanceId();
+    quote.schema=profile.schema;
+    quote.handler=profile.handler;
+    quote.classificationRevision=profile.classificationRevision;
+    quote.quarters=profile.quarters;
+    for (auto const& o:profile.overrides)
+        quote.overrides.push_back({o.kind,o.npcEntry,o.offer,o.category,o.reason});
+    uint32 copper=0;
+    if (!Acore::ManagedRepairProfileEvidence::Matches(profile,quote) ||
+        !MatchesFrozenRepairQuotePrice(quote,operation,&copper) || !sameOwner())
+        return 0;
+    quote.preimage.cost=copper;
+    if (!W::FrozenRepairQuoteFixtureSql::Valid(quote) ||
+        !MatchesFrozenRepairQuoteLocalContext(quote,operation) || !sameOwner()) return 0;
     auto const after=CharacterDatabase.TryObserveRepairReleasePoolIdle();
-    if (!after || *after!=*poolStamp || _repairConfirmation.Preview(request)!=staged ||
-        !coordinator->MatchesAttachedFence(staged->preimage.fence) ||
-        !_repairConfirmation.Publish(request,std::chrono::steady_clock::now()))
+    if (!after || *after!=*poolStamp) return 0;
+
+    quote.request=0; // Stage assigns the non-reused local consent ID.
+    auto const request=_repairConfirmation.Stage(std::move(quote),operation,std::chrono::steady_clock::now());
+    if (!request || !sameOwner() || !_repairConfirmation.Publish(request,std::chrono::steady_clock::now()))
     { _repairConfirmation.Clear(); return 0; }
     return request;
+}
+
+std::shared_ptr<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const>
+WorldSession::ReadPublishedFrozenRepairOfferFixture(uint64 request,ObjectGuid npc)
+{
+    auto* player=GetPlayer();
+    if (_repairOfferStageActive || !IsAltProgressionOwnerCallback(player)) return {};
+    auto offer=_repairConfirmation.Published(request,_altOwnerAttachmentGeneration,npc.GetRawValue(),
+        std::chrono::steady_clock::now());
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!offer || !coordinator || !coordinator->MatchesAttachedFence(offer->preimage.fence) ||
+        !MatchesFrozenRepairQuoteLocalContext(*offer,request) ||
+        _repairConfirmation.Published(request,_altOwnerAttachmentGeneration,npc.GetRawValue(),
+            std::chrono::steady_clock::now())!=offer)
+        return {};
+    return offer; // display only; confirmation revalidates the full price
 }
 
 bool WorldSession::ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc,bool exclusiveDrainAndQuoteVerified)
@@ -1843,6 +1923,11 @@ bool WorldSession::ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc
     // The future validated native UI caller supplies only the selected
     // request and sender. No client-supplied price, profile or operation.
     auto* player=GetPlayer();
+    if (_repairOfferStageActive)
+    {
+        if (IsAltProgressionOwnerCallback(player)) CancelFrozenRepairOfferFixture();
+        return false;
+    }
     if (!IsAltProgressionOwnerCallback(player)) return false;
     auto confirmed=_repairConfirmation.Take(request,_altOwnerAttachmentGeneration,npc.GetRawValue(),
         std::chrono::steady_clock::now());

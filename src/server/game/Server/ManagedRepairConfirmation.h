@@ -61,11 +61,22 @@ namespace Acore::CharacterWriteOrdering
             return result;
         }
 
-        // Owner-only preview for stage validation/display. Never a second
-        // consumption path. The caller must not retain it as authority.
+        // Owner-only preview for stage validation. NOT a display or
+        // consumption authority; unpublished/expired data may exist here.
         std::shared_ptr<Quote const> Preview(std::uint64_t request) const
         {
             return _pending && _pending->quote->request==request?_pending->quote:nullptr;
+        }
+
+        // Display only the original published unexpired offer for this
+        // attachment and NPC. This does not consume or authorize a debit.
+        std::shared_ptr<Quote const> Published(std::uint64_t request,std::uint64_t generation,
+            std::uint64_t npc,Clock::time_point now) const
+        {
+            if (!_ready || !_pending || now>=_pending->expires) return nullptr;
+            auto const& q=*_pending->quote;
+            return request && q.request==request && q.attachmentGeneration==generation &&
+                q.preimage.npc==npc?_pending->quote:nullptr;
         }
 
     private:

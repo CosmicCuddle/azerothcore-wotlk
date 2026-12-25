@@ -19,9 +19,14 @@ int main()
     auto first=offers.Stage(q,80,t);
     assert(first==1);
     assert(!offers.Take(first,7,123,t)); // validation not yet published
+    assert(!offers.Published(first,7,123,t));
     assert(!offers.Publish(first+1,t));
     assert(offers.Publish(first,t));
     assert(!offers.Publish(first,t));
+    assert(offers.Published(first,7,123,t));
+    assert(!offers.Published(first,8,123,t));
+    assert(!offers.Published(first,7,124,t));
+    assert(!offers.Published(first,7,123,t+Offer::Lifetime));
     q.preimage.cost=500;
     assert(offers.Preview(first)->preimage.cost==250);
     assert(!offers.Take(first+1,7,123,t));
@@ -30,6 +35,7 @@ int main()
     auto consumed=offers.Take(first,7,123,t+Offer::Lifetime-std::chrono::milliseconds(1));
     assert(consumed && consumed->operation==80 && consumed->quote->preimage.cost==250);
     assert(!offers.Take(first,7,123,t));
+    assert(!offers.Published(first,7,123,t));
     auto second=offers.Stage(q,81,t);
     assert(second==2);
     assert(offers.Publish(second,t));
@@ -43,6 +49,7 @@ int main()
     assert(!offers.Take(third,7,123,t));
     offers.Clear();
     assert(!offers.Take(fourth,7,123,t));
+    assert(!offers.Published(fourth,7,123,t));
     q.attachmentGeneration=8;
     auto fifth=offers.Stage(q,84,t);
     assert(fifth==5 && !offers.Take(fifth,7,123,t));
@@ -51,5 +58,12 @@ int main()
     auto sixth=offers.Stage(q,85,t);
     assert(!offers.Publish(sixth,t+Offer::Lifetime));
     assert(!offers.Take(sixth,8,123,t));
-    std::puts("PASS immutable one-use repair confirmation, foreign identity, expiry, replacement and attachment invalidation");
+    auto seventh=offers.Stage(q,86,t);
+    assert(offers.Publish(seventh,t));
+    // The caller's replacement entry invalidates before a later refusal.
+    offers.Clear();
+    assert(!offers.Stage(q,0,t));
+    assert(!offers.Published(seventh,8,123,t));
+    assert(!offers.Take(seventh,8,123,t));
+    std::puts("PASS immutable one-use repair confirmation, published display, failed replacement, expiry and attachment invalidation");
 }
