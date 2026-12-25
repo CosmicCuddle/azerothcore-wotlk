@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: eb79d7e6fda1d2c8bbdf31ca9a03aa4e44475c15
+          ref: 164d157c7b707de68fc1b9ce7be2b6d2e8839abd
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -101,10 +101,15 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = eb79d7e6fda1d2c8bbdf31ca9a03aa4e44475c15
+          test "$(git -C core rev-parse HEAD)" = 164d157c7b707de68fc1b9ce7be2b6d2e8839abd
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           test "$(git -C pb rev-parse HEAD)" = 01879fc14136eb7e922d80d90ce9cf7916038b7a
+          # Exact pinned-source inventory, not a claim of exhaustive dynamic coverage.
+          for repo in core ip cs pb; do
+            echo "=== Repair API callsites: $repo ==="
+            git -C "$repo" grep -n -E 'DurabilityRepair(All)?[[:space:]]*\(' -- '*.cpp' '*.h' '*.hpp' '*.cc' '*.cxx' || test "$?" -eq 1
+          done
           # Syntax-only: retain installed SDK versions; never upgrade MySQL server.
           packages=(cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev)
           missing=()
