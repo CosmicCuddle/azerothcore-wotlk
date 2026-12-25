@@ -846,6 +846,12 @@ namespace Acore::CharacterWriteOrdering
             catch (...) { e->state=State::Blocked; return false; }
         }
 
+        bool MatchesRepairTerminalReleaseReady(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            return MatchesRepairTerminalReleaseFixture(quote,operation,attempt,session,State::RepairTerminalReleaseReady);
+        }
+
         // Fixture attestation only. Native owner reconciliation, independent
         // writer exclusion and actual Player dirty-state proof are still
         // mandatory before any live caller may use this boundary.

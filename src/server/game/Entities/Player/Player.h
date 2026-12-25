@@ -41,6 +41,7 @@ namespace Acore::AltProgressionRewardDirty { struct SettlementResult; }
 #include "Optional.h"
 #include "PetDefines.h"
 #include "PlayerSettings.h"
+#include "RepairProducerActivityObservation.h"
 #include "PlayerTaxi.h"
 #include "QuestDef.h"
 #include "SpellAuras.h"
@@ -1103,6 +1104,8 @@ class Player : public Unit, public GridObject<Player>
     // and other member destruction, not merely while a session is attached.
     std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _characterWriteLease;
     friend class WorldSession;
+    friend class Item;
+    Acore::CharacterWriteOrdering::RepairProducerActivityObservation _repairProducerActivity;
 #ifdef COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST
     friend class KillRewarder;
 #endif
@@ -1686,6 +1689,7 @@ public:
 
     void SetMoney(uint32 value)
     {
+        _repairProducerActivity.Record();
         SetUInt32Value(PLAYER_FIELD_COINAGE, value);
         MoneyChanged(value);
         UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_HIGHEST_GOLD_VALUE_OWNED);

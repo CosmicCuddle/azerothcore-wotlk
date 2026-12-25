@@ -707,6 +707,8 @@ void Item::UpdateItemSuffixFactor()
 
 void Item::SetState(ItemUpdateState state, Player* forplayer)
 {
+    if (forplayer)
+        forplayer->_repairProducerActivity.Record();
     if (uState == ITEM_NEW && state == ITEM_REMOVED)
     {
         // pretend the item never existed

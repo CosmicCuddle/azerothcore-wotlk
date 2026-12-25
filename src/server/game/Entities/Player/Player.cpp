@@ -4981,6 +4981,7 @@ void Player::DurabilityPointsLoss(Item* item, int32 points)
 
     if (pOldDurability != pNewDurability)
     {
+        _repairProducerActivity.Record();
         // modify item stats _before_ Durability set to 0 to pass _ApplyItemMods internal check
         if (pNewDurability == 0 && pOldDurability > 0 && item->IsEquipped())
             _ApplyItemMods(item, item->GetSlot(), false);
@@ -5031,6 +5032,8 @@ uint32 Player::DurabilityRepair(uint16 pos, bool cost, float discountMod, bool g
 
     uint32 curDurability = item->GetUInt32Value(ITEM_FIELD_DURABILITY);
 
+    // Observe the legacy repair before any debit or item/mod changes.
+    _repairProducerActivity.Record();
     if (cost)
     {
         uint32 LostDurability = maxDurability - curDurability;

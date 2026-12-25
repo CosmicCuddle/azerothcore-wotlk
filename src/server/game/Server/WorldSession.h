@@ -1377,6 +1377,12 @@ private:
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksVerified);
     bool SubmitFrozenRepairTerminalFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksStillVerified);
+    // Value-only observation identity, never a writer permit.
+    struct RepairTerminalObservation
+    {
+        uint64 operation=0,attempt=0,generation=0,stamp=0;
+    };
+    RepairTerminalObservation _repairTerminalObservation;
     bool BeginFrozenRepairTerminalReleaseFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksStillVerified);
     bool ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,

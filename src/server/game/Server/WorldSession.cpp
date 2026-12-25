@@ -1900,13 +1900,18 @@ bool WorldSession::BeginFrozenRepairTerminalReleaseFixture(Acore::CharacterWrite
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     if (!coordinator->ReadRepairTerminalHeld(quote,operation,attempt,attachment))
         return false;
+    auto const stamp=player->_repairProducerActivity.Arm();
     if (!exclusiveWritersAndHooksStillVerified ||
-        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum))
+        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum) ||
+        !player->_repairProducerActivity.Unchanged(stamp))
     {
         coordinator->BlockRepairTerminalReleaseHeld(quote,operation,attempt,attachment);
         return false;
     }
-    return coordinator->BeginRepairTerminalReleaseFixture(quote,operation,attempt,attachment);
+    if (!coordinator->BeginRepairTerminalReleaseFixture(quote,operation,attempt,attachment))
+        return false;
+    _repairTerminalObservation={operation,attempt,attachment.generation,stamp};
+    return true;
 }
 
 // No stock repair, money mutation, item-mod application or dirty-state
@@ -1924,12 +1929,20 @@ bool WorldSession::ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWri
         return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
 
+    if (!coordinator->MatchesRepairTerminalReleaseReady(quote,operation,attempt,attachment))
+        return false;
+    auto const observation=_repairTerminalObservation;
+    _repairTerminalObservation={};
+    bool const activityUnchanged=observation.operation==operation && observation.attempt==attempt &&
+        observation.generation==attachment.generation &&
+        player->_repairProducerActivity.Unchanged(observation.stamp);
+
     // Validate before constructing the observed image. On mismatch use
     // an explicit negative attestation; the coordinator may quarantine
     // only its exact release-ready operation. No synthetic positive
     // postimage, even when a caller supplies a true coverage flag.
     W::RepairProducerPreimageSql::Image local{plan.fence,0,0,0,0};
-    bool const exact=exclusiveWritersAndHooksStillVerified &&
+    bool exact=exclusiveWritersAndHooksStillVerified && activityUnchanged &&
         player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum);
     if (exact)
     {
@@ -1941,7 +1954,9 @@ bool WorldSession::ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWri
         local.slot=item->GetSlot();
         local.durability=static_cast<uint16>(item->GetUInt32Value(ITEM_FIELD_DURABILITY));
     }
-    return coordinator->ConfirmRepairTerminalReleaseFixture(quote,operation,attempt,attachment,local,player->GetMoney(),exact);
+    auto const money=player->GetMoney();
+    exact=exact && player->_repairProducerActivity.Unchanged(observation.stamp);
+    return coordinator->ConfirmRepairTerminalReleaseFixture(quote,operation,attempt,attachment,local,money,exact);
 }
 
 bool WorldSession::SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,

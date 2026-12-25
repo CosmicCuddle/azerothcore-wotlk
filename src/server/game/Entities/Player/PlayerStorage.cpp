@@ -7263,6 +7263,7 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
 Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout,
     QuestSaveDirtyHandling questDirtyHandling)
 {
+    _repairProducerActivity.Record();
     // delay auto save at any saves (manual, in code, or autosave)
     m_nextSave = sWorld->getIntConfig(CONFIG_INTERVAL_SAVE);
 
@@ -7416,6 +7417,7 @@ bool Player::MatchesManagedRepairFixtureLocalImage(
 
 void Player::SaveGoldToDB(CharacterDatabaseTransaction trans)
 {
+    _repairProducerActivity.Record();
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
     stmt->SetData(0, GetMoney());
     stmt->SetData(1, GetGUID().GetRawValue());
@@ -7531,6 +7533,7 @@ void Player::_SaveAuras(CharacterDatabaseTransaction trans, bool logout)
 
 void Player::_SaveInventory(CharacterDatabaseTransaction trans)
 {
+    _repairProducerActivity.Record();
     CharacterDatabasePreparedStatement* stmt = nullptr;
     // force items in buyback slots to new state
     // and remove those that aren't already
@@ -7669,6 +7672,7 @@ void Player::_SaveInventory(CharacterDatabaseTransaction trans)
 
 void Player::_SaveMail(CharacterDatabaseTransaction trans)
 {
+    _repairProducerActivity.Record();
     if (!GetMailSize() || !m_mailsUpdated)
     {
         return;
