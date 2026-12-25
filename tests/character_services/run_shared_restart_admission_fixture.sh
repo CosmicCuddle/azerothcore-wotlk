@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = ac278eeb70ce0dce54205f0e19ddfa79c861bd96
+test "$(git -C core rev-parse HEAD)" = ae32712f32469525870774eae7418e5cdbfde893
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -573,3 +573,6 @@ test "$owner_mail" = "$(snapshot 'SELECT * FROM mail_items ORDER BY item_guid')"
 test "$owner_auction" = "$(snapshot 'SELECT * FROM auctionhouse ORDER BY id')"
 test "$owner_guild" = "$(snapshot 'SELECT * FROM guild_bank_item ORDER BY guildid,TabId,SlotId')"
 echo 'PASS independent conflicting membership records unchanged'
+
+# Real pool publication observation; no character data mutation.
+timeout 60 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --pool-publication || { diagnostic; exit 1; }
