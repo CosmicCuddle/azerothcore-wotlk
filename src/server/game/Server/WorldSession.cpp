@@ -1810,7 +1810,8 @@ uint64 WorldSession::StageFrozenRepairConfirmationFixture(Acore::CharacterWriteO
     { _repairConfirmation.Clear(); return 0; }
     auto const after=CharacterDatabase.TryObserveRepairReleasePoolIdle();
     if (!after || *after!=*poolStamp || _repairConfirmation.Preview(request)!=staged ||
-        !coordinator->MatchesAttachedFence(staged->preimage.fence))
+        !coordinator->MatchesAttachedFence(staged->preimage.fence) ||
+        !_repairConfirmation.Publish(request,std::chrono::steady_clock::now()))
     { _repairConfirmation.Clear(); return 0; }
     return request;
 }

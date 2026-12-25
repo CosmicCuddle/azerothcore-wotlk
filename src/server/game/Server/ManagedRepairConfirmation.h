@@ -24,7 +24,7 @@ namespace Acore::CharacterWriteOrdering
             Clock::time_point expires;
         };
 
-        void Clear() { _pending.reset(); } // never reset the request sequence
+        void Clear() { _ready=false; _pending.reset(); } // never reset the request sequence
 
         std::uint64_t Stage(Quote quote,std::uint64_t operation,Clock::time_point now)
         {
@@ -38,10 +38,19 @@ namespace Acore::CharacterWriteOrdering
             return request;
         }
 
+        // Only expose the offer after all native stage checks succeed.
+        bool Publish(std::uint64_t request,Clock::time_point now)
+        {
+            if (!_pending || _ready || _pending->quote->request!=request) return false;
+            if (now>=_pending->expires) { Clear(); return false; }
+            _ready=true;
+            return true;
+        }
+
         std::optional<Offer> Take(std::uint64_t request,std::uint64_t generation,
             std::uint64_t npc,Clock::time_point now)
         {
-            if (!_pending) return std::nullopt;
+            if (!_pending || !_ready) return std::nullopt;
             if (now>=_pending->expires) { Clear(); return std::nullopt; }
             auto const& quote=*_pending->quote;
             if (!request || quote.request!=request || quote.attachmentGeneration!=generation ||
@@ -61,6 +70,7 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         std::uint64_t _sequence=0;
+        bool _ready=false;
         std::optional<Offer> _pending;
     };
 }
