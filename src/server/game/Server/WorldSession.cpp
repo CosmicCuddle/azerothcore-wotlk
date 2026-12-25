@@ -1883,6 +1883,67 @@ bool WorldSession::SubmitFrozenRepairTerminalFixture(Acore::CharacterWriteOrderi
     return coordinator->SubmitRepairTerminalFixture(quote,operation,attempt,attachment,static_cast<uint64>(now));
 }
 
+// Dormant private owner continuation. Recheck the real attached Player
+// before requesting fresh terminal proof. The caller must independently
+// establish writer exclusion across both callbacks, including map and
+// script producers. A local-image match alone cannot establish coverage.
+bool WorldSession::BeginFrozenRepairTerminalReleaseFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto plan=quote.preimage;
+    plan.attempt=attempt;
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->ReadRepairTerminalHeld(quote,operation,attempt,attachment))
+        return false;
+    if (!exclusiveWritersAndHooksStillVerified ||
+        !player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum))
+    {
+        coordinator->BlockRepairTerminalReleaseHeld(quote,operation,attempt,attachment);
+        return false;
+    }
+    return coordinator->BeginRepairTerminalReleaseFixture(quote,operation,attempt,attachment);
+}
+
+// No stock repair, money mutation, item-mod application or dirty-state
+// clearing here. This final owner callback only observes and releases
+// an already reconciled and independently verified transaction.
+bool WorldSession::ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto plan=quote.preimage;
+    plan.attempt=attempt;
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+
+    // Validate before constructing the observed image. On mismatch use
+    // an explicit negative attestation; the coordinator may quarantine
+    // only its exact release-ready operation. No synthetic positive
+    // postimage, even when a caller supplies a true coverage flag.
+    W::RepairProducerPreimageSql::Image local{plan.fence,0,0,0,0};
+    bool const exact=exclusiveWritersAndHooksStillVerified &&
+        player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum);
+    if (exact)
+    {
+        Item const* item=player->GetItemByPos(INVENTORY_SLOT_BAG_0,plan.slot);
+        if (!item)
+            return coordinator->ConfirmRepairTerminalReleaseFixture(quote,operation,attempt,attachment,local,player->GetMoney(),false);
+        local.item=item->GetGUID().GetCounter();
+        local.entry=item->GetEntry();
+        local.slot=item->GetSlot();
+        local.durability=static_cast<uint16>(item->GetUInt32Value(ITEM_FIELD_DURABILITY));
+    }
+    return coordinator->ConfirmRepairTerminalReleaseFixture(quote,operation,attempt,attachment,local,player->GetMoney(),exact);
+}
+
 bool WorldSession::SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
     uint64 saveId,uint32 expectedPersistedMoney,bool exclusiveWriterAndMoneyHoldVerified)
 {

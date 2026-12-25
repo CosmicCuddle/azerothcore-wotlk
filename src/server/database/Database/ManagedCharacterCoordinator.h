@@ -815,6 +815,18 @@ namespace Acore::CharacterWriteOrdering
             return e->repairResolvedAt;
         }
 
+        // Quarantine only the exact retained terminal operation. Never
+        // allow a foreign session, stale identity or generic caller to
+        // discard another operation's hold or release authority.
+        bool BlockRepairTerminalReleaseHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            if (!MatchesRepairTerminalReleaseFixture(quote,operation,attempt,session,State::RepairTerminalHeld))
+                return false;
+            FindKey(quote.preimage.fence.key)->state=State::Blocked;
+            return true;
+        }
+
         // Exact terminal release is deliberately separate from settlement.
         // The original delivery, owner fence and lease remain held during
         // the fresh independent database readback. No live caller exists.
