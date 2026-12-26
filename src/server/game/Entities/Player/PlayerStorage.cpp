@@ -5029,6 +5029,9 @@ bool Player::isBeingLoaded() const
 
 bool Player::LoadFromDB(ObjectGuid playerGuid, CharacterDatabaseQueryHolder const& holder)
 {
+    if (m_loadFromDBCallbackActive)
+        return false;
+    m_loadFromDBRejected = false;
     ////                                                     0     1        2     3     4        5      6    7      8     9    10    11         12         13           14         15         16
     //QueryResult* result = CharacterDatabase.Query("SELECT guid, account, name, race, class, gender, level, xp, money, skin, face, hairStyle, hairColor, facialStyle, bankSlots, restState, playerFlags, "
     // 17          18          19          20   21           22        23        24         25         26          27           28                 29
@@ -5104,6 +5107,16 @@ bool Player::LoadFromDB(ObjectGuid playerGuid, CharacterDatabaseQueryHolder cons
 
     SetUInt32Value(UNIT_FIELD_LEVEL, fields[6].Get<uint8>());
     SetUInt32Value(PLAYER_XP, fields[7].Get<uint32>());
+
+    // Authoritative saved health and flags, not reconstructed live values.
+    // Read-only admission/hydration before map correction, resurrection,
+    // achievements and inventory. A veto follows the ordinary failed-load
+    // path, not a logout/save or release of any retained durable owner.
+    if (!sScriptMgr->OnPlayerCanLoadPersistentState(this, fields[55].Get<uint32>(), fields[16].Get<uint32>()))
+    {
+        LOG_ERROR("entities.player", "Player ({}) persistent state admission refused.", playerGuid.ToString());
+        return false;
+    }
 
     if (!_LoadIntoDataField(fields[66].Get<std::string>(), PLAYER_EXPLORED_ZONES_1, PLAYER_EXPLORED_ZONES_SIZE))
     {
@@ -5516,7 +5529,16 @@ bool Player::LoadFromDB(ObjectGuid playerGuid, CharacterDatabaseQueryHolder cons
     InitTaxiNodesForLevel();
     InitRunes();
 
+    // Preserve the original pre-inventory hook position. Stop loading
+    // if a script detects unavailable durable entitlement evidence.
+    m_loadFromDBCallbackActive = true;
     sScriptMgr->OnPlayerLoadFromDB(this);
+    m_loadFromDBCallbackActive = false;
+    if (m_loadFromDBRejected)
+    {
+        LOG_ERROR("entities.player", "Player ({}) pre-inventory load callback refused.", playerGuid.ToString());
+        return false;
+    }
 
     // make sure the unit is considered out of combat for proper loading
     ClearInCombat();

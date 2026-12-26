@@ -1617,6 +1617,14 @@ public:
     /*********************************************************/
 
     bool LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& holder);
+    // Only the original pre-inventory load callback may latch a refusal.
+    // Never a late logout, save, recovery or payment authorization.
+    void RejectLoadFromDB()
+    {
+        if (m_loadFromDBCallbackActive)
+            m_loadFromDBRejected = true;
+    }
+    [[nodiscard]] bool IsLoadFromDBRejected() const { return m_loadFromDBRejected; }
     // Optional gameplay policy, derived from the authoritative challenge run.
     // Does not replace shared writer admission or disable ordinary AI.
     void SetAutomatedMaintenanceBlocked(bool blocked) { m_automatedMaintenanceBlocked = blocked; }
@@ -3250,6 +3258,8 @@ private:
     std::string m_loginPaidExpansionReceipt;
 
     bool m_automatedMaintenanceBlocked = false;
+    bool m_loadFromDBCallbackActive = false;
+    bool m_loadFromDBRejected = false;
 
     Seconds m_creationTime;
 

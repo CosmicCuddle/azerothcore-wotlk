@@ -300,6 +300,10 @@ public:
 
     // Before map recovery, automatic resurrection or inventory loading.
     // Saved values are supplied explicitly; the Player is not fully loaded.
+    // Before map recovery and inventory; identity/race/class/level are
+    // initialized, saved health/flags are authoritative arguments.
+    // Read-only persistent admission and local policy hydration only.
+    // Do not commission markers, reconcile rewards or write character rows here.
     virtual bool OnPlayerCanLoadPersistentState(Player* /*player*/, uint32 /*savedHealth*/, uint32 /*savedFlags*/) { return true; }
 
 

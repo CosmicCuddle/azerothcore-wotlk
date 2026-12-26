@@ -16,6 +16,7 @@
  */
 
 #include "PlayerScript.h"
+#include "Player.h"
 #include "ScriptMgr.h"
 #include "ScriptMgrMacros.h"
 #include "World.h"
@@ -318,7 +319,8 @@ bool ScriptMgr::OnPlayerCanLoadPersistentState(Player* player, uint32 savedHealt
 
 void ScriptMgr::OnPlayerLoadFromDB(Player* player)
 {
-    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LOAD_FROM_DB, script->OnPlayerLoadFromDB(player));
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LOAD_FROM_DB,
+        if (!player->IsLoadFromDBRejected()) script->OnPlayerLoadFromDB(player));
 }
 
 void ScriptMgr::OnPlayerBeforeLogout(Player* player)
