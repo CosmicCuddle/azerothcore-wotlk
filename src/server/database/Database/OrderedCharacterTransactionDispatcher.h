@@ -25,10 +25,10 @@ namespace Acore::CharacterWriteOrdering
         Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
-    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence, RepairTerminal };
+    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence, RepairTerminal, RepairNoDebitFence };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
-    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified, RepairReconciliationEvidenceVerified, RepairTerminalVerified };
+    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified, RepairReconciliationEvidenceVerified, RepairTerminalVerified, RepairNoDebitFenceVerified };
 
     struct RecoveryRequest
     {
@@ -686,7 +686,7 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             auto it = _pending.find(delivery.request.ticket);
             if (it == _pending.end() || !Matches(delivery.request,it->second) ||
-                it->second.snapshot || (it->second.purchasePhase==PurchasePhase::RepairEffect || it->second.purchasePhase==PurchasePhase::RepairReconciliationEvidence || it->second.purchasePhase==PurchasePhase::RepairTerminal) ||
+                it->second.snapshot || (it->second.purchasePhase==PurchasePhase::RepairEffect || it->second.purchasePhase==PurchasePhase::RepairReconciliationEvidence || it->second.purchasePhase==PurchasePhase::RepairTerminal || it->second.purchasePhase==PurchasePhase::RepairNoDebitFence) ||
                 !it->second.deliveryTaken || it->second.verified != delivery.outcome)
                 return false;
             return FinishDelivery(delivery.request.ticket,it->second,ownerStateReconciled);
@@ -758,6 +758,34 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         friend class ManagedCharacterCoordinator;
+
+        // Private continuation of the original frozen lane only. The
+        // coordinator must have an exact positive historical reservation
+        // observation and sticky pre-effect interruption. A failed live
+        // quote may have a historical observation without verified proof.
+        // Never accept a potentially submitted/uncertain effect here.
+        std::optional<PreparationPermit> AdvanceRepairNoDebitFence(RecoveryRequest const& request)
+        {
+            if (!OnOwner() || _pumping || _order.State(request.ticket)!=Phase::Uncertain) return std::nullopt;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second)) return std::nullopt;
+            auto& entry=it->second;
+            bool const reservation=entry.purchasePhase==PurchasePhase::RepairReservation &&
+                entry.generation==1 && entry.observation==Observation::Acknowledged &&
+                (!entry.readbackVerified || entry.readbackVerified==PurchasePhaseProof::RepairReservationVerified);
+            bool const refusedEffect=entry.purchasePhase==PurchasePhase::RepairEffect &&
+                entry.generation==2 && entry.observation==Observation::NeverSubmitted && !entry.readbackVerified;
+            if ((!reservation && !refusedEffect) || entry.snapshot || entry.preparing ||
+                entry.future.valid() || entry.readbackPoll || entry.verified || entry.deliveryTaken ||
+                !_order.ContinueUncertain(request.ticket)) return std::nullopt;
+            entry.readbackVerified.reset();
+            entry.purchasePhase=PurchasePhase::RepairNoDebitFence;
+            ++entry.generation;
+            entry.observation=Observation::Waiting;
+            entry.preparing=true;
+            return PreparationPermit{request.ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.purchasePhase};
+        }
+
         // Exact coordinator-owned frozen repair only. The permit phase
         // selects the claim; a caller cannot choose a different SQL phase.
         bool SubmitPreparedFrozenRepair(PreparationPermit const& permit,Transaction tx,
@@ -865,6 +893,7 @@ namespace Acore::CharacterWriteOrdering
                 case PurchasePhase::RepairEffect: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairEffectVerified;
                 case PurchasePhase::RepairReconciliationEvidence: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairReconciliationEvidenceVerified;
                 case PurchasePhase::RepairTerminal: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairTerminalVerified;
+                case PurchasePhase::RepairNoDebitFence: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairNoDebitFenceVerified;
                 case PurchasePhase::Reservation: return kind==PurchasePhaseProof::ReservationVerified || kind==PurchasePhaseProof::ReservationAbsentCandidate;
                 case PurchasePhase::ReservationCancellation: return kind==PurchasePhaseProof::ReservationCancelled ||
                     kind==PurchasePhaseProof::ReservationWonCancellationRace;

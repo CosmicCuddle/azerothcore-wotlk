@@ -14,6 +14,7 @@
 #include "FrozenRepairQuoteFixtureSql.h"
 #include "RepairReconciliationEvidenceFixtureSql.h"
 #include "RepairTerminalSettlementFixtureSql.h"
+#include "RepairNoDebitFenceFixtureSql.h"
 #include "BoundLoginSnapshot.h"
 #include "ManagedSessionAttachment.h"
 #include "OrderedCharacterTransactionDispatcher.h"
@@ -26,7 +27,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -804,6 +805,70 @@ namespace Acore::CharacterWriteOrdering
             catch (...) { _dispatcher.AbandonPreparation(*permit); }
             e->state=State::Blocked;
             return false;
+        }
+
+        // Explicit disposable continuation only. Do not use the
+        // diagnostic historical ID as live attachment or cancellation
+        // authority. Require the retained identity, lease, original
+        // acknowledged reservation, and sticky pre-effect interruption.
+        bool SubmitRepairNoDebitFenceFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session,bool exactOwnerPreimageAndCoverage,
+            std::optional<uint64> expectedIdlePublication=std::nullopt)
+        {
+            if (!exactOwnerPreimageAndCoverage || !operation || !attempt) return false;
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!e || !e->fence || !e->session || !e->session->Same(session) ||
+                !SameFence(*e->fence,p.fence) || e->generatedRepairOperation!=operation ||
+                !e->frozenRepairQuote || !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
+                quote.attachmentGeneration!=session.generation || !e->repairInterruption ||
+                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation) ||
+                !e->historicalRepairAttempt || *e->historicalRepairAttempt!=attempt) return false;
+            if (e->state!=State::FrozenRepairReservedHeld && e->state!=State::Blocked) return false;
+            auto request=_dispatcher.Recovery(e->ticket);
+            if (!request || request->operationId!=operation ||
+                !((request->purchasePhase==PurchasePhase::RepairReservation &&
+                    request->observation==Observation::Acknowledged) ||
+                  (e->state==State::Blocked && request->purchasePhase==PurchasePhase::RepairEffect &&
+                    request->observation==Observation::NeverSubmitted))) return false;
+            // Interruption is irreversible. Never continue after an effect
+            // claim (even when later SQL submission may have failed).
+            if (e->repairInterruption->Interrupt(operation,session.generation)!=
+                RepairPublicationInterruption::Boundary::AfterReservationClaim)
+            { e->state=State::Blocked; return false; }
+            auto permit=_dispatcher.AdvanceRepairNoDebitFence(*request);
+            if (!permit) { e->state=State::Blocked; return false; }
+            try
+            {
+                auto tx=RepairNoDebitFenceFixtureSql::Build(*e->frozenRepairQuote,attempt,operation);
+                if (_dispatcher.SubmitPrepared(*permit,std::move(tx),expectedIdlePublication))
+                { e->state=State::RepairNoDebitFenceSaving; return true; }
+            }
+            catch (...) { _dispatcher.AbandonPreparation(*permit); }
+            e->state=State::Blocked;
+            return false;
+        }
+
+        // Historical fenced observation, no delivery or release. The
+        // original local fence/lease remain unchanged until a future
+        // dedicated owner reconciliation phase. No payment can restart.
+        bool MatchesRepairNoDebitFenceHeldFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
+            ManagedSessionAttachment const& session)
+        {
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!e || e->state!=State::RepairNoDebitFenceHeld || !e->fence || !e->session ||
+                !e->session->Same(session) || !SameFence(*e->fence,p.fence) ||
+                !operation || e->generatedRepairOperation!=operation || !attempt ||
+                !e->historicalRepairAttempt || *e->historicalRepairAttempt!=attempt ||
+                !e->frozenRepairQuote || !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
+                quote.attachmentGeneration!=session.generation ||
+                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation)) return false;
+            auto request=_dispatcher.Recovery(e->ticket);
+            return request && request->operationId==operation &&
+                request->purchasePhase==PurchasePhase::RepairNoDebitFence &&
+                request->observation==Observation::Acknowledged &&
+                _dispatcher.HasVerifiedPurchaseReadback(*request,PurchasePhaseProof::RepairNoDebitFenceVerified);
         }
 
         // Historical committed evidence, not permission to reconcile or
@@ -1712,6 +1777,28 @@ namespace Acore::CharacterWriteOrdering
                             e.state=State::RepairIntentEffectProof;
                     }
                     else StartProof(e,ManagedRepairFixtureSql::ReadProof(*e.repairFixture),State::RepairFixtureProof);
+                    return;
+                case State::RepairNoDebitFenceSaving:
+                    if (!request) return;
+                    if (!e.frozenRepairQuote || !e.historicalRepairAttempt || !*e.historicalRepairAttempt ||
+                        request->purchasePhase!=PurchasePhase::RepairNoDebitFence ||
+                        request->observation!=Observation::Acknowledged ||
+                        request->operationId!=e.generatedRepairOperation)
+                    { e.state=State::Blocked; return; }
+                    if (StartPurchaseProof(e,*request,PurchasePhaseProof::RepairNoDebitFenceVerified,
+                        RepairNoDebitFenceFixtureSql::Proof(*e.frozenRepairQuote,*e.historicalRepairAttempt,e.generatedRepairOperation)))
+                        e.state=State::RepairNoDebitFenceProof;
+                    return;
+                case State::RepairNoDebitFenceProof:
+                    if (!request || !e.purchaseProofResult || !e.purchaseProofResult->has_value()) return;
+                    if (!e.purchaseProofResult->value() ||
+                        !_dispatcher.HasVerifiedPurchaseReadback(*request,PurchasePhaseProof::RepairNoDebitFenceVerified))
+                    { e.state=State::Blocked; return; }
+                    // Deliberately keep dispatcher Uncertain and original
+                    // local lease held. No generic delivery or release.
+                    e.state=State::RepairNoDebitFenceHeld;
+                    return;
+                case State::RepairNoDebitFenceHeld:
                     return;
                 case State::FrozenRepairEffectSaving:
                     if (!request || !e.frozenRepairQuote || !e.generatedRepairAttempt) return;

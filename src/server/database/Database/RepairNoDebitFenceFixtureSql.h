@@ -1,5 +1,5 @@
 // CosmicCuddle - disposable no-debit fence candidate, not terminal settlement.
-// No caller, migration, activation, recovery takeover or release.
+// Explicit isolated coordinator continuation only; no migration, activation, takeover or release.
 #pragma once
 #include "FrozenRepairQuoteFixtureSql.h"
 
@@ -34,8 +34,9 @@ namespace Acore::CharacterWriteOrdering
         // outcome overwritten, no release. Original lane/drain/strict
         // schema and positive acknowledged/readback authority still
         // required at a future caller; this builder supplies none.
-        static CharacterDatabaseTransaction Build(FrozenRepairQuoteFixture const& q,uint64 attempt)
+        static CharacterDatabaseTransaction Build(FrozenRepairQuoteFixture const& q,uint64 attempt,uint64 operation)
         {
+            if (!operation) throw std::invalid_argument("missing original repair operation");
             auto p=Q::BoundPlan(q,attempt);
             auto const& f=p.fence; auto const& k=f.key;
             auto const guard=Candidate(q,attempt);
@@ -49,9 +50,9 @@ namespace Acore::CharacterWriteOrdering
             // CAS must roll back the entire transaction, not return an
             // empty successful insert. FK binds the original intent.
             tx->Append(StringFormat("INSERT INTO repair_fixture_no_debit_fence"
-                " (attempt_id,guid,account_id,epoch,prior_revision,fenced_revision,request_id,attachment_generation)"
-                " VALUES ({},{},{},{},{},IF(ROW_COUNT()=1,{},NULL),{},{})",
-                attempt,k.guid,k.account,f.epoch,f.revision,f.revision+1,q.request,q.attachmentGeneration));
+                " (attempt_id,guid,account_id,epoch,prior_revision,fenced_revision,request_id,attachment_generation,operation_id)"
+                " VALUES ({},{},{},{},{},IF(ROW_COUNT()=1,{},NULL),{},{},{})",
+                attempt,k.guid,k.account,f.epoch,f.revision,f.revision+1,q.request,q.attachmentGeneration,operation));
             // Recheck exact post-fence image before commit. Do not select
             // from the target fence table within this UPDATE.
             auto const post=A::Current(S::Next(p))+" AND "+guard;
@@ -64,15 +65,16 @@ namespace Acore::CharacterWriteOrdering
         // Fresh observation only. Later mutation or staff resolution may
         // invalidate it. A false/failed read is not proof of absence;
         // a true read is not a terminal outcome or local reconciliation.
-        static std::string Proof(FrozenRepairQuoteFixture const& q,uint64 attempt)
+        static std::string Proof(FrozenRepairQuoteFixture const& q,uint64 attempt,uint64 operation)
         {
+            if (!operation) throw std::invalid_argument("missing original repair operation");
             auto p=Q::BoundPlan(q,attempt);
             auto const& f=p.fence; auto const& k=f.key;
             return A::Current(S::Next(p))+" AND "+Candidate(q,attempt)+
                 StringFormat(" AND EXISTS (SELECT 1 FROM repair_fixture_no_debit_fence"
                     " WHERE attempt_id={} AND guid={} AND account_id={} AND epoch={} AND prior_revision={}"
-                    " AND fenced_revision={} AND request_id={} AND attachment_generation={})",
-                    attempt,k.guid,k.account,f.epoch,f.revision,f.revision+1,q.request,q.attachmentGeneration);
+                    " AND fenced_revision={} AND request_id={} AND attachment_generation={} AND operation_id={})",
+                    attempt,k.guid,k.account,f.epoch,f.revision,f.revision+1,q.request,q.attachmentGeneration,operation);
         }
     };
 }
