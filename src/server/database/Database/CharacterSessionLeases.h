@@ -328,7 +328,18 @@ namespace Acore::CharacterWriteOrdering
             auto const* entry=Match(id);
             return entry && entry->state==LeaseState::Active && entry->playerAttached &&
                 !entry->operation && fence && entry->fence==fence && saveId &&
-                entry->saveId==saveId && !entry->finalSaveInFlight;
+                entry->saveId==saveId && !entry->finalSaveInFlight && !entry->fencedRepairHold;
+        }
+
+        // A verified no-debit fence has advanced the durable revision,
+        // but the original service and all ordinary work remain held.
+        // Observation only; not mutation, terminal settlement or release.
+        bool HasFencedRepairHold(SessionIdentity id,std::uint64_t fence,std::uint64_t operation) const
+        {
+            auto const* entry=Match(id);
+            return entry && entry->state==LeaseState::Active && entry->playerAttached &&
+                !entry->operation && fence && entry->fence==fence && operation &&
+                entry->saveId==operation && !entry->finalSaveInFlight && entry->fencedRepairHold;
         }
 
         // Retain the original revision until exact journal, new revision
@@ -338,7 +349,7 @@ namespace Acore::CharacterWriteOrdering
         {
             auto* entry = Match(proof.identity);
             if (!entry || !proof.fence || entry->fence != proof.fence ||
-                !proof.saveId || entry->saveId != proof.saveId ||
+                !proof.saveId || entry->saveId != proof.saveId || entry->fencedRepairHold ||
                 proof.fence == std::numeric_limits<std::uint64_t>::max() ||
                 proof.settledRevision != proof.fence+1 ||
                 (proof.outcome != MutationOutcome::VerifiedCommit &&
@@ -390,6 +401,20 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         friend class ManagedCharacterCoordinator;
+        // Exact one-step metadata transition, retaining the original
+        // saveId. Only the coordinator may call under fresh durable proof,
+        // owner preimage and the existing pool observation gate.
+        bool AdvanceHeldRepairFence(SessionIdentity id,std::uint64_t fence,
+            std::uint64_t operation,std::uint64_t next)
+        {
+            if (fence==std::numeric_limits<std::uint64_t>::max() ||
+                next!=fence+1 || !HasOrdinarySaveHold(id,fence,operation)) return false;
+            auto* entry=Match(id);
+            entry->fence=next;
+            entry->fencedRepairHold=true;
+            return true;
+        }
+
         // The coordinator alone proves the original dispatcher permit was
         // never submitted, the durable owner/preimage is unchanged and no
         // local mutation occurred. This is NOT a durable no-effect result.
@@ -415,6 +440,7 @@ namespace Acore::CharacterWriteOrdering
             bool finalSaveCommitted;
             bool reconciliationStarted;
             std::optional<MutationOutcome> reconciliationCompleted = std::nullopt;
+            bool fencedRepairHold = false;
         };
 
         bool OnOwner() const { return std::this_thread::get_id() == _owner; }

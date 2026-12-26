@@ -14,6 +14,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -784,6 +785,20 @@ namespace Acore::CharacterWriteOrdering
             entry.observation=Observation::Waiting;
             entry.preparing=true;
             return PreparationPermit{request.ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.purchasePhase};
+        }
+
+        // Same short pool observation gate as native repair release,
+        // but only for original verified no-debit metadata reconciliation.
+        // No SQL, hook, allocation or pool call while the lock is held.
+        std::unique_lock<std::mutex> TryAcquireNoDebitReconciliationGate(
+            RecoveryRequest const& request,std::uint64_t stamp,bool& changed)
+        {
+            changed=true;
+            if (request.purchasePhase!=PurchasePhase::RepairNoDebitFence ||
+                request.observation!=Observation::Acknowledged ||
+                !HasVerifiedPurchaseReadback(request,PurchasePhaseProof::RepairNoDebitFenceVerified))
+                return {};
+            return _pool.TryAcquireRepairReleasePoolGate(stamp,changed);
         }
 
         // Exact coordinator-owned frozen repair only. The permit phase

@@ -1749,6 +1749,32 @@ static void RepairNoDebitFenceCases()
                 assert(!Predicate(F::Proof(q,*id,operation+1)));
                 assert(!commit(Q::BuildEffect(q,*id)));
                 assert(Predicate(F::Proof(q,*id,operation)));
+                RepairProducerPreimageSql::Image local{*f,p.item,p.entry,p.durability,p.slot};
+                assert(!c.BeginRepairNoDebitReconciliationFixture(q,operation,*id,other));
+                assert(!c.ConfirmRepairNoDebitReconciliationFixture(q,operation,*id,attached,local,p.beforeMoney,true));
+                WaitPoolIdleObservation();
+                assert(c.BeginRepairNoDebitReconciliationFixture(q,operation,*id,attached));
+                assert(!c.BeginRepairNoDebitReconciliationFixture(q,operation,*id,attached));
+                Wait(c,guid,C::State::RepairNoDebitReconciliationReady);
+                WaitPoolIdleObservation(); // wait until proof task has drained
+                assert(!c.ConfirmRepairNoDebitReconciliationFixture(q,operation,*id,other,local,p.beforeMoney,true));
+                if (guid==1201)
+                {
+                    assert(c.ConfirmRepairNoDebitReconciliationFixture(q,operation,*id,attached,local,p.beforeMoney,true));
+                    assert(c.MatchesRepairNoDebitReconciledHeldFixture(q,operation,*id,attached));
+                    assert(!c.MatchesRepairNoDebitReconciledHeldFixture(q,operation,*id,other));
+                    assert(!c.ConfirmRepairNoDebitReconciliationFixture(q,operation,*id,attached,local,p.beforeMoney,true));
+                    assert(!c.Leases().HasOrdinarySaveHold({guid,account,f->epoch},f->revision+1,operation));
+                    assert(!c.Leases().MayAdmitOrdinaryWork({guid,account,f->epoch},f->revision+1));
+                    assert(!c.ReadAttachedFence(guid,account,attached));
+                }
+                else
+                {
+                    assert(Predicate("1=1")); // intervening publication invalidates fresh proof
+                    assert(!c.ConfirmRepairNoDebitReconciliationFixture(q,operation,*id,attached,local,p.beforeMoney,true));
+                    assert(c.Status(guid)==C::State::Blocked);
+                    assert(!c.MatchesRepairNoDebitReconciledHeldFixture(q,operation,*id,attached));
+                }
             }
             else
             {
@@ -1762,7 +1788,13 @@ static void RepairNoDebitFenceCases()
         assert(!c.BeginMoneySave(key,operation+2000,true));
         assert(!c.BeginPurchase(key,operation+3000));
         assert(!c.BeginRetirement(key,operation+4000,true));
-        assert(c.Leases().HasOrdinarySaveHold({guid,account,f->epoch},f->revision,operation));
+        if (guid==1201)
+        {
+            assert(c.Leases().HasFencedRepairHold({guid,account,f->epoch},f->revision+1,operation));
+            assert(!c.Leases().HasOrdinarySaveHold({guid,account,f->epoch},f->revision,operation));
+        }
+        else
+            assert(c.Leases().HasOrdinarySaveHold({guid,account,f->epoch},f->revision,operation));
         assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
     }
     assert(Predicate("(SELECT COUNT(*) FROM repair_fixture_no_debit_fence)=2"
