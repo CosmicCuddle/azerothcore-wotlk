@@ -869,7 +869,7 @@ uint32 Player::EnvironmentalDamage(EnviromentalDamage type, uint32 damage)
         {
             LOG_DEBUG("entities.player", "Player::EnvironmentalDamage: Player '{}' ({}) fall to death, losing {} durability",
                 GetName(), GetGUID().ToString(), sWorld->getRate(RATE_DURABILITY_LOSS_ON_DEATH) / 100.0f);
-            DurabilityLossAll(sWorld->getRate(RATE_DURABILITY_LOSS_ON_DEATH) / 100.0f, false);
+            DurabilityLossAllWithSource(sWorld->getRate(RATE_DURABILITY_LOSS_ON_DEATH) / 100.0f, false, 2); // Environmental fall death.
             // durability lost message
             SendDurabilityLoss();
         }
@@ -4898,6 +4898,14 @@ void Player::SendDurabilityLoss()
 
 void Player::DurabilityLossAll(double percent, bool inventory)
 {
+    DurabilityLossAllWithSource(percent, inventory, 0); // Other callers are unclassified.
+}
+
+void Player::DurabilityLossAllWithSource(double percent, bool inventory, uint8 source)
+{
+    // Signal the retained repair operation before loss observers or item changes.
+    _repairProducerActivity.RecordMandatory();
+    sScriptMgr->OnPlayerObservedDurabilityLoss(this, source, percent, inventory);
     for (uint8 i = EQUIPMENT_SLOT_START; i < EQUIPMENT_SLOT_END; i++)
         if (Item* pItem = GetItemByPos(INVENTORY_SLOT_BAG_0, i))
             DurabilityLoss(pItem, percent);

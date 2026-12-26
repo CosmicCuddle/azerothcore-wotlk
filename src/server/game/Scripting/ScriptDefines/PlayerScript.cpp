@@ -112,6 +112,12 @@ void ScriptMgr::OnPlayerLevelChanged(Player* player, uint8 oldLevel)
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LEVEL_CHANGED, script->OnPlayerLevelChanged(player, oldLevel));
 }
 
+void ScriptMgr::OnPlayerObservedDurabilityLoss(Player const* player, uint8 source, double percent, bool inventory)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_OBSERVED_DURABILITY_LOSS,
+        script->OnPlayerObservedDurabilityLoss(player, source, percent, inventory));
+}
+
 void ScriptMgr::OnPlayerFreeTalentPointsChanged(Player* player, uint32 points)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_FREE_TALENT_POINTS_CHANGED, script->OnPlayerFreeTalentPointsChanged(player, points));

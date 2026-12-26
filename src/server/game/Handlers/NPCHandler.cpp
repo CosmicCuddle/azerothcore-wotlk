@@ -270,7 +270,7 @@ void WorldSession::SendSpiritResurrect()
 
     float durabilityLossOnSpiritResurrect = sWorld->getRate(RATE_DURABILITY_LOSS_ON_SPIRIT_RESURRECT) / 100.0f;
     if (durabilityLossOnSpiritResurrect)
-        _player->DurabilityLossAll(durabilityLossOnSpiritResurrect, true);
+        _player->DurabilityLossAllWithSource(durabilityLossOnSpiritResurrect, true, 3); // Spirit Healer, not certified recovery identity.
 
     // get corpse nearest graveyard
     GraveyardStruct const* corpseGrave = nullptr;

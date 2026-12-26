@@ -270,6 +270,7 @@ enum PlayerHook
     PLAYERHOOK_CAN_CONTINUE_SPIRIT_HEALER_INTERACTION,
     PLAYERHOOK_CAN_CONTINUE_GOSSIP_SELECTION,
     PLAYERHOOK_READ_MANAGED_REPAIR_PROFILE_EVIDENCE,
+    PLAYERHOOK_OBSERVED_DURABILITY_LOSS,
     PLAYERHOOK_END
 };
 
@@ -370,6 +371,10 @@ public:
 
     // Called when a player's level changes (right after the level is applied)
     virtual void OnPlayerLevelChanged(Player* /*player*/, uint8 /*oldlevel*/) { }
+
+    // Non-mutating observation before native percentage durability loss.
+    virtual void OnPlayerObservedDurabilityLoss(Player const* /*player*/, uint8 /*source*/,
+        double /*percent*/, bool /*inventory*/) { }
 
     // Called when a player's free talent points change (right before the change is applied)
     virtual void OnPlayerFreeTalentPointsChanged(Player* /*player*/, uint32 /*points*/) { }

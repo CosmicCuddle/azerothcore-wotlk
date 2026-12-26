@@ -2137,6 +2137,8 @@ public:
 
     void SendDurabilityLoss();
     void DurabilityLossAll(double percent, bool inventory);
+    // Isolated source observation; does not change durability calculation.
+    void DurabilityLossAllWithSource(double percent, bool inventory, uint8 source);
     void DurabilityLoss(Item* item, double percent);
     void DurabilityPointsLossAll(int32 points, bool inventory);
     void DurabilityPointsLoss(Item* item, int32 points);
