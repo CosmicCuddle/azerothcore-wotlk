@@ -36,21 +36,21 @@ namespace Acore::CharacterWriteOrdering
         {
             if (!signal || !signal->Matches(operation,generation)) return false;
             Signal empty;
-            return std::atomic_compare_exchange_strong(&_mandatory,&empty,signal);
+            return _mandatory.compare_exchange_strong(empty,signal);
         }
         bool MatchesMandatoryInterruption(Signal const& signal) const
-        { return signal && std::atomic_load(&_mandatory)==signal; }
+        { return signal && _mandatory.load()==signal; }
         bool UnbindMandatoryInterruption(Signal const& signal)
         {
             if (!signal) return false;
             auto expected=signal;
-            return std::atomic_compare_exchange_strong(&_mandatory,&expected,Signal{});
+            return _mandatory.compare_exchange_strong(expected,Signal{});
         }
         // Before mandatory effects. Never condition the effect on this.
         void RecordMandatory()
         {
             Record();
-            if (auto signal=std::atomic_load(&_mandatory))
+            if (auto signal=_mandatory.load())
                 (void)signal->Interrupt();
         }
 
@@ -61,6 +61,6 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         std::atomic<Stamp> _sequence{0};
-        Signal _mandatory;
+        std::atomic<Signal> _mandatory{};
     };
 }
