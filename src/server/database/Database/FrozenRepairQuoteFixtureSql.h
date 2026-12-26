@@ -213,6 +213,7 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         friend class RepairNoDebitFenceFixtureSql;
+        friend class RepairNoDebitTerminalFixtureSql;
         // Only the typed no-debit fence candidate may use this exact
         // historical identity as one part of its separate guarded CAS.
         static std::string HistoricalOpenQuery(FrozenRepairQuoteFixture const& q)

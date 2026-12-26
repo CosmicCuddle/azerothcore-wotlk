@@ -26,10 +26,10 @@ namespace Acore::CharacterWriteOrdering
         Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
-    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence, RepairTerminal, RepairNoDebitFence };
+    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence, RepairTerminal, RepairNoDebitFence, RepairNoDebitTerminal };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
-    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified, RepairReconciliationEvidenceVerified, RepairTerminalVerified, RepairNoDebitFenceVerified };
+    enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified, RepairReconciliationEvidenceVerified, RepairTerminalVerified, RepairNoDebitFenceVerified, RepairNoDebitTerminalVerified };
 
     struct RecoveryRequest
     {
@@ -687,7 +687,7 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             auto it = _pending.find(delivery.request.ticket);
             if (it == _pending.end() || !Matches(delivery.request,it->second) ||
-                it->second.snapshot || (it->second.purchasePhase==PurchasePhase::RepairEffect || it->second.purchasePhase==PurchasePhase::RepairReconciliationEvidence || it->second.purchasePhase==PurchasePhase::RepairTerminal || it->second.purchasePhase==PurchasePhase::RepairNoDebitFence) ||
+                it->second.snapshot || (it->second.purchasePhase==PurchasePhase::RepairEffect || it->second.purchasePhase==PurchasePhase::RepairReconciliationEvidence || it->second.purchasePhase==PurchasePhase::RepairTerminal || it->second.purchasePhase==PurchasePhase::RepairNoDebitFence || it->second.purchasePhase==PurchasePhase::RepairNoDebitTerminal) ||
                 !it->second.deliveryTaken || it->second.verified != delivery.outcome)
                 return false;
             return FinishDelivery(delivery.request.ticket,it->second,ownerStateReconciled);
@@ -781,6 +781,28 @@ namespace Acore::CharacterWriteOrdering
                 !_order.ContinueUncertain(request.ticket)) return std::nullopt;
             entry.readbackVerified.reset();
             entry.purchasePhase=PurchasePhase::RepairNoDebitFence;
+            ++entry.generation;
+            entry.observation=Observation::Waiting;
+            entry.preparing=true;
+            return PreparationPermit{request.ticket,_dispatcherEpoch,entry.operationId,entry.generation,entry.purchasePhase};
+        }
+
+        // Private same-ticket continuation only after exact local
+        // metadata reconciliation and acknowledged fence readback.
+        std::optional<PreparationPermit> AdvanceRepairNoDebitTerminal(RecoveryRequest const& request)
+        {
+            if (!OnOwner() || _pumping || _order.State(request.ticket)!=Phase::Uncertain) return std::nullopt;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second)) return std::nullopt;
+            auto& entry=it->second;
+            if (entry.purchasePhase!=PurchasePhase::RepairNoDebitFence ||
+                entry.observation!=Observation::Acknowledged ||
+                entry.readbackVerified!=PurchasePhaseProof::RepairNoDebitFenceVerified ||
+                !entry.generation || entry.generation==std::numeric_limits<std::uint64_t>::max() ||
+                entry.snapshot || entry.preparing || entry.future.valid() || entry.readbackPoll ||
+                entry.verified || entry.deliveryTaken || !_order.ContinueUncertain(request.ticket)) return std::nullopt;
+            entry.readbackVerified.reset();
+            entry.purchasePhase=PurchasePhase::RepairNoDebitTerminal;
             ++entry.generation;
             entry.observation=Observation::Waiting;
             entry.preparing=true;
@@ -909,6 +931,7 @@ namespace Acore::CharacterWriteOrdering
                 case PurchasePhase::RepairReconciliationEvidence: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairReconciliationEvidenceVerified;
                 case PurchasePhase::RepairTerminal: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairTerminalVerified;
                 case PurchasePhase::RepairNoDebitFence: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairNoDebitFenceVerified;
+                case PurchasePhase::RepairNoDebitTerminal: return entry.observation==Observation::Acknowledged && kind==PurchasePhaseProof::RepairNoDebitTerminalVerified;
                 case PurchasePhase::Reservation: return kind==PurchasePhaseProof::ReservationVerified || kind==PurchasePhaseProof::ReservationAbsentCandidate;
                 case PurchasePhase::ReservationCancellation: return kind==PurchasePhaseProof::ReservationCancelled ||
                     kind==PurchasePhaseProof::ReservationWonCancellationRace;

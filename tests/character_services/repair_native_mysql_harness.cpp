@@ -1767,6 +1767,18 @@ static void RepairNoDebitFenceCases()
                     assert(!c.Leases().HasOrdinarySaveHold({guid,account,f->epoch},f->revision+1,operation));
                     assert(!c.Leases().MayAdmitOrdinaryWork({guid,account,f->epoch},f->revision+1));
                     assert(!c.ReadAttachedFence(guid,account,attached));
+                    ++local.owner.revision;
+                    auto resolvedAt=p.prepared+1;
+                    assert(!c.SubmitRepairNoDebitTerminalFixture(q,operation,*id,other,resolvedAt,local,p.beforeMoney,true));
+                    WaitPoolIdleObservation();
+                    assert(c.SubmitRepairNoDebitTerminalFixture(q,operation,*id,attached,resolvedAt,local,p.beforeMoney,true));
+                    Wait(c,guid,C::State::RepairNoDebitTerminalHeld);
+                    assert(c.MatchesRepairNoDebitTerminalHeldFixture(q,operation,*id,attached));
+                    assert(!c.MatchesRepairNoDebitTerminalHeldFixture(q,operation,*id,other));
+                    assert(!c.SubmitRepairNoDebitTerminalFixture(q,operation,*id,attached,resolvedAt,local,p.beforeMoney,true));
+                    assert(Predicate(RepairNoDebitTerminalFixtureSql::Proof(q,*id,operation,resolvedAt)));
+                    assert(!Predicate(RepairNoDebitTerminalFixtureSql::Proof(q,*id,operation+1,resolvedAt)));
+                    assert(!Predicate(F::Proof(q,*id,operation))); // journal now terminal
                 }
                 else
                 {
@@ -1801,7 +1813,10 @@ static void RepairNoDebitFenceCases()
         " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_fence WHERE guid IN (1201,1202))=2"
         " AND (SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid BETWEEN 1201 AND 1205)=1"
         " AND (SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid=1203)=1"
-        " AND (SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 1201 AND 1205 AND resolution=0)=5"
+        " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_terminal)=1"
+        " AND EXISTS (SELECT 1 FROM repair_fixture_no_debit_terminal WHERE guid=1201 AND actual_debit=0)"
+        " AND EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid=1201 AND resolution=5 AND copper=250 AND open_guid IS NULL)"
+        " AND (SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 1201 AND 1205 AND resolution=0)=4"
         " AND (SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid IN (1201,1202,1203) AND revision=2)=3"
         " AND (SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid IN (1204,1205) AND revision=1)=2"
         " AND (SELECT COUNT(*) FROM characters WHERE guid IN (1201,1202,1205) AND money=1000)=3"

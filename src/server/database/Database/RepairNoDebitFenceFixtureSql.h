@@ -11,6 +11,7 @@ namespace Acore::CharacterWriteOrdering
         using S=ManagedRepairFixtureSql;
         using A=ManagedCharacterAdmissionSql;
         friend class ManagedCharacterCoordinator;
+        friend class RepairNoDebitTerminalFixtureSql;
         friend struct RepairNoDebitFenceFixtureAccess;
 
         // Only the original revision and unchanged, online persisted
@@ -61,6 +62,17 @@ namespace Acore::CharacterWriteOrdering
             return tx;
         }
 
+        static std::string Evidence(FrozenRepairQuoteFixture const& q,uint64 attempt,uint64 operation)
+        {
+            if (!operation) throw std::invalid_argument("missing original repair operation");
+            auto p=Q::BoundPlan(q,attempt);
+            auto const& f=p.fence; auto const& k=f.key;
+            return StringFormat("EXISTS (SELECT 1 FROM repair_fixture_no_debit_fence"
+                " WHERE attempt_id={} AND guid={} AND account_id={} AND epoch={} AND prior_revision={}"
+                " AND fenced_revision={} AND request_id={} AND attachment_generation={} AND operation_id={})",
+                attempt,k.guid,k.account,f.epoch,f.revision,f.revision+1,q.request,q.attachmentGeneration,operation);
+        }
+
     public:
         // Fresh observation only. Later mutation or staff resolution may
         // invalidate it. A false/failed read is not proof of absence;
@@ -69,12 +81,7 @@ namespace Acore::CharacterWriteOrdering
         {
             if (!operation) throw std::invalid_argument("missing original repair operation");
             auto p=Q::BoundPlan(q,attempt);
-            auto const& f=p.fence; auto const& k=f.key;
-            return A::Current(S::Next(p))+" AND "+Candidate(q,attempt)+
-                StringFormat(" AND EXISTS (SELECT 1 FROM repair_fixture_no_debit_fence"
-                    " WHERE attempt_id={} AND guid={} AND account_id={} AND epoch={} AND prior_revision={}"
-                    " AND fenced_revision={} AND request_id={} AND attachment_generation={} AND operation_id={})",
-                    attempt,k.guid,k.account,f.epoch,f.revision,f.revision+1,q.request,q.attachmentGeneration,operation);
+            return A::Current(S::Next(p))+" AND "+Candidate(q,attempt)+" AND "+Evidence(q,attempt,operation);
         }
     };
 }
