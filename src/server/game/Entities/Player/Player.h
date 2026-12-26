@@ -1216,6 +1216,8 @@ public:
     void SetPvPDeath(bool on) { if (on) m_ExtraFlags |= PLAYER_EXTRA_PVP_DEATH; else m_ExtraFlags &= ~PLAYER_EXTRA_PVP_DEATH; }
 
     void GiveXP(uint32 xp, Unit* victim, float group_rate = 1.0f, bool isLFGReward = false);
+    // Isolated observation seam: source is an observation, not entitlement authority.
+    void GiveXPWithSource(uint32 xp, Unit* victim, float group_rate, bool isLFGReward, uint8 source, uint32 questId = 0, bool selfIssuedQuest = false);
     void GiveLevel(uint8 level);
 
     void InitStatsForLevel(bool reapplyMods = false);

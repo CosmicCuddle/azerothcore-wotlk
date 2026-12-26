@@ -320,6 +320,10 @@ public: /* PlayerScript */
     void OnPlayerKilledByCreature(Creature* killer, Player* killed);
     void OnPlayerCreatureKillCredit(Player* player, Creature* killed);
     void OnPlayerLevelChanged(Player* player, uint8 oldLevel);
+    void OnPlayerObservedXPLevelStep(Player const* player, uint8 source, uint8 oldLevel,
+        uint8 newLevel, uint32 effectiveCap, uint32 requiredXP, uint64 availableXP);
+    void OnPlayerObservedXPLevelAttempt(Player const* player, uint64 attempt, uint8 source,
+        uint8 oldLevel, uint32 requestedLevel, uint8 observedLevel, uint32 effectiveCap, uint8 phase, uint32 questId, bool selfIssuedQuest);
     void OnPlayerObservedDurabilityLoss(Player const* player, uint8 source, double percent, bool inventory);
     void OnPlayerFreeTalentPointsChanged(Player* player, uint32 newPoints);
     void OnPlayerTalentsReset(Player* player, bool noCost);

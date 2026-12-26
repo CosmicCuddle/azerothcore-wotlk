@@ -852,7 +852,8 @@ void Player::RewardQuestWithOrigin(Quest const* quest, uint32 reward, Object* qu
             personalCapCompensation=true;
         }
         sScriptMgr->OnPlayerGiveXP(this, XP, nullptr, isLFGReward ? PlayerXPSource::XPSOURCE_QUEST_DF : PlayerXPSource::XPSOURCE_QUEST);
-        GiveXP(XP, nullptr, 1.0f, isLFGReward);
+        GiveXPWithSource(XP, nullptr, 1.0f, isLFGReward,
+            isLFGReward ? PlayerXPSource::XPSOURCE_QUEST_DF : PlayerXPSource::XPSOURCE_QUEST, quest_id, questGiver == this);
     }
 
     // Give player extra money if GetRewOrReqMoney > 0 and get ReqMoney if negative

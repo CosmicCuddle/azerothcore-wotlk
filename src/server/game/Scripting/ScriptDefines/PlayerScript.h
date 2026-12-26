@@ -272,6 +272,8 @@ enum PlayerHook
     PLAYERHOOK_READ_MANAGED_REPAIR_PROFILE_EVIDENCE,
     PLAYERHOOK_OBSERVED_DURABILITY_LOSS,
     PLAYERHOOK_OBSERVED_PRIMARY_REPUTATION,
+    PLAYERHOOK_OBSERVED_XP_LEVEL_STEP,
+    PLAYERHOOK_OBSERVED_XP_LEVEL_ATTEMPT,
     PLAYERHOOK_END
 };
 
@@ -372,6 +374,14 @@ public:
 
     // Called when a player's level changes (right after the level is applied)
     virtual void OnPlayerLevelChanged(Player* /*player*/, uint8 /*oldlevel*/) { }
+
+    // Observation after a successful native XP loop step; not a save receipt.
+    virtual void OnPlayerObservedXPLevelStep(Player const* /*player*/, uint8 /*source*/,
+        uint8 /*oldLevel*/, uint8 /*newLevel*/, uint32 /*effectiveCap*/,
+        uint32 /*requiredXP*/, uint64 /*availableXP*/) { }
+    // Diagnostic phases: 0 before, 1 exact step, 2 no increase, 3 unexpected, 4 XP return.
+    virtual void OnPlayerObservedXPLevelAttempt(Player const* /*player*/, uint64 /*attempt*/, uint8 /*source*/,
+        uint8 /*oldLevel*/, uint32 /*requestedLevel*/, uint8 /*observedLevel*/, uint32 /*effectiveCap*/, uint8 /*phase*/, uint32 /*questId*/, bool /*selfIssuedQuest*/) { }
 
     // Non-mutating observation before native percentage durability loss.
     virtual void OnPlayerObservedDurabilityLoss(Player const* /*player*/, uint8 /*source*/,

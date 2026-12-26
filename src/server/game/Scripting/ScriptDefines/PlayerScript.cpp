@@ -112,6 +112,20 @@ void ScriptMgr::OnPlayerLevelChanged(Player* player, uint8 oldLevel)
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LEVEL_CHANGED, script->OnPlayerLevelChanged(player, oldLevel));
 }
 
+void ScriptMgr::OnPlayerObservedXPLevelStep(Player const* player, uint8 source, uint8 oldLevel,
+    uint8 newLevel, uint32 effectiveCap, uint32 requiredXP, uint64 availableXP)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_OBSERVED_XP_LEVEL_STEP,
+        script->OnPlayerObservedXPLevelStep(player, source, oldLevel, newLevel, effectiveCap, requiredXP, availableXP));
+}
+
+void ScriptMgr::OnPlayerObservedXPLevelAttempt(Player const* player, uint64 attempt, uint8 source,
+    uint8 oldLevel, uint32 requestedLevel, uint8 observedLevel, uint32 effectiveCap, uint8 phase, uint32 questId, bool selfIssuedQuest)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_OBSERVED_XP_LEVEL_ATTEMPT,
+        script->OnPlayerObservedXPLevelAttempt(player, attempt, source, oldLevel, requestedLevel, observedLevel, effectiveCap, phase, questId, selfIssuedQuest));
+}
+
 void ScriptMgr::OnPlayerObservedDurabilityLoss(Player const* player, uint8 source, double percent, bool inventory)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_OBSERVED_DURABILITY_LOSS,

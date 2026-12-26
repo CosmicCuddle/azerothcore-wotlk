@@ -100,6 +100,7 @@
 #include "WorldState.h"
 #include "WorldStateDefines.h"
 #include "WorldStatePackets.h"
+#include <atomic>
 #include <cmath>
 #include <queue>
 
@@ -2414,6 +2415,11 @@ void Player::SendLogXPGain(uint32 GivenXP, Unit* victim, uint32 BonusXP, bool re
 
 void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
 {
+    GiveXPWithSource(xp, victim, group_rate, isLFGReward, 255); // Unclassified callers.
+}
+
+void Player::GiveXPWithSource(uint32 xp, Unit* victim, float group_rate, bool isLFGReward, uint8 source, [[maybe_unused]] uint32 questId, [[maybe_unused]] bool selfIssuedQuest)
+{
     if (xp < 1)
         return;
 
@@ -2492,14 +2498,57 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
         Acore::PersonalXPAwardCap::DisplayBonus(xp,personalBonusXP):bonus_xp,
         recruitAFriend, group_rate);
 
+    // Existing Challenge observations, not durable entitlement or save authority.
+#if defined(NAXX_CHALLENGE_LEVEL_OBSERVATION) && NAXX_CHALLENGE_LEVEL_OBSERVATION == 1
+    uint64 diagnosticAttempt = 0, retainedAttempt = 0;
+    uint8 retainedOldLevel = 0;
+    uint32 retainedRequestedLevel = 0;
+#endif
+    auto observe = [&](uint8 phase, uint32 previous, [[maybe_unused]] uint32 requested, uint32 observed,
+        uint32 requiredXP, uint64 availableXP)
+    {
+#if defined(NAXX_CHALLENGE_LEVEL_OBSERVATION) && NAXX_CHALLENGE_LEVEL_OBSERVATION == 1
+        if (phase == 0)
+        {
+            static std::atomic<uint64> nextLevelAttempt{0};
+            diagnosticAttempt = (requested == 60 || requested == 70 || requested == 80)
+                ? nextLevelAttempt.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+            if (diagnosticAttempt)
+                retainedAttempt = 0;
+        }
+        if (diagnosticAttempt)
+        {
+            sScriptMgr->OnPlayerObservedXPLevelAttempt(this, diagnosticAttempt, source,
+                static_cast<uint8>(previous), requested, static_cast<uint8>(observed), maxLevel, phase, questId, selfIssuedQuest);
+            if (phase == 1)
+            {
+                retainedAttempt = diagnosticAttempt;
+                retainedOldLevel = static_cast<uint8>(previous);
+                retainedRequestedLevel = requested;
+            }
+        }
+#endif
+        if (phase == 1)
+            sScriptMgr->OnPlayerObservedXPLevelStep(this, source, static_cast<uint8>(previous),
+                static_cast<uint8>(observed), maxLevel, requiredXP, availableXP);
+    };
+    auto observeReturn = [&]
+    {
+#if defined(NAXX_CHALLENGE_LEVEL_OBSERVATION) && NAXX_CHALLENGE_LEVEL_OBSERVATION == 1
+        if (retainedAttempt)
+            sScriptMgr->OnPlayerObservedXPLevelAttempt(this, retainedAttempt, source, retainedOldLevel,
+                retainedRequestedLevel, GetLevel(), maxLevel, 4, questId, selfIssuedQuest);
+#endif
+    };
     uint32 curXP = GetUInt32Value(PLAYER_XP);
     if (personalCapApplied)
     {
         auto remaining = Acore::PersonalXPAwardCap::Apply(curXP,xp,personalBonusXP,maxLevel,
             [this] { return GetLevel(); },
             [this] { return GetUInt32Value(PLAYER_NEXT_LEVEL_XP); },
-            [this](uint32 target) { GiveLevel(static_cast<uint8>(target)); });
+            [this](uint32 target) { GiveLevel(static_cast<uint8>(target)); }, observe);
         SetUInt32Value(PLAYER_XP, remaining);
+        observeReturn();
         return;
     }
 
@@ -2510,8 +2559,9 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate, bool isLFGReward)
     auto const remaining=Acore::PersonalXPAwardCap::ApplyLegacyBounded(newXP,level,maxLevel,
         [this] { return GetLevel(); },
         [this] { return GetUInt32Value(PLAYER_NEXT_LEVEL_XP); },
-        [this](uint32 target) { GiveLevel(static_cast<uint8>(target)); });
+        [this](uint32 target) { GiveLevel(static_cast<uint8>(target)); }, observe);
     SetUInt32Value(PLAYER_XP, remaining);
+    observeReturn();
 }
 
 // Update player to next level
@@ -6138,7 +6188,7 @@ void Player::CheckAreaExploreAndOutdoor()
                 }
 
                 sScriptMgr->OnPlayerGiveXP(this, XP, nullptr, PlayerXPSource::XPSOURCE_EXPLORE);
-                GiveXP(XP, nullptr);
+                GiveXPWithSource(XP, nullptr, 1.0f, false, PlayerXPSource::XPSOURCE_EXPLORE);
                 SendExplorationExperience(areaId, XP);
             }
             LOG_DEBUG("entities.player", "Player {} discovered a new area: {}", GetGUID().ToString(), areaId);
@@ -6558,7 +6608,7 @@ bool Player::RewardHonor(Unit* uVictim, uint32 groupsize, int32 honor, bool awar
             {
                 uint32 xp = static_cast<uint32>(honor * (3 + GetLevel() * 0.30f) * sWorld->getRate(RATE_XP_BATTLEGROUND_BONUS));
                 sScriptMgr->OnPlayerGiveXP(this, xp, nullptr, PlayerXPSource::XPSOURCE_BATTLEGROUND);
-                GiveXP(xp, nullptr);
+                GiveXPWithSource(xp, nullptr, 1.0f, false, PlayerXPSource::XPSOURCE_BATTLEGROUND);
             }
         }
 
