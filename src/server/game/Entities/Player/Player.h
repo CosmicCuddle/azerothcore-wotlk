@@ -1615,6 +1615,11 @@ public:
     /*********************************************************/
 
     bool LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& holder);
+    // Optional gameplay policy, derived from the authoritative challenge run.
+    // Does not replace shared writer admission or disable ordinary AI.
+    void SetAutomatedMaintenanceBlocked(bool blocked) { m_automatedMaintenanceBlocked = blocked; }
+    [[nodiscard]] bool IsAutomatedMaintenanceBlocked() const { return m_automatedMaintenanceBlocked; }
+
     [[nodiscard]] bool isBeingLoaded() const override;
 
     void Initialize(ObjectGuid::LowType guid);
@@ -3239,6 +3244,8 @@ private:
     bool m_paidExpansionSnapshotLoad = false;
     bool m_paidExpansionSnapshotReceiptTaken = false;
     std::string m_loginPaidExpansionReceipt;
+
+    bool m_automatedMaintenanceBlocked = false;
 
     Seconds m_creationTime;
 
