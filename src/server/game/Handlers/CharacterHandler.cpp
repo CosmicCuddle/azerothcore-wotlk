@@ -727,7 +727,8 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
     // Independent of the experimental switch: an existing retained
     // managed owner cannot be bypassed by legacy login or same-Player
     // rebind. This also catches ownership changes across accounts.
-    if (sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),playerGuid.GetCounter()))
+    if (sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),playerGuid.GetCounter()) ||
+        !Acore::CharacterWriteOrdering::MayLoadWithoutRetainedSharedOwner(playerGuid.GetCounter()))
     {
         SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
         return;
@@ -773,8 +774,9 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
             return;
         }
 
-        if (p->GetGUID() != playerGuid && !Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(
-            p->GetGUID().GetCounter(),false))
+        if (p->GetGUID() != playerGuid &&
+            (!Acore::CharacterWriteOrdering::MayLoadWithoutPendingPurchase(p->GetGUID().GetCounter(),false) ||
+             !Acore::CharacterWriteOrdering::MayLoadWithoutRetainedSharedOwner(p->GetGUID().GetCounter())))
         {
             SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
             return;
@@ -895,7 +897,8 @@ SQLQueryHolderCallback* WorldSession::TryQueueCharacterLoginQuery(std::shared_pt
     auto const mode = sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false)
         ? Mode::ExperimentalSnapshot : Mode::Legacy;
     if (holder->_requiresWriteLease || holder->_writeLease || _loginSubmissionOwner.HasPending() ||
-        sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),holder->GetGuid().GetCounter()))
+        sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),holder->GetGuid().GetCounter()) ||
+        !Acore::CharacterWriteOrdering::MayLoadWithoutRetainedSharedOwner(holder->GetGuid().GetCounter()))
         return nullptr;
     if (ProtectedWriteOwnershipEnabled())
     {
@@ -1008,7 +1011,8 @@ void WorldSession::HandlePlayerLoginFromDBInternal(LoginQueryHolder const& holde
         managedOwner->MatchesTakenAdmissionSnapshot(*managedKey,holder,
             {_managedSessionToken,_altOwnerAttachmentGeneration});
     if ((managedDelivery && !exactManagedDelivery) ||
-        (!managedDelivery && sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),playerGuid.GetCounter())))
+        (!managedDelivery && (sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),playerGuid.GetCounter()) ||
+            !W::MayLoadWithoutRetainedSharedOwner(playerGuid.GetCounter()))))
     {
         m_playerLoading=false;
         KickPlayer("Character managed owner admission rejected");

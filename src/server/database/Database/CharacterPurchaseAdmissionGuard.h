@@ -4,6 +4,7 @@
 #include "DatabaseEnv.h"
 #include "Field.h"
 #include "QueryResult.h"
+#include <string>
 
 namespace Acore::CharacterWriteOrdering
 {
@@ -44,6 +45,56 @@ namespace Acore::CharacterWriteOrdering
             "SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid={}",guid);
         return active && active->GetRowCount()==1 && !active->Fetch()[0].IsNull() &&
             active->Fetch()[0].Get<uint64>()==0;
+    }
+
+    // Read-only retained shared ownership check for legacy login paths.
+    // Inspect optional schemas before querying their data. An existing
+    // partial/malformed owner schema or Challenge journal refuses login;
+    // complete absence preserves an uncommissioned legacy realm.
+    // Not a commissioning or writer-drain proof. The deployment must not
+    // drop/replace a commissioned schema while its readers are active.
+    inline bool MayLoadWithoutRetainedSharedOwner(uint32 guid)
+    {
+        if (!guid) return false;
+        auto metadata=CharacterDatabase.Query(
+            "SELECT COUNT(*),"
+            " COALESCE(SUM(TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME IN ("
+            "'cosmic_character_owner_epoch','cosmic_character_owner_active','cosmic_character_owner_release')),0),"
+            " COALESCE(SUM(LOWER(TABLE_NAME)='naxx_challenge_payment_attempt'),0),"
+            " COALESCE(SUM(TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME=BINARY 'naxx_challenge_payment_attempt'),0)"
+            " FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND LOWER(TABLE_NAME) IN ("
+            "'cosmic_character_owner_epoch','cosmic_character_owner_active','cosmic_character_owner_release','naxx_challenge_payment_attempt')");
+        if (!metadata || metadata->GetRowCount()!=1 || metadata->GetFieldCount()!=4) return false;
+        auto* m=metadata->Fetch();
+        for (unsigned i=0;i<4;++i) if (m[i].IsNull()) return false;
+        auto total=m[0].Get<uint64>(), owners=m[1].Get<uint64>(),
+            challenge=m[2].Get<uint64>(), validChallenge=m[3].Get<uint64>();
+        if (total!=owners+challenge || (owners!=0 && owners!=3) ||
+            challenge>1 || challenge!=validChallenge) return false;
+        if (!total) return true;
+        // Exact expected columns before any optional-table data access.
+        // Only these columns are read; this is not full schema acceptance.
+        auto columns=CharacterDatabase.Query(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ("
+            "(BINARY TABLE_NAME=BINARY 'cosmic_character_owner_active' AND BINARY COLUMN_NAME=BINARY 'guid' AND DATA_TYPE='int')"
+            " OR (BINARY TABLE_NAME=BINARY 'naxx_challenge_payment_attempt' AND ("
+            "(BINARY COLUMN_NAME IN ('guid','open_guid') AND DATA_TYPE='int')"
+            " OR (BINARY COLUMN_NAME=BINARY 'resolution' AND DATA_TYPE='tinyint'))))");
+        if (!columns || columns->GetRowCount()!=1 || columns->GetFieldCount()!=1 ||
+            columns->Fetch()[0].IsNull() || columns->Fetch()[0].Get<uint64>()!=(owners?1u:0u)+(challenge?3u:0u))
+            return false;
+        // Both representations of an open Challenge payment must be
+        // clear, even if an inconsistent generated key hides one of them.
+        // One observation; no retirement, lease acquisition or recovery.
+        std::string predicate="1=1";
+        if (owners) predicate+=StringFormat(
+            " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_active WHERE guid={})",guid);
+        if (challenge) predicate+=StringFormat(
+            " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={} AND resolution=0)"
+            " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE open_guid={})",guid,guid);
+        auto clear=CharacterDatabase.Query("SELECT IF(({}),1,0)",predicate);
+        return clear && clear->GetRowCount()==1 && clear->GetFieldCount()==1 &&
+            !clear->Fetch()[0].IsNull() && clear->Fetch()[0].Get<uint32>()==1;
     }
 
     // Owner-approved release scope: defer cross-account migration of any

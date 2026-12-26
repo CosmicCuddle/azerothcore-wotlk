@@ -316,6 +316,14 @@ static void InspectRestartAdmission()
     assert(!MayLoadWithoutSharedHoldFixture(51,16));
     assert(InspectSharedAdmissionFixture(52,17)==O::Clear);
     assert(MayLoadWithoutSharedHoldFixture(52,17));
+    // The actual common legacy-login predicate refuses retained durable
+    // ownership even with no live coordinator in this fresh process.
+    assert(!MayLoadWithoutRetainedSharedOwner(0));
+    assert(!MayLoadWithoutRetainedSharedOwner(49));
+    assert(!MayLoadWithoutRetainedSharedOwner(50));
+    assert(MayLoadWithoutRetainedSharedOwner(51)); // IP checked separately
+    assert(MayLoadWithoutRetainedSharedOwner(52));
+    assert(!MayLoadWithoutPendingPurchase(51,true));
     std::puts("PASS fresh process durable admission observation, exact account, no inherited ownership or automatic clearance");
 }
 
