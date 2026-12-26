@@ -50,21 +50,10 @@ namespace Acore::CharacterWriteOrdering
         {
             Check(p);
             using S=ManagedRepairFixtureSql;
-            auto const& f=p.fence; auto const& k=f.key;
-            return StringFormat(
-                "SELECT i.attempt_id FROM repair_fixture_intent i"
-                " JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id"
-                " WHERE i.guid={} AND i.account_id={} AND i.epoch={} AND i.prior_revision={}"
-                " AND i.claim_token=UNHEX('{}') AND i.npc_guid={} AND i.item_guid={} AND i.item_entry={} AND i.slot={}"
-                " AND i.before_money={} AND i.cost={} AND i.before_durability={} AND i.after_durability={} AND i.prepared_at={}"
-                " AND j.guid=i.guid AND j.service_kind=4 AND j.npc_guid=i.npc_guid AND j.offer_id=0"
-                " AND j.quantity=1 AND j.copper=i.cost AND j.balance_before=i.before_money"
-                " AND j.prepared_at=i.prepared_at AND j.resolution=0 AND j.open_guid=i.guid"
+            return HistoricalOpenAttemptQuery(p)+StringFormat(
                 " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt r WHERE r.attempt_id=i.attempt_id)"
                 " AND {} AND {} AND {}",
-                k.guid,k.account,f.epoch,f.revision,k.token,p.npc,p.item,p.entry,
-                static_cast<unsigned>(p.slot),p.beforeMoney,p.cost,p.durability,p.maximum,p.prepared,
-                ManagedCharacterAdmissionSql::Current(f),S::ClearPurchase(p),S::ExactImage(p,false));
+                ManagedCharacterAdmissionSql::Current(p.fence),S::ClearPurchase(p),S::ExactImage(p,false));
         }
 
         static std::optional<uint64> DecodeBoundAttempt(QueryResult row)
@@ -84,6 +73,26 @@ namespace Acore::CharacterWriteOrdering
         { return CharacterDatabase.AsyncQuery(BoundAttemptQuery(p)); }
 
     private:
+        friend class FrozenRepairQuoteFixtureSql;
+        // Original stored identity only. No current owner/image, receipt or
+        // outcome proof. An open journal can already have a committed effect.
+        static std::string HistoricalOpenAttemptQuery(ManagedRepairFixture const& p)
+        {
+            Check(p);
+            auto const& f=p.fence; auto const& k=f.key;
+            return StringFormat(
+                "SELECT i.attempt_id FROM repair_fixture_intent i"
+                " JOIN naxx_challenge_payment_attempt j ON j.attempt_id=i.attempt_id"
+                " WHERE i.guid={} AND i.account_id={} AND i.epoch={} AND i.prior_revision={}"
+                " AND i.claim_token=UNHEX('{}') AND i.npc_guid={} AND i.item_guid={} AND i.item_entry={} AND i.slot={}"
+                " AND i.before_money={} AND i.cost={} AND i.before_durability={} AND i.after_durability={} AND i.prepared_at={}"
+                " AND j.guid=i.guid AND j.service_kind=4 AND j.npc_guid=i.npc_guid AND j.offer_id=0"
+                " AND j.quantity=1 AND j.copper=i.cost AND j.balance_before=i.before_money"
+                " AND j.prepared_at=i.prepared_at AND j.resolution=0 AND j.open_guid=i.guid",
+                k.guid,k.account,f.epoch,f.revision,k.token,p.npc,p.item,p.entry,
+                static_cast<unsigned>(p.slot),p.beforeMoney,p.cost,p.durability,p.maximum,p.prepared);
+        }
+
         static void Check(ManagedRepairFixture const& p)
         { if (!Valid(p)) throw std::invalid_argument("invalid generated repair reservation"); }
     };

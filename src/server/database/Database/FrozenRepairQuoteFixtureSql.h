@@ -123,12 +123,19 @@ namespace Acore::CharacterWriteOrdering
         static std::string BoundQuery(FrozenRepairQuoteFixture const& q)
         {
             Check(q);
-            return StringFormat("{} AND {} AND EXISTS (SELECT 1 FROM repair_fixture_quote v"
-                " WHERE v.attempt_id=i.attempt_id AND v.request_id={} AND v.attachment_generation={}"
-                " AND v.activated_at={} AND v.npc_entry={} AND v.map_id={} AND v.instance_id={}"
-                " AND v.profile_image=BINARY '{}')",
-                GeneratedRepairReservationFixtureSql::BoundAttemptQuery(q.preimage),ExactProfile(q),
-                q.request,q.attachmentGeneration,q.activatedAt,q.npcEntry,q.map,q.instance,ProfileImage(q));
+            return GeneratedRepairReservationFixtureSql::BoundAttemptQuery(q.preimage)+
+                " AND "+ExactProfile(q)+StoredQuotePredicate(q);
+        }
+
+        // Recovery discovery only: the exact historical open journal
+        // may survive a changed profile, owner/image or committed effect.
+        // This is NOT an acknowledgement, no-debit proof, current quote,
+        // cancellation authority or permission to release/charge again.
+        static std::optional<uint64> ReadHistoricalOpenAttempt(FrozenRepairQuoteFixture const& q)
+        {
+            if (!Valid(q)) return std::nullopt;
+            return GeneratedRepairReservationFixtureSql::DecodeBoundAttempt(CharacterDatabase.Query(
+                GeneratedRepairReservationFixtureSql::HistoricalOpenAttemptQuery(q.preimage)+StoredQuotePredicate(q)));
         }
 
         static std::optional<uint64> ReadBound(FrozenRepairQuoteFixture const& q,bool originalAcknowledged)
@@ -174,6 +181,16 @@ namespace Acore::CharacterWriteOrdering
         }
 
     private:
+        static std::string StoredQuotePredicate(FrozenRepairQuoteFixture const& q)
+        {
+            Check(q);
+            return StringFormat(" AND EXISTS (SELECT 1 FROM repair_fixture_quote v"
+                " WHERE v.attempt_id=i.attempt_id AND v.request_id={} AND v.attachment_generation={}"
+                " AND v.activated_at={} AND v.npc_entry={} AND v.map_id={} AND v.instance_id={}"
+                " AND v.profile_image=BINARY '{}')",
+                q.request,q.attachmentGeneration,q.activatedAt,q.npcEntry,q.map,q.instance,ProfileImage(q));
+        }
+
         static ManagedRepairFixture BoundPlan(FrozenRepairQuoteFixture const& q,uint64 attempt)
         {
             Check(q);

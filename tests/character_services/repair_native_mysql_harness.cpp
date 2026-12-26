@@ -742,12 +742,14 @@ static void FrozenRepairQuoteCases()
             assert(!Q::Valid(invalid));
         }
         assert(!Q::ReadBound(q,true));
+        assert(!Q::ReadHistoricalOpenAttempt(q));
         bool const ack=commit(Q::Build(q));
         assert(ack==(guid<72));
         if (ack)
         {
             auto id=Q::ReadBound(q,ack);
             assert(id && !Q::ReadBound(q,false));
+            assert(Q::ReadHistoricalOpenAttempt(q)==id);
             assert(!commit(Q::Build(q)));
             assert(Q::ReadBound(q,true)==id);
             auto wrong=q; ++wrong.request;
@@ -779,20 +781,30 @@ static void FrozenRepairQuoteCases()
             tx->Append(Acore::StringFormat("UPDATE naxx_challenge_cost_profile SET repair_quarters=11 WHERE guid={}",guid));
             assert(commit(std::move(tx)));
             assert(!Q::ReadBound(q,true));
+            assert(Q::ReadHistoricalOpenAttempt(q)==id); // historical identity survives live profile change
+            wrong=q; ++wrong.request;
+            assert(!Q::ReadHistoricalOpenAttempt(wrong));
+            wrong=q; ++wrong.attachmentGeneration;
+            assert(!Q::ReadHistoricalOpenAttempt(wrong));
+            wrong=q; ++wrong.preimage.fence.revision;
+            assert(!Q::ReadHistoricalOpenAttempt(wrong));
             wrong=q; wrong.quarters[6]=11;
             assert(!Q::ReadBound(wrong,true)); // new live profile differs from frozen bytes
+            assert(!Q::ReadHistoricalOpenAttempt(wrong));
             assert(Predicate(Acore::StringFormat(
                 "EXISTS (SELECT 1 FROM repair_fixture_quote WHERE attempt_id={}) AND EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE attempt_id={} AND resolution=0)",*id,*id)));
         }
         else
         {
             assert(!Q::ReadBound(q,true));
+            assert(!Q::ReadHistoricalOpenAttempt(q));
             assert(Predicate(Acore::StringFormat(
                 "NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={})"
                 " AND NOT EXISTS (SELECT 1 FROM repair_fixture_intent WHERE guid={}) AND {}",
                 guid,guid,ManagedCharacterAdmissionSql::Current(f))));
         }
     }
+    std::puts("PASS historical open attempt identity survives stale profile without authorizing a live quote");
     std::puts("PASS frozen exact schema2/schema3 pricing and request binding, stale profile rollback and changed live profile refusal; original holds retained");
 }
 
@@ -1103,6 +1115,8 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                 assert(!c.BlockFrozenRepairEffectHeld(q,operation,*id,other));
                 assert(!c.BlockFrozenRepairEffectHeld(q,operation+1,*id,attached));
                 assert(Predicate(Q::EffectProof(q,*id)));
+                assert(!Q::ReadBound(q,true));
+                assert(Q::ReadHistoricalOpenAttempt(q)==id); // open does not mean unpaid
                 assert(!c.MatchesFrozenRepairEffectHeld(q,operation,*id,other));
                 assert(!c.MatchesFrozenRepairEffectHeld(q,operation+1,*id,attached));
                 assert(!commit(Q::BuildEffect(q,*id)));
@@ -1183,6 +1197,7 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                         Wait(c,guid,C::State::RepairTerminalHeld);
                     }
                     assert(c.ReadRepairTerminalHeld(q,operation,*id,attached)==resolvedAt);
+                    assert(!Q::ReadHistoricalOpenAttempt(q)); // terminal no longer open
                     assert(!c.ReadRepairTerminalHeld(q,operation+1,*id,attached));
                     assert(!c.ReadRepairTerminalHeld(q,operation,*id+1,attached));
                     assert(!c.ReadRepairTerminalHeld(q,operation,*id,other));
