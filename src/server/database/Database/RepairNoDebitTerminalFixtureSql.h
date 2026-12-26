@@ -12,6 +12,7 @@ namespace Acore::CharacterWriteOrdering
         using S=ManagedRepairFixtureSql;
         using A=ManagedCharacterAdmissionSql;
         friend class ManagedCharacterCoordinator;
+        friend struct RepairNoDebitTerminalFixtureAccess; // isolated connector executable only
         static constexpr unsigned FixtureNoDebit=5;
 
         static std::string TerminalImage(FrozenRepairQuoteFixture const& q,uint64 attempt,uint64 operation,uint64 resolvedAt)

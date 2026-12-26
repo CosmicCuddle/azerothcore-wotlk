@@ -1635,6 +1635,22 @@ static void ProducerOwnerCases()
 
 // Separate future disposable mode. No existing runner invokes this path.
 // Requires repair_no_debit_fence_fixture.sql and dedicated seed rows.
+// Private builders exposed only inside this guarded disposable executable.
+// These direct competing transactions do not confer coordinator authority.
+namespace Acore::CharacterWriteOrdering
+{
+    struct RepairNoDebitFenceFixtureAccess
+    {
+        static CharacterDatabaseTransaction Build(FrozenRepairQuoteFixture const& q,uint64 id,uint64 op)
+        { return RepairNoDebitFenceFixtureSql::Build(q,id,op); }
+    };
+    struct RepairNoDebitTerminalFixtureAccess
+    {
+        static CharacterDatabaseTransaction Build(FrozenRepairQuoteFixture const& q,uint64 id,uint64 op,uint64 at)
+        { return RepairNoDebitTerminalFixtureSql::Build(q,id,op,at); }
+    };
+}
+
 static void RepairNoDebitFenceCases()
 {
     using Q=FrozenRepairQuoteFixtureSql;
@@ -1713,6 +1729,9 @@ static void RepairNoDebitFenceCases()
             assert(Predicate(Q::EffectProof(q,*id)));
             assert(!c.SubmitRepairNoDebitFenceFixture(q,operation,*id,attached,true));
             assert(!Predicate(F::Proof(q,*id,operation)));
+            // Test actual SQL builder, not just refusal by coordinator state.
+            assert(!commit(RepairNoDebitFenceFixtureAccess::Build(q,*id,operation)));
+            assert(Predicate(Q::EffectProof(q,*id)));
         }
         else if (guid==1204)
         {
@@ -1854,11 +1873,179 @@ static void RepairNoDebitFenceCases()
     std::puts("PASS original held no-debit fence, stale live proof, refused effect, paid effect refusal, changed preimage and stale stamp hold; exact release and post-proof drift refusal");
 }
 
+// Guarded hosted-only extension: exact old revision, two real workers,
+// observed InnoDB owner/journal contention. Never use a live database.
+static void WaitNoDebitOwnerLock(uint32 guid,bool contender)
+{
+    auto granted=Acore::StringFormat(
+        "b.OBJECT_SCHEMA='cosmic_repair_native_proof' AND b.OBJECT_NAME='cosmic_character_owner_active'"
+        " AND b.INDEX_NAME='PRIMARY' AND b.LOCK_DATA='{}' AND b.LOCK_TYPE='RECORD'"
+        " AND b.LOCK_STATUS='GRANTED' AND b.LOCK_MODE LIKE 'X%'",guid);
+    WaitJournalLockPredicate(contender?
+        "EXISTS (SELECT 1 FROM performance_schema.data_lock_waits w"
+        " JOIN performance_schema.data_locks b ON b.ENGINE=w.ENGINE AND b.ENGINE_LOCK_ID=w.BLOCKING_ENGINE_LOCK_ID"
+        " JOIN performance_schema.data_locks r ON r.ENGINE=w.ENGINE AND r.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID"
+        " WHERE "+granted+" AND r.LOCK_STATUS='WAITING' AND r.THREAD_ID<>b.THREAD_ID)":
+        "EXISTS (SELECT 1 FROM performance_schema.data_locks b WHERE "+granted+")");
+}
+
+static void RepairNoDebitRaceCases()
+{
+    using Q=FrozenRepairQuoteFixtureSql;
+    using F=RepairNoDebitFenceFixtureSql;
+    using T=RepairNoDebitTerminalFixtureSql;
+    auto commit=[](CharacterDatabaseTransaction tx)
+    { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
+    assert(Predicate("FIND_IN_SET('STRICT_ALL_TABLES',@@global.sql_mode)>0"
+        " AND (SELECT COUNT(*) FROM characters WHERE guid BETWEEN 1207 AND 1212 AND money=1000 AND online=1)=6"
+        " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_active WHERE guid BETWEEN 1207 AND 1212)"
+        " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 1207 AND 1212)"));
+    C c(97520);
+    for (uint32 guid=1207;guid<=1212;++guid)
+    {
+        uint32 account=guid+100;
+        uint64 operation=guid+20000;
+        DurableClaimKey key{guid,account,Acore::StringFormat("A000000000000000000000000000{}",guid)};
+        ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
+        auto attached=initial; ++attached.generation;
+        assert(c.BeginAdmission(key,operation+1000,Holder(guid),true,initial));
+        Wait(c,guid,C::State::Ready);
+        assert(c.TakeReadySnapshot(key,initial));
+        assert(c.ConfirmAttachment(key,true,true,attached));
+        auto f=c.BeginFrozenRepairFixture(key,operation,attached,true);
+        assert(f && f->revision==1);
+        FrozenRepairQuoteFixture q{{*f,0,999,20,guid+3000,1234,1000,250,0,100,15},
+            operation+100,attached.generation,1,123,0,0,2,1,0,{4,5,6,7,8,9,10},{}};
+        assert(c.SubmitFrozenRepairFixture(q,operation,attached));
+        Wait(c,guid,C::State::FrozenRepairReservedHeld);
+        auto id=c.ReadFrozenRepairAttemptHeld(q,operation,attached);
+        assert(id && Q::ReadBound(q,true)==id);
+        auto p=q.preimage; p.attempt=*id;
+        auto fence=[&]{ return RepairNoDebitFenceFixtureAccess::Build(q,*id,operation); };
+        auto terminal=[&]{ return RepairNoDebitTerminalFixtureAccess::Build(q,*id,operation,p.prepared+1); };
+        auto human=[&]{
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append(Acore::StringFormat(
+                "UPDATE naxx_challenge_payment_attempt SET resolution=3,resolved_at={},reviewer_guid=9999,"
+                "review_note='fixture reviewed no debit' WHERE attempt_id={} AND guid={} AND resolution=0"
+                " AND open_guid={} AND resolved_at IS NULL AND reviewer_guid IS NULL AND review_note IS NULL",
+                p.prepared+2,*id,guid,guid));
+            return tx;
+        };
+        if (guid==1207 || guid==1208)
+        {
+            // AFTER UPDATE trigger gates only the first r -> r+1 write.
+            // The loser must visibly wait on the same owner row.
+            ArmJournalRaceGate();
+            auto first=CharacterDatabase.AsyncCommitTransactionOnce(guid==1207?fence():Q::BuildEffect(q,*id));
+            WaitNoDebitOwnerLock(guid,false);
+            auto second=CharacterDatabase.AsyncCommitTransactionOnce(guid==1207?Q::BuildEffect(q,*id):fence());
+            WaitNoDebitOwnerLock(guid,true);
+            ReleaseJournalRaceGate();
+            assert(first.m_future.get());
+            assert(!second.m_future.get());
+            assert(Predicate(guid==1207?F::Proof(q,*id,operation):Q::EffectProof(q,*id)));
+            assert(!Predicate(guid==1207?Q::EffectProof(q,*id):F::Proof(q,*id,operation)));
+        }
+        else if (guid==1209)
+        {
+            auto tx=fence();
+            // Late failure after original owner CAS and evidence insert.
+            tx->Append(Acore::StringFormat("UPDATE repair_fixture_no_debit_fence SET fenced_revision=NULL WHERE attempt_id={}",*id));
+            assert(!commit(std::move(tx)));
+            assert(Q::ReadBound(q,true)==id);
+            assert(!Predicate(F::Proof(q,*id,operation)));
+            assert(Predicate(ManagedCharacterAdmissionSql::Current(*f)+" AND "+S::ExactImage(p,false)));
+            assert(Predicate(Acore::StringFormat("NOT EXISTS (SELECT 1 FROM repair_fixture_no_debit_fence WHERE attempt_id={})",*id)));
+        }
+        else
+        {
+            assert(commit(fence()));
+            assert(Predicate(F::Proof(q,*id,operation)));
+            if (guid==1212)
+            {
+                auto tx=terminal();
+                // Late failure after journal CAS: both terminal record
+                // and journal transition roll back, fence stays durable.
+                tx->Append(Acore::StringFormat("UPDATE repair_fixture_no_debit_terminal SET resolved_at=NULL WHERE attempt_id={}",*id));
+                assert(!commit(std::move(tx)));
+                assert(Predicate(F::Proof(q,*id,operation)));
+                assert(Predicate(Acore::StringFormat("NOT EXISTS (SELECT 1 FROM repair_fixture_no_debit_terminal WHERE attempt_id={})",*id)));
+            }
+            else
+            {
+                ArmJournalRaceGate();
+                auto first=CharacterDatabase.AsyncCommitTransactionOnce(guid==1210?terminal():human());
+                WaitJournalExclusiveLock(*id);
+                auto second=CharacterDatabase.AsyncCommitTransactionOnce(guid==1210?human():terminal());
+                WaitJournalContender(*id);
+                ReleaseJournalRaceGate();
+                assert(first.m_future.get());
+                auto secondAck=second.m_future.get();
+                if (guid==1210)
+                {
+                    // A zero-row human UPDATE can acknowledge; only
+                    // exact terminal state establishes the winner.
+                    (void)secondAck;
+                    assert(Predicate(T::Proof(q,*id,operation,p.prepared+1)));
+                }
+                else
+                {
+                    assert(!secondAck);
+                    assert(!Predicate(T::Proof(q,*id,operation,p.prepared+1)));
+                    assert(Predicate(Acore::StringFormat(
+                        "EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE attempt_id={} AND resolution=3"
+                        " AND reviewer_guid=9999 AND review_note='fixture reviewed no debit' AND resolved_at={})"
+                        " AND NOT EXISTS (SELECT 1 FROM repair_fixture_no_debit_terminal WHERE attempt_id={})",*id,p.prepared+2,*id)));
+                }
+            }
+        }
+        // Direct SQL races intentionally never authorize local recovery.
+        assert(c.Leases().HasOrdinarySaveHold({guid,account,f->epoch},f->revision,operation));
+        assert(c.BlocksLegacyAdmission(account,guid));
+        assert(!c.BeginMoneySave(key,operation+2000,true));
+        assert(!c.BeginRetirement(key,operation+3000,true));
+    }
+    std::puts("PASS no-debit owner and journal contention in both orders; late fence and terminal rollback; original local holds retained");
+}
+
+static void ObserveNoDebitRestart()
+{
+    // Fresh process only. Positive exact persisted observations; never
+    // construct a replacement owner, retry, clear a hold, or grant release.
+    assert(Predicate(
+        "(SELECT COUNT(*) FROM repair_fixture_no_debit_fence WHERE guid BETWEEN 1201 AND 1212)=7"
+        " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_terminal WHERE guid BETWEEN 1201 AND 1212)=3"
+        " AND (SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid BETWEEN 1201 AND 1212)=2"
+        " AND (SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 1201 AND 1212)=12"
+        " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_terminal t"
+        " JOIN repair_fixture_no_debit_fence f ON f.attempt_id=t.attempt_id"
+        " JOIN repair_fixture_intent i ON i.attempt_id=f.attempt_id"
+        " JOIN repair_fixture_quote q ON q.attempt_id=i.attempt_id"
+        " JOIN naxx_challenge_payment_attempt p ON p.attempt_id=t.attempt_id"
+        " JOIN cosmic_character_owner_active o ON o.guid=f.guid AND o.account_id=f.account_id AND o.epoch=f.epoch"
+        " JOIN characters c ON c.guid=f.guid AND c.account=f.account_id"
+        " JOIN item_instance x ON x.guid=i.item_guid AND x.owner_guid=f.guid"
+        " JOIN character_inventory v ON v.item=x.guid AND v.guid=f.guid AND v.bag=0 AND v.slot=i.slot"
+        " WHERE t.guid IN (1201,1206,1210) AND f.guid=t.guid AND f.account_id=t.account_id"
+        " AND f.epoch=t.epoch AND f.prior_revision=t.prior_revision AND f.fenced_revision=t.fenced_revision"
+        " AND f.request_id=t.request_id AND f.attachment_generation=t.attachment_generation AND f.operation_id=t.operation_id"
+        " AND i.guid=f.guid AND i.account_id=f.account_id AND i.epoch=f.epoch AND i.prior_revision=f.prior_revision"
+        " AND q.request_id=f.request_id AND q.attachment_generation=f.attachment_generation"
+        " AND o.revision=f.fenced_revision AND c.money=i.before_money AND x.durability=i.before_durability"
+        " AND p.guid=f.guid AND p.resolution=5 AND p.copper=i.cost AND p.resolved_at=t.resolved_at"
+        " AND p.open_guid IS NULL AND t.actual_debit=0 AND p.reviewer_guid IS NULL AND p.review_note IS NULL"
+        " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt r WHERE r.attempt_id=t.attempt_id))=3"));
+    for (uint32 guid=1201;guid<=1212;++guid)
+        assert(!MayLoadWithoutSharedHoldFixture(guid,guid+100));
+    std::puts("PASS fresh process terminal and fence evidence, original durable admission retained; no recovery authority");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm" && std::string_view(argv[2])!="--pool-publication" && std::string_view(argv[2])!="--terminal-race" && std::string_view(argv[2])!="--unpublished-negative" && std::string_view(argv[2])!="--no-debit-fence") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm" && std::string_view(argv[2])!="--pool-publication" && std::string_view(argv[2])!="--terminal-race" && std::string_view(argv[2])!="--unpublished-negative" && std::string_view(argv[2])!="--no-debit-fence" && std::string_view(argv[2])!="--no-debit-race" && std::string_view(argv[2])!="--no-debit-restart") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -1892,6 +2079,8 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--terminal-race") FrozenRepairEffectCases(false,true,true,true);
         else if (std::string_view(argv[2])=="--unpublished-negative") UnpublishedCancellationNegativeCases();
         else if (std::string_view(argv[2])=="--no-debit-fence") RepairNoDebitFenceCases();
+        else if (std::string_view(argv[2])=="--no-debit-race") RepairNoDebitRaceCases();
+        else if (std::string_view(argv[2])=="--no-debit-restart") ObserveNoDebitRestart();
         else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
         else if (std::string_view(argv[2])=="--pool-publication") PoolPublicationCases();
         else if (std::string_view(argv[2])=="--terminal-restart")
