@@ -15,3 +15,6 @@ CosmicCuddle / DEV-01, 26 December 2026. Accepted baseline cb249d33 and hosted51
 - Complete approved CSA/IP provenance and receipt/reward/recovery/migration, combined installed-stack link and actual I01–I09 gameplay, backups/rollback and owner release approval. No new feature scope.
 
 All new source tests are uncompiled/unexecuted. No existing guard/control/runner changes, no new hosted run, no schema load, no production numbering or migration approval.
+
+## Native mandatory producer interruption
+The same coordinator token is now bound before first SQL publication to Player's selected-producer observation via an immutable shared signal. Death before effects, repop, resurrection, full/gold-save preparation, destruction, logout and attachment replacement signal it without suppressing any original effect. Exact release removes only the matching original binding; attachment replacement signals retained values without accessing a potentially destroyed Player. This narrows the pre-claim race, not proof of complete producer exclusion or safe post-claim death/save reconciliation. Selected producers still execute unchanged; no live caller, production schema, activation or new run. Standalone observation test extended for stale identity, cross-thread signal and successor independence.

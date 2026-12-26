@@ -7263,7 +7263,7 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
 Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout,
     QuestSaveDirtyHandling questDirtyHandling)
 {
-    _repairProducerActivity.Record();
+    _repairProducerActivity.RecordMandatory();
     // delay auto save at any saves (manual, in code, or autosave)
     m_nextSave = sWorld->getIntConfig(CONFIG_INTERVAL_SAVE);
 
@@ -7417,7 +7417,7 @@ bool Player::MatchesManagedRepairFixtureLocalImage(
 
 void Player::SaveGoldToDB(CharacterDatabaseTransaction trans)
 {
-    _repairProducerActivity.Record();
+    _repairProducerActivity.RecordMandatory();
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UDP_CHAR_MONEY);
     stmt->SetData(0, GetMoney());
     stmt->SetData(1, GetGUID().GetRawValue());

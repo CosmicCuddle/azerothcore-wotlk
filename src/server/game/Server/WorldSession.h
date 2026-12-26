@@ -49,7 +49,7 @@
 #include <utility>
 
 namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; struct ManagedRepairFixture;
-    struct FrozenRepairQuoteFixture; }
+    struct FrozenRepairQuoteFixture; class RepairProducerInterruptionSignal; }
 
 class Creature;
 class GameObject;
@@ -1395,6 +1395,8 @@ private:
     Acore::CharacterWriteOrdering::ManagedRepairConfirmation<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture> _repairConfirmation;
     bool _repairOfferStageActive=false,_repairOfferStageInterrupted=false;
     Acore::CharacterWriteOrdering::ManagedRepairRequestInterlock _repairRequestInterlock;
+    std::shared_ptr<Acore::CharacterWriteOrdering::RepairProducerInterruptionSignal const> _repairProducerSignal;
+    bool ReleaseManagedRepairProducerSignal(Player* player,uint64 operation,uint64 generation);
     bool SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,std::chrono::steady_clock::time_point expires,bool exclusiveDrainAndQuoteVerified);
     bool DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,

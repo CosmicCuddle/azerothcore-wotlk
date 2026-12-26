@@ -435,6 +435,7 @@ Player::Player(WorldSession* session): Unit(), m_mover(this), _cinematicMgr(*thi
 
 Player::~Player()
 {
+    _repairProducerActivity.RecordMandatory();
     sScriptMgr->OnDestructPlayer(this);
 
     // it must be unloaded already in PlayerLogout and accessed only for loggined player
@@ -1098,6 +1099,8 @@ void Player::setDeathState(DeathState s, bool /*despawn = false*/)
             return;
         }
 
+        // Signal before pet save, quest/achievement effects and later durability loss.
+        _repairProducerActivity.RecordMandatory();
         // clear all pending spell cast requests when dying
         SpellQueue.clear();
 
@@ -4597,6 +4600,7 @@ void Player::DeleteOldRecoveryItems(uint32 keepDays)
 */
 void Player::BuildPlayerRepop()
 {
+    _repairProducerActivity.RecordMandatory();
     WorldPacket data(SMSG_PRE_RESURRECT, GetPackGUID().size());
     data << GetPackGUID();
     SendDirectMessage(&data);
@@ -4645,6 +4649,7 @@ void Player::BuildPlayerRepop()
 
 void Player::ResurrectPlayer(float restore_percent, bool applySickness)
 {
+    _repairProducerActivity.RecordMandatory();
     if (!sScriptMgr->OnPlayerCanResurrect(this))
         return;
 
@@ -5139,6 +5144,7 @@ uint32 Player::DurabilityRepair(uint16 pos, bool cost, float discountMod, bool g
 
 void Player::RepopAtGraveyard()
 {
+    _repairProducerActivity.RecordMandatory();
     // note: this can be called also when the player is alive
     // for example from WorldSession::HandleMovementOpcodes
 

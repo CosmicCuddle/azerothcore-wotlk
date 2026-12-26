@@ -749,6 +749,10 @@ void WorldSession::SendPlayTimeWarning(PlayTimeFlag flag, int32 playTimeRemainin
 /// %Log the player out
 void WorldSession::LogoutPlayer(bool save, bool redirecting)
 {
+    // Notify before transfers, hooks or final-save preparation. Never
+    // delay or suppress normal logout on a repair interruption.
+    if (_player) _player->_repairProducerActivity.RecordMandatory();
+    if (_repairProducerSignal) (void)_repairProducerSignal->Interrupt();
     if (_loginSubmissionOwner.Cancel())
         m_playerLoading = false;
     // Cancellation invalidates delivery, not the SQL worker task.
@@ -1516,6 +1520,10 @@ void WorldSession::SetPlayer(Player* player)
 {
     if (_player != player)
     {
+        // Old Player may already be destroyed here. Signal the retained
+        // value only, never dereference it or release its durable hold.
+        if (_repairProducerSignal) (void)_repairProducerSignal->Interrupt();
+        _repairProducerSignal.reset();
         if (_altOwnerAttachmentGeneration != std::numeric_limits<uint64>::max())
             ++_altOwnerAttachmentGeneration;
         _managedReferencePreviewPending=false;
@@ -1983,6 +1991,15 @@ bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
             _repairRequestInterlock.Release(operation,attachment.generation);
         return false;
     }
+    // Bind original interruption BEFORE first publication. Failure
+    // retains preparation/interlock, never permits a legacy debit.
+    if (_repairProducerSignal) return false;
+    std::shared_ptr<W::RepairProducerInterruptionSignal const> signal;
+    try { signal=coordinator->ReadFrozenRepairProducerSignal(*reserved,operation,attachment); }
+    catch (...) { return false; }
+    if (!signal || !player->_repairProducerActivity.BindMandatoryInterruption(signal,operation,attachment.generation))
+        return false;
+    _repairProducerSignal=std::move(signal);
     // Only a failure BEFORE the first SQL submission may request local
     // cancellation. No fallback or retry, and no cancellation if original
     // observations have changed. A failed submission below is ambiguous.
@@ -2029,6 +2046,19 @@ bool WorldSession::BeginUnpublishedRepairCancellationFixture(Acore::CharacterWri
     return true;
 }
 
+// Only after exact coordinator release. Never clear a token while an
+// original operation could still own its lane.
+bool WorldSession::ReleaseManagedRepairProducerSignal(Player* player,uint64 operation,uint64 generation)
+{
+    if (!player || GetPlayer()!=player || !_repairProducerSignal ||
+        !_repairProducerSignal->Matches(operation,generation) ||
+        !_repairRequestInterlock.Matches(operation,generation) ||
+        !player->_repairProducerActivity.UnbindMandatoryInterruption(_repairProducerSignal))
+        return false;
+    _repairProducerSignal.reset();
+    return _repairRequestInterlock.Release(operation,generation);
+}
+
 bool WorldSession::ConfirmUnpublishedRepairCancellationFixture(bool exclusiveWritersStillVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
@@ -2051,13 +2081,15 @@ bool WorldSession::ConfirmUnpublishedRepairCancellationFixture(bool exclusiveWri
     // and release, never across SQL or hooks. No re-arm/reset of stamps.
     bool const exact=gate.owns_lock() && !changed && exclusiveWritersStillVerified &&
         _repairRequestInterlock.Matches(observation.operation,attachment.generation) &&
+        _repairProducerSignal && _repairProducerSignal->Matches(observation.operation,attachment.generation) &&
+        player->_repairProducerActivity.MatchesMandatoryInterruption(_repairProducerSignal) &&
         observation.generation==attachment.generation &&
         player->_repairProducerActivity.Unchanged(observation.playerStamp) &&
         player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability) &&
         player->_repairProducerActivity.Unchanged(observation.playerStamp);
     if (!coordinator->ConfirmUnpublishedFrozenRepairCancellationFixture(quote,observation.operation,attachment,exact))
         return false;
-    return _repairRequestInterlock.Release(observation.operation,attachment.generation);
+    return ReleaseManagedRepairProducerSignal(player,observation.operation,attachment.generation);
 }
 
 bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
@@ -2354,6 +2386,8 @@ bool WorldSession::ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWri
     bool exact=publicationGate.owns_lock() && !publicationChanged &&
         exclusiveWritersAndHooksStillVerified && activityUnchanged &&
         _repairRequestInterlock.Matches(operation,attachment.generation) &&
+        _repairProducerSignal && _repairProducerSignal->Matches(operation,attachment.generation) &&
+        player->_repairProducerActivity.MatchesMandatoryInterruption(_repairProducerSignal) &&
         player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney-plan.cost,plan.maximum);
     if (exact)
     {
@@ -2369,7 +2403,7 @@ bool WorldSession::ConfirmFrozenRepairTerminalReleaseFixture(Acore::CharacterWri
     exact=exact && player->_repairProducerActivity.Unchanged(observation.stamp);
     if (!coordinator->ConfirmRepairTerminalReleaseFixture(quote,operation,attempt,attachment,local,money,exact))
         return false;
-    return _repairRequestInterlock.Release(operation,attachment.generation);
+    return ReleaseManagedRepairProducerSignal(player,operation,attachment.generation);
 }
 
 bool WorldSession::SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
