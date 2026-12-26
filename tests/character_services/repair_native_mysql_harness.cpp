@@ -850,6 +850,24 @@ static void FrozenRepairCoordinatorCases()
             auto legacy=q.preimage; legacy.attempt=*id;
             assert(!c.DecideReservedRepairFixture(legacy,attached,true));
             assert(!c.ClaimRepairFixtureReconciliation(legacy,attached));
+            if (guid==74)
+            {
+                // Existing runner invokes --frozen-coordinator. Keep the
+                // original reservation and all external snapshot expectations.
+                assert(!c.InterruptFrozenRepairFixture(*f,operation+1,attached));
+                assert(!c.InterruptFrozenRepairFixture(*f,operation,other));
+                assert(c.InterruptFrozenRepairFixture(*f,operation,attached)==
+                    RepairPublicationInterruption::Boundary::AfterReservationClaim);
+                auto idle=WaitPoolIdleObservation();
+                assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true,idle));
+                assert(c.Status(guid)==C::State::Blocked);
+                assert(WaitPoolIdleObservation()==idle);
+                assert(Q::ReadBound(q,true)==id);
+                assert(Predicate(S::ExactImage(legacy,false)+" AND "+
+                    ManagedCharacterAdmissionSql::Current(*f)+Acore::StringFormat(
+                    " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",*id)));
+                std::puts("PASS interrupted original debit claim refused before publication with exact held reservation");
+            }
         }
         else
         {
