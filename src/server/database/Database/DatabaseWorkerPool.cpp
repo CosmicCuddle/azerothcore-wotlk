@@ -622,6 +622,32 @@ TransactionCallback DatabaseWorkerPool<T>::AsyncCommitTransactionOnce(SQLTransac
     return TransactionCallback(std::move(result));
 }
 
+// Same original queue and one-shot transaction semantics. A claim refusal
+// is explicitly distinguished; all other failures retain existing
+// conservative recovery behavior. Nothing invokes gameplay under the gate.
+template <class T>
+TransactionCallback DatabaseWorkerPool<T>::AsyncCommitFrozenRepairOnce(SQLTransaction<T> transaction,
+    std::optional<uint64> expectedIdlePublication,RepairClaim& claim)
+{
+    claim.refused=false;
+    if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
+        return RefusedTransaction();
+    else
+    {
+        std::vector<Fence::Element> elements;
+        if (transaction)
+            for (auto const& query : transaction->m_queries)
+                elements.push_back(ClassifyCharacterElement(query));
+        auto task=std::make_unique<TransactionOnceTask>(std::move(transaction));
+        TransactionFuture result=task->GetFuture();
+        if (!PublishCharacterWrite(task.get(),elements,{},"AsyncCommitFrozenRepairOnce",false,
+                expectedIdlePublication,&claim))
+            return RefusedTransaction();
+        task.release();
+        return TransactionCallback(std::move(result));
+    }
+}
+
 template <class T>
 void DatabaseWorkerPool<T>::DirectCommitTransaction(SQLTransaction<T>& transaction)
 {
@@ -1445,7 +1471,7 @@ typename DatabaseWorkerPool<T>::CharacterWriteDiagnostics DatabaseWorkerPool<T>:
 template <class T>
 bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<Fence::Element> const& elements,
     std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly,
-    std::optional<uint64> expectedIdlePublication)
+    std::optional<uint64> expectedIdlePublication,RepairClaim* claim)
 {
     std::lock_guard<std::mutex> gate(_characterSubmissionGate);
     // Validate the original idle observation under the SAME gate as queue
@@ -1455,6 +1481,14 @@ bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<
         (!_repairReleasePublication.Unchanged(*expectedIdlePublication) ||
             _characterOutstanding->load()!=0 || !_queue->Empty()))
         return false;
+    // CheckPublication is stateful (raw taint/refused-key quarantine).
+    // Claim before it, so a lost interruption race cannot touch it. A
+    // successful claim is NOT proof of publication if later checks fail.
+    if (claim && !claim->token.TryClaim(claim->operation,claim->generation,claim->phase))
+    {
+        claim->refused=true;
+        return false;
+    }
     auto decision = _characterFence.CheckPublication(elements, tokens);
     if (!decision.allowed)
     {

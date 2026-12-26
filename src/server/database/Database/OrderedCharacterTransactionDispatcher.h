@@ -7,6 +7,7 @@
 #pragma once
 
 #include "CharacterWriteOrdering.h"
+#include "RepairPublicationInterruption.h"
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -757,6 +758,46 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         friend class ManagedCharacterCoordinator;
+        // Exact coordinator-owned frozen repair only. The permit phase
+        // selects the claim; a caller cannot choose a different SQL phase.
+        bool SubmitPreparedFrozenRepair(PreparationPermit const& permit,Transaction tx,
+            RepairPublicationInterruption& token,std::uint64_t attachmentGeneration,
+            std::optional<std::uint64_t> expectedIdlePublication)
+        {
+            auto* entry=MatchPreparation(permit);
+            if (!entry || !attachmentGeneration ||
+                !((permit.purchasePhase==PurchasePhase::RepairReservation && permit.generation==1) ||
+                  (permit.purchasePhase==PurchasePhase::RepairEffect && permit.generation==2)))
+                return false;
+            entry->preparing=false;
+            bool attempted=false;
+            try
+            {
+                if (!tx || tx.use_count()!=1 || !tx->GetSize() || tx->GetSize()>_statementLimit)
+                {
+                    HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
+                    return false;
+                }
+                typename Pool::RepairClaim claim{token,permit.operationId,attachmentGeneration,
+                    permit.purchasePhase==PurchasePhase::RepairReservation
+                        ?RepairPublicationInterruption::Phase::Reservation
+                        :RepairPublicationInterruption::Phase::Effect};
+                attempted=true;
+                auto result=_pool.AsyncCommitFrozenRepairOnce(std::move(tx),expectedIdlePublication,claim);
+                if (claim.refused)
+                {
+                    HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
+                    return false;
+                }
+                entry->future=std::move(result.m_future);
+                if (entry->future.valid()) return true;
+            }
+            catch (...) { /* claim or enqueue may have occurred; retain original lane */ }
+            HoldForRecovery(permit.ticket,*entry,attempted?
+                Observation::MissingAcknowledgement:Observation::NeverSubmitted);
+            return false;
+        }
+
         // Only the ORIGINAL repair preparation (before any publication
         // or phase transition). Never cancel a refused/uncertain future.
         bool MatchesUnpublishedRepairPreparation(PreparationPermit const& permit)

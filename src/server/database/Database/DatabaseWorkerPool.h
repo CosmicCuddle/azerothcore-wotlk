@@ -20,6 +20,7 @@
 
 #include "CharacterWriteFence.h"
 #include "RepairProducerActivityObservation.h"
+#include "RepairPublicationInterruption.h"
 #include "DatabaseEnvFwd.h"
 #include "Define.h"
 #include "StringFormat.h"
@@ -52,6 +53,7 @@ class SQLOperation;
 class WorldSession;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
+namespace Acore::CharacterWriteOrdering { template<class Pool> class TransactionDispatcher; }
 namespace IndividualProgressionNokhorRouteRead { struct Preimage; }
 namespace Acore::AltProgressionTrustedSave { struct DurableSettlementIntentPlan; struct QuestAllocationIdentity; struct NokhorRetryCursor; struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
 
@@ -410,8 +412,22 @@ private:
 
     // Character pool: classify and publish atomically under the gate.
     // Returns false (nothing published) if the fence refuses the write.
+    // Private, typed reservation/effect publication only. No general
+    // caller-supplied predicate or alternative SQL submission authority.
+    template<class Pool> friend class Acore::CharacterWriteOrdering::TransactionDispatcher;
+    using RepairInterruption=Acore::CharacterWriteOrdering::RepairPublicationInterruption;
+    struct RepairClaim
+    {
+        RepairInterruption& token;
+        uint64 operation,generation;
+        RepairInterruption::Phase phase;
+        bool refused=false;
+    };
+    TransactionCallback AsyncCommitFrozenRepairOnce(SQLTransaction<T> transaction,
+        std::optional<uint64> expectedIdlePublication,RepairClaim& claim);
     bool PublishCharacterWrite(SQLOperation* op, std::vector<Acore::CharacterWriteOrdering::Fence::Element> const& elements,
-        std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly=false,std::optional<uint64> expectedIdlePublication=std::nullopt);
+        std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly=false,
+        std::optional<uint64> expectedIdlePublication=std::nullopt,RepairClaim* claim=nullptr);
     // Direct (synchronous) writes and possibly-writing sync queries: check
     // under the gate and count as outstanding until finished, so an
     // exclusive step cannot overlap them.

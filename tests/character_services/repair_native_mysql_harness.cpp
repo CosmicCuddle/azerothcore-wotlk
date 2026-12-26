@@ -961,6 +961,10 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
             assert(!c.ConfirmUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,attached,true));
             assert(!c.BeginUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation+1,attached));
             assert(!c.BeginUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,other));
+            assert(!c.InterruptFrozenRepairFixture(*original,cancelOperation+1,attached));
+            assert(!c.InterruptFrozenRepairFixture(*original,cancelOperation,other));
+            assert(c.InterruptFrozenRepairFixture(*original,cancelOperation,attached)==
+                RepairPublicationInterruption::Boundary::BeforeReservationClaim);
             auto idle=WaitPoolIdleObservation();
             assert(c.BeginUnpublishedFrozenRepairCancellationFixture(cancelled,cancelOperation,attached));
             assert(!c.SubmitFrozenRepairFixture(cancelled,cancelOperation,attached));
@@ -1033,6 +1037,20 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                     ManagedCharacterAdmissionSql::Current(*f)+Acore::StringFormat(
                     " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",*id)));
                 std::puts("PASS stale guarded debit refused before publication, exact original reservation and preimage retained");
+            }
+            else if (terminal)
+            {
+                assert(!c.InterruptFrozenRepairFixture(*f,operation,other));
+                assert(!c.InterruptFrozenRepairFixture(*f,operation+1,attached));
+                assert(c.InterruptFrozenRepairFixture(*f,operation,attached)==
+                    RepairPublicationInterruption::Boundary::AfterReservationClaim);
+                auto idle=WaitPoolIdleObservation();
+                assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true,idle));
+                assert(WaitPoolIdleObservation()==idle);
+                assert(Predicate(S::ExactImage(legacy,false)+" AND "+
+                    ManagedCharacterAdmissionSql::Current(*f)+Acore::StringFormat(
+                    " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",*id)));
+                std::puts("PASS interrupted original debit claim refused without queue publication or receipt");
             }
             else
                 assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,false));

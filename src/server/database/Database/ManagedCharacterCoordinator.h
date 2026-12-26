@@ -604,10 +604,37 @@ namespace Acore::CharacterWriteOrdering
         std::optional<DurableCharacterFence> BeginFrozenRepairFixture(DurableClaimKey const& key,uint64 operation,
             ManagedSessionAttachment const& session,bool exclusiveDrainVerified)
         {
+            // Allocate before reserving the original lane. The token
+            // cannot be replaced after any phase or interruption.
+            if (!operation || !session.generation) return std::nullopt;
+            auto token=std::make_shared<RepairPublicationInterruption>(operation,session.generation);
             auto fence=BeginGeneratedRepairFixture(key,operation,session,exclusiveDrainVerified);
             if (!fence) return std::nullopt;
-            FindKey(key)->state=State::FrozenRepairPreparing;
+            auto* e=FindKey(key);
+            e->repairInterruption=std::move(token);
+            e->state=State::FrozenRepairPreparing;
             return fence;
+        }
+
+        // Owner-context fixture signal. This is not a native producer
+        // subscription, mutation permission, cancellation or release.
+        std::optional<RepairPublicationInterruption::Boundary> InterruptFrozenRepairFixture(
+            DurableCharacterFence const& fence,uint64 operation,ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(fence.key);
+            if (!e || !e->repairInterruption || !operation || e->generatedRepairOperation!=operation ||
+                !MatchesSessionAttachment(fence,session) ||
+                !_leases.HasOrdinarySaveHold(Identity(fence),fence.revision,operation))
+                return std::nullopt;
+            switch (e->state)
+            {
+                case State::FrozenRepairPreparing: case State::FrozenRepairReserving:
+                case State::FrozenRepairProof: case State::FrozenRepairReservedHeld:
+                case State::FrozenRepairEffectSaving: case State::FrozenRepairEffectProof:
+                case State::FrozenRepairEffectHeld:
+                    return e->repairInterruption->Interrupt(operation,session.generation);
+                default: return std::nullopt;
+            }
         }
 
         // Cancellation of a LOCAL preparation only. The original SQL
@@ -680,6 +707,7 @@ namespace Acore::CharacterWriteOrdering
             e->frozenRepairQuote.reset();
             e->proofResult.reset();
             e->generatedRepairOperation=0;
+            e->repairInterruption.reset();
             e->durableRepairIntent=false;
             e->ticket=0;
             e->state=State::Attached;
@@ -691,7 +719,7 @@ namespace Acore::CharacterWriteOrdering
         {
             auto const& plan=quote.preimage;
             auto* e=FindKey(plan.fence.key);
-            if (!e || e->state!=State::FrozenRepairPreparing || !e->fence || !e->savePermit ||
+            if (!e || e->state!=State::FrozenRepairPreparing || !e->fence || !e->savePermit || !e->repairInterruption ||
                 !operation || e->generatedRepairOperation!=operation || e->savePermit->operationId!=operation ||
                 !SameFence(*e->fence,plan.fence) || !MatchesSessionAttachment(plan.fence,session) ||
                 quote.attachmentGeneration!=session.generation ||
@@ -704,7 +732,8 @@ namespace Acore::CharacterWriteOrdering
                 e->repairFixture=plan;
                 e->frozenRepairQuote=std::move(quote);
                 e->savePermit.reset();
-                if (_dispatcher.SubmitPrepared(permit,std::move(tx),expectedIdlePublication))
+                if (_dispatcher.SubmitPreparedFrozenRepair(permit,std::move(tx),*e->repairInterruption,
+                        session.generation,expectedIdlePublication))
                 { e->state=State::FrozenRepairReserving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(permit); e->savePermit.reset(); }
@@ -738,7 +767,7 @@ namespace Acore::CharacterWriteOrdering
             auto id=ReadFrozenRepairAttemptHeld(quote,operation,session);
             if (!id || *id!=attempt) return false;
             auto* e=FindKey(quote.preimage.fence.key);
-            if (!exactLiveQuoteAndCoverage) { e->state=State::Blocked; return false; }
+            if (!exactLiveQuoteAndCoverage || !e->repairInterruption) { e->state=State::Blocked; return false; }
             auto request=_dispatcher.Recovery(e->ticket);
             if (!request || request->operationId!=operation) { e->state=State::Blocked; return false; }
             auto permit=_dispatcher.AdvanceRepairEffect(*request);
@@ -746,7 +775,8 @@ namespace Acore::CharacterWriteOrdering
             try
             {
                 auto tx=FrozenRepairQuoteFixtureSql::BuildEffect(*e->frozenRepairQuote,attempt);
-                if (_dispatcher.SubmitPrepared(*permit,std::move(tx),expectedIdlePublication))
+                if (_dispatcher.SubmitPreparedFrozenRepair(*permit,std::move(tx),*e->repairInterruption,
+                        session.generation,expectedIdlePublication))
                 { e->state=State::FrozenRepairEffectSaving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(*permit); }
@@ -977,6 +1007,7 @@ namespace Acore::CharacterWriteOrdering
             e->fence=std::move(next);
             e->frozenRepairQuote.reset(); e->repairFixture.reset(); e->generatedRepairAttempt.reset();
             e->generatedRepairOperation=0; e->repairResolvedAt=0;
+            e->repairInterruption.reset();
             e->saveDelivery.reset(); e->proofResult.reset(); e->purchaseProofResult.reset();
             e->ticket=0;
             e->state=State::Attached;
@@ -1298,6 +1329,7 @@ namespace Acore::CharacterWriteOrdering
             bool durableRepairIntent=false;
             uint64 generatedRepairOperation=0;
             uint64 repairResolvedAt=0;
+            std::shared_ptr<RepairPublicationInterruption> repairInterruption;
             std::optional<FrozenRepairQuoteFixture> frozenRepairQuote;
             std::shared_ptr<std::optional<uint64>> generatedRepairAttempt;
             std::optional<Delivery> saveDelivery;
