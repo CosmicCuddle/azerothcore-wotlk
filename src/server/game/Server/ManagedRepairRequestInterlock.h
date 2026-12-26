@@ -6,33 +6,47 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <memory>
+#include <utility>
 
 namespace Acore::CharacterWriteOrdering
 {
     class ManagedRepairRequestInterlock
     {
         static constexpr std::uint64_t Held=std::uint64_t(1)<<63;
+        // Only the admission counter outlives a destroyed session. No
+        // Player, session, coordinator or durable owner is kept alive.
+        // The session itself must still be valid when entering admission.
+        struct Counter
+        {
+            std::atomic<std::uint64_t> value{0};
+        };
     public:
+        ManagedRepairRequestInterlock()=default;
+        ManagedRepairRequestInterlock(ManagedRepairRequestInterlock const&)=delete;
+        ManagedRepairRequestInterlock& operator=(ManagedRepairRequestInterlock const&)=delete;
+
         class LegacyScope
         {
             friend class ManagedRepairRequestInterlock;
-            explicit LegacyScope(ManagedRepairRequestInterlock* owner):_owner(owner) {}
-            ManagedRepairRequestInterlock* _owner=nullptr;
+            explicit LegacyScope(std::shared_ptr<Counter> counter):_counter(std::move(counter)) {}
+            std::shared_ptr<Counter> _counter;
         public:
             LegacyScope()=default; // invalid/refused scope only
             LegacyScope(LegacyScope const&)=delete;
             LegacyScope& operator=(LegacyScope const&)=delete;
-            ~LegacyScope() { if (_owner) _owner->_state.fetch_sub(1); }
-            explicit operator bool() const { return _owner!=nullptr; }
+            ~LegacyScope() { if (_counter) _counter->value.fetch_sub(1); }
+            explicit operator bool() const { return static_cast<bool>(_counter); }
         };
 
         [[nodiscard]] LegacyScope TryEnterLegacy()
         {
-            auto state=_state.load();
+            auto counter=_counter;
+            auto state=counter->value.load();
             while (state<Held-1)
-                if (_state.compare_exchange_weak(state,state+1))
-                    return LegacyScope(this);
-            return LegacyScope(nullptr);
+                if (counter->value.compare_exchange_weak(state,state+1))
+                    return LegacyScope(std::move(counter));
+            return {};
         }
 
         // Explicit admission result for reviewed direct repair callers.
@@ -51,7 +65,7 @@ namespace Acore::CharacterWriteOrdering
         {
             if (!operation || !generation) return false;
             std::uint64_t idle=0;
-            if (!_state.compare_exchange_strong(idle,Held)) return false;
+            if (!_counter->value.compare_exchange_strong(idle,Held)) return false;
             _operation=operation;
             _generation=generation;
             return true;
@@ -59,7 +73,7 @@ namespace Acore::CharacterWriteOrdering
 
         bool Matches(std::uint64_t operation,std::uint64_t generation) const
         {
-            return _state.load()==Held && operation && generation &&
+            return _counter->value.load()==Held && operation && generation &&
                 _operation==operation && _generation==generation;
         }
 
@@ -68,12 +82,12 @@ namespace Acore::CharacterWriteOrdering
             if (!Matches(operation,generation)) return false;
             _operation=0;
             _generation=0;
-            _state.store(0);
+            _counter->value.store(0);
             return true;
         }
 
     private:
-        std::atomic<std::uint64_t> _state{0};
+        std::shared_ptr<Counter> const _counter=std::make_shared<Counter>();
         // Only exact world owner accesses these; legacy requests use atomic
         // admission alone. Detachment is NOT a release.
         std::uint64_t _operation=0,_generation=0;

@@ -3,6 +3,9 @@
 #include <cstdio>
 #include <thread>
 #include <atomic>
+#include <memory>
+#include <new>
+#include <type_traits>
 
 using Acore::CharacterWriteOrdering::ManagedRepairRequestInterlock;
 int main()
@@ -58,5 +61,53 @@ int main()
     assert(!gate.TryEnterLegacy());
     assert(gate.Release(13,2));
     assert(gate.TryEnterLegacy());
+    static_assert(!std::is_copy_constructible_v<ManagedRepairRequestInterlock>);
+    static_assert(!std::is_move_constructible_v<ManagedRepairRequestInterlock>);
+    static_assert(!std::is_copy_constructible_v<ManagedRepairRequestInterlock::LegacyScope>);
+    static_assert(!std::is_move_constructible_v<ManagedRepairRequestInterlock::LegacyScope>);
+    // Cleanup must not dereference a destroyed interlock (or its session).
+    // This deliberately tests cleanup only; continuing gameplay after
+    // session destruction is still forbidden.
+    {
+        auto old=std::make_unique<ManagedRepairRequestInterlock>();
+        auto scope=old->TryEnterLegacy();
+        assert(scope);
+        old.reset();
+    }
+    // Reuse the exact same storage. Retiring the old scope must not
+    // decrement the successor session's independent managed marker.
+    alignas(ManagedRepairRequestInterlock) unsigned char storage[sizeof(ManagedRepairRequestInterlock)];
+    auto* successor=static_cast<ManagedRepairRequestInterlock*>(nullptr);
+    {
+        auto* old=::new (static_cast<void*>(storage)) ManagedRepairRequestInterlock;
+        auto scope=old->TryEnterLegacy();
+        assert(scope);
+        old->~ManagedRepairRequestInterlock();
+        successor=::new (static_cast<void*>(storage)) ManagedRepairRequestInterlock;
+        assert(successor->TryHold(99,3));
+    }
+    assert(successor->Matches(99,3));
+    assert(!successor->TryEnterLegacy());
+    assert(successor->Release(99,3));
+    successor->~ManagedRepairRequestInterlock();
+
+    // The scope may finish on the original producer thread after the
+    // owner is retired elsewhere. Synchronize admission before teardown;
+    // no concurrent call into a destroyed interlock is allowed.
+    auto retiring=std::make_unique<ManagedRepairRequestInterlock>();
+    auto* borrowed=retiring.get();
+    entered=false;
+    finish=false;
+    std::thread retiringProducer([&]{
+        auto scope=borrowed->TryEnterLegacy();
+        assert(scope);
+        entered=true;
+        while (!finish.load()) std::this_thread::yield();
+    });
+    while (!entered.load()) std::this_thread::yield();
+    retiring.reset();
+    finish=true;
+    retiringProducer.join();
     std::puts("PASS native repair request interlock excludes active legacy scopes and refuses new requests during exact managed hold");
+    std::puts("PASS retired admission cleanup and exact storage reuse cannot access retired session or successor marker");
 }
