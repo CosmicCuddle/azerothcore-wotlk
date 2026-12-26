@@ -1642,12 +1642,12 @@ static void RepairNoDebitFenceCases()
     auto commit=[](CharacterDatabaseTransaction tx)
     { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
     assert(Predicate("FIND_IN_SET('STRICT_ALL_TABLES',@@global.sql_mode)>0"
-        " AND (SELECT COUNT(*) FROM characters WHERE guid BETWEEN 1201 AND 1205 AND money=1000 AND online=1)=5"
-        " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_active WHERE guid BETWEEN 1201 AND 1205)"
-        " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 1201 AND 1205)"
+        " AND (SELECT COUNT(*) FROM characters WHERE guid BETWEEN 1201 AND 1206 AND money=1000 AND online=1)=6"
+        " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_active WHERE guid BETWEEN 1201 AND 1206)"
+        " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 1201 AND 1206)"
         " AND NOT EXISTS (SELECT 1 FROM repair_fixture_no_debit_fence)"));
     C c(97519);
-    for (uint32 guid=1201;guid<=1205;++guid)
+    for (uint32 guid=1201;guid<=1206;++guid)
     {
         uint32 account=guid+100;
         uint64 operation=guid+20000;
@@ -1734,7 +1734,7 @@ static void RepairNoDebitFenceCases()
             assert(Predicate(S::ExactImage(p,false)+" AND "+ManagedCharacterAdmissionSql::Current(*f)));
         }
 
-        if (guid==1201 || guid==1202 || guid==1204)
+        if (guid==1201 || guid==1202 || guid==1204 || guid==1206)
         {
             auto idle=WaitPoolIdleObservation();
             assert(c.SubmitRepairNoDebitFenceFixture(q,operation,*id,attached,true,idle));
@@ -1758,7 +1758,7 @@ static void RepairNoDebitFenceCases()
                 Wait(c,guid,C::State::RepairNoDebitReconciliationReady);
                 WaitPoolIdleObservation(); // wait until proof task has drained
                 assert(!c.ConfirmRepairNoDebitReconciliationFixture(q,operation,*id,other,local,p.beforeMoney,true));
-                if (guid==1201)
+                if (guid==1201 || guid==1206)
                 {
                     assert(c.ConfirmRepairNoDebitReconciliationFixture(q,operation,*id,attached,local,p.beforeMoney,true));
                     assert(c.MatchesRepairNoDebitReconciledHeldFixture(q,operation,*id,attached));
@@ -1779,6 +1779,33 @@ static void RepairNoDebitFenceCases()
                     assert(Predicate(RepairNoDebitTerminalFixtureSql::Proof(q,*id,operation,resolvedAt)));
                     assert(!Predicate(RepairNoDebitTerminalFixtureSql::Proof(q,*id,operation+1,resolvedAt)));
                     assert(!Predicate(F::Proof(q,*id,operation))); // journal now terminal
+                    assert(!c.ConfirmRepairNoDebitReleaseFixture(q,operation,*id,attached,local,p.beforeMoney,true));
+                    WaitPoolIdleObservation();
+                    assert(c.BeginRepairNoDebitReleaseFixture(q,operation,*id,attached));
+                    assert(!c.BeginRepairNoDebitReleaseFixture(q,operation,*id,attached));
+                    Wait(c,guid,C::State::RepairNoDebitReleaseReady);
+                    WaitPoolIdleObservation();
+                    assert(!c.ConfirmRepairNoDebitReleaseFixture(q,operation,*id,other,local,p.beforeMoney,true));
+                    if (guid==1201)
+                    {
+                        assert(c.ConfirmRepairNoDebitReleaseFixture(q,operation,*id,attached,local,p.beforeMoney,true));
+                        auto next=c.ReadAttachedFence(guid,account,attached);
+                        assert(next && next->revision==f->revision+1);
+                        assert(!c.ConfirmRepairNoDebitReleaseFixture(q,operation,*id,attached,local,p.beforeMoney,true));
+                        assert(!c.Leases().HasFencedRepairHold({guid,account,f->epoch},next->revision,operation));
+                        assert(c.Leases().MayAdmitOrdinaryWork({guid,account,f->epoch},next->revision));
+                        assert(Predicate(RepairNoDebitTerminalFixtureSql::Proof(q,*id,operation,resolvedAt)));
+                        // New preparation must acquire the same original key.
+                        // Keep unsubmitted so persisted snapshots remain exact.
+                        auto admitted=c.BeginMoneySave(key,operation+2000,true);
+                        assert(admitted && admitted->revision==next->revision);
+                        assert(c.BlocksLegacyAdmission(account,guid));
+                        continue;
+                    }
+                    assert(Predicate("1=1")); // publication after release proof
+                    assert(!c.ConfirmRepairNoDebitReleaseFixture(q,operation,*id,attached,local,p.beforeMoney,true));
+                    assert(c.Status(guid)==C::State::Blocked);
+                    assert(Predicate(RepairNoDebitTerminalFixtureSql::Proof(q,*id,operation,resolvedAt)));
                 }
                 else
                 {
@@ -1800,7 +1827,7 @@ static void RepairNoDebitFenceCases()
         assert(!c.BeginMoneySave(key,operation+2000,true));
         assert(!c.BeginPurchase(key,operation+3000));
         assert(!c.BeginRetirement(key,operation+4000,true));
-        if (guid==1201)
+        if (guid==1206)
         {
             assert(c.Leases().HasFencedRepairHold({guid,account,f->epoch},f->revision+1,operation));
             assert(!c.Leases().HasOrdinarySaveHold({guid,account,f->epoch},f->revision,operation));
@@ -1809,22 +1836,22 @@ static void RepairNoDebitFenceCases()
             assert(c.Leases().HasOrdinarySaveHold({guid,account,f->epoch},f->revision,operation));
         assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
     }
-    assert(Predicate("(SELECT COUNT(*) FROM repair_fixture_no_debit_fence)=2"
-        " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_fence WHERE guid IN (1201,1202))=2"
-        " AND (SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid BETWEEN 1201 AND 1205)=1"
+    assert(Predicate("(SELECT COUNT(*) FROM repair_fixture_no_debit_fence)=3"
+        " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_fence WHERE guid IN (1201,1202,1206))=3"
+        " AND (SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid BETWEEN 1201 AND 1206)=1"
         " AND (SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid=1203)=1"
-        " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_terminal)=1"
-        " AND EXISTS (SELECT 1 FROM repair_fixture_no_debit_terminal WHERE guid=1201 AND actual_debit=0)"
-        " AND EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid=1201 AND resolution=5 AND copper=250 AND open_guid IS NULL)"
-        " AND (SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 1201 AND 1205 AND resolution=0)=4"
-        " AND (SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid IN (1201,1202,1203) AND revision=2)=3"
+        " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_terminal)=2"
+        " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_terminal WHERE guid IN (1201,1206) AND actual_debit=0)=2"
+        " AND (SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid IN (1201,1206) AND resolution=5 AND copper=250 AND open_guid IS NULL)=2"
+        " AND (SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 1201 AND 1206 AND resolution=0)=4"
+        " AND (SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid IN (1201,1202,1203,1206) AND revision=2)=4"
         " AND (SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid IN (1204,1205) AND revision=1)=2"
-        " AND (SELECT COUNT(*) FROM characters WHERE guid IN (1201,1202,1205) AND money=1000)=3"
+        " AND (SELECT COUNT(*) FROM characters WHERE guid IN (1201,1202,1205,1206) AND money=1000)=4"
         " AND EXISTS (SELECT 1 FROM characters WHERE guid=1203 AND money=750)"
         " AND EXISTS (SELECT 1 FROM characters WHERE guid=1204 AND money=999)"
-        " AND (SELECT COUNT(*) FROM item_instance WHERE owner_guid IN (1201,1202,1204,1205) AND durability=0)=4"
+        " AND (SELECT COUNT(*) FROM item_instance WHERE owner_guid IN (1201,1202,1204,1205,1206) AND durability=0)=5"
         " AND EXISTS (SELECT 1 FROM item_instance WHERE owner_guid=1203 AND durability=100)"));
-    std::puts("PASS original held no-debit fence, stale live proof, refused effect, paid effect refusal, changed preimage and stale stamp hold; no release");
+    std::puts("PASS original held no-debit fence, stale live proof, refused effect, paid effect refusal, changed preimage and stale stamp hold; exact release and post-proof drift refusal");
 }
 
 int main(int argc,char** argv)

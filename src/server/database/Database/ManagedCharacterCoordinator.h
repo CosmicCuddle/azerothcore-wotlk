@@ -28,7 +28,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld, RepairNoDebitReleaseProof, RepairNoDebitReleaseReady };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -994,9 +994,74 @@ namespace Acore::CharacterWriteOrdering
         bool MatchesRepairNoDebitTerminalHeldFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,
             uint64 attempt,ManagedSessionAttachment const& session)
         {
+            return MatchesRepairNoDebitReleaseState(quote,operation,attempt,session,State::RepairNoDebitTerminalHeld);
+        }
+
+        bool BeginRepairNoDebitReleaseFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,
+            uint64 attempt,ManagedSessionAttachment const& session)
+        {
+            if (!MatchesRepairNoDebitTerminalHeldFixture(quote,operation,attempt,session)) return false;
+            auto* e=FindKey(quote.preimage.fence.key);
+            try
+            {
+                auto predicate=RepairNoDebitTerminalFixtureSql::Proof(quote,attempt,operation,e->repairResolvedAt)
+                    +" AND "+ManagedCharacterAdmissionSql::ClearSharedChallengeHold(quote.preimage.fence.key.guid);
+                auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+                if (!stamp) return false;
+                e->noDebitReconciliationStamp=*stamp;
+                StartProof(*e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",predicate)),
+                    State::RepairNoDebitReleaseProof);
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
+        // Narrow disposable release, not a native Player attestation.
+        // Recheck the unchanged local image; never restore an older image.
+        bool ConfirmRepairNoDebitReleaseFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,
+            uint64 attempt,ManagedSessionAttachment const& session,RepairProducerPreimageSql::Image const& local,
+            uint32 localMoney,bool ownerStateRecoveredAndExclusiveWritersVerified)
+        {
+            if (!MatchesRepairNoDebitReleaseState(quote,operation,attempt,session,State::RepairNoDebitReleaseReady))
+                return false;
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!ownerStateRecoveredAndExclusiveWritersVerified || !SameFence(local.owner,*e->fence) ||
+                local.item!=p.item || local.entry!=p.entry || local.slot!=p.slot ||
+                local.durability!=p.durability || localMoney!=p.beforeMoney ||
+                !e->proofResult || !e->proofResult->value_or(false) || !e->noDebitReconciliationStamp)
+            { e->state=State::Blocked; return false; }
+            auto request=_dispatcher.Recovery(e->ticket);
+            if (!request || request->operationId!=operation) { e->state=State::Blocked; return false; }
+            bool changed=false;
+            auto gate=_dispatcher.TryAcquireNoDebitTerminalReleaseGate(*request,*e->noDebitReconciliationStamp,changed);
+            if (!gate.owns_lock())
+            {
+                if (changed) e->state=State::Blocked;
+                return false;
+            }
+            // The dispatcher has no pending callbacks. Complete before
+            // releasing the lease: any failure keeps ordinary work blocked.
+            // Owner-thread only; no callback, SQL or publication between.
+            if (!_dispatcher.CompleteNoDebitTerminalRelease(*request) ||
+                !_leases.ReleaseFencedRepairHold(Identity(*e->fence),e->fence->revision,operation))
+            { e->state=State::Blocked; return false; }
+            e->frozenRepairQuote.reset(); e->repairFixture.reset(); e->generatedRepairAttempt.reset();
+            e->historicalRepairAttempt.reset(); e->noDebitReconciliationStamp.reset();
+            e->generatedRepairOperation=0; e->repairResolvedAt=0;
+            e->repairInterruption.reset(); e->saveDelivery.reset(); e->proofResult.reset();
+            e->purchaseProofResult.reset(); e->ticket=0;
+            e->state=State::Attached;
+            return true;
+        }
+
+    private:
+        bool MatchesRepairNoDebitReleaseState(FrozenRepairQuoteFixture const& quote,uint64 operation,
+            uint64 attempt,ManagedSessionAttachment const& session,State expected)
+        {
             auto const& f=quote.preimage.fence;
             auto* e=FindKey(f.key);
-            if (!e || e->state!=State::RepairNoDebitTerminalHeld || !e->fence || !e->session ||
+            if (!e || e->state!=expected || !e->fence || !e->session ||
                 !e->session->Same(session) || !SameKey(e->fence->key,f.key) || e->fence->epoch!=f.epoch ||
                 f.revision==std::numeric_limits<uint64>::max() || e->fence->revision!=f.revision+1 ||
                 !operation || e->generatedRepairOperation!=operation || !attempt ||
@@ -1011,6 +1076,7 @@ namespace Acore::CharacterWriteOrdering
                 _dispatcher.HasVerifiedPurchaseReadback(*request,PurchasePhaseProof::RepairNoDebitTerminalVerified);
         }
 
+    public:
         // Historical committed evidence, not permission to reconcile or
         // release. Keep original local operation and owner lease held.
         bool MatchesFrozenRepairEffectHeld(FrozenRepairQuoteFixture const& quote,uint64 operation,uint64 attempt,
@@ -1965,6 +2031,11 @@ namespace Acore::CharacterWriteOrdering
                 case State::RepairNoDebitReconciliationReady:
                 case State::RepairNoDebitReconciledHeld:
                 case State::RepairNoDebitTerminalHeld:
+                case State::RepairNoDebitReleaseReady:
+                    return;
+                case State::RepairNoDebitReleaseProof:
+                    if (!PollProof(e)) return;
+                    e.state=State::RepairNoDebitReleaseReady;
                     return;
                 case State::FrozenRepairEffectSaving:
                     if (!request || !e.frozenRepairQuote || !e.generatedRepairAttempt) return;

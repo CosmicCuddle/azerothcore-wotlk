@@ -415,6 +415,17 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Only the exact verified no-debit terminal release. The
+        // revision was already advanced while held; never advance twice.
+        bool ReleaseFencedRepairHold(SessionIdentity id,std::uint64_t fence,std::uint64_t operation)
+        {
+            if (!HasFencedRepairHold(id,fence,operation)) return false;
+            auto* entry=Match(id);
+            entry->saveId=0;
+            entry->fencedRepairHold=false;
+            return true;
+        }
+
         // The coordinator alone proves the original dispatcher permit was
         // never submitted, the durable owner/preimage is unchanged and no
         // local mutation occurred. This is NOT a durable no-effect result.

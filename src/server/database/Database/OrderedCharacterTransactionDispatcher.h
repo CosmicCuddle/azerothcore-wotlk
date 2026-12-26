@@ -823,6 +823,40 @@ namespace Acore::CharacterWriteOrdering
             return _pool.TryAcquireRepairReleasePoolGate(stamp,changed);
         }
 
+        // Only the coordinator's fresh terminal proof may enter the
+        // final no-debit release gate. No general delivery API.
+        std::unique_lock<std::mutex> TryAcquireNoDebitTerminalReleaseGate(
+            RecoveryRequest const& request,std::uint64_t stamp,bool& changed)
+        {
+            changed=true;
+            if (request.purchasePhase!=PurchasePhase::RepairNoDebitTerminal ||
+                request.observation!=Observation::Acknowledged ||
+                !HasVerifiedPurchaseReadback(request,PurchasePhaseProof::RepairNoDebitTerminalVerified))
+                return {};
+            return _pool.TryAcquireRepairReleasePoolGate(stamp,changed);
+        }
+
+        // Caller holds that gate and has exact current owner evidence.
+        // No new submission or delivery callback; the verified no-debit
+        // business outcome completes the original ticket exactly once.
+        bool CompleteNoDebitTerminalRelease(RecoveryRequest const& request)
+        {
+            if (request.purchasePhase!=PurchasePhase::RepairNoDebitTerminal ||
+                request.observation!=Observation::Acknowledged ||
+                !HasVerifiedPurchaseReadback(request,PurchasePhaseProof::RepairNoDebitTerminalVerified))
+                return false;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end()) return false;
+            auto const& entry=it->second;
+            if (entry.snapshot || entry.preparing || entry.future.valid() || entry.readbackPoll ||
+                entry.verified || entry.deliveryTaken || entry.builder || entry.submitSnapshot ||
+                entry.snapshotFuture.valid()) return false;
+            if (!_order.Reconciled(request.ticket,ReconciledOutcome::VerifiedNoEffect) ||
+                !_order.Delivered(request.ticket,true)) return false;
+            _pending.erase(it);
+            return true;
+        }
+
         // Exact coordinator-owned frozen repair only. The permit phase
         // selects the claim; a caller cannot choose a different SQL phase.
         bool SubmitPreparedFrozenRepair(PreparationPermit const& permit,Transaction tx,
