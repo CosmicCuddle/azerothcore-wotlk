@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include "RepairPublicationInterruption.h"
 
 namespace Acore::CharacterWriteOrdering
 {
@@ -29,6 +30,30 @@ namespace Acore::CharacterWriteOrdering
                     return;
         }
 
+        using Signal=std::shared_ptr<RepairProducerInterruptionSignal const>;
+        // Shared ownership protects signal lifetime, not Player lifetime.
+        bool BindMandatoryInterruption(Signal const& signal,std::uint64_t operation,std::uint64_t generation)
+        {
+            if (!signal || !signal->Matches(operation,generation)) return false;
+            Signal empty;
+            return std::atomic_compare_exchange_strong(&_mandatory,&empty,signal);
+        }
+        bool MatchesMandatoryInterruption(Signal const& signal) const
+        { return signal && std::atomic_load(&_mandatory)==signal; }
+        bool UnbindMandatoryInterruption(Signal const& signal)
+        {
+            if (!signal) return false;
+            auto expected=signal;
+            return std::atomic_compare_exchange_strong(&_mandatory,&expected,Signal{});
+        }
+        // Before mandatory effects. Never condition the effect on this.
+        void RecordMandatory()
+        {
+            Record();
+            if (auto signal=std::atomic_load(&_mandatory))
+                (void)signal->Interrupt();
+        }
+
         [[nodiscard]] bool Unchanged(Stamp stamp) const
         {
             return stamp && stamp!=std::numeric_limits<Stamp>::max() && _sequence.load()==stamp;
@@ -36,5 +61,6 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         std::atomic<Stamp> _sequence{0};
+        Signal _mandatory;
     };
 }

@@ -4,6 +4,8 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <memory>
+#include <utility>
 
 namespace Acore::CharacterWriteOrdering
 {
@@ -54,11 +56,33 @@ namespace Acore::CharacterWriteOrdering
         }
 
     private:
+        friend class RepairProducerInterruptionSignal;
         bool Matches(std::uint64_t operation,std::uint64_t generation) const
         {
             return operation && generation && operation==_operation && generation==_generation;
         }
         std::uint64_t const _operation,_generation;
         std::atomic<unsigned> _state{0};
+    };
+
+    // Immutable value binding; never retains Player, WorldSession or coordinator.
+    class RepairProducerInterruptionSignal
+    {
+    public:
+        RepairProducerInterruptionSignal(std::shared_ptr<RepairPublicationInterruption> token,
+            std::uint64_t operation,std::uint64_t generation)
+            : _token(std::move(token)),_operation(operation),_generation(generation) {}
+        bool Matches(std::uint64_t operation,std::uint64_t generation) const
+        {
+            return _token && _token->Matches(operation,generation) &&
+                operation==_operation && generation==_generation;
+        }
+        [[nodiscard]] std::optional<RepairPublicationInterruption::Boundary> Interrupt() const
+        {
+            return Matches(_operation,_generation)?_token->Interrupt(_operation,_generation):std::nullopt;
+        }
+    private:
+        std::shared_ptr<RepairPublicationInterruption> const _token;
+        std::uint64_t const _operation,_generation;
     };
 }

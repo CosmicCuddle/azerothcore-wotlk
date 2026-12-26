@@ -620,8 +620,22 @@ namespace Acore::CharacterWriteOrdering
             return fence;
         }
 
-        // Owner-context fixture signal. This is not a native producer
-        // subscription, mutation permission, cancellation or release.
+        // Exact original token during preparation only, never takeover or
+        // authority to publish, mutate or release.
+        std::shared_ptr<RepairProducerInterruptionSignal const> ReadFrozenRepairProducerSignal(
+            DurableCharacterFence const& fence,uint64 operation,ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(fence.key);
+            if (!e || e->state!=State::FrozenRepairPreparing || !e->repairInterruption ||
+                !operation || e->generatedRepairOperation!=operation ||
+                !MatchesSessionAttachment(fence,session) ||
+                !_leases.HasOrdinarySaveHold(Identity(fence),fence.revision,operation))
+                return {};
+            return std::make_shared<RepairProducerInterruptionSignal const>(e->repairInterruption,operation,session.generation);
+        }
+
+        // Owner-context fixture signal. Not mutation permission,
+        // cancellation or release.
         std::optional<RepairPublicationInterruption::Boundary> InterruptFrozenRepairFixture(
             DurableCharacterFence const& fence,uint64 operation,ManagedSessionAttachment const& session)
         {
