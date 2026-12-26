@@ -271,6 +271,7 @@ enum PlayerHook
     PLAYERHOOK_CAN_CONTINUE_GOSSIP_SELECTION,
     PLAYERHOOK_READ_MANAGED_REPAIR_PROFILE_EVIDENCE,
     PLAYERHOOK_OBSERVED_DURABILITY_LOSS,
+    PLAYERHOOK_OBSERVED_PRIMARY_REPUTATION,
     PLAYERHOOK_END
 };
 
@@ -417,6 +418,10 @@ public:
     // Before primary or derived reputation is applied. Default preserves native behavior.
     // Amount is a delta for incremental rewards, an absolute target otherwise.
     virtual bool OnPlayerEvaluateReputationReward(Player* /*player*/, ReputationRewardContext const& /*context*/, uint32 /*primaryFaction*/, uint32 /*destinationFaction*/, bool /*incremental*/, bool /*spillover*/, float& /*amount*/) { return true; }
+
+    // Non-mutating observation after contextual evaluation; not final standing.
+    virtual void OnPlayerObservedPrimaryReputation(Player const* /*player*/, ReputationRewardContext const& /*context*/,
+        uint32 /*faction*/, bool /*incremental*/, float /*amount*/) { }
 
     // Called when a player learned new spell
     virtual void OnPlayerLearnSpell(Player* /*player*/, uint32 /*spellID*/) {}

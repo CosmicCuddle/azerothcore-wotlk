@@ -348,6 +348,7 @@ public: /* PlayerScript */
     void OnPlayerReputationRankChange(Player* player, uint32 factionID, ReputationRank newRank, ReputationRank oldRank, bool increased);
     void OnPlayerGiveReputation(Player* player, int32 factionID, float& amount, ReputationSource repSource);
     bool OnPlayerEvaluateReputationReward(Player* player, ReputationRewardContext const& context, uint32 primaryFaction, uint32 destinationFaction, bool incremental, bool spillover, float& amount);
+    void OnPlayerObservedPrimaryReputation(Player const* player, ReputationRewardContext const& context, uint32 faction, bool incremental, float amount);
     void OnPlayerLearnSpell(Player* player, uint32 spellID);
     void OnPlayerForgotSpell(Player* player, uint32 spellID);
     void OnPlayerDuelRequest(Player* target, Player* challenger);

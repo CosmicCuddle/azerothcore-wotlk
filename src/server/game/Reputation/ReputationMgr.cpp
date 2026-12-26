@@ -403,6 +403,7 @@ bool ReputationMgr::SetReputation(FactionEntry const* factionEntry, float standi
         // Xinef: if we update spillover only, do not update main reputation (rank exceeds creature reward rate)
         if (!spillOverOnly)
         {
+            sScriptMgr->OnPlayerObservedPrimaryReputation(_player, context, factionEntry->ID, incremental, standing);
             res = ApplyOneFactionReputation(factionEntry, standing, incremental, repMaxCap);
         }
 
@@ -421,6 +422,8 @@ bool ReputationMgr::SetOneFactionReputationWithContext(FactionEntry const* facti
 {
     if (!factionEntry || !sScriptMgr->OnPlayerEvaluateReputationReward(_player, context, factionEntry->ID, factionEntry->ID, incremental, false, stand))
         return false;
+    if (_factions.find(factionEntry->reputationListID) != _factions.end())
+        sScriptMgr->OnPlayerObservedPrimaryReputation(_player, context, factionEntry->ID, incremental, stand);
     return ApplyOneFactionReputation(factionEntry, stand, incremental, repMaxCap);
 }
 

@@ -219,6 +219,13 @@ bool ScriptMgr::OnPlayerEvaluateReputationReward(Player* player, ReputationRewar
     CALL_ENABLED_BOOLEAN_HOOKS(PlayerScript, PLAYERHOOK_ON_EVALUATE_REPUTATION_REWARD, !script->OnPlayerEvaluateReputationReward(player, context, primaryFaction, destinationFaction, incremental, spillover, amount));
 }
 
+void ScriptMgr::OnPlayerObservedPrimaryReputation(Player const* player, ReputationRewardContext const& context,
+    uint32 faction, bool incremental, float amount)
+{
+    CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_OBSERVED_PRIMARY_REPUTATION,
+        script->OnPlayerObservedPrimaryReputation(player, context, faction, incremental, amount));
+}
+
 void ScriptMgr::OnPlayerLearnSpell(Player* player, uint32 spellID)
 {
     CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LEARN_SPELL, script->OnPlayerLearnSpell(player, spellID));
