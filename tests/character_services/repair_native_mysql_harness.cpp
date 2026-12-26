@@ -750,6 +750,8 @@ static void FrozenRepairQuoteCases()
             auto id=Q::ReadBound(q,ack);
             assert(id && !Q::ReadBound(q,false));
             assert(Q::ReadHistoricalOpenAttempt(q)==id);
+            auto observed=Q::DecodeReservationObservation(CharacterDatabase.Query(Q::ReservationObservationQuery(q)));
+            assert(observed && observed->historicalAttempt==*id && observed->liveQuoteVerified);
             assert(!commit(Q::Build(q)));
             assert(Q::ReadBound(q,true)==id);
             auto wrong=q; ++wrong.request;
@@ -782,8 +784,11 @@ static void FrozenRepairQuoteCases()
             assert(commit(std::move(tx)));
             assert(!Q::ReadBound(q,true));
             assert(Q::ReadHistoricalOpenAttempt(q)==id); // historical identity survives live profile change
+            observed=Q::DecodeReservationObservation(CharacterDatabase.Query(Q::ReservationObservationQuery(q)));
+            assert(observed && observed->historicalAttempt==*id && !observed->liveQuoteVerified);
             wrong=q; ++wrong.request;
             assert(!Q::ReadHistoricalOpenAttempt(wrong));
+            assert(!Q::DecodeReservationObservation(CharacterDatabase.Query(Q::ReservationObservationQuery(wrong))));
             wrong=q; ++wrong.attachmentGeneration;
             assert(!Q::ReadHistoricalOpenAttempt(wrong));
             wrong=q; ++wrong.preimage.fence.revision;
@@ -798,6 +803,7 @@ static void FrozenRepairQuoteCases()
         {
             assert(!Q::ReadBound(q,true));
             assert(!Q::ReadHistoricalOpenAttempt(q));
+            assert(!Q::DecodeReservationObservation(CharacterDatabase.Query(Q::ReservationObservationQuery(q))));
             assert(Predicate(Acore::StringFormat(
                 "NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={})"
                 " AND NOT EXISTS (SELECT 1 FROM repair_fixture_intent WHERE guid={}) AND {}",
@@ -875,6 +881,13 @@ static void FrozenRepairCoordinatorCases()
                 assert(c.Status(guid)==C::State::Blocked);
                 assert(WaitPoolIdleObservation()==idle);
                 assert(Q::ReadBound(q,true)==id);
+                assert(c.ReadObservedBlockedFrozenRepairAttemptFixture(q,operation,attached)==id);
+                assert(!c.ReadObservedBlockedFrozenRepairAttemptFixture(q,operation,other));
+                assert(!c.ReadObservedBlockedFrozenRepairAttemptFixture(q,operation+1,attached));
+                auto wrongObservation=q; ++wrongObservation.request;
+                assert(!c.ReadObservedBlockedFrozenRepairAttemptFixture(wrongObservation,operation,attached));
+                assert(!c.ReadFrozenRepairAttemptHeld(q,operation,attached));
+                assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
                 assert(Predicate(S::ExactImage(legacy,false)+" AND "+
                     ManagedCharacterAdmissionSql::Current(*f)+Acore::StringFormat(
                     " AND NOT EXISTS (SELECT 1 FROM repair_fixture_receipt WHERE attempt_id={})",*id)));
@@ -884,6 +897,7 @@ static void FrozenRepairCoordinatorCases()
         else
         {
             assert(!id && !Q::ReadBound(q,true));
+            assert(!c.ReadObservedBlockedFrozenRepairAttemptFixture(q,operation,attached));
             assert(Predicate(Acore::StringFormat(
                 "NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={})"
                 " AND NOT EXISTS (SELECT 1 FROM repair_fixture_intent WHERE guid={}) AND {}",
@@ -1086,6 +1100,7 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                 assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,false));
             assert(c.Status(guid)==C::State::Blocked);
             assert(Q::ReadBound(q,true)==id);
+            assert(c.ReadObservedBlockedFrozenRepairAttemptFixture(q,operation,attached)==id);
         }
         else
         {
@@ -1117,6 +1132,8 @@ static void FrozenRepairEffectCases(bool evidenceFailure=false,bool terminal=fal
                 assert(Predicate(Q::EffectProof(q,*id)));
                 assert(!Q::ReadBound(q,true));
                 assert(Q::ReadHistoricalOpenAttempt(q)==id); // open does not mean unpaid
+                auto observed=Q::DecodeReservationObservation(CharacterDatabase.Query(Q::ReservationObservationQuery(q)));
+                assert(observed && observed->historicalAttempt==*id && !observed->liveQuoteVerified);
                 assert(!c.MatchesFrozenRepairEffectHeld(q,operation,*id,other));
                 assert(!c.MatchesFrozenRepairEffectHeld(q,operation+1,*id,attached));
                 assert(!commit(Q::BuildEffect(q,*id)));

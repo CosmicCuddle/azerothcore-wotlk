@@ -612,6 +612,7 @@ namespace Acore::CharacterWriteOrdering
             if (!fence) return std::nullopt;
             auto* e=FindKey(key);
             e->repairInterruption=std::move(token);
+            e->historicalRepairAttempt.reset();
             e->state=State::FrozenRepairPreparing;
             return fence;
         }
@@ -755,6 +756,27 @@ namespace Acore::CharacterWriteOrdering
                 !_leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,operation) ||
                 !e->generatedRepairAttempt || !e->generatedRepairAttempt->value_or(0)) return std::nullopt;
             return e->generatedRepairAttempt->value();
+        }
+
+        // Diagnostic only, after original acknowledged reservation
+        // readback. Blocked deliberately fails MatchesSessionAttachment;
+        // compare the retained attachment identity without granting any
+        // live attachment, mutation, cancellation or release authority.
+        // The observation is historical, NOT a fresh open-journal proof.
+        std::optional<uint64> ReadObservedBlockedFrozenRepairAttemptFixture(FrozenRepairQuoteFixture const& quote,
+            uint64 operation,ManagedSessionAttachment const& session)
+        {
+            auto const& p=quote.preimage;
+            auto* e=FindKey(p.fence.key);
+            if (!e || e->state!=State::Blocked || !e->fence || !e->session ||
+                !e->session->Same(session) || !SameFence(*e->fence,p.fence) ||
+                !operation || e->generatedRepairOperation!=operation ||
+                !e->frozenRepairQuote || !FrozenRepairQuoteFixtureSql::Same(*e->frozenRepairQuote,quote) ||
+                quote.attachmentGeneration!=session.generation ||
+                !_leases.HasOrdinarySaveHold(Identity(p.fence),p.fence.revision,operation) ||
+                !e->historicalRepairAttempt || !*e->historicalRepairAttempt)
+                return std::nullopt;
+            return *e->historicalRepairAttempt;
         }
 
         // Exact original operation, generated ID and quote must match
@@ -1006,6 +1028,7 @@ namespace Acore::CharacterWriteOrdering
             { e->state=State::Blocked; return false; }
             e->fence=std::move(next);
             e->frozenRepairQuote.reset(); e->repairFixture.reset(); e->generatedRepairAttempt.reset();
+            e->historicalRepairAttempt.reset();
             e->generatedRepairOperation=0; e->repairResolvedAt=0;
             e->repairInterruption.reset();
             e->saveDelivery.reset(); e->proofResult.reset(); e->purchaseProofResult.reset();
@@ -1332,6 +1355,9 @@ namespace Acore::CharacterWriteOrdering
             std::shared_ptr<RepairPublicationInterruption> repairInterruption;
             std::optional<FrozenRepairQuoteFixture> frozenRepairQuote;
             std::shared_ptr<std::optional<uint64>> generatedRepairAttempt;
+            // Separate historical observation; never consumed by effect
+            // admission or substituted for the verified generated ID.
+            std::shared_ptr<uint64> historicalRepairAttempt;
             std::optional<Delivery> saveDelivery;
             std::optional<QueryCallback> proof;
             std::shared_ptr<std::optional<bool>> proofResult;
@@ -1619,12 +1645,25 @@ namespace Acore::CharacterWriteOrdering
                     if (frozen!=bool(e.frozenRepairQuote)) { e.state=State::Blocked; return; }
                     auto plan=*e.repairFixture;
                     auto quote=e.frozenRepairQuote;
-                    if (!_dispatcher.StartPurchaseReadback(*request,PurchasePhaseProof::RepairReservationVerified,[plan,quote,result]
+                    if (frozen) e.historicalRepairAttempt=std::make_shared<uint64>(0);
+                    auto historical=e.historicalRepairAttempt;
+                    if (!_dispatcher.StartPurchaseReadback(*request,PurchasePhaseProof::RepairReservationVerified,[plan,quote,result,historical]
                     {
-                        auto cb=std::make_shared<QueryCallback>(quote?FrozenRepairQuoteFixtureSql::ReadBoundAsync(*quote):
+                        auto cb=std::make_shared<QueryCallback>(quote?FrozenRepairQuoteFixtureSql::ReadReservationObservationAsync(*quote):
                             GeneratedRepairReservationFixtureSql::ReadBoundAttemptAsync(plan));
-                        cb->WithCallback([result](QueryResult row)
-                        { *result=GeneratedRepairReservationFixtureSql::DecodeBoundAttempt(std::move(row)).value_or(0); });
+                        cb->WithCallback([result,historical,frozen=bool(quote)](QueryResult row)
+                        {
+                            if (!frozen)
+                            {
+                                *result=GeneratedRepairReservationFixtureSql::DecodeBoundAttempt(std::move(row)).value_or(0);
+                                return;
+                            }
+                            auto observed=FrozenRepairQuoteFixtureSql::DecodeReservationObservation(std::move(row));
+                            if (historical && observed) *historical=observed->historicalAttempt;
+                            // Only the original complete live proof can
+                            // advance dispatcher reservation authority.
+                            *result=observed && observed->liveQuoteVerified?observed->historicalAttempt:0;
+                        });
                         return [cb,result]() -> std::optional<bool>
                         {
                             cb->InvokeIfReady();

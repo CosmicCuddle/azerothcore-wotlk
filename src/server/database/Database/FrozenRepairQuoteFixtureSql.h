@@ -147,6 +147,37 @@ namespace Acore::CharacterWriteOrdering
         static QueryCallback ReadBoundAsync(FrozenRepairQuoteFixture const& q)
         { return CharacterDatabase.AsyncQuery(BoundQuery(q)); }
 
+        struct ReservationObservation
+        {
+            uint64 historicalAttempt;
+            bool liveQuoteVerified;
+        };
+
+        // One statement/snapshot for both historical identity and the
+        // unchanged live guard. A stale live quote must NOT erase an
+        // observed original attempt. Neither value alone grants payment.
+        static std::string ReservationObservationQuery(FrozenRepairQuoteFixture const& q)
+        {
+            Check(q);
+            return StringFormat("SELECT h.attempt_id,IF(h.attempt_id IN ({}),1,0) FROM ({}) h",
+                BoundQuery(q),GeneratedRepairReservationFixtureSql::HistoricalOpenAttemptQuery(q.preimage)+
+                StoredQuotePredicate(q));
+        }
+
+        static std::optional<ReservationObservation> DecodeReservationObservation(QueryResult row)
+        {
+            if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=2) return std::nullopt;
+            auto* fields=row->Fetch();
+            if (fields[0].IsNull() || fields[1].IsNull()) return std::nullopt;
+            auto id=fields[0].Get<uint64>();
+            auto live=fields[1].Get<uint32>();
+            if (!id || live>1) return std::nullopt;
+            return ReservationObservation{id,live==1};
+        }
+
+        static QueryCallback ReadReservationObservationAsync(FrozenRepairQuoteFixture const& q)
+        { return CharacterDatabase.AsyncQuery(ReservationObservationQuery(q)); }
+
         // The canonical effect uses the original generated attempt, never
         // the process-local operation or legacy synthetic offer=item.
         static CharacterDatabaseTransaction BuildEffect(FrozenRepairQuoteFixture const& q,uint64 attempt)
