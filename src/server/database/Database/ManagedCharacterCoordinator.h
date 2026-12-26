@@ -891,7 +891,7 @@ namespace Acore::CharacterWriteOrdering
         // fence evidence before changing only retained ownership metadata.
         // No restoration of gold, items, dirty fields or mandatory effects.
         bool BeginRepairNoDebitReconciliationFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,
-            uint64 attempt,ManagedSessionAttachment const& session)
+            uint64 attempt,ManagedSessionAttachment const& session,std::optional<uint64> expectedIdlePublication=std::nullopt)
         {
             if (!MatchesRepairNoDebitFenceHeldFixture(quote,operation,attempt,session)) return false;
             auto* e=FindKey(quote.preimage.fence.key);
@@ -899,7 +899,7 @@ namespace Acore::CharacterWriteOrdering
             {
                 auto predicate=RepairNoDebitFenceFixtureSql::Proof(quote,attempt,operation);
                 auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
-                if (!stamp) return false; // local busy observation only
+                if (!stamp || (expectedIdlePublication && *stamp!=*expectedIdlePublication)) return false; // local busy observation only
                 e->noDebitReconciliationStamp=*stamp;
                 StartProof(*e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",predicate)),
                     State::RepairNoDebitReconciliationProof);
@@ -1012,7 +1012,7 @@ namespace Acore::CharacterWriteOrdering
         }
 
         bool BeginRepairNoDebitReleaseFixture(FrozenRepairQuoteFixture const& quote,uint64 operation,
-            uint64 attempt,ManagedSessionAttachment const& session)
+            uint64 attempt,ManagedSessionAttachment const& session,std::optional<uint64> expectedIdlePublication=std::nullopt)
         {
             if (!MatchesRepairNoDebitTerminalHeldFixture(quote,operation,attempt,session)) return false;
             auto* e=FindKey(quote.preimage.fence.key);
@@ -1021,7 +1021,7 @@ namespace Acore::CharacterWriteOrdering
                 auto predicate=RepairNoDebitTerminalFixtureSql::Proof(quote,attempt,operation,e->repairResolvedAt)
                     +" AND "+ManagedCharacterAdmissionSql::ClearSharedChallengeHold(quote.preimage.fence.key.guid);
                 auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
-                if (!stamp) return false;
+                if (!stamp || (expectedIdlePublication && *stamp!=*expectedIdlePublication)) return false;
                 e->noDebitReconciliationStamp=*stamp;
                 StartProof(*e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",predicate)),
                     State::RepairNoDebitReleaseProof);

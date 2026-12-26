@@ -2115,7 +2115,8 @@ bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
         MatchesFrozenRepairQuoteLocalContext(quote,attempt);
     if (!localValid)
     {
-        _repairLifecycleObservation={};
+        // Retain the original observation for an explicit unchanged-image
+        // no-debit continuation. A refused quote is not permission to cancel.
         return coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,false);
     }
     auto const poolStamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
@@ -2129,13 +2130,125 @@ bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
         MatchesFrozenRepairQuotePrice(quote,attempt) && GetPlayer()==player &&
         player->_repairProducerActivity.Unchanged(observation.playerStamp) &&
         std::chrono::steady_clock::now()<observation.confirmationExpires;
+    // Refused validation retains the reservation observation, never
+    // infers a no-debit result. An attempted effect remains uncertain.
+    if (!valid)
+        return coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,false);
     _repairLifecycleObservation={};
     // The pool atomically checks this same stamp at effect publication.
     // A refusal leaves the original operation held; no legacy fallback.
-    if (!coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,valid,poolStamp))
+    if (!coordinator->DecideFrozenRepairFixture(quote,operation,attempt,attachment,true,poolStamp))
         return false;
     _repairLifecycleObservation={operation,attachment.generation,observation.playerStamp,*poolStamp,attempt,RepairObservedPhase::Effect};
     return true;
+}
+
+// Native owner adapter for the existing disposable no-debit phases.
+// Only an unchanged, still-attached Player is eligible. No inference of
+// writer exclusion, death reconciliation or authority from these reads.
+// The caller must independently verify continuous writer/hook coverage;
+// no packet handler or active poller can currently supply that proof.
+bool WorldSession::AdvanceFrozenRepairNoDebitFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+    uint64 operation,uint64 attempt,bool exclusiveWritersStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using State=W::ManagedCharacterCoordinator::State;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto const observation=_repairLifecycleObservation;
+    auto const& original=quote.preimage.fence;
+    if (!exclusiveWritersStillVerified || !coordinator || !IsAltProgressionOwnerCallback(player) ||
+        !_managedSessionToken || IsLoggingOut() || HasControlledRelogSavePending() ||
+        !operation || !attempt || observation.operation!=operation ||
+        observation.generation!=_altOwnerAttachmentGeneration ||
+        quote.attachmentGeneration!=observation.generation ||
+        !observation.poolStamp || observation.poolStamp>=std::numeric_limits<uint64>::max()-10 ||
+        (observation.attempt && observation.attempt!=attempt) ||
+        original.key.guid!=player->GetGUID().GetCounter() || original.key.account!=GetAccountId() ||
+        !_repairProducerSignal || !_repairProducerSignal->Matches(operation,observation.generation) ||
+        !_repairRequestInterlock.Matches(operation,observation.generation) ||
+        !player->_repairProducerActivity.MatchesMandatoryInterruption(_repairProducerSignal) ||
+        !player->_repairProducerActivity.Unchanged(observation.playerStamp))
+        return false;
+
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,observation.generation};
+    auto state=coordinator->Status(original.key.guid);
+    if (!state || original.revision==std::numeric_limits<uint64>::max()) return false;
+    auto plan=quote.preimage;
+    plan.attempt=attempt;
+    // Check actual unchanged money, ownership, equipped slot, durability
+    // and both item dirty-queue representations. Never restore values.
+    if (!player->MatchesManagedRepairFixtureLocalImage(plan,plan.beforeMoney,plan.durability))
+        return false;
+    auto const* item=player->GetItemByPos(INVENTORY_SLOT_BAG_0,plan.slot);
+    if (!item || !player->_repairProducerActivity.Unchanged(observation.playerStamp)) return false;
+    W::RepairProducerPreimageSql::Image local{original,
+        static_cast<uint32>(item->GetGUID().GetCounter()),item->GetEntry(),
+        static_cast<uint16>(item->GetUInt32Value(ITEM_FIELD_DURABILITY)),item->GetSlot()};
+    auto const money=player->GetMoney();
+    auto const idle=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!idle || !player->_repairProducerActivity.Unchanged(observation.playerStamp)) return false;
+    auto advanced=[&](RepairObservedPhase phase)
+    {
+        _repairLifecycleObservation={operation,attachment.generation,observation.playerStamp,*idle,attempt,phase};
+        return true;
+    };
+
+    switch (observation.phase)
+    {
+        case RepairObservedPhase::Reservation:
+        {
+            if (*idle!=observation.poolStamp+2) return false;
+            // Historical ID is diagnostic only; the coordinator still
+            // requires exact acknowledgement and interruption boundary.
+            auto id=*state==State::FrozenRepairReservedHeld?
+                coordinator->ReadFrozenRepairAttemptHeld(quote,operation,attachment):
+                coordinator->ReadObservedBlockedFrozenRepairAttemptFixture(quote,operation,attachment);
+            if (!id || *id!=attempt) return false;
+            if (!coordinator->SubmitRepairNoDebitFenceFixture(quote,operation,attempt,attachment,true,idle))
+                return false;
+            return advanced(RepairObservedPhase::NoDebitFence);
+        }
+        case RepairObservedPhase::NoDebitFence:
+            if (*state!=State::RepairNoDebitFenceHeld || *idle!=observation.poolStamp+2 ||
+                !coordinator->BeginRepairNoDebitReconciliationFixture(quote,operation,attempt,attachment,idle))
+                return false;
+            return advanced(RepairObservedPhase::NoDebitReconciliation);
+        case RepairObservedPhase::NoDebitReconciliation:
+            if (*state!=State::RepairNoDebitReconciliationReady || *idle!=observation.poolStamp+1 ||
+                !coordinator->ConfirmRepairNoDebitReconciliationFixture(quote,operation,attempt,attachment,local,money,true))
+                return false;
+            return advanced(RepairObservedPhase::NoDebitReconciled);
+        case RepairObservedPhase::NoDebitReconciled:
+        {
+            ++local.owner.revision;
+            auto const now=GameTime::GetGameTime().count();
+            if (*state!=State::RepairNoDebitReconciledHeld || *idle!=observation.poolStamp ||
+                !MatchesManagedCharacterAttachment(*coordinator,local.owner,player) || now<=0 ||
+                static_cast<uint64>(now)<plan.prepared ||
+                !coordinator->SubmitRepairNoDebitTerminalFixture(quote,operation,attempt,attachment,
+                    static_cast<uint64>(now),local,money,true,idle))
+                return false;
+            return advanced(RepairObservedPhase::NoDebitTerminal);
+        }
+        case RepairObservedPhase::NoDebitTerminal:
+            ++local.owner.revision;
+            if (*state!=State::RepairNoDebitTerminalHeld || *idle!=observation.poolStamp+2 ||
+                !MatchesManagedCharacterAttachment(*coordinator,local.owner,player) ||
+                !coordinator->BeginRepairNoDebitReleaseFixture(quote,operation,attempt,attachment,idle))
+                return false;
+            return advanced(RepairObservedPhase::NoDebitRelease);
+        case RepairObservedPhase::NoDebitRelease:
+            ++local.owner.revision;
+            if (*state!=State::RepairNoDebitReleaseReady || *idle!=observation.poolStamp+1 ||
+                !MatchesManagedCharacterAttachment(*coordinator,local.owner,player) ||
+                !coordinator->ConfirmRepairNoDebitReleaseFixture(quote,operation,attempt,attachment,local,money,true))
+                return false;
+            _repairLifecycleObservation={};
+            return ReleaseManagedRepairProducerSignal(player,operation,attachment.generation);
+        default:
+            return false;
+    }
 }
 
 bool WorldSession::ReconcileFrozenRepairFixtureHeld(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,

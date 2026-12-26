@@ -1406,7 +1406,8 @@ private:
     bool SubmitFrozenRepairTerminalFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 operation,uint64 attempt,bool exclusiveWritersAndHooksStillVerified);
     // Continuous value-only lifecycle observation, never a writer permit.
-    enum class RepairObservedPhase : uint8 { None,Reservation,Effect,Reconciled,Evidence,Terminal };
+    enum class RepairObservedPhase : uint8 { None,Reservation,Effect,Reconciled,Evidence,Terminal,
+        NoDebitFence,NoDebitReconciliation,NoDebitReconciled,NoDebitTerminal,NoDebitRelease };
     struct RepairLifecycleObservation
     {
         uint64 operation=0,generation=0,playerStamp=0,poolStamp=0,attempt=0;
@@ -1414,6 +1415,9 @@ private:
         std::chrono::steady_clock::time_point confirmationExpires{};
     };
     RepairLifecycleObservation _repairLifecycleObservation;
+    // Private unchanged-image owner continuation; no packet or runtime activation.
+    bool AdvanceFrozenRepairNoDebitFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
+        uint64 operation,uint64 attempt,bool exclusiveWritersStillVerified);
     // Value-only observation identity, never a writer permit.
     struct RepairTerminalObservation
     {
