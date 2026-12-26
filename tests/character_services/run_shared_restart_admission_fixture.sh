@@ -5,7 +5,7 @@ test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
 test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
-test "$(git -C core rev-parse HEAD)" = cb249d3379fb2f20097f3bbdb764fc28ee9ae125
+test "$(git -C core rev-parse HEAD)" = 363bc343af50a5796d70c64f40e00bf826296fa5
 test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
 test "$(git -C challenge rev-parse HEAD)" = 7b4b4b2f5ca5a5742637ef161236bdcfd445e490
 sudo systemctl start mysql
@@ -56,6 +56,104 @@ diagnostic() {
 snapshot() {
   mysql_root "$db" -N -B -e "$1"
 }
+
+# Each matrix variant gets its own newly created database in a separate
+# standard hosted job. No deletion/reuse of prior test identities.
+scenario="${COSMIC_FIXTURE_SCENARIO:-consolidated}"
+case "$scenario" in consolidated|terminal|evidence|frozen-effect) ;; *) exit 2 ;; esac
+if [ "$scenario" != consolidated ]; then
+  mysql_root "$db" < core/tests/character_services/repair_intent_fixture.sql
+  mysql_root "$db" < core/tests/character_services/repair_quote_fixture.sql
+  mysql_root "$db" < core/tests/character_services/repair_reconciliation_evidence_fixture.sql
+  mysql_root "$db" < core/tests/character_services/repair_terminal_settlement_fixture.sql
+mysql_root "$db" <<'SQL'
+INSERT INTO characters(guid,account,name,money,taximask,innTriggerId,online)
+    VALUES (77,42,'FrozenPaid',1000,'',0,1),(78,43,'FrozenHeld',1000,'',0,1),(79,44,'FrozenRate',1000,'',0,1),(80,45,'FrozenFail',1000,'',0,1),(81,46,'FrozenLocal',1000,'',0,1);
+INSERT INTO item_instance(guid,itemEntry,owner_guid,creatorGuid,count,charges,flags,enchantments,durability,playedTime,text)
+    VALUES (937,1234,77,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical paid'),
+           (938,1234,78,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical held'),
+           (939,1234,79,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical changed profile'),
+           (940,1234,80,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical failed durability'),(941,1234,81,17,1,'0 0 0 0 0',8,'1 2 3',0,99,'canonical local failure');
+INSERT INTO character_inventory VALUES (77,0,15,937),(78,0,15,938),(79,0,15,939),(80,0,15,940),(81,0,15,941);
+INSERT INTO naxx_challenge_run VALUES (77,2,1),(78,2,1),(79,2,1),(80,2,1),(81,2,1);
+INSERT INTO naxx_challenge_rule(guid,rule_id,handler_version,xp_multiplier_bits,disable_level,item_reward_amount)
+    VALUES (77,'cost-of-living',1,0,0,0),(78,'cost-of-living',1,0,0,0),(79,'cost-of-living',1,0,0,0),(80,'cost-of-living',1,0,0,0),(81,'cost-of-living',1,0,0,0);
+INSERT INTO naxx_challenge_cost_profile VALUES (77,'cost-of-living',4,5,6,7,8,9,10),(78,'cost-of-living',4,5,6,7,8,9,10),(79,'cost-of-living',4,5,6,7,8,9,10),(80,'cost-of-living',4,5,6,7,8,9,10),(81,'cost-of-living',4,5,6,7,8,9,10);
+DELIMITER //
+CREATE TRIGGER fixture_frozen_effect_failure BEFORE UPDATE ON item_instance FOR EACH ROW
+BEGIN
+    IF OLD.guid=940 AND NEW.durability<>OLD.durability THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture canonical late durability failure';
+    END IF;
+END//
+DELIMITER ;
+SQL
+
+  # Dedicated late failures for the original non-GM branches.
+  case "$scenario" in
+    terminal)
+      mysql_root "$db" <<'SQL'
+DELIMITER //
+CREATE TRIGGER fixture_terminal_late_failure BEFORE UPDATE ON naxx_challenge_payment_attempt FOR EACH ROW
+BEGIN
+    IF OLD.guid=81 AND OLD.resolution=0 AND NEW.resolution=4 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture terminal late journal failure';
+    END IF;
+END//
+DELIMITER ;
+SQL
+      mode=--terminal ;;
+    evidence)
+      mysql_root "$db" <<'SQL'
+DELIMITER //
+CREATE TRIGGER fixture_evidence_late_failure BEFORE INSERT ON repair_fixture_reconciliation FOR EACH ROW
+BEGIN
+    IF NEW.guid=81 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture evidence insert failure';
+    END IF;
+END//
+DELIMITER ;
+SQL
+      mode=--evidence-failure ;;
+    frozen-effect) mode=--frozen-effect ;;
+  esac
+  alternate_old() {
+    snapshot 'SELECT * FROM characters WHERE guid NOT BETWEEN 77 AND 81 ORDER BY guid'
+    snapshot 'SELECT * FROM item_instance WHERE owner_guid NOT BETWEEN 77 AND 81 ORDER BY guid'
+    snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid NOT BETWEEN 77 AND 81 ORDER BY guid'
+    snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE guid NOT BETWEEN 77 AND 81 ORDER BY attempt_id'
+    snapshot 'SELECT * FROM repair_fixture_receipt WHERE guid NOT BETWEEN 77 AND 81 ORDER BY attempt_id'
+  }
+  old="$(alternate_old)"
+  inv="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+  fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+  timeout 100 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" "$mode" || { diagnostic; exit 1; }
+  test "$old" = "$(alternate_old)"
+  test "$inv" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+  test "$fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+  test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE (guid IN (77,81) AND money=750) OR (guid BETWEEN 78 AND 80 AND money=1000)')" = 5
+  test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid IN (937,941) AND durability=100) OR (guid BETWEEN 938 AND 940 AND durability=0)')" = 5
+  test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid IN (77,81)')" = 2
+  test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid IN (77,81) AND revision=2) OR (guid BETWEEN 78 AND 80 AND revision=1)')" = 5
+  case "$scenario" in
+    terminal)
+      test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal')" = 1
+      test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 2
+      timeout 45 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --terminal-restart
+      mysql_root "$db" -e 'DROP TRIGGER fixture_terminal_late_failure' ;;
+    evidence)
+      test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 1
+      test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal')" = 0
+      timeout 45 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --evidence-restart
+      mysql_root "$db" -e 'DROP TRIGGER fixture_evidence_late_failure' ;;
+    frozen-effect)
+      test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_reconciliation')" = 1
+      test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_terminal')" = 0 ;;
+  esac
+  echo "PASS independent fresh $scenario fixture and original unrelated records"
+  exit 0
+fi
+
 # Capture all item columns except durability (the only permitted item change).
 # Inventory and journal rows must be identical, not just matching row counts.
 before_items="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
@@ -627,3 +725,51 @@ test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid BETWEEN 90 AND 92 A
 test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 90 AND 92 AND account_id=guid-35 AND revision=1')" = 3
 test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid IN (951,953) AND durability=29) OR (guid=952 AND durability=30)')" = 3
 echo 'PASS independent negative unpublished cancellation: original owner revisions, no payment, only injected durability changes'
+
+# Successor cancellation path: preserve the complete earlier record set.
+# Only fresh synthetic GUIDs 1201-1212 are used. Retain every durable
+# result; do not reset the schema, journal, owner slots or character data.
+no_debit_old_state() {
+  snapshot 'SELECT * FROM characters WHERE guid<1201 OR guid>1212 ORDER BY guid'
+  snapshot 'SELECT * FROM item_instance WHERE owner_guid<1201 OR owner_guid>1212 ORDER BY guid'
+  snapshot 'SELECT * FROM cosmic_character_owner_active WHERE guid<1201 OR guid>1212 ORDER BY guid'
+  snapshot 'SELECT * FROM cosmic_character_owner_epoch WHERE guid<1201 OR guid>1212 ORDER BY epoch'
+  snapshot 'SELECT * FROM cosmic_character_owner_release WHERE guid<1201 OR guid>1212 ORDER BY epoch'
+  snapshot 'SELECT * FROM naxx_challenge_payment_attempt WHERE guid<1201 OR guid>1212 ORDER BY attempt_id'
+  snapshot 'SELECT * FROM repair_fixture_intent WHERE guid<1201 OR guid>1212 ORDER BY attempt_id'
+  snapshot 'SELECT q.* FROM repair_fixture_quote q JOIN repair_fixture_intent i ON i.attempt_id=q.attempt_id WHERE i.guid<1201 OR i.guid>1212 ORDER BY q.attempt_id'
+  snapshot 'SELECT * FROM repair_fixture_receipt WHERE guid<1201 OR guid>1212 ORDER BY attempt_id'
+  snapshot 'SELECT * FROM repair_fixture_reconciliation ORDER BY attempt_id'
+  snapshot 'SELECT * FROM repair_fixture_terminal ORDER BY attempt_id'
+}
+old_no_debit="$(no_debit_old_state)"
+mysql_root "$db" < core/tests/character_services/repair_no_debit_fence_fixture.sql
+mysql_root "$db" < core/tests/character_services/repair_no_debit_terminal_fixture.sql
+mysql_root "$db" < core/tests/character_services/repair_no_debit_fence_cases.sql
+# Load the dedicated race rows and scoped triggers before taking the full
+# item/inventory snapshot. The triggers only target the later six cases.
+mysql_root "$db" < core/tests/character_services/repair_no_debit_race_cases.sql
+no_debit_inventory="$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+no_debit_item_fields="$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+timeout 120 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --no-debit-fence || { diagnostic; exit 1; }
+mysql_root <<'SQL'
+GRANT SELECT ON performance_schema.data_locks TO 'repairnative'@'127.0.0.1','repairnative'@'localhost';
+GRANT SELECT ON performance_schema.data_lock_waits TO 'repairnative'@'127.0.0.1','repairnative'@'localhost';
+SQL
+timeout 120 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --no-debit-race || { diagnostic; exit 1; }
+mysql_root "$db" -e 'DROP TRIGGER fixture_no_debit_owner_race; DROP TRIGGER fixture_no_debit_journal_race'
+mysql_root <<'SQL'
+REVOKE SELECT ON performance_schema.data_locks FROM 'repairnative'@'127.0.0.1','repairnative'@'localhost';
+REVOKE SELECT ON performance_schema.data_lock_waits FROM 'repairnative'@'127.0.0.1','repairnative'@'localhost';
+SQL
+timeout 60 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/alt_repair_native_mysql_harness" "127.0.0.1;$port;repairnative;repairnative;$db" --no-debit-restart || { diagnostic; exit 1; }
+test "$old_no_debit" = "$(no_debit_old_state)"
+test "$no_debit_inventory" = "$(snapshot 'SELECT * FROM character_inventory ORDER BY item')"
+test "$no_debit_item_fields" = "$(snapshot 'SELECT guid,itemEntry,owner_guid,creatorGuid,giftCreatorGuid,count,duration,charges,flags,enchantments,randomPropertyId,playedTime,text FROM item_instance ORDER BY guid')"
+test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid BETWEEN 1201 AND 1212 AND ((guid IN (1203,1208) AND money=750) OR (guid=1204 AND money=999) OR (guid NOT IN (1203,1204,1208) AND money=1000))')" = 12
+test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE owner_guid BETWEEN 1201 AND 1212 AND ((owner_guid IN (1203,1208) AND durability=100) OR (owner_guid NOT IN (1203,1208) AND durability=0))')" = 12
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_no_debit_fence WHERE guid IN (1201,1202,1206,1207,1210,1211,1212)')" = 7
+test "$(snapshot 'SELECT COUNT(*) FROM repair_fixture_no_debit_terminal WHERE guid IN (1201,1206,1210) AND actual_debit=0')" = 3
+test "$(snapshot 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid=1211 AND resolution=3 AND reviewer_guid=9999 AND open_guid IS NULL')" = 1
+test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 1201 AND 1212 AND ((guid IN (1204,1205,1209) AND revision=1) OR (guid NOT IN (1204,1205,1209) AND revision=2))')" = 12
+echo 'PASS independent no-debit exact persisted state and previous unrelated evidence unchanged'
