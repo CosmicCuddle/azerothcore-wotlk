@@ -12,7 +12,7 @@ jobs:
   cross-admission:
     if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216' && !contains(github.event.head_commit.message, '[native-syntax-only]')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: cb249d3379fb2f20097f3bbdb764fc28ee9ae125
+          ref: 363bc343af50a5796d70c64f40e00bf826296fa5
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -49,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = cb249d3379fb2f20097f3bbdb764fc28ee9ae125
+          test "$(git -C core rev-parse HEAD)" = 363bc343af50a5796d70c64f40e00bf826296fa5
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
           sudo apt-get update
@@ -61,7 +61,10 @@ jobs:
             -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
             -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
             -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs"
-          cmake --build "$RUNNER_TEMP/repair-native-build" --target alt_repair_native_mysql_harness -j 4
+          cmake --build "$RUNNER_TEMP/repair-native-build" --target alt_progression_policy_build alt_repair_native_candidate alt_repair_native_mysql_harness -j 4
+          for test in alt_character_write_ordering alt_ordered_character_transaction_dispatcher alt_character_session_leases alt_purchase_contract alt_purchase_readback alt_tariff_policy alt_travel_policy alt_reference_policy test_rep_capital_classic_grey test_rep_capital_grey_exceptions test_rep_capital_only alt_character_write_fence alt_repair_native_candidate; do
+            timeout 60 "$RUNNER_TEMP/repair-native-build/alt-progression-tests/$test"
+          done
           test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Execute exact native repair on fresh disposable MySQL
         shell: bash
@@ -71,11 +74,11 @@ jobs:
   native-owner-syntax:
     if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: cb249d3379fb2f20097f3bbdb764fc28ee9ae125
+          ref: 363bc343af50a5796d70c64f40e00bf826296fa5
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -93,18 +96,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-playerbots
-          ref: ed0d8e67ab452e03f05006ab2fed738d28243cbd
+          ref: e36a75f8540e44829db61771cc0b79eddfd7002b
           path: pb
           persist-credentials: false
-      - name: Check isolated combined scripting hook interface syntax only
+      - name: Check isolated combined scripting hook interface and build
         shell: bash
         run: |
           set -euo pipefail
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core rev-parse HEAD)" = cb249d3379fb2f20097f3bbdb764fc28ee9ae125
+          test "$(git -C core rev-parse HEAD)" = 363bc343af50a5796d70c64f40e00bf826296fa5
           test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
           test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
-          test "$(git -C pb rev-parse HEAD)" = ed0d8e67ab452e03f05006ab2fed738d28243cbd
+          test "$(git -C pb rev-parse HEAD)" = e36a75f8540e44829db61771cc0b79eddfd7002b
           # Exact pinned-source inventory, not a claim of exhaustive dynamic coverage.
           for repo in core ip cs pb; do
             echo "=== Repair API callsites: $repo ==="
@@ -148,7 +151,17 @@ jobs:
                    "src/server/game/Entities/Player/Player.cpp",
                    "src/server/game/Entities/Item/Item.cpp",
                    "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
-                   "src/server/game/Handlers/NPCHandler.cpp"]
+                   "src/server/game/Handlers/NPCHandler.cpp",
+                   "src/server/game/Entities/Player/KillRewarder.cpp",
+                   "src/server/game/Entities/Player/PlayerQuest.cpp",
+                   "src/server/game/Entities/Unit/Unit.cpp",
+                   "src/server/game/Handlers/CharacterHandler.cpp",
+                   "src/server/game/Handlers/MiscHandler.cpp",
+                   "src/server/game/Reputation/ReputationMgr.cpp",
+                   "modules/mod-playerbots/src/Ai/Base/Actions/AcceptResurrectAction.cpp",
+                   "modules/mod-playerbots/src/Ai/Base/Actions/ReviveFromCorpseAction.cpp",
+                   "modules/mod-playerbots/src/Bot/Factory/PlayerbotFactory.cpp",
+                   "modules/mod-playerbots/src/Bot/RandomPlayerbotMgr.cpp"]
           def check(relative):
               matches=[e for e in entries if pathlib.Path(e["file"]).resolve()==(root/relative).resolve()]
               assert len(matches)==1,(relative,len(matches))
@@ -189,3 +202,13 @@ jobs:
           clang++-18 -std=c++20 -pthread -Wall -Wextra -Werror -I core/src/server/game/Server \
             core/tests/character_services/managed_repair_request_interlock_test.cpp -o "$RUNNER_TEMP/managed-repair-request-interlock-test"
           "$RUNNER_TEMP/managed-repair-request-interlock-test"
+          clang++-18 -std=c++20 -pthread -Wall -Wextra -Werror -I core/src/server/database/Database \
+            core/tests/character_services/repair_publication_interruption_test.cpp -o "$RUNNER_TEMP/repair-publication-interruption-test"
+          "$RUNNER_TEMP/repair-publication-interruption-test"
+          # Matched four-component build only. No installation, runtime or Challenge module integration.
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/repair-world-build" \
+            -DAPPS_BUILD=world-only -DSCRIPTS=static -DMODULES=static -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=OFF -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=OFF -DCOSMIC_DYNAMIC_PASS_BY_BUFF_BUILD=ON
+          cmake --build "$RUNNER_TEMP/repair-world-build" --target worldserver -j 3
