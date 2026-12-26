@@ -1603,7 +1603,7 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
     if (!holder || holder->GetAccountId()!=key.account || holder->GetGuid().GetCounter()!=key.guid) return false;
     // The normal handler consumes the exact previously bound holder. Its
     // initialization side effects MUST be covered before calling this.
-    HandlePlayerLoginFromDB(*holder);
+    HandlePlayerLoginFromDBInternal(*holder,&coordinator,&key);
     auto* player=GetPlayer();
     if (!player || player->GetSession()!=this || player->GetGUID().GetCounter()!=key.guid ||
         PlayerLoading() || IsKicked() || IsSocketClosed() || !player->HasPaidExpansionSnapshotLoad()) return false;

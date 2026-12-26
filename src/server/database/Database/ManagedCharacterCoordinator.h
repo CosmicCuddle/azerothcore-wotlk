@@ -143,6 +143,19 @@ namespace Acore::CharacterWriteOrdering
             return e->holder;
         }
 
+        // Exact already-taken native snapshot, not a generic permit to
+        // construct a Player. Shared admission fixtures remain test-only.
+        bool MatchesTakenAdmissionSnapshot(DurableClaimKey const& key,CharacterDatabaseQueryHolder const& holder,
+            ManagedSessionAttachment const& session) const
+        {
+            auto const* e=Find(key.guid);
+            return e && SameKey(e->key,key) && !e->sharedAdmissionFixture &&
+                e->state==State::Ready && e->snapshotTaken && e->snapshotDelivery && e->fence &&
+                e->holder.get()==&holder && e->session && e->session->Same(session) &&
+                holder.HasCompletedReadOnlySnapshot() &&
+                holder.GetBufferStatus()==QueryHolderBufferStatus::Complete;
+        }
+
         bool ConfirmAttachment(DurableClaimKey const& key,bool exactPlayerAttached,bool initializationWritersCovered,
             std::optional<ManagedSessionAttachment> session=std::nullopt)
         {

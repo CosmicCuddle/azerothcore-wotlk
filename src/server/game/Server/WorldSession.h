@@ -1372,6 +1372,11 @@ private:
     bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
     bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
     void ProcessQueryCallbacksInternal(bool fromWorldManager);
+    // Only CompleteManagedCharacterAdmission can supply the exact
+    // retained coordinator/key; public legacy delivery never can.
+    void HandlePlayerLoginFromDBInternal(LoginQueryHolder const& holder,
+        Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* managedOwner,
+        Acore::CharacterWriteOrdering::DurableClaimKey const* managedKey);
     uint64 _altOwnerAttachmentGeneration = 1;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedSessionToken const> _managedSessionToken;
     // Dormant, private owner-context candidate. No opcode, poller, module

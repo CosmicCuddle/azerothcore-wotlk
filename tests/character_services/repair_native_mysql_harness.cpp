@@ -170,9 +170,18 @@ static void Test(C& c,uint32 guid,uint32 account,uint32 item,uint64 attempt,
     assert(c.BeginAdmission(key,attempt+1000,Holder(guid),true,initial));
     Wait(c,guid,C::State::Ready);
     assert(!c.TakeReadySnapshot(key,other));
-    assert(c.TakeReadySnapshot(key,initial));
+    auto snapshot=c.TakeReadySnapshot(key,initial);
+    assert(snapshot);
+    auto foreign=Holder(guid);
+    auto wrongKey=key; ++wrongKey.account;
+    assert(c.MatchesTakenAdmissionSnapshot(key,*snapshot,initial));
+    assert(!c.MatchesTakenAdmissionSnapshot(key,*snapshot,other));
+    assert(!c.MatchesTakenAdmissionSnapshot(key,*snapshot,attached));
+    assert(!c.MatchesTakenAdmissionSnapshot(wrongKey,*snapshot,initial));
+    assert(!c.MatchesTakenAdmissionSnapshot(key,*foreign,initial));
     assert(!c.ConfirmAttachment(key,true,true,initial));
     assert(c.ConfirmAttachment(key,true,true,attached));
+    assert(!c.MatchesTakenAdmissionSnapshot(key,*snapshot,initial));
     assert(!c.BeginRepairFixture(key,attempt,other,true));
     assert(!c.BeginRepairFixture(key,attempt,attached,false));
     auto f=c.BeginRepairFixture(key,attempt,attached,true);
@@ -323,7 +332,9 @@ static void SharedClaimFixture(bool missing)
         assert(c.BlocksLegacyAdmission(account,guid));
         if (ready)
         {
-            assert(c.TakeReadySnapshot(key,initial));
+            auto snapshot=c.TakeReadySnapshot(key,initial);
+            assert(snapshot);
+            assert(!c.MatchesTakenAdmissionSnapshot(key,*snapshot,initial));
             assert(!c.ConfirmAttachment(key,true,true,attached));
             assert(!c.ReadAttachedFence(guid,account,attached));
             assert(Predicate(Acore::StringFormat(

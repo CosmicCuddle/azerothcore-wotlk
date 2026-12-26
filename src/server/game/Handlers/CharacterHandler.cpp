@@ -25,6 +25,8 @@
 #include "CharacterCache.h"
 #include "CharacterPackets.h"
 #include "CharacterPurchaseAdmissionGuard.h"
+#include "CharacterOwnerCallbackContext.h"
+#include "ManagedCharacterCoordinator.h"
 #include "Chat.h"
 #include "Common.h"
 #include "Config.h"
@@ -892,7 +894,8 @@ SQLQueryHolderCallback* WorldSession::TryQueueCharacterLoginQuery(std::shared_pt
         return nullptr;
     auto const mode = sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false)
         ? Mode::ExperimentalSnapshot : Mode::Legacy;
-    if (holder->_requiresWriteLease || holder->_writeLease || _loginSubmissionOwner.HasPending())
+    if (holder->_requiresWriteLease || holder->_writeLease || _loginSubmissionOwner.HasPending() ||
+        sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),holder->GetGuid().GetCounter()))
         return nullptr;
     if (ProtectedWriteOwnershipEnabled())
     {
@@ -945,6 +948,13 @@ SQLQueryHolderCallback& WorldSession::QueueCharacterLoginQuery(std::shared_ptr<L
 
 void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
 {
+    HandlePlayerLoginFromDBInternal(holder,nullptr,nullptr);
+}
+
+void WorldSession::HandlePlayerLoginFromDBInternal(LoginQueryHolder const& holder,
+    Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* managedOwner,
+    Acore::CharacterWriteOrdering::DurableClaimKey const* managedKey)
+{
     if (HasControlledRelogSavePending()) return;
     using Mode = Acore::CharacterWriteOrdering::LoginReadMode;
     bool purchaseSchemaRequired=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false);
@@ -983,6 +993,27 @@ void WorldSession::HandlePlayerLoginFromDB(LoginQueryHolder const& holder)
     }
     m_playerLoading = true; // Set here for direct callers.
     ObjectGuid playerGuid = holder.GetGuid();
+
+    // A legacy/bot/direct holder cannot bypass the manager's retained
+    // owner check merely by skipping the login opcode. The sole private
+    // continuation must match the already taken original snapshot and
+    // empty world-owner callback. Never grant an exemption from a bool.
+    namespace W=Acore::CharacterWriteOrdering;
+    bool const managedDelivery=managedOwner || managedKey;
+    bool const exactManagedDelivery=managedOwner && managedKey &&
+        sWorldSessionMgr->GetManagedCharacterCoordinator()==managedOwner &&
+        _managedSessionToken && W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) &&
+        managedKey->guid==playerGuid.GetCounter() && managedKey->account==GetAccountId() &&
+        holder.GetAccountId()==GetAccountId() &&
+        managedOwner->MatchesTakenAdmissionSnapshot(*managedKey,holder,
+            {_managedSessionToken,_altOwnerAttachmentGeneration});
+    if ((managedDelivery && !exactManagedDelivery) ||
+        (!managedDelivery && sWorldSessionMgr->BlocksLegacyCharacterAdmission(GetAccountId(),playerGuid.GetCounter())))
+    {
+        m_playerLoading=false;
+        KickPlayer("Character managed owner admission rejected");
+        return;
+    }
 
     // Before construction, login hooks, or any save can touch character
     // state, refuse a retained operation even with the experimental switch
