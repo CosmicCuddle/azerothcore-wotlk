@@ -752,6 +752,13 @@ void WorldSession::HandleSellItemOpcode(WorldPackets::Item::SellItem& packet)
 
 void WorldSession::HandleBuybackItem(WorldPackets::Item::BuybackItem& packet)
 {
+    // Buyback can debit gold and change inventory/recovery rows.
+    if (auto* player = GetPlayer(); player && player->IsNativeNpcServicePricingRequired())
+    {
+        player->SendSystemMessage("Protected vendor buyback is unavailable. No purchase was made.");
+        return;
+    }
+
     Creature* creature = GetPlayer()->GetNPCIfCanInteractWith(packet.VendorGuid, UNIT_NPC_FLAG_VENDOR);
     if (!creature)
     {

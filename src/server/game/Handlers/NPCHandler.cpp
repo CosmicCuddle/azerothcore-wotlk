@@ -118,6 +118,12 @@ void WorldSession::HandleTrainerBuySpellOpcode(WorldPackets::NPC::TrainerBuySpel
 {
     LOG_DEBUG("network", "WORLD: Received CMSG_TRAINER_BUY_SPELL {}, learn spell id is: {}", packet.TrainerGUID.ToString().c_str(), packet.SpellID);
 
+    if (auto* player = GetPlayer(); player && player->IsNativeNpcServicePricingRequired())
+    {
+        player->SendSystemMessage("Protected trainer payment is unavailable. No spell was purchased.");
+        return;
+    }
+
     Creature* npc = GetPlayer()->GetNPCIfCanInteractWith(packet.TrainerGUID, UNIT_NPC_FLAG_TRAINER);
     if (!npc)
     {
@@ -771,6 +777,12 @@ void WorldSession::HandleRepairItemOpcode(WorldPacket& recvData)
     uint8 guildBank;                                        // new in 2.3.2, bool that means from guild bank money
 
     recvData >> npcGUID >> itemGUID >> guildBank;
+
+    if (auto* player = GetPlayer(); player && player->IsNativeNpcServicePricingRequired())
+    {
+        player->SendSystemMessage("Protected repair payment is unavailable. No new repair was charged.");
+        return;
+    }
 
     // Refuse at the request boundary before feign-death removal, pricing
     // hooks, personal/guild debit, or item effects. Normal repairs keep

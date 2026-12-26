@@ -89,6 +89,14 @@ namespace Trainer
 
     void Trainer::TeachSpell(Creature* npc, Player* player, uint32 spellId)
     {
+        // Includes custom offers which can change the price or learning
+        // effect. Until classified/committed by the protected adapter,
+        // refuse even zero-native-price offers for a required profile.
+        if (player->IsNativeNpcServicePricingRequired())
+        {
+            SendTeachFailure(npc, player, spellId, FailReason::Unavailable);
+            return;
+        }
         if (!IsTrainerValidForPlayer(player))
             return;
 

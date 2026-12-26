@@ -1629,6 +1629,12 @@ public:
     // Does not replace shared writer admission or disable ordinary AI.
     void SetAutomatedMaintenanceBlocked(bool blocked) { m_automatedMaintenanceBlocked = blocked; }
     [[nodiscard]] bool IsAutomatedMaintenanceBlocked() const { return m_automatedMaintenanceBlocked; }
+    // Hydrated by the owning module from verified persistent policy.
+    // True requires protected pricing; it is NOT authority to debit,
+    // a verified neutral profile, or a commissioning/coverage flag.
+    // Until adapters are commissioned, refuse the audited legacy paths.
+    void SetNativeNpcServicePricingRequired(bool required) { m_nativeNpcServicePricingRequired = required; }
+    [[nodiscard]] bool IsNativeNpcServicePricingRequired() const { return m_nativeNpcServicePricingRequired; }
 
     [[nodiscard]] bool isBeingLoaded() const override;
 
@@ -3258,6 +3264,7 @@ private:
     std::string m_loginPaidExpansionReceipt;
 
     bool m_automatedMaintenanceBlocked = false;
+    bool m_nativeNpcServicePricingRequired = false;
     bool m_loadFromDBCallbackActive = false;
     bool m_loadFromDBRejected = false;
 

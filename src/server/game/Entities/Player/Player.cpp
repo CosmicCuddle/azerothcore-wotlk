@@ -5063,6 +5063,8 @@ void Player::DurabilityPointLossForEquipSlot(EquipmentSlots slot)
 
 std::optional<uint32> Player::TryDurabilityRepair(uint16 pos,bool cost,float discountMod,bool guildBank)
 {
+    if (cost && IsNativeNpcServicePricingRequired())
+        return std::nullopt;
     auto* session=GetSession();
     if (!session || session->GetPlayer()!=this) return std::nullopt;
     auto scope=session->TryEnterLegacyRepair(this);
@@ -5072,6 +5074,8 @@ std::optional<uint32> Player::TryDurabilityRepair(uint16 pos,bool cost,float dis
 
 std::optional<uint32> Player::TryDurabilityRepairAll(bool cost,float discountMod,bool guildBank)
 {
+    if (cost && IsNativeNpcServicePricingRequired())
+        return std::nullopt;
     auto* session=GetSession();
     if (!session || session->GetPlayer()!=this) return std::nullopt;
     // Hold admission across the WHOLE existing batch; no per-item busy
@@ -5083,6 +5087,11 @@ std::optional<uint32> Player::TryDurabilityRepairAll(bool cost,float discountMod
 
 uint32 Player::DurabilityRepairAll(bool cost, float discountMod, bool guildBank)
 {
+    // Legacy numeric return has no success bit. Refuse before any
+    // charge or repair; paid typed callers receive nullopt above.
+    // Mandatory/free repair (cost == false) keeps its existing behavior.
+    if (cost && IsNativeNpcServicePricingRequired())
+        return 0;
     uint32 TotalCost = 0;
     // equipped, backpack, bags itself
     for (uint8 i = EQUIPMENT_SLOT_START; i < INVENTORY_SLOT_ITEM_END; i++)
@@ -5120,6 +5129,11 @@ bool Player::CalculateManagedRepairFixtureBasePrice(Item const* item,float disco
 
 uint32 Player::DurabilityRepair(uint16 pos, bool cost, float discountMod, bool guildBank)
 {
+    // Legacy numeric return has no success bit. Refuse before any
+    // charge or repair; paid typed callers receive nullopt above.
+    // Mandatory/free repair (cost == false) keeps its existing behavior.
+    if (cost && IsNativeNpcServicePricingRequired())
+        return 0;
     Item* item = GetItemByPos(pos);
 
     uint32 TotalCost = 0;
@@ -10676,6 +10690,28 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
     if (nodes.size() < 2)
         return false;
 
+    // Temporary refusal for a NEW protected paid flight. Do not start
+    // combat/trade/vehicle/path changes before resolving payment.
+    // Preserve zero-cost scripted flights; a taximaster offer requires
+    // the future protected quote even when its native price is zero.
+    if (IsNativeNpcServicePricingRequired())
+    {
+        bool needsProtectedFare = npc != nullptr;
+        for (size_t i = 1; !needsProtectedFare && i < nodes.size(); ++i)
+        {
+            uint32 path = 0, copper = 0;
+            sObjectMgr->GetTaxiPath(nodes[i - 1], nodes[i], path, copper);
+            if (!path || copper)
+                needsProtectedFare = true;
+        }
+        if (needsProtectedFare)
+        {
+            GetSession()->SendActivateTaxiReply(ERR_TAXIUNSPECIFIEDSERVERERROR);
+            SendSystemMessage("Protected taxi payment is unavailable. No new fare was charged.");
+            return false;
+        }
+    }
+
     // not let cheating with start flight in time of logout process || while in combat || has type state: stunned || has type state: root
     if (GetSession()->IsLoggingOut() || IsInCombat() || HasUnitState(UNIT_STATE_STUNNED) || HasUnitState(UNIT_STATE_ROOT))
     {
@@ -11089,6 +11125,8 @@ void Player::InitDisplayIds()
 
 inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot, int32 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore)
 {
+    if (IsNativeNpcServicePricingRequired())
+        return false;
     ItemPosCountVec vDest;
     uint16 uiDest = 0;
     InventoryResult msg = bStore ?
@@ -11155,6 +11193,14 @@ inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 c
 // Return true is the bought item has a max count to force refresh of window by caller
 bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot)
 {
+    // The existing custom vendor hook may perform its own transaction.
+    // Refuse the unclassified legacy offer before that hook, not just
+    // before native gold debit. Do not infer free/extended-cost safety.
+    if (IsNativeNpcServicePricingRequired())
+    {
+        SendSystemMessage("Protected vendor payment is unavailable. No purchase was made.");
+        return false;
+    }
     sScriptMgr->OnPlayerBeforeBuyItemFromVendor(this, vendorguid, vendorslot, item, count, bag, slot);
 
     // this check can be used from the hook to implement a custom vendor process
