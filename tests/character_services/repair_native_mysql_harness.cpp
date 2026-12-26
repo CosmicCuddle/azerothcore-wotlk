@@ -1633,11 +1633,158 @@ static void ProducerOwnerCases()
     std::puts("PASS typed producer damage update exact receipt, stale preimage and late rollback, retained owner holds");
 }
 
+// Separate future disposable mode. No existing runner invokes this path.
+// Requires repair_no_debit_fence_fixture.sql and dedicated seed rows.
+static void RepairNoDebitFenceCases()
+{
+    using Q=FrozenRepairQuoteFixtureSql;
+    using F=RepairNoDebitFenceFixtureSql;
+    auto commit=[](CharacterDatabaseTransaction tx)
+    { return CharacterDatabase.AsyncCommitTransactionOnce(std::move(tx)).m_future.get(); };
+    assert(Predicate("FIND_IN_SET('STRICT_ALL_TABLES',@@global.sql_mode)>0"
+        " AND (SELECT COUNT(*) FROM characters WHERE guid BETWEEN 1201 AND 1205 AND money=1000 AND online=1)=5"
+        " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_active WHERE guid BETWEEN 1201 AND 1205)"
+        " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 1201 AND 1205)"
+        " AND NOT EXISTS (SELECT 1 FROM repair_fixture_no_debit_fence)"));
+    C c(97519);
+    for (uint32 guid=1201;guid<=1205;++guid)
+    {
+        uint32 account=guid+100;
+        uint64 operation=guid+20000;
+        DurableClaimKey key{guid,account,Acore::StringFormat("A000000000000000000000000000{}",guid)};
+        ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
+        ManagedSessionAttachment other{std::make_shared<ManagedSessionToken const>(),2};
+        auto attached=initial; ++attached.generation;
+        assert(c.BeginAdmission(key,operation+1000,Holder(guid),true,initial));
+        Wait(c,guid,C::State::Ready);
+        assert(c.TakeReadySnapshot(key,initial));
+        assert(c.ConfirmAttachment(key,true,true,attached));
+        auto f=c.BeginFrozenRepairFixture(key,operation,attached,true);
+        assert(f && f->revision==1);
+        FrozenRepairQuoteFixture q{{*f,0,999,20,guid+3000,1234,1000,250,0,100,15},
+            operation+100,attached.generation,1,123,0,0,2,1,0,{4,5,6,7,8,9,10},{}};
+        assert(Q::Valid(q));
+        assert(c.SubmitFrozenRepairFixture(q,operation,attached));
+        // Drain the real reservation SQL without pumping the coordinator.
+        // It cannot start its proof read until Pump. Observe the durable
+        // row before changing the live profile; the subsequent diagnostic
+        // can only succeed after the original positive acknowledgement.
+        WaitPoolIdleObservation();
+        auto id=Q::ReadHistoricalOpenAttempt(q);
+        assert(id && *id!=operation);
+        if (guid==1201)
+        {
+            assert(c.Status(guid)==C::State::FrozenRepairReserving);
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append("UPDATE naxx_challenge_cost_profile SET repair_quarters=11 WHERE guid=1201");
+            assert(commit(std::move(tx)));
+            assert(!Q::ReadBound(q,true));
+            Wait(c,guid,C::State::Blocked);
+            assert(c.ReadObservedBlockedFrozenRepairAttemptFixture(q,operation,attached)==id);
+            assert(!c.ReadFrozenRepairAttemptHeld(q,operation,attached));
+            assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
+        }
+        else
+        {
+            Wait(c,guid,C::State::FrozenRepairReservedHeld);
+            assert(c.ReadFrozenRepairAttemptHeld(q,operation,attached)==id);
+        }
+        auto p=q.preimage; p.attempt=*id;
+        assert(!c.SubmitRepairNoDebitFenceFixture(q,operation,*id,other,true));
+        assert(!c.SubmitRepairNoDebitFenceFixture(q,operation+1,*id,attached,true));
+        assert(!c.SubmitRepairNoDebitFenceFixture(q,operation,*id+1,attached,true));
+        assert(!c.SubmitRepairNoDebitFenceFixture(q,operation,*id,attached,false));
+        auto wrong=q; ++wrong.request;
+        assert(!c.SubmitRepairNoDebitFenceFixture(wrong,operation,*id,attached,true));
+
+        if (guid==1202)
+        {
+            assert(c.InterruptFrozenRepairFixture(*f,operation,attached)==
+                RepairPublicationInterruption::Boundary::AfterReservationClaim);
+            auto idle=WaitPoolIdleObservation();
+            assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true,idle));
+            assert(c.Status(guid)==C::State::Blocked);
+            assert(WaitPoolIdleObservation()==idle);
+        }
+        else if (guid==1203)
+        {
+            assert(c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
+            Wait(c,guid,C::State::FrozenRepairEffectHeld);
+            assert(Predicate(Q::EffectProof(q,*id)));
+            assert(!c.SubmitRepairNoDebitFenceFixture(q,operation,*id,attached,true));
+            assert(!Predicate(F::Proof(q,*id,operation)));
+        }
+        else if (guid==1204)
+        {
+            // Deliberate unrelated persisted gold change in disposable data.
+            // Even a caller asserting coverage cannot override SQL preimage.
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append("UPDATE characters SET money=999 WHERE guid=1204");
+            assert(commit(std::move(tx)));
+        }
+        else if (guid==1205)
+        {
+            auto idle=WaitPoolIdleObservation();
+            assert(Predicate("1=1")); // stale stamp, before any effect claim
+            assert(c.DecideFrozenRepairFixture(q,operation,*id,attached,true,idle));
+            Wait(c,guid,C::State::Blocked);
+            // Existing dispatcher conservatively calls this missing ack.
+            // No continuation, retry, or inference of no-debit authority.
+            assert(!c.SubmitRepairNoDebitFenceFixture(q,operation,*id,attached,true));
+            assert(Predicate(S::ExactImage(p,false)+" AND "+ManagedCharacterAdmissionSql::Current(*f)));
+        }
+
+        if (guid==1201 || guid==1202 || guid==1204)
+        {
+            auto idle=WaitPoolIdleObservation();
+            assert(c.SubmitRepairNoDebitFenceFixture(q,operation,*id,attached,true,idle));
+            Wait(c,guid,guid==1204?C::State::Blocked:C::State::RepairNoDebitFenceHeld);
+            if (guid!=1204)
+            {
+                assert(WaitPoolIdleObservation()==idle+2);
+                assert(c.MatchesRepairNoDebitFenceHeldFixture(q,operation,*id,attached));
+                assert(!c.MatchesRepairNoDebitFenceHeldFixture(q,operation,*id,other));
+                assert(!c.MatchesRepairNoDebitFenceHeldFixture(q,operation+1,*id,attached));
+                assert(Predicate(F::Proof(q,*id,operation)));
+                assert(!Predicate(F::Proof(q,*id,operation+1)));
+                assert(!commit(Q::BuildEffect(q,*id)));
+                assert(Predicate(F::Proof(q,*id,operation)));
+            }
+            else
+            {
+                assert(!Predicate(F::Proof(q,*id,operation)));
+                assert(Predicate(ManagedCharacterAdmissionSql::Current(*f)+
+                    " AND EXISTS (SELECT 1 FROM characters WHERE guid=1204 AND money=999)"));
+            }
+        }
+        assert(!c.SubmitRepairNoDebitFenceFixture(q,operation,*id,attached,true));
+        assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
+        assert(!c.BeginMoneySave(key,operation+2000,true));
+        assert(!c.BeginPurchase(key,operation+3000));
+        assert(!c.BeginRetirement(key,operation+4000,true));
+        assert(c.Leases().HasOrdinarySaveHold({guid,account,f->epoch},f->revision,operation));
+        assert(c.BlocksLegacyAdmission(account,guid) && !c.Drained());
+    }
+    assert(Predicate("(SELECT COUNT(*) FROM repair_fixture_no_debit_fence)=2"
+        " AND (SELECT COUNT(*) FROM repair_fixture_no_debit_fence WHERE guid IN (1201,1202))=2"
+        " AND (SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid BETWEEN 1201 AND 1205)=1"
+        " AND (SELECT COUNT(*) FROM repair_fixture_receipt WHERE guid=1203)=1"
+        " AND (SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid BETWEEN 1201 AND 1205 AND resolution=0)=5"
+        " AND (SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid IN (1201,1202,1203) AND revision=2)=3"
+        " AND (SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid IN (1204,1205) AND revision=1)=2"
+        " AND (SELECT COUNT(*) FROM characters WHERE guid IN (1201,1202,1205) AND money=1000)=3"
+        " AND EXISTS (SELECT 1 FROM characters WHERE guid=1203 AND money=750)"
+        " AND EXISTS (SELECT 1 FROM characters WHERE guid=1204 AND money=999)"
+        " AND (SELECT COUNT(*) FROM item_instance WHERE owner_guid IN (1201,1202,1204,1205) AND durability=0)=4"
+        " AND EXISTS (SELECT 1 FROM item_instance WHERE owner_guid=1203 AND durability=100)"));
+    std::puts("PASS original held no-debit fence, stale live proof, refused effect, paid effect refusal, changed preimage and stale stamp hold; no release");
+}
+
 int main(int argc,char** argv)
 {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     if ((argc!=2 && argc!=3) || !Safe(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm" && std::string_view(argv[2])!="--pool-publication" && std::string_view(argv[2])!="--terminal-race" && std::string_view(argv[2])!="--unpublished-negative") ||
+        (argc==3 && std::string_view(argv[2])!="--inspect-restart" && std::string_view(argv[2])!="--inspect-missing" && std::string_view(argv[2])!="--claim-restart" && std::string_view(argv[2])!="--claim-missing" && std::string_view(argv[2])!="--intent-write" && std::string_view(argv[2])!="--intent-observe" && std::string_view(argv[2])!="--intent-coordinator" && std::string_view(argv[2])!="--shared-ordinary-save" && std::string_view(argv[2])!="--generated-attempt" && std::string_view(argv[2])!="--generated-coordinator" && std::string_view(argv[2])!="--frozen-quote" && std::string_view(argv[2])!="--frozen-coordinator" && std::string_view(argv[2])!="--frozen-effect" && std::string_view(argv[2])!="--producer-owners" && std::string_view(argv[2])!="--evidence-restart" && std::string_view(argv[2])!="--evidence-failure" && std::string_view(argv[2])!="--terminal" && std::string_view(argv[2])!="--terminal-restart" && std::string_view(argv[2])!="--terminal-gm" && std::string_view(argv[2])!="--pool-publication" && std::string_view(argv[2])!="--terminal-race" && std::string_view(argv[2])!="--unpublished-negative" && std::string_view(argv[2])!="--no-debit-fence") ||
         !Env("GITHUB_ACTIONS","true") || !Env("RUNNER_ENVIRONMENT","github-hosted") ||
         !Env("GITHUB_REPOSITORY","CosmicCuddle/azerothcore-wotlk") ||
         !Env("GITHUB_REF","refs/heads/test/alt-progression-disposable-mysql-20261216")) return 2;
@@ -1670,6 +1817,7 @@ int main(int argc,char** argv)
         else if (std::string_view(argv[2])=="--terminal-gm") FrozenRepairEffectCases(false,true,true);
         else if (std::string_view(argv[2])=="--terminal-race") FrozenRepairEffectCases(false,true,true,true);
         else if (std::string_view(argv[2])=="--unpublished-negative") UnpublishedCancellationNegativeCases();
+        else if (std::string_view(argv[2])=="--no-debit-fence") RepairNoDebitFenceCases();
         else if (std::string_view(argv[2])=="--producer-owners") ProducerOwnerCases();
         else if (std::string_view(argv[2])=="--pool-publication") PoolPublicationCases();
         else if (std::string_view(argv[2])=="--terminal-restart")
