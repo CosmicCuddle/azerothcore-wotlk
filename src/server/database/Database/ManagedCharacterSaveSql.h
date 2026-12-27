@@ -232,7 +232,7 @@ namespace Acore::CharacterWriteOrdering
             append("ip_alt_observed_quest",s.questObservation);
             // NULL forces rollback if owner, purchase slot, gold or supplied evidence differs.
             tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND ok=0",
-                ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture)+" AND "+
+                ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave)+" AND "+
                     ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+
                     (finalSave?" AND "+Offline(s):std::string{}),s.saveId));
         }
@@ -259,6 +259,8 @@ namespace Acore::CharacterWriteOrdering
             return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s,sharedRepairFixture,finalSave)));
         }
 
+    private:
+        friend class ManagedCharacterCoordinator;
         // Caller owns the closing lease and exact original final receipt.
         // No self-select of the DELETE target, and no inference from an
         // offline flag alone. Require both module holds to remain clear.
@@ -281,6 +283,7 @@ namespace Acore::CharacterWriteOrdering
             return tx;
         }
 
+    public:
         static std::string FinalRetirementProof(ManagedFullSave const& s)
         {
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
