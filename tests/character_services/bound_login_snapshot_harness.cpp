@@ -1212,10 +1212,44 @@ static bool CoordinatorPurchase(bool commit)
         c.MatchesMoneySaveDelivery(*next,op+2001,balance+10000) ||
         c.MatchesMoneySaveDelivery(*next,op+2000,balance) ||
         !c.MatchesMoneySaveDelivery(*next,op+2000,balance+10000) ||
-        !c.ConfirmMoneySave(key,true) || c.MatchesMoneySaveDelivery(*next,op+2000,balance+10000) ||
-        !c.BeginRetirement(key,op+3000,true) ||
-        !wait(C::State::Retired) || !c.ForgetRetired(key) || !c.Drained()) return false;
+        !c.ConfirmMoneySave(key,true) || c.MatchesMoneySaveDelivery(*next,op+2000,balance+10000)) return false;
     auto result=commit?*after:p.before; result.money=balance+10000;
+    if (!Predicate(M::Detail::SnapshotPredicate(result)) ||
+        c.BeginRetirement(key,op+3000,true)) return false;
+
+    // A money save is not a final save. Exercise the exact final
+    // receipt/closing/detachment contract with a synthetic offline
+    // payload, NOT a claim about actual Player serialization or logout.
+    auto current=c.ReadAttachedFence(guid,1,attached);
+    if (!current || current->revision!=next->revision+1 ||
+        c.BeginFinalFullSave(*current,op+3000,wrongSession,true) ||
+        c.BeginFinalFullSave(*current,op+3000,attached,false)) return false;
+    auto final=c.BeginFinalFullSave(*current,op+3000,attached,true);
+    if (!final || c.BeginMoneySave(key,op+5000) ||
+        !c.Leases().HasFinalSaveHold({guid,1,final->epoch},final->revision,op+3000)) return false;
+    ManagedFullSave saved{*final,op+3000,result.money,result.money};
+    if (!c.SubmitFullSave(saved,[&](CharacterDatabaseTransaction const& tx)
+        {
+            tx->Append(StringFormat("UPDATE characters SET online=0 WHERE guid={} AND account=1",guid));
+            return true;
+        }) || !wait(C::State::FullSaveReady) ||
+        !Predicate(ManagedFullSaveSql::Proof(saved,false,true)) ||
+        c.ConfirmFullSave(*final,op+3000,result.money,true)) return false;
+    auto detached=attached; ++detached.generation;
+    if (c.ConfirmFinalFullSaveDetached(*final,op+3000,attached,true) ||
+        c.ConfirmFinalFullSaveDetached(*final,op+3001,detached,true) ||
+        c.ConfirmFinalFullSaveDetached(*final,op+3000,detached,false) ||
+        !c.ConfirmFinalFullSaveDetached(*final,op+3000,detached,true) ||
+        c.Status(guid)!=C::State::Closing || c.BeginMoneySave(key,op+5000)) return false;
+    auto settled=*final; ++settled.revision;
+    if (!c.Leases().HasCommittedFinalSave({guid,1,settled.epoch},settled.revision) ||
+        c.BeginFinalFullSaveRetirement(*final,op+3000,op+4000,detached,true) ||
+        c.BeginFinalFullSaveRetirement(settled,op+3001,op+4000,detached,true) ||
+        c.BeginFinalFullSaveRetirement(settled,op+3000,op+4000,attached,true) ||
+        c.BeginFinalFullSaveRetirement(settled,op+3000,op+4000,detached,false) ||
+        !c.BeginFinalFullSaveRetirement(settled,op+3000,op+4000,detached,true) ||
+        !wait(C::State::Retired) || !Predicate(ManagedFullSaveSql::FinalRetirementProof(saved)) ||
+        !c.ForgetRetired(key) || !c.Drained()) return false;
     return Predicate(M::Detail::SnapshotPredicate(result));
 }
 
@@ -2753,6 +2787,19 @@ int main(int argc,char** argv)
         Check(ReconcileStoppedRealmFixtures(),"fresh process exact stopped-realm dispositions preserve balances and refuse inconsistent hold");
         CharacterDatabase.Close(); MySQL::Library_End();
         return failures?1:0;
+    }
+
+    // The session-bound retirement cases now require the reviewed
+    // shared payment schema. Missing/partial optional tables must not
+    // enter a native query path that aborts on missing columns.
+    if (!Predicate("(SELECT COUNT(*) FROM information_schema.COLUMNS c"
+        " JOIN information_schema.TABLES t ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND BINARY t.TABLE_NAME=BINARY c.TABLE_NAME"
+        " WHERE c.TABLE_SCHEMA=DATABASE() AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB'"
+        " AND BINARY c.TABLE_NAME=BINARY 'naxx_challenge_payment_attempt'"
+        " AND BINARY c.COLUMN_NAME IN ('guid','open_guid','resolution'))=3"))
+    {
+        std::puts("FAIL final-save retirement fixture requires reviewed Challenge payment schema");
+        CharacterDatabase.Close(); MySQL::Library_End(); return 2;
     }
 
     SessionLeases leases;
