@@ -135,6 +135,10 @@ int main()
     assert(!leases.MayPrepareFinalSave(a,1));
     assert(leases.MayPrepareFinalSave(a,4));
     assert(leases.HoldSave(a,4,710,true));
+    assert(leases.HasFinalSaveHold(a,4,710));
+    assert(!leases.HasFinalSaveHold(a,4,711));
+    assert(!leases.HasOrdinarySaveHold(a,4,710));
+    assert(!leases.HasCommittedFinalSave(a,4));
     assert(!leases.HoldSave(a,4,711,true));
     assert(!leases.Retire({a,4,true,true,true,true}));
     assert(!leases.ResolveSave({next,4,710,5,O::VerifiedCommit,true,true,true}));
@@ -144,6 +148,10 @@ int main()
     assert(!leases.MayPrepareFinalSave(a,4));
     assert(leases.HoldSave(a,5,711,true)); // fresh, explicit save after reconciliation
     assert(leases.ResolveSave({a,5,711,6,O::VerifiedCommit,true,true,true}));
+    assert(leases.HasCommittedFinalSave(a,6));
+    assert(!leases.HasCommittedFinalSave(a,5));
+    assert(!leases.HasFinalSaveHold(a,5,711));
+    assert(!leases.MayAdmitOrdinaryWork(a,6));
     assert(!leases.MayPrepareFinalSave(a,6)); // no repeat committed final save
     assert(!leases.Retire({a,5,true,true,true,true}));
     assert(!leases.Retire({a,6,false,true,true,true}));

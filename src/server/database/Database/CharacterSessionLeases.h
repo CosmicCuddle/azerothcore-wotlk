@@ -331,6 +331,26 @@ namespace Acore::CharacterWriteOrdering
                 entry->saveId==saveId && !entry->finalSaveInFlight && !entry->fencedRepairHold;
         }
 
+        // The closing lane never becomes available to ordinary work
+        // after a final save is prepared or committed.
+        bool HasFinalSaveHold(SessionIdentity id,std::uint64_t fence,std::uint64_t saveId) const
+        {
+            auto const* entry=Match(id);
+            return entry && entry->state==LeaseState::Closing && entry->playerAttached &&
+                !entry->operation && !entry->queryTicket && fence && entry->fence==fence &&
+                saveId && entry->saveId==saveId && entry->finalSaveInFlight &&
+                !entry->finalSaveCommitted && !entry->fencedRepairHold;
+        }
+
+        bool HasCommittedFinalSave(SessionIdentity id,std::uint64_t fence) const
+        {
+            auto const* entry=Match(id);
+            return entry && entry->state==LeaseState::Closing && entry->playerAttached &&
+                !entry->operation && !entry->queryTicket && !entry->saveId &&
+                fence && entry->fence==fence && !entry->finalSaveInFlight &&
+                entry->finalSaveCommitted && !entry->fencedRepairHold;
+        }
+
         // A verified no-debit fence has advanced the durable revision,
         // but the original service and all ordinary work remain held.
         // Observation only; not mutation, terminal settlement or release.

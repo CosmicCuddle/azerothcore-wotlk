@@ -1476,24 +1476,49 @@ namespace Acore::CharacterWriteOrdering
             return fence;
         }
 
+        // Final full-save preparation closes the existing lease BEFORE
+        // serialization. Stable shared schema and complete producer
+        // exclusion remain required; no native logout caller yet.
+        std::optional<DurableCharacterFence> BeginFinalFullSave(DurableCharacterFence const& fence,uint64 saveId,
+            ManagedSessionAttachment const& session,bool exclusiveWritersAndFinalCaptureVerified)
+        {
+            auto* e=FindKey(fence.key);
+            if (!e || !saveId || !exclusiveWritersAndFinalCaptureVerified ||
+                !MatchesSessionAttachment(fence,session) || !MatchesAttachedFence(fence) ||
+                fence.revision==std::numeric_limits<uint64>::max()) return std::nullopt;
+            auto permit=_dispatcher.TryReservePreparation({fence.key.guid},saveId);
+            if (!permit) return std::nullopt;
+            e->ticket=permit->ticket;
+            e->savePermit=*permit;
+            if (!_leases.BeginClose(Identity(fence)) ||
+                !_leases.HoldSave(Identity(fence),fence.revision,saveId,true))
+            { _dispatcher.AbandonPreparation(*permit); e->state=State::Blocked; return std::nullopt; }
+            e->sharedSaveFixture=false;
+            e->finalFullSave=true;
+            e->state=State::FullSavePreparing;
+            return e->fence;
+        }
+
         bool SubmitFullSave(ManagedFullSave save,
             std::function<bool(CharacterDatabaseTransaction const&)> append)
         {
             auto* e=FindKey(save.fence.key);
             if (!e || e->state!=State::FullSavePreparing || !e->fence || !e->savePermit ||
                 save.saveId!=e->savePermit->operationId || !SameFence(*e->fence,save.fence) ||
-                !_leases.HasOrdinarySaveHold(Identity(save.fence),save.fence.revision,save.saveId) ||
+                !(e->finalFullSave?
+                    _leases.HasFinalSaveHold(Identity(save.fence),save.fence.revision,save.saveId):
+                    _leases.HasOrdinarySaveHold(Identity(save.fence),save.fence.revision,save.saveId)) ||
                 !ManagedFullSaveSql::Valid(save) || !append) return false;
             // Never retain a Player callback or permit reentrant work.
             _pumping=true;
             struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
             try
             {
-                auto tx=ManagedFullSaveSql::Begin(save,e->sharedSaveFixture);
+                auto tx=ManagedFullSaveSql::Begin(save,e->sharedSaveFixture || e->finalFullSave);
                 auto initial=tx->GetSize();
                 if (!append(tx) || tx->GetSize()<=initial)
                 { e->state=State::Blocked; return false; }
-                ManagedFullSaveSql::Finish(tx,save,e->sharedSaveFixture);
+                ManagedFullSaveSql::Finish(tx,save,e->sharedSaveFixture || e->finalFullSave,e->finalFullSave);
                 e->fullSave=std::move(save);
                 auto permit=*e->savePermit;
                 e->savePermit.reset();
@@ -1511,7 +1536,7 @@ namespace Acore::CharacterWriteOrdering
             uint32 currentMoney,bool allOwnerStateAndIndependentWritersRecovered)
         {
             auto* e=FindKey(fence.key);
-            if (!e || e->sharedSaveFixture || e->state!=State::FullSaveReady || !e->fullSave || !e->saveDelivery ||
+            if (!e || e->sharedSaveFixture || e->finalFullSave || e->state!=State::FullSaveReady || !e->fullSave || !e->saveDelivery ||
                 !e->fence || !SameFence(*e->fence,fence) || !SameFence(e->fullSave->fence,fence) ||
                 e->fullSave->saveId!=saveId || e->fullSave->requested!=currentMoney ||
                 !allOwnerStateAndIndependentWritersRecovered) return false;
@@ -1606,12 +1631,57 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
-        // Deliberately external full/final-save proof, not inferred from
-        // the money-only adapter. No current live caller can supply it.
+        // Exact final receipt delivery, after independently verified
+        // native detach and complete final-state/writer recovery. This
+        // never returns to Attached or admits another ordinary save.
+        bool ConfirmFinalFullSaveDetached(DurableCharacterFence const& fence,uint64 saveId,
+            ManagedSessionAttachment const& detached,bool finalStateAndDetachmentVerified)
+        {
+            auto* e=FindKey(fence.key);
+            if (!e || !e->finalFullSave || e->state!=State::FullSaveReady ||
+                !e->session || !e->session->IsNext(detached) || !e->fence || !SameFence(*e->fence,fence) ||
+                !e->fullSave || !SameFence(e->fullSave->fence,fence) || e->fullSave->saveId!=saveId ||
+                !e->saveDelivery || !finalStateAndDetachmentVerified ||
+                !_leases.HasFinalSaveHold(Identity(fence),fence.revision,saveId)) return false;
+            auto next=fence; ++next.revision;
+            if (!_leases.ResolveSave({Identity(fence),fence.revision,saveId,next.revision,
+                MutationOutcome::VerifiedCommit,true,true,true}) ||
+                !_dispatcher.CompleteDelivery(*e->saveDelivery,true))
+            { e->state=State::Blocked; return false; }
+            e->fence=std::move(next);
+            e->session=detached;
+            e->saveDelivery.reset();
+            e->state=State::Closing;
+            return true;
+        }
+
+        // No new mutation lane after final delivery. Recheck the exact
+        // original receipt, both module slots and offline state inside
+        // the release transaction, and retain on any ambiguous failure.
+        bool BeginFinalFullSaveRetirement(DurableCharacterFence const& settled,uint64 saveId,uint64 operation,
+            ManagedSessionAttachment const& detached,bool allLaterWritersDrainedAndDetached)
+        {
+            auto* e=FindKey(settled.key);
+            if (!e || !e->finalFullSave || e->state!=State::Closing || !operation ||
+                !e->session || !e->session->Same(detached) || !e->fence || !SameFence(*e->fence,settled) ||
+                !e->fullSave || e->fullSave->saveId!=saveId || !allLaterWritersDrainedAndDetached ||
+                !_leases.HasCommittedFinalSave(Identity(settled),settled.revision)) return false;
+            auto tx=ManagedFullSaveSql::BuildFinalRetirement(*e->fullSave);
+            auto permit=_dispatcher.TryReservePreparation({settled.key.guid},operation);
+            if (!permit) return false;
+            e->ticket=permit->ticket;
+            if (!_dispatcher.SubmitPrepared(*permit,std::move(tx)))
+            { e->state=State::Blocked; return false; }
+            e->state=State::Retiring;
+            return true;
+        }
+
+        // Legacy unbound fixture only. A native session must use the
+        // exact final full-save receipt and detached closing lease.
         bool BeginRetirement(DurableClaimKey const& key,uint64 operation,bool finalSaveDrainedAndDetached)
         {
             auto* e=FindKey(key);
-            if (!e || e->state!=State::Attached || !e->fence || !operation ||
+            if (!e || e->session || e->state!=State::Attached || !e->fence || !operation ||
                 !finalSaveDrainedAndDetached) return false;
             auto tx=ManagedCharacterAdmissionSql::BuildRetirement(*e->fence,true);
             auto permit=_dispatcher.TryReservePreparation({key.guid},operation);
@@ -1659,6 +1729,7 @@ namespace Acore::CharacterWriteOrdering
             std::shared_ptr<std::optional<bool>> purchaseProofResult;
             std::optional<PreparationPermit> savePermit;
             bool sharedSaveFixture=false; // held proof only; no release
+            bool finalFullSave=false; // exact final receipt retained through retirement
             std::optional<ManagedMoneySave> save;
             std::optional<ManagedFullSave> fullSave;
             std::optional<ManagedReferenceChange> reference;
@@ -2155,9 +2226,9 @@ namespace Acore::CharacterWriteOrdering
                     return;
                 case State::FullSaving:
                     if (!request || !e.fullSave) return;
-                    if (e.sharedSaveFixture && request->observation!=Observation::Acknowledged)
+                    if ((e.sharedSaveFixture || e.finalFullSave) && request->observation!=Observation::Acknowledged)
                     { e.state=State::Blocked; return; }
-                    StartProof(e,ManagedFullSaveSql::ReadProof(*e.fullSave,e.sharedSaveFixture),State::FullSaveProof);
+                    StartProof(e,ManagedFullSaveSql::ReadProof(*e.fullSave,e.sharedSaveFixture,e.finalFullSave),State::FullSaveProof);
                     return;
                 case State::FullSaveProof:
                     if (!request || !PollProof(e)) return;
@@ -2197,7 +2268,11 @@ namespace Acore::CharacterWriteOrdering
                     return;
                 case State::Retiring:
                     if (!request) return;
-                    StartProof(e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",A::Retired(*e.fence))),State::RetirementProof);
+                    if (e.finalFullSave && (!e.fullSave || request->observation!=Observation::Acknowledged ||
+                        !_leases.HasCommittedFinalSave(Identity(*e.fence),e.fence->revision)))
+                    { e.state=State::Blocked; return; }
+                    StartProof(e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",
+                        e.finalFullSave?ManagedFullSaveSql::FinalRetirementProof(*e.fullSave):A::Retired(*e.fence))),State::RetirementProof);
                     return;
                 case State::RetirementProof:
                 {

@@ -207,7 +207,13 @@ namespace Acore::CharacterWriteOrdering
                 ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation)));
             return tx;
         }
-        static void Finish(CharacterDatabaseTransaction const& tx,ManagedFullSave const& s,bool sharedRepairFixture=false)
+        static std::string Offline(ManagedFullSave const& s)
+        {
+            return StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={} AND online=0)",
+                s.fence.key.guid,s.fence.key.account);
+        }
+
+        static void Finish(CharacterDatabaseTransaction const& tx,ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
         {
             if (!tx || !Valid(s)) throw std::invalid_argument("invalid full save completion");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
@@ -227,26 +233,60 @@ namespace Acore::CharacterWriteOrdering
             // NULL forces rollback if owner, purchase slot, gold or supplied evidence differs.
             tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND ok=0",
                 ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture)+" AND "+
-                    ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s),s.saveId));
+                    ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+
+                    (finalSave?" AND "+Offline(s):std::string{}),s.saveId));
         }
-        static std::string Proof(ManagedFullSave const& s,bool sharedRepairFixture=false)
+        static std::string Receipt(ManagedFullSave const& s)
         {
-            if (!Valid(s)) throw std::invalid_argument("invalid full save proof");
+            if (!Valid(s)) throw std::invalid_argument("invalid full save receipt");
             auto const& f=s.fence;
             auto const& k=f.key;
-            ManagedMoneySave money{f,s.saveId,s.before,s.requested};
             return StringFormat("EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE save_id={} AND guid={} AND account_id={}"
                 " AND epoch={} AND prior_revision={} AND settled_revision={} AND claim_token=UNHEX('{}')"
                 " AND before_money={} AND requested_money={} AND boss_observation <=> {} AND quest_observation <=> {} AND ok=1)",
                 s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested,
-                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation))+
-                " AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
-                " AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture)+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
-                " AND "+ObservationRows(s);
+                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation));
         }
-        static QueryCallback ReadProof(ManagedFullSave const& s,bool sharedRepairFixture=false)
+        static std::string Proof(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
         {
-            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s,sharedRepairFixture)));
+            ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
+            return Receipt(s)+" AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
+                " AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave)+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
+                " AND "+ObservationRows(s)+(finalSave?" AND "+Offline(s):std::string{});
+        }
+        static QueryCallback ReadProof(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
+        {
+            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s,sharedRepairFixture,finalSave)));
+        }
+
+        // Caller owns the closing lease and exact original final receipt.
+        // No self-select of the DELETE target, and no inference from an
+        // offline flag alone. Require both module holds to remain clear.
+        static CharacterDatabaseTransaction BuildFinalRetirement(ManagedFullSave const& s)
+        {
+            if (!Valid(s)) throw std::invalid_argument("invalid final retirement");
+            ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
+            auto next=ManagedCharacterSaveSql::SettledFence(money);
+            auto const& k=next.key;
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append(StringFormat("DELETE FROM cosmic_character_owner_active WHERE guid={} AND account_id={}"
+                " AND epoch={} AND revision={} AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={}"
+                " AND e.guid={} AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {} AND {} AND {} AND {}",
+                k.guid,k.account,next.epoch,next.revision,next.epoch,k.guid,k.account,k.token,
+                Receipt(s),ManagedCharacterSaveSql::ClearSaveHolds(money,true),
+                ManagedCharacterSaveSql::ExactMoney(money,s.requested),ObservationRows(s),Offline(s)));
+            tx->Append(StringFormat("INSERT INTO cosmic_character_owner_release(epoch,guid,account_id,final_revision)"
+                " VALUES ({},{},{},IF(ROW_COUNT()=1,{},NULL))",
+                next.epoch,k.guid,k.account,next.revision));
+            return tx;
+        }
+
+        static std::string FinalRetirementProof(ManagedFullSave const& s)
+        {
+            ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
+            return ManagedCharacterAdmissionSql::Retired(ManagedCharacterSaveSql::SettledFence(money))+
+                " AND "+Receipt(s)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,true)+
+                " AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+" AND "+Offline(s);
         }
     };
 

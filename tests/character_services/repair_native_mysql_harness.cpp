@@ -182,6 +182,12 @@ static void Test(C& c,uint32 guid,uint32 account,uint32 item,uint64 attempt,
     assert(!c.ConfirmAttachment(key,true,true,initial));
     assert(c.ConfirmAttachment(key,true,true,attached));
     assert(!c.MatchesTakenAdmissionSnapshot(key,*snapshot,initial));
+    auto attachedFence=c.ReadAttachedFence(guid,account,attached);
+    assert(attachedFence);
+    assert(!c.BeginRetirement(key,attempt+4000,true)); // native owner cannot retire on a bool
+    assert(!c.BeginFinalFullSave(*attachedFence,attempt+5000,other,true));
+    assert(!c.BeginFinalFullSave(*attachedFence,attempt+5000,attached,false));
+    assert(c.MatchesAttachedFence(*attachedFence));
     assert(!c.BeginRepairFixture(key,attempt,other,true));
     assert(!c.BeginRepairFixture(key,attempt,attached,false));
     auto f=c.BeginRepairFixture(key,attempt,attached,true);
