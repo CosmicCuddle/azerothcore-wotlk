@@ -53,7 +53,7 @@ class SQLOperation;
 class WorldSession;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
-namespace Acore::CharacterWriteOrdering { template<class Pool> class TransactionDispatcher; }
+namespace Acore::CharacterWriteOrdering { template<class Pool> class TransactionDispatcher; class ManagedNeutralRepairRead; }
 namespace IndividualProgressionNokhorRouteRead { struct Preimage; }
 namespace Acore::AltProgressionTrustedSave { struct DurableSettlementIntentPlan; struct QuestAllocationIdentity; struct NokhorRetryCursor; struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
 
@@ -435,6 +435,9 @@ private:
         std::vector<CharacterWriteToken> const& tokens, char const* api);
     void FinishDirectCharacterWrite();
     void ObserveDirectCharacterAccess(bool reviewedReadOnly=false);
+    // Fixed typed reader only; never a public raw-SQL exemption.
+    friend class Acore::CharacterWriteOrdering::ManagedNeutralRepairRead;
+    QueryResult QueryRawInternal(std::string_view sql,bool reviewedReadOnly);
 
     // Only the exact native terminal release callback may hold this short
     // gate across local completion. No SQL, hooks or other pool calls while

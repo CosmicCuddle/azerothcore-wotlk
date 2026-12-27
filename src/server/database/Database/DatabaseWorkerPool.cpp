@@ -117,7 +117,8 @@ namespace
 
     // Only exact, reviewed prepared SELECT definitions in CharacterDatabase.cpp.
     // Do not derive a read-only exemption from CHAR_SEL_ naming or the
-    // legacy fence's Unprotected classification. Raw SQL is never exempt.
+    // legacy fence's Unprotected classification. Public raw SQL is never exempt.
+    // The separately reviewed typed neutral profile reader builds its own fixed SELECT.
     bool IsReviewedRepairReleaseRead(PreparedStatementBase const* statement)
     {
         return statement && (statement->GetIndex()==CHAR_SEL_CHAR_SETTINGS ||
@@ -301,6 +302,12 @@ bool DatabaseWorkerPool<T>::PrepareStatements()
 template <class T>
 QueryResult DatabaseWorkerPool<T>::Query(std::string_view sql)
 {
+    return QueryRawInternal(sql,false);
+}
+
+template <class T>
+QueryResult DatabaseWorkerPool<T>::QueryRawInternal(std::string_view sql,bool reviewedReadOnly)
+{
     // Preserve outstanding accounting and connection unlock on every
     // exit, including exceptions after successful admission.
     struct DirectQuery
@@ -318,7 +325,7 @@ QueryResult DatabaseWorkerPool<T>::Query(std::string_view sql)
                 return QueryResult(nullptr);
         }
         else
-            ObserveDirectCharacterAccess();
+            ObserveDirectCharacterAccess(reviewedReadOnly);
         guard.pool=this;
     }
     guard.connection=GetFreeConnection();
