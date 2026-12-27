@@ -1692,10 +1692,17 @@ static void RepairNoDebitFenceCases()
         auto attached=initial; ++attached.generation;
         assert(c.BeginAdmission(key,operation+1000,Holder(guid),true,initial));
         Wait(c,guid,C::State::Ready);
+        assert(!c.MatchesRepairProfileOwner(guid,account,initial));
         assert(c.TakeReadySnapshot(key,initial));
+        assert(!c.MatchesRepairProfileOwner(guid,account,initial));
         assert(c.ConfirmAttachment(key,true,true,attached));
+        assert(c.MatchesRepairProfileOwner(guid,account,attached));
+        assert(!c.MatchesRepairProfileOwner(guid,account+1,attached));
+        assert(!c.MatchesRepairProfileOwner(guid,account,initial));
+        assert(!c.MatchesRepairProfileOwner(guid,account,other));
         auto f=c.BeginFrozenRepairFixture(key,operation,attached,true);
         assert(f && f->revision==1);
+        assert(!c.MatchesRepairProfileOwner(guid,account,attached));
         FrozenRepairQuoteFixture q{{*f,0,999,20,guid+3000,1234,1000,250,0,100,15},
             operation+100,attached.generation,1,123,0,0,2,1,0,{4,5,6,7,8,9,10},{}};
         assert(Q::Valid(q));
@@ -1715,6 +1722,7 @@ static void RepairNoDebitFenceCases()
             assert(commit(std::move(tx)));
             assert(!Q::ReadBound(q,true));
             Wait(c,guid,C::State::Blocked);
+            assert(!c.MatchesRepairProfileOwner(guid,account,attached));
             assert(c.ReadObservedBlockedFrozenRepairAttemptFixture(q,operation,attached)==id);
             assert(!c.ReadFrozenRepairAttemptHeld(q,operation,attached));
             assert(!c.DecideFrozenRepairFixture(q,operation,*id,attached,true));
@@ -1722,6 +1730,10 @@ static void RepairNoDebitFenceCases()
         else
         {
             Wait(c,guid,C::State::FrozenRepairReservedHeld);
+            assert(c.MatchesRepairProfileOwner(guid,account,attached));
+            assert(!c.MatchesRepairProfileOwner(guid,account+1,attached));
+            assert(!c.MatchesRepairProfileOwner(guid,account,initial));
+            assert(!c.MatchesRepairProfileOwner(guid,account,other));
             assert(c.ReadFrozenRepairAttemptHeld(q,operation,attached)==id);
         }
         auto p=q.preimage; p.attempt=*id;
