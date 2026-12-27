@@ -25,7 +25,7 @@ namespace Acore::CharacterWriteOrdering
         // No SQL string, table name or caller-chosen exemption accepted.
         [[nodiscard]] static bool Matches(Expected const& e)
         {
-            if (!Valid(e)) return false;
+            if (!Valid(e) || !HasRequiredReadSchema()) return false;
             auto const sql=Build(e);
             // Exact fixed SELECT plus validated numbers and ASCII reasons.
             // Only this typed reader is exempt from the publication stamp;
@@ -36,6 +36,37 @@ namespace Acore::CharacterWriteOrdering
         }
 
     private:
+        // Core's normal query error handler aborts on ER_NO_SUCH_TABLE
+        // and ER_BAD_FIELD_ERROR. Observe the required optional columns
+        // before issuing the data SELECT. The caller must additionally
+        // establish the reviewed schema and exclude concurrent DDL;
+        // this count is not a migration/commissioning proof.
+        static bool HasRequiredReadSchema()
+        {
+            auto row=CharacterDatabase.QueryRawInternal(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS c"
+                " JOIN information_schema.TABLES t ON t.TABLE_SCHEMA=c.TABLE_SCHEMA"
+                " AND BINARY t.TABLE_NAME=BINARY c.TABLE_NAME"
+                " WHERE c.TABLE_SCHEMA=DATABASE() AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB' AND ("
+                "(BINARY c.TABLE_NAME=BINARY 'characters' AND BINARY c.COLUMN_NAME IN ('guid','account'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_run' AND BINARY c.COLUMN_NAME IN ('guid','activated_at','schema_version'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_rule' AND BINARY c.COLUMN_NAME IN ('guid','rule_id','handler_version','status','ended_at','xp_multiplier_bits','disable_level','item_reward_amount'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_cost_profile' AND BINARY c.COLUMN_NAME IN ('guid','rule_id','riding_quarters','mount_quarters','class_quarters','profession_quarters','vendor_quarters','flight_quarters','repair_quarters'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'character_settings' AND BINARY c.COLUMN_NAME IN ('guid','source','data'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_cost_override' AND BINARY c.COLUMN_NAME IN ('guid','revision','entry_count','offer_kind','npc_entry','offer_id','category','reason'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_milestone' AND BINARY c.COLUMN_NAME IN ('guid'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_reward_claim' AND BINARY c.COLUMN_NAME IN ('guid'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_hardcore_death' AND BINARY c.COLUMN_NAME IN ('guid'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_hardcore_recovery' AND BINARY c.COLUMN_NAME IN ('guid'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_level_evidence' AND BINARY c.COLUMN_NAME IN ('guid'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_raid_evidence' AND BINARY c.COLUMN_NAME IN ('guid'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_semi_pending' AND BINARY c.COLUMN_NAME IN ('guid'))"
+                " OR (BINARY c.TABLE_NAME=BINARY 'naxx_challenge_semi_pending_item' AND BINARY c.COLUMN_NAME IN ('guid'))"
+                ")",true);
+            return row && row->GetRowCount()==1 && row->GetFieldCount()==1 &&
+                !row->Fetch()[0].IsNull() && row->Fetch()[0].Get<uint64>()==41;
+        }
+
         static bool Valid(Expected const& e)
         {
             if (!e.guid || !e.account || !e.activatedAt || !e.handler ||
