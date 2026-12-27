@@ -1531,6 +1531,7 @@ void WorldSession::SetPlayer(Player* player)
         _defaultReferenceChecked=false;
         ClearControlledRelogOffer();
         _repairConfirmation.Clear();
+        _confirmedFrozenRepair.reset(); // local value only; never release the durable hold
         _unpublishedRepairCancellation={}; // coordinator retains any original hold
         if (_repairOfferStageActive) _repairOfferStageInterrupted=true;
         _controlledQuoteEpoch=0;
@@ -1860,7 +1861,7 @@ uint64 WorldSession::StageFrozenRepairConfirmationFixture(ObjectGuid npcGuid,Obj
     // Every valid owner replacement attempt invalidates old consent, even
     // if allocation, pricing or subsequent validation refuses the new one.
     CancelFrozenRepairOfferFixture();
-    if (_repairOfferStageActive) return 0;
+    if (_repairOfferStageActive || _confirmedFrozenRepair) return 0;
     _repairOfferStageActive=true;
     _repairOfferStageInterrupted=false;
     struct ResetStage { bool& active; ~ResetStage() { active=false; } } reset{_repairOfferStageActive};
@@ -1970,7 +1971,7 @@ bool WorldSession::ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc
         if (IsAltProgressionOwnerCallback(player)) CancelFrozenRepairOfferFixture();
         return false;
     }
-    if (!IsAltProgressionOwnerCallback(player)) return false;
+    if (!IsAltProgressionOwnerCallback(player) || _confirmedFrozenRepair) return false;
     auto confirmed=_repairConfirmation.Take(request,_altOwnerAttachmentGeneration,npc.GetRawValue(),
         std::chrono::steady_clock::now());
     if (!confirmed || !exclusiveDrainAndQuoteVerified || IsLoggingOut() || HasControlledRelogSavePending()) return false;
@@ -1980,9 +1981,123 @@ bool WorldSession::ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc
     _repairOfferStageActive=true;
     _repairOfferStageInterrupted=false;
     struct ResetStage { bool& active; ~ResetStage() { active=false; } } reset{_repairOfferStageActive};
-    // Single-use even on busy/refusal. Never retry the same confirmation,
-    // never fall back to the ordinary charging repair path.
-    return SubmitFrozenRepairQuoteFixture(*confirmed->quote,confirmed->operation,confirmed->expires,true);
+    // Retain the original immutable consent before entering preparation.
+    // The local copy survives reentrant detachment, without retaining Player.
+    // Single-use even on busy/refusal; never fall back or resubmit.
+    _confirmedFrozenRepair=*confirmed;
+    bool submitted=false;
+    try
+    {
+        submitted=SubmitFrozenRepairQuoteFixture(*confirmed->quote,confirmed->operation,confirmed->expires,true);
+    }
+    catch (...) { /* outcome may be uncertain; retain any original hold */ }
+    if (!submitted && _confirmedFrozenRepair &&
+        _confirmedFrozenRepair->quote==confirmed->quote &&
+        IsAltProgressionOwnerCallback(player))
+    {
+        auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+        if (coordinator && coordinator->MatchesAttachedFence(confirmed->quote->preimage.fence) &&
+            !_repairRequestInterlock.Matches(confirmed->operation,confirmed->quote->attachmentGeneration) &&
+            !_repairProducerSignal && !_unpublishedRepairCancellation.quote)
+            _confirmedFrozenRepair.reset(); // proven still Attached, no original hold
+    }
+    return submitted;
+}
+
+// Advance only the original consumed offer. One existing phase per call,
+// no new request/quote/transaction, no automatic retry after uncertain
+// publication. Coverage is supplied by the eventual verified owner,
+// not inferred from a profile, attachment or a successful fixture.
+bool WorldSession::AdvanceConfirmedFrozenRepairFixture(bool exclusiveWritersStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using State=W::ManagedCharacterCoordinator::State;
+    auto* player=GetPlayer();
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!exclusiveWritersStillVerified || !coordinator || !_confirmedFrozenRepair ||
+        _repairOfferStageActive || !IsAltProgressionOwnerCallback(player) ||
+        !_managedSessionToken || IsLoggingOut() || HasControlledRelogSavePending())
+        return false;
+    auto const offer=*_confirmedFrozenRepair;
+    if (!offer.quote) return false;
+    auto const& quote=*offer.quote;
+    auto const operation=offer.operation;
+    auto const generation=_altOwnerAttachmentGeneration;
+    if (!operation || quote.attachmentGeneration!=generation ||
+        quote.preimage.fence.key.guid!=player->GetGUID().GetCounter() ||
+        quote.preimage.fence.key.account!=GetAccountId() ||
+        !_repairRequestInterlock.Matches(operation,generation) ||
+        !_repairProducerSignal || !_repairProducerSignal->Matches(operation,generation) ||
+        !player->_repairProducerActivity.MatchesMandatoryInterruption(_repairProducerSignal))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,generation};
+    auto const state=coordinator->Status(quote.preimage.fence.key.guid);
+    if (!state) return false;
+    _repairOfferStageActive=true;
+    _repairOfferStageInterrupted=false;
+    struct ResetStage { bool& active; ~ResetStage() { active=false; } } reset{_repairOfferStageActive};
+
+    auto completed=[&](bool result)
+    {
+        if (result && _confirmedFrozenRepair && _confirmedFrozenRepair->quote==offer.quote)
+            _confirmedFrozenRepair.reset();
+        return result;
+    };
+    if (*state==State::FrozenRepairUnpublishedReady &&
+        _unpublishedRepairCancellation.quote && _unpublishedRepairCancellation.operation==operation &&
+        _unpublishedRepairCancellation.generation==generation &&
+        W::FrozenRepairQuoteFixtureSql::Same(*_unpublishedRepairCancellation.quote,quote))
+        return completed(ConfirmUnpublishedRepairCancellationFixture(true));
+
+    auto const observation=_repairLifecycleObservation;
+    // The positive terminal release proof has its own retained identity.
+    if (*state==State::RepairTerminalReleaseReady)
+    {
+        if (_repairTerminalObservation.operation!=operation ||
+            _repairTerminalObservation.generation!=generation || !_repairTerminalObservation.attempt)
+            return false;
+        return completed(ConfirmFrozenRepairTerminalReleaseFixture(quote,operation,_repairTerminalObservation.attempt,true));
+    }
+    if (observation.operation!=operation || observation.generation!=generation)
+        return false;
+    switch (*state)
+    {
+        case State::FrozenRepairReservedHeld:
+        {
+            if (observation.phase!=RepairObservedPhase::Reservation) return false;
+            auto id=coordinator->ReadFrozenRepairAttemptHeld(quote,operation,attachment);
+            return id && DecideFrozenRepairQuoteFixture(quote,operation,*id,true);
+        }
+        case State::Blocked:
+        {
+            // Only the original acknowledged reservation may enter the
+            // existing narrow no-debit path. An attempted effect clears
+            // Reservation; uncertainty is never interpreted as no debit.
+            if (observation.phase!=RepairObservedPhase::Reservation) return false;
+            auto id=coordinator->ReadObservedBlockedFrozenRepairAttemptFixture(quote,operation,attachment);
+            return id && AdvanceFrozenRepairNoDebitFixture(quote,operation,*id,true);
+        }
+        case State::FrozenRepairEffectHeld:
+            return observation.attempt && observation.phase==RepairObservedPhase::Effect &&
+                ReconcileFrozenRepairAndSubmitEvidenceFixture(quote,operation,observation.attempt,true);
+        case State::RepairEvidenceHeld:
+            return observation.attempt && observation.phase==RepairObservedPhase::Evidence &&
+                SubmitFrozenRepairTerminalFixture(quote,operation,observation.attempt,true);
+        case State::RepairTerminalHeld:
+            return observation.attempt && observation.phase==RepairObservedPhase::Terminal &&
+                BeginFrozenRepairTerminalReleaseFixture(quote,operation,observation.attempt,true);
+        case State::RepairNoDebitFenceHeld:
+        case State::RepairNoDebitReconciliationReady:
+        case State::RepairNoDebitReconciledHeld:
+        case State::RepairNoDebitTerminalHeld:
+            return observation.attempt &&
+                AdvanceFrozenRepairNoDebitFixture(quote,operation,observation.attempt,true);
+        case State::RepairNoDebitReleaseReady:
+            return observation.attempt && completed(
+                AdvanceFrozenRepairNoDebitFixture(quote,operation,observation.attempt,true));
+        default:
+            return false; // in-flight/other state: no submission
+    }
 }
 
 bool WorldSession::SubmitFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
@@ -2139,7 +2254,7 @@ bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     // transaction and independent generated-attempt readback. No re-arming
     // across an intervening observed producer. Busy only defers observation.
     auto const observation=_repairLifecycleObservation;
-    bool const localValid=exclusiveWritersAndQuoteStillVerified &&
+    bool const localValid=exclusiveWritersAndQuoteStillVerified && !_repairOfferStageInterrupted &&
         std::chrono::steady_clock::now()<observation.confirmationExpires &&
         observation.operation==operation && observation.generation==attachment.generation &&
         observation.phase==RepairObservedPhase::Reservation && !observation.attempt &&
@@ -2161,6 +2276,7 @@ bool WorldSession::DecideFrozenRepairQuoteFixture(Acore::CharacterWriteOrdering:
     bool const valid=*poolStamp==observation.poolStamp+2 &&
         player->_repairProducerActivity.Unchanged(observation.playerStamp) &&
         MatchesFrozenRepairQuotePrice(quote,attempt) && GetPlayer()==player &&
+        !_repairOfferStageInterrupted &&
         player->_repairProducerActivity.Unchanged(observation.playerStamp) &&
         std::chrono::steady_clock::now()<observation.confirmationExpires;
     // Refused validation retains the reservation observation, never

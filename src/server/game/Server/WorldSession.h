@@ -1413,7 +1413,14 @@ private:
     std::shared_ptr<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const>
         ReadPublishedFrozenRepairOfferFixture(uint64 request,ObjectGuid npc);
     bool ConfirmFrozenRepairOfferFixture(uint64 request,ObjectGuid npc,bool exclusiveDrainAndQuoteVerified);
-    Acore::CharacterWriteOrdering::ManagedRepairConfirmation<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture> _repairConfirmation;
+    using FrozenRepairConfirmation=Acore::CharacterWriteOrdering::ManagedRepairConfirmation<Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture>;
+    FrozenRepairConfirmation _repairConfirmation;
+    // The consumed consent remains immutable for all asynchronous phases.
+    // Local retention is neither recovery authority nor a writer permit.
+    std::optional<FrozenRepairConfirmation::Offer> _confirmedFrozenRepair;
+    // One owner-context step, after independently verified ongoing
+    // producer/hook coverage. No active caller until commissioning.
+    bool AdvanceConfirmedFrozenRepairFixture(bool exclusiveWritersStillVerified);
     bool _repairOfferStageActive=false,_repairOfferStageInterrupted=false;
     Acore::CharacterWriteOrdering::ManagedRepairRequestInterlock _repairRequestInterlock;
     std::shared_ptr<Acore::CharacterWriteOrdering::RepairProducerInterruptionSignal const> _repairProducerSignal;
