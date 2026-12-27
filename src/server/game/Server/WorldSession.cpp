@@ -1563,6 +1563,39 @@ bool WorldSession::IsAltProgressionOwnerCallback(Player const* player) const
         !player->IsBeingTeleportedNear() && !player->IsBeingTeleportedFar();
 }
 
+// Observe the exact original managed snapshot only before SetPlayer
+// changes the empty attachment generation. The early persistent-state
+// hook runs here; the late pre-inventory hook does not inherit authority.
+bool WorldSession::HasManagedPersistentAdmissionOwner(Player const* player) const
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto const* observation=_managedPersistentAdmission;
+    if (!player || !observation || observation->player!=player ||
+        !observation->owner || !observation->key || !observation->holder ||
+        !_managedSessionToken || GetPlayer() || !PlayerLoading() ||
+        IsHeadless() || IsKicked() || IsSocketClosed() ||
+        observation->generation!=_altOwnerAttachmentGeneration ||
+        !W::OwnerCallbackContext::MatchesEmptySession(this,observation->generation) ||
+        sWorldSessionMgr->GetManagedCharacterCoordinator()!=observation->owner ||
+        player->GetSession()!=this || !player->GetGUID().IsPlayer() ||
+        player->GetGUID().GetCounter()!=observation->key->guid ||
+        observation->key->account!=GetAccountId() ||
+        observation->holder->GetAccountId()!=GetAccountId() ||
+        observation->holder->GetGuid()!=player->GetGUID())
+        return false;
+    return observation->owner->MatchesTakenAdmissionSnapshot(*observation->key,*observation->holder,
+        {_managedSessionToken,observation->generation});
+}
+
+bool WorldSession::HasManagedRepairProfileOwner(Player const* player) const
+{
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    return coordinator && _managedSessionToken && IsAltProgressionOwnerCallback(player) &&
+        player->GetGUID().IsPlayer() &&
+        coordinator->MatchesRepairProfileOwner(player->GetGUID().GetCounter(),GetAccountId(),
+            {_managedSessionToken,_altOwnerAttachmentGeneration});
+}
+
 bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
     Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
     bool exclusiveDrainVerified)

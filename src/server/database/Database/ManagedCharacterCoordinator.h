@@ -225,6 +225,23 @@ namespace Acore::CharacterWriteOrdering
             return e->fence;
         }
 
+        // Provider observation, not a general attached-operation exemption.
+        // Initial quote reads require ordinary Attached ownership. The
+        // last pre-debit check may observe only the exact held reservation.
+        bool MatchesRepairProfileOwner(uint32 guid,uint32 account,ManagedSessionAttachment const& session)
+        {
+            auto const* e=Find(guid);
+            if (!e || !guid || !account || e->key.account!=account ||
+                !e->session || !e->session->Same(session) || !e->fence ||
+                !MatchesSessionAttachment(*e->fence,session))
+                return false;
+            if (e->state==State::Attached)
+                return MatchesAttachedFence(*e->fence);
+            if (e->state!=State::FrozenRepairReservedHeld || !e->frozenRepairQuote)
+                return false;
+            return ReadFrozenRepairAttemptHeld(*e->frozenRepairQuote,e->generatedRepairOperation,session).has_value();
+        }
+
         // Read-only identity check before a module prepares a value-only plan.
         // This does not attest external writer drain or authorize mutation.
         bool MatchesAttachedFence(DurableCharacterFence const& fence)

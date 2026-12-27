@@ -1278,6 +1278,11 @@ public:                                                 // opcodes handlers
     // Only the normal world manager's current attached human callback
     // dispatch can establish this local context. Not a durable writer fence.
     [[nodiscard]] bool IsAltProgressionOwnerCallback(Player const* player) const;
+    // Read-only ownership observations for module admission and price
+    // evidence. Neither grants mutation, commissioning, schema or
+    // complete writer/historical-coverage authority.
+    [[nodiscard]] bool HasManagedPersistentAdmissionOwner(Player const* player) const;
+    [[nodiscard]] bool HasManagedRepairProfileOwner(Player const* player) const;
     // Experimental managed admission, not called by normal login yet.
     bool BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
@@ -1377,6 +1382,17 @@ private:
     void HandlePlayerLoginFromDBInternal(LoginQueryHolder const& holder,
         Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* managedOwner,
         Acore::CharacterWriteOrdering::DurableClaimKey const* managedKey);
+    // Non-owning stack context, scoped to the exact consumed native
+    // LoadFromDB call. Never retained after loading or used for delivery.
+    struct ManagedPersistentAdmissionObservation
+    {
+        Player const* player;
+        LoginQueryHolder const* holder;
+        Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* owner;
+        Acore::CharacterWriteOrdering::DurableClaimKey const* key;
+        uint64 generation;
+    };
+    ManagedPersistentAdmissionObservation const* _managedPersistentAdmission=nullptr;
     uint64 _altOwnerAttachmentGeneration = 1;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedSessionToken const> _managedSessionToken;
     // Dormant, private owner-context candidate. No opcode, poller, module

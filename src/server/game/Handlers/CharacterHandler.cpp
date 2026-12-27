@@ -958,7 +958,7 @@ void WorldSession::HandlePlayerLoginFromDBInternal(LoginQueryHolder const& holde
     Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* managedOwner,
     Acore::CharacterWriteOrdering::DurableClaimKey const* managedKey)
 {
-    if (HasControlledRelogSavePending()) return;
+    if (HasControlledRelogSavePending() || _managedPersistentAdmission) return;
     using Mode = Acore::CharacterWriteOrdering::LoginReadMode;
     bool purchaseSchemaRequired=sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot", false);
     if (holder._submission.IsBound())
@@ -1046,7 +1046,23 @@ void WorldSession::HandlePlayerLoginFromDBInternal(LoginQueryHolder const& holde
     ChatHandler chH = ChatHandler(pCurrChar->GetSession());
 
     // "GetAccountId() == db stored account id" checked in LoadFromDB (prevent login not own character using cheating tools)
-    if (!pCurrChar->LoadFromDB(playerGuid, holder))
+    bool loaded=false;
+    {
+        // Only the already checked private managed delivery can expose
+        // this observation. Clear it before failed-load cleanup, normal
+        // login or attachment confirmation, including exception unwind.
+        ManagedPersistentAdmissionObservation const observation{
+            pCurrChar,&holder,managedOwner,managedKey,_altOwnerAttachmentGeneration};
+        struct ResetAdmissionObservation
+        {
+            ManagedPersistentAdmissionObservation const*& current;
+            ~ResetAdmissionObservation() { current=nullptr; }
+        } reset{_managedPersistentAdmission};
+        if (exactManagedDelivery)
+            _managedPersistentAdmission=&observation;
+        loaded=pCurrChar->LoadFromDB(playerGuid,holder);
+    }
+    if (!loaded)
     {
         SetPlayer(nullptr);
         KickPlayer("WorldSession::HandlePlayerLogin Player::LoadFromDB failed"); // disconnect client, player no set to session and it will not deleted or saved at kick
