@@ -1421,6 +1421,22 @@ private:
     // and finish native detach before retirement. No runtime caller yet.
     bool SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
         uint64 saveId,uint32 expectedPersistedMoney,bool allProducersHeld);
+    // Native post-save cleanup shared by legacy and verified final logout.
+    void FinishNativePlayerLogout(bool redirecting,std::optional<TransactionFuture>* managedOffline,
+        bool* managedRemovedFromMap);
+    enum class ManagedFinalLogoutPhase : uint8 { None,Preparing,WaitingProof,Detaching,WaitingDrain,Retiring,Blocked };
+    struct ManagedFinalLogout
+    {
+        ManagedFinalLogoutPhase phase=ManagedFinalLogoutPhase::None;
+        std::shared_ptr<Acore::CharacterWriteOrdering::DurableCharacterFence const> fence;
+        uint64 saveId=0,generation=0;
+        std::optional<TransactionFuture> offline;
+        bool removedFromMap=false;
+    };
+    ManagedFinalLogout _managedFinalLogout;
+    bool DetachManagedNativeFinalLogout(bool finalStateAndProducersHeld);
+    bool RetireManagedNativeFinalLogout(uint64 retirementId,bool allLaterWritersDrained);
+    bool CompleteManagedNativeFinalRetirement();
     bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
     bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
     void ProcessQueryCallbacksInternal(bool fromWorldManager);

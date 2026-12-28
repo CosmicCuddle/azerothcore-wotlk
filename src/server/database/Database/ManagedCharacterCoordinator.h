@@ -1696,6 +1696,34 @@ namespace Acore::CharacterWriteOrdering
         friend class ::WorldSession;
         friend struct ManagedChallengeRewardMailFixtureAccess;
 
+        // Exact native final-save delivery before any destructive local
+        // detach. The manager must separately establish producer coverage.
+        bool MatchesNativeFinalSaveReady(DurableCharacterFence const& fence,uint64 saveId,
+            ManagedSessionAttachment const& original,uint32 currentMoney)
+        {
+            auto* e=FindKey(fence.key);
+            return e && e->finalFullSave && !e->sharedSaveFixture && e->state==State::FullSaveReady &&
+                e->session && e->session->Same(original) && e->fence && SameFence(*e->fence,fence) &&
+                e->fullSave && SameFence(e->fullSave->fence,fence) &&
+                e->fullSave->saveId==saveId && e->fullSave->requested==currentMoney &&
+                ManagedFullSaveSql::CompletePayload(*e->fullSave,true) && e->saveDelivery &&
+                _leases.HasFinalSaveHold(Identity(fence),fence.revision,saveId);
+        }
+
+        // Retired is not sufficient by itself: bind the original final
+        // receipt and the exact detached session generation before forget.
+        bool ForgetNativeFinalRetirement(DurableCharacterFence const& settled,uint64 saveId,
+            ManagedSessionAttachment const& detached)
+        {
+            auto* e=FindKey(settled.key);
+            if (!e || e->state!=State::Retired || !e->finalFullSave ||
+                !e->session || !e->session->Same(detached) || !e->fence ||
+                !SameFence(*e->fence,settled) || !e->fullSave || e->fullSave->saveId!=saveId ||
+                !ManagedFullSaveSql::CompletePayload(*e->fullSave,true))
+                return false;
+            return ForgetRetired(settled.key);
+        }
+
         // Native session only: one captured identity and the original
         // serializer's value image, retained with the existing save receipt.
         // No raw SQL predicate or callback is retained across world ticks.

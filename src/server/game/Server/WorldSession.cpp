@@ -888,6 +888,98 @@ void WorldSession::ClearNativeLogoutBuyback(Player& player)
     }
 }
 
+// Same native post-save cleanup. The managed caller has already obtained
+// the exact final-save proof and retains the account until retirement.
+void WorldSession::FinishNativePlayerLogout(bool redirecting,
+    std::optional<TransactionFuture>* managedOffline,bool* managedRemovedFromMap)
+{
+    ///- Leave all channels before player delete...
+    _player->CleanupChannels();
+
+    //! Send update to group and reset stored max enchanting level
+    if (_player->GetGroup())
+    {
+        _player->GetGroup()->SendUpdate();
+        _player->GetGroup()->ResetMaxEnchantingLevel();
+
+        if (_player->GetMap()->IsDungeon() || _player->GetMap()->IsRaidOrHeroicDungeon())
+        {
+            Map::PlayerList const &playerList = _player->GetMap()->GetPlayers();
+            if (playerList.IsEmpty())
+                _player->TeleportToEntryPoint();
+        }
+    }
+
+    if (!redirecting)
+    {
+        //! Broadcast a logout message to the player's friends
+        sSocialMgr->SendFriendStatus(_player, FRIEND_OFFLINE, _player->GetGUID(), true);
+        sSocialMgr->RemovePlayerSocial(_player->GetGUID());
+
+        //! Call script hook before deletion
+        sScriptMgr->OnPlayerLogout(_player);
+    }
+
+    METRIC_EVENT("player_events", "Logout", _player->GetName());
+
+    LOG_INFO("entities.player", "Account: {} (IP: {}) Logout Character:[{}] ({}) Level: {}",
+        GetAccountId(), GetRemoteAddress(), _player->GetName(), _player->GetGUID().ToString(), _player->GetLevel());
+
+    ObjectGuid const playerGuid = _player->GetGUID();
+
+    //! Remove the player from the world
+    // the player may not be in the world when logging out
+    // e.g if he got disconnected during a transfer to another map
+    // calls to GetMap in this case may cause crashes
+    _player->CleanupsBeforeDelete();
+    if (Map* _map = _player->FindMap())
+    {
+        _map->RemovePlayerFromMap(_player, true);
+        _map->AfterPlayerUnlinkFromMap();
+        if (managedRemovedFromMap) *managedRemovedFromMap=true;
+        if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching &&
+            _controlledRelogSave.guid==playerGuid.GetCounter())
+            _controlledRelogSave.removedFromMap=true;
+    }
+
+    SetPlayer(nullptr); // pointer already deleted
+
+    //! Send the 'logout complete' packet to the client
+    //! Client will respond by sending 3x CMSG_CANCEL_TRADE, which we currently dont handle
+    if (!managedOffline)
+    {
+        SendPacket(WorldPackets::Character::LogoutComplete().Write());
+        LOG_DEBUG("network", "SESSION: Sent SMSG_LOGOUT_COMPLETE Message");
+    }
+
+    //! Mark all characters of the account offline, unless a script running several per account handles it instead
+    if (!redirecting && sScriptMgr->OnPlayerCanMarkAccountOffline(playerGuid, GetAccountId()))
+    {
+        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_ACCOUNT_ONLINE);
+        stmt->SetData(0, GetAccountId());
+        if (managedOffline)
+        {
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append(stmt);
+            auto ack=CharacterDatabase.AsyncCommitTransaction(tx);
+            managedOffline->emplace(std::move(ack.m_future));
+        }
+        else if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching &&
+            _controlledRelogSave.guid==playerGuid.GetCounter() &&
+            _controlledRelogSave.account==GetAccountId())
+        {
+            // This is the existing post-cleanup offline write, not a
+            // substitute for the preceding full character save.
+            auto tx=CharacterDatabase.BeginTransaction();
+            tx->Append(stmt);
+            auto ack=CharacterDatabase.AsyncCommitTransaction(tx);
+            _controlledRelogSave.offlineSave.emplace(std::move(ack.m_future));
+        }
+        else
+            CharacterDatabase.Execute(stmt);
+    }
+}
+
 /// %Log the player out
 void WorldSession::LogoutPlayer(bool save, bool redirecting)
 {
@@ -932,80 +1024,7 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
                 _player->SaveToDB(false, true);
         }
 
-        ///- Leave all channels before player delete...
-        _player->CleanupChannels();
-
-        //! Send update to group and reset stored max enchanting level
-        if (_player->GetGroup())
-        {
-            _player->GetGroup()->SendUpdate();
-            _player->GetGroup()->ResetMaxEnchantingLevel();
-
-            if (_player->GetMap()->IsDungeon() || _player->GetMap()->IsRaidOrHeroicDungeon())
-            {
-                Map::PlayerList const &playerList = _player->GetMap()->GetPlayers();
-                if (playerList.IsEmpty())
-                    _player->TeleportToEntryPoint();
-            }
-        }
-
-        if (!redirecting)
-        {
-            //! Broadcast a logout message to the player's friends
-            sSocialMgr->SendFriendStatus(_player, FRIEND_OFFLINE, _player->GetGUID(), true);
-            sSocialMgr->RemovePlayerSocial(_player->GetGUID());
-
-            //! Call script hook before deletion
-            sScriptMgr->OnPlayerLogout(_player);
-        }
-
-        METRIC_EVENT("player_events", "Logout", _player->GetName());
-
-        LOG_INFO("entities.player", "Account: {} (IP: {}) Logout Character:[{}] ({}) Level: {}",
-            GetAccountId(), GetRemoteAddress(), _player->GetName(), _player->GetGUID().ToString(), _player->GetLevel());
-
-        ObjectGuid const playerGuid = _player->GetGUID();
-
-        //! Remove the player from the world
-        // the player may not be in the world when logging out
-        // e.g if he got disconnected during a transfer to another map
-        // calls to GetMap in this case may cause crashes
-        _player->CleanupsBeforeDelete();
-        if (Map* _map = _player->FindMap())
-        {
-            _map->RemovePlayerFromMap(_player, true);
-            _map->AfterPlayerUnlinkFromMap();
-            if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching &&
-                _controlledRelogSave.guid==playerGuid.GetCounter())
-                _controlledRelogSave.removedFromMap=true;
-        }
-
-        SetPlayer(nullptr); // pointer already deleted
-
-        //! Send the 'logout complete' packet to the client
-        //! Client will respond by sending 3x CMSG_CANCEL_TRADE, which we currently dont handle
-        SendPacket(WorldPackets::Character::LogoutComplete().Write());
-        LOG_DEBUG("network", "SESSION: Sent SMSG_LOGOUT_COMPLETE Message");
-
-        //! Mark all characters of the account offline, unless a script running several per account handles it instead
-        if (!redirecting && sScriptMgr->OnPlayerCanMarkAccountOffline(playerGuid, GetAccountId()))
-        {
-            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_ACCOUNT_ONLINE);
-            stmt->SetData(0, GetAccountId());
-            if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching &&
-                _controlledRelogSave.guid==playerGuid.GetCounter() &&
-                _controlledRelogSave.account==GetAccountId())
-            {
-                // This is the existing post-cleanup offline write, not a
-                // substitute for the preceding full character save.
-                auto tx=CharacterDatabase.BeginTransaction();
-                tx->Append(stmt);
-                auto ack=CharacterDatabase.AsyncCommitTransaction(tx);
-                _controlledRelogSave.offlineSave.emplace(std::move(ack.m_future));
-            }
-            else
-                CharacterDatabase.Execute(stmt);
-        }
+        FinishNativePlayerLogout(redirecting,nullptr,nullptr);
     }
 
     m_playerLogout = false;
@@ -3344,6 +3363,7 @@ bool WorldSession::SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering:
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!allProducersHeld || !coordinator || !saveId || !player ||
+        _managedFinalLogout.phase!=ManagedFinalLogoutPhase::None ||
         !PlayerLogout() || !m_playerSave || PlayerLoading() || IsHeadless() ||
         HasControlledRelogSavePending() || !_managedSessionToken ||
         !W::OwnerCallbackContext::Matches(this,player,_altOwnerAttachmentGeneration) ||
@@ -3366,8 +3386,16 @@ bool WorldSession::SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering:
         originalGuid=pet->GetGUID();
         if (!originalPet->Valid() || !originalGuid) return false;
     }
+    // Allocate retained identity before reserving the final lane.
+    auto originalFence=std::make_shared<W::DurableCharacterFence const>(fence);
     auto reserved=coordinator->BeginFinalFullSave(fence,saveId,attachment,true);
     if (!reserved) return false;
+    _managedFinalLogout.fence=std::move(originalFence);
+    _managedFinalLogout.saveId=saveId;
+    _managedFinalLogout.generation=_altOwnerAttachmentGeneration;
+    // Any failure or exception after reservation must retain the original
+    // operation. Never run ordinary LogoutPlayer as a fallback.
+    _managedFinalLogout.phase=ManagedFinalLogoutPhase::Blocked;
     W::ManagedFullSave captured{*reserved,saveId,expectedPersistedMoney,player->GetMoney()};
     captured.currentPet=originalPet;
     captured.currentPetNativeGuid=originalGuid.GetRawValue();
@@ -3391,12 +3419,115 @@ bool WorldSession::SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering:
         (void)player->CaptureAltProgressionObservations(nowBoss,nowQuest);
         return nowBoss==boss && nowQuest==quest;
     };
-    if (originalPet)
-        return coordinator->SubmitFinalFullSaveWithCurrentPet(std::move(captured),
+    bool const submitted=originalPet?
+        coordinator->SubmitFinalFullSaveWithCurrentPet(std::move(captured),
             [&](CharacterDatabaseTransaction const& tx,W::ManagedCurrentPetSaveImage& image)
-            { return prepare(tx,&image); });
-    return coordinator->SubmitFullSave(std::move(captured),
-        [&](CharacterDatabaseTransaction const& tx){ return prepare(tx,nullptr); });
+            { return prepare(tx,&image); }):
+        coordinator->SubmitFullSave(std::move(captured),
+            [&](CharacterDatabaseTransaction const& tx){ return prepare(tx,nullptr); });
+    if (submitted) _managedFinalLogout.phase=ManagedFinalLogoutPhase::WaitingProof;
+    return submitted;
+}
+
+// The manager must retain the actual world/map owner hold while calling
+// this; SQL proof alone cannot authorize native cleanup or hook delivery.
+bool WorldSession::DetachManagedNativeFinalLogout(bool finalStateAndProducersHeld)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto& request=_managedFinalLogout;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!finalStateAndProducersHeld || !coordinator || !request.fence ||
+        request.phase!=ManagedFinalLogoutPhase::WaitingProof || !player ||
+        !PlayerLogout() || !m_playerSave || player->GetPet() ||
+        request.generation!=_altOwnerAttachmentGeneration ||
+        !W::OwnerCallbackContext::Matches(this,player,_altOwnerAttachmentGeneration) ||
+        player->GetSession()!=this || player->GetGUID().GetCounter()!=request.fence->key.guid ||
+        GetAccountId()!=request.fence->key.account || !player->FindMap() ||
+        player->IsBeingTeleportedFar() || player->IsBeingTeleportedNear() ||
+        HasControlledRelogSavePending())
+        return false;
+    W::ManagedSessionAttachment const original{_managedSessionToken,request.generation};
+    if (!coordinator->MatchesNativeFinalSaveReady(*request.fence,request.saveId,original,player->GetMoney()))
+        return false;
+    request.phase=ManagedFinalLogoutPhase::Detaching;
+    try
+    {
+        FinishNativePlayerLogout(false,&request.offline,&request.removedFromMap);
+    }
+    catch (...)
+    {
+        request.phase=ManagedFinalLogoutPhase::Blocked;
+        throw;
+    }
+    request.phase=ManagedFinalLogoutPhase::Blocked;
+    if (GetPlayer() || !request.removedFromMap ||
+        request.generation+1!=_altOwnerAttachmentGeneration ||
+        !request.offline || !request.offline->valid() ||
+        ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(request.fence->key.guid)))
+        return false;
+    m_playerLogout=false;
+    m_playerSave=false;
+    m_playerRecentlyLogout=true;
+    SetLogoutStartTime(0);
+    // No logout-complete packet or retirement yet: later native hook
+    // writes and the original offline transaction must both be drained.
+    request.phase=ManagedFinalLogoutPhase::WaitingDrain;
+    return true;
+}
+
+bool WorldSession::RetireManagedNativeFinalLogout(uint64 retirementId,bool allLaterWritersDrained)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto& request=_managedFinalLogout;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!allLaterWritersDrained || !retirementId || !coordinator || !request.fence ||
+        request.phase!=ManagedFinalLogoutPhase::WaitingDrain || GetPlayer() ||
+        !request.removedFromMap || request.generation+1!=_altOwnerAttachmentGeneration ||
+        !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+        GetAccountId()!=request.fence->key.account ||
+        ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(request.fence->key.guid)))
+        return false;
+    if (!request.offline || !request.offline->valid())
+    { request.phase=ManagedFinalLogoutPhase::Blocked; return false; }
+    if (request.offline->wait_for(std::chrono::seconds(0))!=std::future_status::ready)
+        return false;
+    bool saved=false;
+    try { saved=request.offline->get(); } catch (...) { }
+    request.offline.reset();
+    request.phase=ManagedFinalLogoutPhase::Blocked;
+    if (!saved) return false;
+    W::ManagedSessionAttachment const detached{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->ConfirmFinalFullSaveDetached(*request.fence,request.saveId,detached,true))
+        return false;
+    auto settled=*request.fence;
+    ++settled.revision;
+    if (!coordinator->BeginFinalFullSaveRetirement(settled,request.saveId,retirementId,detached,true))
+        return false;
+    request.phase=ManagedFinalLogoutPhase::Retiring;
+    return true;
+}
+
+bool WorldSession::CompleteManagedNativeFinalRetirement()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto& request=_managedFinalLogout;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!coordinator || !request.fence || request.phase!=ManagedFinalLogoutPhase::Retiring ||
+        GetPlayer() || request.generation+1!=_altOwnerAttachmentGeneration ||
+        !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+        GetAccountId()!=request.fence->key.account ||
+        ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(request.fence->key.guid)))
+        return false;
+    auto settled=*request.fence;
+    ++settled.revision;
+    W::ManagedSessionAttachment const detached{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->ForgetNativeFinalRetirement(settled,request.saveId,detached))
+        return false;
+    request={};
+    SendPacket(WorldPackets::Character::LogoutComplete().Write());
+    LOG_DEBUG("network","SESSION: Sent verified managed logout complete");
+    return true;
 }
 
 bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
