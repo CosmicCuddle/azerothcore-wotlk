@@ -4248,6 +4248,108 @@ bool WorldSession::RetireManagedNativeFinalLogout(uint64 retirementId,bool allLa
 // Drive the actual final-save state machine from the real manager
 // before ordinary socket handling or deletion. No phase manufactures
 // the independently commissioned producer hold; no legacy fallback.
+// Normal full-save requests are coalesced before preparation, never
+// after a failed/uncertain submission. The original attempt remains
+// retained until the exact existing coordinator confirms completion.
+bool WorldSession::PollManagedNativeAutosave(bool offline)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using State=W::ManagedCharacterCoordinator::State;
+    using Coverage=WorldSessionMgr::NativeAutosaveCoveragePhase;
+    auto& request=_managedNativeAutosave;
+    auto* manager=sWorldSessionMgr;
+    auto* owner=manager->GetManagedCharacterCoordinator();
+    auto coverage=manager->_nativeAutosaveCoverage;
+    auto* player=GetPlayer();
+    auto key=_managedNativeAdmissionKey;
+    if (request.phase==ManagedNativeAutosavePhase::Blocked) return true;
+    if (request.phase==ManagedNativeAutosavePhase::WaitingProof)
+    {
+        // The manager retains this original session even on disconnect.
+        // Missing coverage or a changed attachment is NOT a new attempt.
+        if (!owner || !coverage || !player || !key || !request.fence ||
+            request.generation!=_altOwnerAttachmentGeneration ||
+            key->guid!=request.fence->key.guid || key->account!=request.fence->key.account ||
+            key->token!=request.fence->key.token)
+        { request.phase=ManagedNativeAutosavePhase::Blocked; return true; }
+        W::OwnerCallbackContext::Scope scope(this,player,_altOwnerAttachmentGeneration);
+        auto state=owner->Status(key->guid);
+        if (!state || *state==State::Blocked)
+        { request.phase=ManagedNativeAutosavePhase::Blocked; return true; }
+        if (*state!=State::FullSaveReady) return true;
+        if (!MatchesManagedCharacterAttachment(*owner,*request.fence,player) ||
+            !coverage(*this,*request.fence,Coverage::Reconcile) || manager->_nativeAutosaveCoverage!=coverage)
+        { request.phase=ManagedNativeAutosavePhase::Blocked; return true; }
+        try
+        {
+            bool complete=request.currentPet?
+                CompleteManagedFullSaveWithCurrentPet(*request.fence,request.saveId,true):
+                CompleteManagedFullSave(*request.fence,request.saveId,true);
+            if (!complete)
+            { request.phase=ManagedNativeAutosavePhase::Blocked; return true; }
+        }
+        catch (...)
+        {
+            request.phase=ManagedNativeAutosavePhase::Blocked;
+            LOG_ERROR("server","Managed autosave reconciliation retained for account {}",GetAccountId());
+            return true;
+        }
+        request={};
+        // Never clear a newer intent here; a request published while the
+        // original attempt was pending remains for the next safe save.
+        return false;
+    }
+    if (!_managedNativeAutosaveRequested.load() || offline || IsSocketClosed() || IsKicked() ||
+        _managedNativeLogoutRequested.load() || !HasManagedNativeLifecycle() ||
+        _managedNativeAdmissionPhase!=ManagedNativeAdmissionPhase::Attached ||
+        !owner || !coverage || !player || !key || !player->IsInWorld() || PlayerLoading() || IsLoggingOut() ||
+        HasControlledRelogSavePending() || HasManagedIpPurchasePending() ||
+        _pendingChallengeHardcoreDeath || _pendingChallengeSemiPenalty || _pendingChallengeRewardBatch ||
+        _pendingChallengeRewardMail || _pendingChallengeRewardItem || _heldChallengeRewardCreation ||
+        _heldChallengeRewardCreationItem || _completedChallengeRewardMail ||
+        _submittedManagedReferenceChange || _preparedManagedReferenceChange ||
+        player->IsBeingTeleportedNear() || player->IsBeingTeleportedFar())
+        return false;
+    W::OwnerCallbackContext::Scope scope(this,player,_altOwnerAttachmentGeneration);
+    auto fence=owner->ReadAttachedFence(key->guid,key->account,{_managedSessionToken,_altOwnerAttachmentGeneration});
+    if (!fence || fence->key.token!=key->token || !MatchesManagedCharacterAttachment(*owner,*fence,player) ||
+        !owner->MatchesAttachedFence(*fence) || !coverage(*this,*fence,Coverage::Prepare) ||
+        manager->_nativeAutosaveCoverage!=coverage)
+        return false;
+    auto money=CharacterDatabase.Query(
+        "SELECT money FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL AND {}",
+        key->guid,key->account,W::ManagedCharacterAdmissionSql::Current(*fence));
+    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+    if (!money || money->GetRowCount()!=1 || money->GetFieldCount()!=1 || money->Fetch()[0].IsNull() ||
+        !ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull())
+        return false;
+    auto saveId=ids->Fetch()[0].Get<uint64>();
+    if (!saveId || !MatchesManagedCharacterAttachment(*owner,*fence,player) ||
+        !owner->MatchesAttachedFence(*fence) || !coverage(*this,*fence,Coverage::Prepare) ||
+        manager->_nativeAutosaveCoverage!=coverage)
+        return false;
+    auto original=std::make_shared<W::DurableCharacterFence const>(*fence);
+    if (!_managedNativeAutosaveRequested.exchange(false)) return false;
+    request.fence=std::move(original);
+    request.saveId=saveId;
+    request.generation=_altOwnerAttachmentGeneration;
+    request.currentPet=player->GetPet()!=nullptr;
+    request.phase=ManagedNativeAutosavePhase::Blocked; // conservative on any refusal/exception
+    try
+    {
+        auto persisted=money->Fetch()[0].Get<uint32>();
+        bool submitted=request.currentPet?
+            SubmitManagedFullSaveWithCurrentPet(*request.fence,saveId,persisted,true):
+            SubmitManagedFullSave(*request.fence,saveId,persisted,true);
+        if (submitted) request.phase=ManagedNativeAutosavePhase::WaitingProof;
+    }
+    catch (...)
+    {
+        LOG_ERROR("server","Managed autosave preparation retained for account {}",GetAccountId());
+    }
+    return true;
+}
+
 void WorldSession::PollManagedNativeFinalLogout()
 {
     namespace W=Acore::CharacterWriteOrdering;
@@ -4261,6 +4363,7 @@ void WorldSession::PollManagedNativeFinalLogout()
     auto key=_managedNativeAdmissionKey;
     if (!owner || !coverage || !key || !HasManagedNativeLifecycle() ||
         _managedNativeAdmissionPhase!=ManagedNativeAdmissionPhase::Attached ||
+        _managedNativeAutosave.phase!=ManagedNativeAutosavePhase::None ||
         !_managedNativeLogoutRequested.load()) return;
     W::OwnerCallbackContext::Scope scope(this,player,_altOwnerAttachmentGeneration);
     if (request.phase==ManagedFinalLogoutPhase::None)
@@ -4383,6 +4486,7 @@ bool WorldSession::CompleteManagedNativeFinalRetirement()
     _managedNativeAdmissionHolder.reset();
     _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::None;
     _managedNativeLogoutRequested=false;
+    _managedNativeAutosaveRequested.store(false);
     _managedNativeLifecycleRetained.store(false);
     SendPacket(WorldPackets::Character::LogoutComplete().Write());
     LOG_DEBUG("network","SESSION: Sent verified managed logout complete");

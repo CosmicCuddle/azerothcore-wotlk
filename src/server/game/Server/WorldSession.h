@@ -1514,6 +1514,20 @@ private:
     std::shared_ptr<Acore::CharacterWriteOrdering::DurableClaimKey const> _managedNativeAdmissionKey;
     std::atomic<bool> _managedNativeLifecycleRetained{false};
     std::atomic<bool> _managedNativeLogoutRequested{false};
+    // Map/packet callers publish intent only; the world manager owns the
+    // original immutable attempt and all SQL/serializer transitions.
+    std::atomic<bool> _managedNativeAutosaveRequested{false};
+    enum class ManagedNativeAutosavePhase : uint8 { None, WaitingProof, Blocked };
+    struct ManagedNativeAutosave
+    {
+        ManagedNativeAutosavePhase phase=ManagedNativeAutosavePhase::None;
+        std::shared_ptr<Acore::CharacterWriteOrdering::DurableCharacterFence const> fence;
+        uint64 saveId=0,generation=0;
+        bool currentPet=false;
+    };
+    ManagedNativeAutosave _managedNativeAutosave;
+    void RequestManagedNativeAutosave() { _managedNativeAutosaveRequested.store(true); }
+    bool PollManagedNativeAutosave(bool offline=false);
     void PollManagedNativeFinalLogout();
     bool HasManagedNativeLifecycle() const { return _managedNativeLifecycleRetained.load(); }
     bool StageManagedNativeAdmission(std::shared_ptr<LoginQueryHolder> holder);

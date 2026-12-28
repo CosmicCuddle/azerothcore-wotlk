@@ -193,7 +193,8 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
         // A retained native final-save operation cannot fall into the
         // ordinary disconnect/replacement/delete path. Only the exact
         // verified retirement may release this retention.
-        if (pSession->RetainManagedFinalLogoutForManager() ||
+        if (pSession->PollManagedNativeAutosave() ||
+            pSession->RetainManagedFinalLogoutForManager() ||
             pSession->RetainManagedNativeLifecycleForManager())
             continue;
         WorldSessionFilter updater(pSession);
@@ -261,7 +262,8 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
         next = itr;
         ++next;
         WorldSession* pSession = itr->second;
-        if (pSession->RetainManagedFinalLogoutForManager() ||
+        if (pSession->PollManagedNativeAutosave(true) ||
+            pSession->RetainManagedFinalLogoutForManager() ||
             pSession->RetainManagedNativeLifecycleForManager(true))
             continue;
         // A session with a logout already running leaves when that countdown ends, so closing the client early

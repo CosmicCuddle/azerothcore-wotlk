@@ -326,7 +326,8 @@ void Player::Update(uint32 p_time)
         {
             // m_nextSave reset in SaveToDB call
             SaveToDB(false, false);
-            LOG_DEBUG("entities.player", "Player::Update: Player '{}' ({}) saved", GetName(), GetGUID().ToString());
+            if (!GetSession()->HasManagedNativeLifecycle())
+                LOG_DEBUG("entities.player", "Player::Update: Player '{}' ({}) saved", GetName(), GetGUID().ToString());
         }
         else
         {
@@ -2707,6 +2708,14 @@ void Player::UpdateAdditionalSaves(uint32 p_time)
     if (m_additionalSaveTimer > p_time)
     {
         m_additionalSaveTimer -= p_time;
+        return;
+    }
+
+    if (GetSession()->HasManagedNativeLifecycle())
+    {
+        // Keep the complete dirty intent until verified managed save
+        // reconciliation. Do not run legacy partial serializers.
+        GetSession()->RequestManagedNativeAutosave();
         return;
     }
 

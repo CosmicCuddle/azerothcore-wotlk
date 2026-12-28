@@ -7348,6 +7348,15 @@ bool Player::_LoadHomeBind(PreparedQueryResult result)
 
 void Player::SaveToDB(bool create, bool logout)
 {
+    // Standalone nonfinal saves only. Caller-owned composite and legacy
+    // final transactions require their own reviewed migration.
+    if (!create && !logout && GetSession() && GetSession()->HasManagedNativeLifecycle())
+    {
+        GetSession()->RequestManagedNativeAutosave();
+        // Schedule the next periodic request; this is not save completion.
+        m_nextSave=sWorld->getIntConfig(CONFIG_INTERVAL_SAVE);
+        return;
+    }
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
 
     SaveToDB(trans, create, logout);
