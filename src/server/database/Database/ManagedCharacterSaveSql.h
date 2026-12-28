@@ -220,7 +220,7 @@ namespace Acore::CharacterWriteOrdering
                 " AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={} AND e.guid={}"
                 " AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {}",
                 k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,
-                ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture),
+                ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || bool(s.currentPet)),
                 ManagedCharacterSaveSql::ExactMoney(money,s.before)+
                     (s.currentPet?" AND "+s.currentPet->ExistingOwnerAndSlots():std::string{})));
             // Must immediately follow the CAS. Journal and payload are in
@@ -257,7 +257,7 @@ namespace Acore::CharacterWriteOrdering
             append("ip_alt_observed_quest",s.questObservation);
             // NULL forces rollback if owner, purchase slot, gold or supplied evidence differs.
             tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND ok=0",
-                ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave)+" AND "+
+                ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave || bool(s.currentPet))+" AND "+
                     ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+PetRows(s)+
                     (finalSave?" AND "+Offline(s):std::string{}),s.saveId));
         }
@@ -277,7 +277,7 @@ namespace Acore::CharacterWriteOrdering
             if (!CompletePayload(s,finalSave)) throw std::invalid_argument("invalid full save proof");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             return Receipt(s)+" AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
-                " AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave)+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
+                " AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave || bool(s.currentPet))+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
                 " AND "+ObservationRows(s)+PetRows(s)+(finalSave?" AND "+Offline(s):std::string{});
         }
         static QueryCallback ReadProof(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
