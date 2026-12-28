@@ -1382,6 +1382,9 @@ private:
     void HandlePlayerLoginFromDBInternal(LoginQueryHolder const& holder,
         Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* managedOwner,
         Acore::CharacterWriteOrdering::DurableClaimKey const* managedKey);
+    // Legacy login calls this at its original tail; managed login only
+    // after the coordinator confirms the original attached owner.
+    void FinishPlayerLoginNotifications(Player* player);
     // Non-owning stack context, scoped to the exact consumed native
     // LoadFromDB call. Never retained after loading or used for delivery.
     struct ManagedPersistentAdmissionObservation

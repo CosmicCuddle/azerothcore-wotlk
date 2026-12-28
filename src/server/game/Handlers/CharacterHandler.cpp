@@ -1382,6 +1382,16 @@ void WorldSession::HandlePlayerLoginFromDBInternal(LoginQueryHolder const& holde
         }
     }
 
+    // The managed continuation owns the final login notifications.
+    // Running these module callbacks here would expose a Player whose
+    // durable attachment has not yet been confirmed. Legacy delivery
+    // retains the original position and ordering of all notifications.
+    if (!exactManagedDelivery)
+        FinishPlayerLoginNotifications(pCurrChar);
+}
+
+void WorldSession::FinishPlayerLoginNotifications(Player* pCurrChar)
+{
     sScriptMgr->OnPlayerLogin(pCurrChar);
 
     if (pCurrChar->HasAtLoginFlag(AT_LOGIN_FIRST))

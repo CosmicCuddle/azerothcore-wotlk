@@ -1929,7 +1929,15 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
     // genuine admission authority. Its default is false; neither startup
     // snapshot success nor ordinary login proves it.
     _managedReferenceWriterCoverage.store(exclusiveReferenceWritersVerified);
-    return true;
+
+    // SetPlayer during hydration advanced the attachment generation.
+    // The outer owner callback still describes the original empty
+    // session, so bind a nested scope only after ConfirmAttachment.
+    // This is not new writer coverage or an exemption from ordinary
+    // session/teleport/ownership checks in subsequent operations.
+    W::OwnerCallbackContext::Scope attachedScope(this,player,_altOwnerAttachmentGeneration);
+    FinishPlayerLoginNotifications(player);
+    return GetPlayer()==player && !IsKicked() && !IsSocketClosed();
 }
 
 bool WorldSession::MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
