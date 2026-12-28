@@ -16,6 +16,7 @@
  */
 
 #include "Item.h"
+#include "Bag.h"
 #include "Common.h"
 #include "DatabaseEnv.h"
 #include "GameTime.h"
@@ -334,6 +335,48 @@ void Item::UpdateDuration(Player* owner, uint32 diff)
     SetState(ITEM_CHANGED, owner);                          // save new time in database
 }
 
+CharacterDatabasePreparedStatement* Item::BuildItemRow(CharacterDatabaseStatements statement) const
+{
+    uint8 index = 0;
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(statement);
+    stmt->SetData(  index, GetEntry());
+    stmt->SetData(++index, GetOwnerGUID().GetRawValue());
+    stmt->SetData(++index, GetGuidValue(ITEM_FIELD_CREATOR).GetCounter());
+    stmt->SetData(++index, GetGuidValue(ITEM_FIELD_GIFTCREATOR).GetCounter());
+    stmt->SetData(++index, GetCount());
+    stmt->SetData(++index, GetUInt32Value(ITEM_FIELD_DURATION));
+
+    std::ostringstream ssSpells;
+    for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
+        ssSpells << GetSpellCharges(i) << ' ';
+    stmt->SetData(++index, ssSpells.str());
+
+    stmt->SetData(++index, GetUInt32Value(ITEM_FIELD_FLAGS));
+
+    stmt->SetData(++index, GetEnchantmentsString());
+
+    stmt->SetData (++index, GetItemRandomPropertyId());
+    stmt->SetData(++index, GetUInt32Value(ITEM_FIELD_DURABILITY));
+    stmt->SetData(++index, GetUInt32Value(ITEM_FIELD_CREATE_PLAYED_TIME));
+    stmt->SetData(++index, m_text);
+    stmt->SetData(++index, GetGUID().GetCounter());
+    return stmt;
+}
+
+bool Item::AppendNewManagedRewardRow(CharacterDatabaseTransaction const& trans) const
+{
+    // The original owner adapter must create and hold an unpublished
+    // item, not pass a live inventory/mail item or an update-queue entry.
+    if (!trans || uState!=ITEM_NEW || !GetGUID().GetCounter() ||
+        !GetOwnerGUID().IsPlayer() || !GetOwnerGUID().GetCounter() ||
+        !GetTemplate() || !GetCount() || GetCount()>GetTemplate()->GetMaxStackSize() ||
+        IsInWorld() || IsInUpdateQueue() || IsInBag() || IsInTrade() || IsWrapped() ||
+        (IsBag() && !ToBag()->IsEmpty()))
+        return false;
+    trans->Append(BuildItemRow(CHAR_INS_MANAGED_REWARD_ITEM));
+    return true;
+}
+
 void Item::SaveToDB(CharacterDatabaseTransaction trans)
 {
     bool isInTransaction = static_cast<bool>(trans);
@@ -346,29 +389,7 @@ void Item::SaveToDB(CharacterDatabaseTransaction trans)
         case ITEM_NEW:
         case ITEM_CHANGED:
             {
-                uint8 index = 0;
-                CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(uState == ITEM_NEW ? CHAR_REP_ITEM_INSTANCE : CHAR_UPD_ITEM_INSTANCE);
-                stmt->SetData(  index, GetEntry());
-                stmt->SetData(++index, GetOwnerGUID().GetRawValue());
-                stmt->SetData(++index, GetGuidValue(ITEM_FIELD_CREATOR).GetCounter());
-                stmt->SetData(++index, GetGuidValue(ITEM_FIELD_GIFTCREATOR).GetCounter());
-                stmt->SetData(++index, GetCount());
-                stmt->SetData(++index, GetUInt32Value(ITEM_FIELD_DURATION));
-
-                std::ostringstream ssSpells;
-                for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
-                    ssSpells << GetSpellCharges(i) << ' ';
-                stmt->SetData(++index, ssSpells.str());
-
-                stmt->SetData(++index, GetUInt32Value(ITEM_FIELD_FLAGS));
-
-                stmt->SetData(++index, GetEnchantmentsString());
-
-                stmt->SetData (++index, GetItemRandomPropertyId());
-                stmt->SetData(++index, GetUInt32Value(ITEM_FIELD_DURABILITY));
-                stmt->SetData(++index, GetUInt32Value(ITEM_FIELD_CREATE_PLAYED_TIME));
-                stmt->SetData(++index, m_text);
-                stmt->SetData(++index, guid);
+                CharacterDatabasePreparedStatement* stmt = BuildItemRow(uState == ITEM_NEW ? CHAR_REP_ITEM_INSTANCE : CHAR_UPD_ITEM_INSTANCE);
 
                 trans->Append(stmt);
 

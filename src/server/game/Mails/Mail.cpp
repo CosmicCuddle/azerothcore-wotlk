@@ -30,6 +30,7 @@
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "World.h"
+#include <limits>
 
 MailSender::MailSender(Object* sender, MailStationery stationery) : m_stationery(stationery)
 {
@@ -184,6 +185,63 @@ void MailDraft::SendReturnToSender(uint32 /*sender_acc*/, ObjectGuid::LowType se
     SendMailTo(trans, MailReceiver(receiver, receiver_guid), MailSender(MAIL_NORMAL, sender_guid), MAIL_CHECK_MASK_RETURNED, 0);
 }
 
+// SQL construction is separate from mailbox publication. The ordinary
+// SendMailTo path still calls this at its original position.
+void MailDraft::AppendMailRows(CharacterDatabaseTransaction const& trans, MailReceiver const& receiver,
+    MailSender const& sender, MailCheckMask checked, uint32 mailId, time_t deliverTime, time_t expireTime) const
+{
+    uint8 index = 0;
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_MAIL);
+    stmt->SetData(  index, mailId);
+    stmt->SetData(++index, uint8(sender.GetMailMessageType()));
+    stmt->SetData(++index, int8(sender.GetStationery()));
+    stmt->SetData(++index, GetMailTemplateId());
+    stmt->SetData(++index, sender.GetSenderId());
+    stmt->SetData(++index, receiver.GetPlayerGUIDLow());
+    stmt->SetData(++index, GetSubject());
+    stmt->SetData(++index, GetBody());
+    stmt->SetData(++index, !m_items.empty());
+    stmt->SetData(++index, uint32(expireTime));
+    stmt->SetData(++index, uint32(deliverTime));
+    stmt->SetData(++index, m_money);
+    stmt->SetData(++index, m_COD);
+    stmt->SetData(++index, uint8(checked));
+    trans->Append(stmt);
+
+    for (MailItemMap::const_iterator mailItemIter = m_items.begin(); mailItemIter != m_items.end(); ++mailItemIter)
+    {
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_MAIL_ITEM);
+        stmt->SetData(0, mailId);
+        stmt->SetData(1, mailItemIter->second->GetGUID().GetCounter());
+        stmt->SetData(2, receiver.GetPlayerGUIDLow());
+        trans->Append(stmt);
+    }
+}
+
+bool MailDraft::AppendManagedChallengeRewardRows(CharacterDatabaseTransaction const& trans, ObjectGuid receiver,
+    ObjectGuid::LowType itemGuid, uint32 entry, uint32 count, uint32 mailId,
+    time_t deliverTime, time_t expireTime) const
+{
+    // Fixed existing Challenge reward mail. No templates, COD, money,
+    // arbitrary attachments or hooks run in this append-only boundary.
+    // A hook-mutated/suppressed reward must not be committed by the caller.
+    if (!trans || !receiver.IsPlayer() || !receiver.GetCounter() || !itemGuid || !entry || !count ||
+        !mailId || deliverTime<=0 || expireTime<=deliverTime ||
+        static_cast<uint64>(expireTime)>std::numeric_limits<uint32>::max() ||
+        m_mailTemplateId || m_mailTemplateItemsNeed || m_money || m_COD ||
+        m_subject!="Challenge milestone reward" || m_body!="Your earned challenge reward." ||
+        m_items.size()!=1)
+        return false;
+    auto const* item=m_items.begin()->second;
+    if (!item || item->GetGUID()!=m_items.begin()->first || item->GetGUID().GetCounter()!=itemGuid ||
+        item->GetEntry()!=entry || item->GetCount()!=count || item->GetOwnerGUID()!=receiver ||
+        !item->AppendNewManagedRewardRow(trans))
+        return false;
+    AppendMailRows(trans,MailReceiver(receiver.GetCounter()),MailSender(uint32(34337)),
+        MAIL_CHECK_MASK_COPIED,mailId,deliverTime,expireTime);
+    return true; // rows staged only; no commit or client notification
+}
+
 void MailDraft::SendMailTo(CharacterDatabaseTransaction trans, MailReceiver const& receiver, MailSender const& sender, MailCheckMask checked, uint32 deliver_delay, uint32 custom_expiration, bool deleteMailItemsFromDB, bool sendMail)
 {
     sScriptMgr->OnBeforeMailDraftSendMailTo(this, receiver, sender, checked, deliver_delay, custom_expiration, deleteMailItemsFromDB, sendMail);
@@ -231,33 +289,7 @@ void MailDraft::SendMailTo(CharacterDatabaseTransaction trans, MailReceiver cons
 
     time_t expire_time = deliver_time + expire_delay;
 
-    // Add to DB
-    uint8 index = 0;
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_MAIL);
-    stmt->SetData(  index, mailId);
-    stmt->SetData(++index, uint8(sender.GetMailMessageType()));
-    stmt->SetData(++index, int8(sender.GetStationery()));
-    stmt->SetData(++index, GetMailTemplateId());
-    stmt->SetData(++index, sender.GetSenderId());
-    stmt->SetData(++index, receiver.GetPlayerGUIDLow());
-    stmt->SetData(++index, GetSubject());
-    stmt->SetData(++index, GetBody());
-    stmt->SetData(++index, !m_items.empty());
-    stmt->SetData(++index, uint32(expire_time));
-    stmt->SetData(++index, uint32(deliver_time));
-    stmt->SetData(++index, m_money);
-    stmt->SetData(++index, m_COD);
-    stmt->SetData(++index, uint8(checked));
-    trans->Append(stmt);
-
-    for (MailItemMap::const_iterator mailItemIter = m_items.begin(); mailItemIter != m_items.end(); ++mailItemIter)
-    {
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_MAIL_ITEM);
-        stmt->SetData(0, mailId);
-        stmt->SetData(1, mailItemIter->second->GetGUID().GetCounter());
-        stmt->SetData(2, receiver.GetPlayerGUIDLow());
-        trans->Append(stmt);
-    }
+    AppendMailRows(trans, receiver, sender, checked, mailId, deliver_time, expire_time);
 
     sMailMgr->OnMailSent(receiver.GetPlayerGUIDLow());
 

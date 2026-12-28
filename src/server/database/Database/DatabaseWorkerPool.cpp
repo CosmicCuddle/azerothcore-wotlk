@@ -81,6 +81,7 @@ namespace
             {CHAR_INS_ALT_UNPAID_RECEIPT, 0},
             {CHAR_DEL_CHAR_SETTINGS, 0},
             {CHAR_UPD_CHAR_ACCOUNT_GUARDED, 1},
+            {CHAR_INS_MANAGED_REWARD_ITEM, 1}, // new reward row is owner-keyed, not fence-neutral
         };
         return table;
     }

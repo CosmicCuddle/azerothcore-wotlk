@@ -366,6 +366,12 @@ public:
 
     std::string GetDebugInfo() const override;
 private:
+    friend class MailDraft;
+    CharacterDatabasePreparedStatement* BuildItemRow(CharacterDatabaseStatements statement) const;
+    // Insert a detached fresh reward only. Never consume the Item's
+    // dirty state, overwrite an existing GUID, or commit independently.
+    bool AppendNewManagedRewardRow(CharacterDatabaseTransaction const& trans) const;
+
     std::string m_text;
     uint8 m_slot;
     Bag* m_container;

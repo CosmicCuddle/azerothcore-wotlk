@@ -144,6 +144,16 @@ public:                                                 // finishers
 private:
     void deleteIncludedItems(CharacterDatabaseTransaction trans, bool inDB = false);
     void prepareItems(Player* receiver, CharacterDatabaseTransaction trans);                // called from SendMailTo for generate mailTemplateBase items
+    void AppendMailRows(CharacterDatabaseTransaction const& trans, MailReceiver const& receiver,
+        MailSender const& sender, MailCheckMask checked, uint32 mailId, time_t deliverTime, time_t expireTime) const;
+
+    // Only the future managed owner adapter may stage this fixed reward
+    // payload after hook decisions, lane reservation and original identity
+    // capture. Appending is not committing, acknowledging or publishing.
+    friend class WorldSession;
+    bool AppendManagedChallengeRewardRows(CharacterDatabaseTransaction const& trans, ObjectGuid receiver,
+        ObjectGuid::LowType itemGuid, uint32 entry, uint32 count, uint32 mailId,
+        time_t deliverTime, time_t expireTime) const;
 
     uint16      m_mailTemplateId;
     bool        m_mailTemplateItemsNeed;
