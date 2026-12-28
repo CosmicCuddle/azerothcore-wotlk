@@ -545,12 +545,18 @@ namespace Acore::CharacterWriteOrdering::Fence
             return it == _entries.end() ? QuarantineReason::None : it->second.quarantine;
         }
 
-        // True while a raw write would taint or quarantine a purchase.
+        // Legacy synchronous raw-mutation helpers consult this veto
+        // under the pool publication gate. Their DML is not attributable
+        // to a native ordered lane, even with a valid legacy load token.
+        // Conservatively defer while ANY native owner is retained.
+        // Keep RawSensitiveEntry/ApplyRawLocked unchanged: native ordered
+        // publications still use the separate original-owner validation.
+        // This veto is not coverage of arbitrary raw or mixed producers.
         [[nodiscard]] bool RawSensitive() const
         {
             std::lock_guard<std::mutex> lock(_mutex);
             return std::any_of(_entries.begin(), _entries.end(),
-                [](auto const& kv) { return RawSensitiveEntry(kv.second); });
+                [](auto const& kv) { return kv.second.nativeExclusive || RawSensitiveEntry(kv.second); });
         }
 
         // Decide one publication atomically. Keyed refusals refuse the whole

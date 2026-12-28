@@ -484,10 +484,12 @@ namespace
         auto a=r.AdmitLoad(G);
         auto other=r.AdmitLoad(H);
         assert(a.Allowed() && other.Allowed());
+        assert(!r.RawSensitive());
         assert(!r.BeginNativeOwnership({G,a.token.epoch+1}));
         assert(r.BeginNativeOwnership(a.token));
         assert(!r.BeginNativeOwnership(a.token));
         assert(r.BlocksAdmission(G));
+        assert(r.RawSensitive()); // legacy synchronous raw writer must defer
         assert(r.ReleaseLoad(a.token)==ReleaseResult::Stale);
         assert(r.OwnsLoad(a.token));
         assert(r.CheckPublication({Keyed(G)}, {a.token},a.token).allowed);
@@ -497,10 +499,22 @@ namespace
         assert(r.EndNativeOwnership(a.token));
         assert(!r.EndNativeOwnership(a.token));
         assert(!r.OwnsLoad(a.token));
+        assert(!r.RawSensitive()); // sticky classification alone is not an active owner
         auto next=r.AdmitLoad(G);
         assert(next.Allowed() && next.token.epoch!=a.token.epoch);
         assert(r.CheckPublication({Keyed(G)}, {next.token}).allowed);
         assert(r.ReleaseLoad(next.token)==ReleaseResult::Released);
+
+        Registry multiple;
+        auto first=multiple.AdmitLoad(G);
+        auto second=multiple.AdmitLoad(H);
+        assert(first.Allowed() && second.Allowed());
+        assert(multiple.BeginNativeOwnership(first.token) && multiple.BeginNativeOwnership(second.token));
+        assert(multiple.RawSensitive());
+        assert(multiple.EndNativeOwnership(first.token));
+        assert(multiple.RawSensitive()); // cannot borrow another owner's retirement
+        assert(multiple.EndNativeOwnership(second.token));
+        assert(!multiple.RawSensitive());
 
         Registry retired;
         auto old=retired.AdmitLoad(G);
@@ -527,6 +541,7 @@ namespace
             auto publication=held.CheckPublication(elements,kind==0?std::vector<Token>{}:std::vector<Token>{original.token},owner);
             assert(!publication.allowed && publication.refusedKeyed);
             assert(held.IsQuarantined(G));
+            assert(held.RawSensitive()); // quarantine does not lift the native veto
             assert(!held.EndNativeOwnership(original.token));
             assert(held.ReleaseLoad(original.token)==ReleaseResult::Stale);
             assert(!held.CheckPublication({Keyed(G)},{original.token},original.token).allowed);
