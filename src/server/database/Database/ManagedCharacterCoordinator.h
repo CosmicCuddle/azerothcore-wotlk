@@ -82,6 +82,13 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Only the original owner thread may certify an empty local lane.
+        // This does not prove durable crash recovery or cross-process exclusion.
+        bool HasNoRetainedEntries() const
+        {
+            return OnOwner() && !_pumping && _entries.empty();
+        }
+
         std::optional<State> Status(uint32 guid) const
         {
             auto const* e=Find(guid);

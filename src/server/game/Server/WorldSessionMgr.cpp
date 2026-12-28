@@ -27,6 +27,8 @@
 #include "World.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
+#include <chrono>
+#include <thread>
 
 namespace
 {
@@ -324,6 +326,45 @@ void WorldSessionMgr::KickAll()
     // pussywizard: kick offline sessions
     for (SessionMap::const_iterator itr = _offlineSessions.begin(); itr != _offlineSessions.end(); ++itr)
         itr->second->KickPlayer("KickAll offline sessions");
+}
+
+// Shutdown-only continuation. Do not accept logins, execute arbitrary
+// packet/query callbacks, recreate claims or replay uncertain purchases.
+bool WorldSessionMgr::DrainManagedShutdown()
+{
+    WorldSessionUpdateScope managedScope(this);
+    auto retained=[this]()
+    {
+        for (auto const* sessions : {&_sessions,&_offlineSessions})
+            for (auto const& [account,session] : *sessions)
+            {
+                (void)account;
+                if (session && session->HasManagedNativeLifecycle()) return true;
+            }
+        return false;
+    };
+    if (!_managedCharacterCoordinator) return !retained();
+    auto const deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    do
+    {
+        if (!_managedCharacterCoordinator->Pump()) return false;
+        for (auto const* sessions : {&_sessions,&_offlineSessions})
+            for (auto const& [account,session] : *sessions)
+            {
+                (void)account;
+                if (!session || !session->HasManagedNativeLifecycle()) continue;
+                // Cancel only unsubmitted admission through its existing
+                // disconnected-owner check. Retained claims remain held.
+                if (session->PollManagedNativeAutosave(true)) continue;
+                if (session->RetainManagedFinalLogoutForManager()) continue;
+                (void)session->RetainManagedNativeLifecycleForManager(true);
+            }
+        if (!retained() && _managedCharacterCoordinator->HasNoRetainedEntries())
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now()<deadline);
+    LOG_ERROR("server.worldserver","Managed shutdown drain expired with retained ownership; stopped-realm recovery required");
+    return false;
 }
 
 /// Kick (and save) all players with security level less `sec`

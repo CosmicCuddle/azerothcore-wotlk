@@ -30,6 +30,7 @@
 #include "Config.h"
 #include "Creature.h"
 #include <limits>
+#include <cstdlib>
 #include "AccountMgr.h"
 #include "BattlegroundMgr.h"
 #include "BanMgr.h"
@@ -182,6 +183,14 @@ WorldSession::WorldSession(uint32 id, std::string&& name, uint32 accountFlags, s
 /// WorldSession destructor
 WorldSession::~WorldSession()
 {
+    // Destruction cannot safely defer a native logout: the original
+    // Player/session must outlive its retained operation. This invariant
+    // is never a normal shutdown mechanism or a recovery executor.
+    if (HasManagedNativeLifecycle())
+    {
+        LOG_FATAL("server.worldserver","Refusing destruction of retained managed character session");
+        std::_Exit(EXIT_FAILURE);
+    }
     if (!_headless)
         LoginDatabase.Execute("UPDATE account SET totaltime = {} WHERE id = {}", GetTotalTime(), GetAccountId());
 
@@ -984,6 +993,14 @@ void WorldSession::FinishNativePlayerLogout(bool redirecting,
 /// %Log the player out
 void WorldSession::LogoutPlayer(bool save, bool redirecting)
 {
+    if (HasManagedNativeLifecycle())
+    {
+        // Every direct caller, including redirects and no-save logout,
+        // must retain the original managed owner. Neither may drop it
+        // through the legacy hook/serializer/detach sequence.
+        RequestManagedNativeLogout();
+        return;
+    }
     // Notify before transfers, hooks or final-save preparation. Never
     // delay or suppress normal logout on a repair interruption.
     if (_player) _player->_repairProducerActivity.RecordMandatory();

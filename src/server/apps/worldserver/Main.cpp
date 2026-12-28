@@ -58,6 +58,7 @@
 #include <boost/asio/signal_set.hpp>
 #include <boost/program_options.hpp>
 #include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <openssl/crypto.h>
@@ -374,6 +375,17 @@ int main(int argc, char** argv)
         sWorldSessionMgr->UpdateSessions(1); // real players unload required UpdateSessions call
 
         sWorldSocketMgr.StopNetwork();
+
+        // Maps and character DB still exist at this point. The original
+        // one-tick shutdown is not sufficient for acknowledged managed
+        // final saves. Never let ordinary map teardown or global online
+        // reset masquerade as a verified owner retirement.
+        if (!sWorldSessionMgr->DrainManagedShutdown())
+        {
+            sLog->SetSynchronous();
+            LOG_FATAL("server.worldserver","Managed shutdown incomplete; preserving durable holds for stopped-realm recovery. Exiting with failure before map and database cleanup.");
+            std::_Exit(EXIT_FAILURE);
+        }
 
         ///- Clean database before leaving
         if (!sToCloud9Sidecar->ClusterModeEnabled())

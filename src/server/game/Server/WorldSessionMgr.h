@@ -64,6 +64,9 @@ public:
 
     bool KickSession(uint32 id);
     void KickAll();
+    // Called during worldserver shutdown while maps and DB are still alive.
+    // A false result means unresolved ownership; ordinary cleanup is unsafe.
+    [[nodiscard]] bool DrainManagedShutdown();
     void KickAllLess(AccountTypes sec);
     void AddSession(WorldSession* session);
 
