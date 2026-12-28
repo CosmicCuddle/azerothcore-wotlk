@@ -760,7 +760,7 @@ void Item::SetState(ItemUpdateState state, Player* forplayer)
 
 void Item::AddToUpdateQueueOf(Player* player)
 {
-    if (IsInUpdateQueue())
+    if (_deferManagedRewardQueue || IsInUpdateQueue())
         return;
 
     ASSERT(player);
@@ -1121,15 +1121,28 @@ void Item::SendTimeUpdate(Player* owner)
 
 Item* Item::CreateItem(uint32 item, uint32 count, Player const* player, bool clone, uint32 randomPropertyId)
 {
+    return CreateItemInternal(item,count,player,clone,randomPropertyId,nullptr);
+}
+
+Item* Item::CreateItemInternal(uint32 item,uint32 count,Player const* player,bool clone,
+    uint32 randomPropertyId,std::unique_ptr<Item>* retainedReward)
+{
+    if (retainedReward && (*retainedReward || !player)) return nullptr;
     if (count < 1)
         return nullptr;                                        //don't create item at zero count
 
     ItemTemplate const* pProto = sObjectMgr->GetItemTemplate(item);
     if (!pProto)
+    {
+        if (retainedReward) return nullptr;
         ABORT();
+    }
 
     if (count > pProto->GetMaxStackSize())
+    {
+        if (retainedReward) return nullptr; // never silently truncate a frozen reward
         count = pProto->GetMaxStackSize();
+    }
 
     ASSERT_NODEBUGINFO(count != 0 && "pProto->Stackable == 0 but checked at loading already");
 
@@ -1138,9 +1151,15 @@ Item* Item::CreateItem(uint32 item, uint32 count, Player const* player, bool clo
         realmId = player->GetGUID().GetRealmID();
 
     Item* pItem = NewItemOrBag(pProto);
+    if (retainedReward)
+    {
+        retainedReward->reset(pItem);
+        pItem->_deferManagedRewardQueue=true;
+    }
     if (!pItem->Create(sObjectMgr->GetGenerator<HighGuid::Item>().Generate(realmId), item, player))
     {
-        delete pItem;
+        if (retainedReward) pItem->_deferManagedRewardQueue=false;
+        else delete pItem;
         return nullptr;
     }
 
@@ -1150,6 +1169,7 @@ Item* Item::CreateItem(uint32 item, uint32 count, Player const* player, bool clo
     else if (randomPropertyId)
         pItem->SetItemRandomProperties(randomPropertyId);
 
+    if (retainedReward) pItem->_deferManagedRewardQueue=false;
     return pItem;
 }
 

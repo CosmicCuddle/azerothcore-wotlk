@@ -139,6 +139,21 @@ namespace Acore::CharacterWriteOrdering
         }
 
     public:
+        // Read-only preflight before running native Item::Create hooks.
+        // The same eligibility and no-claim predicate are checked again
+        // by the actual atomic transaction; this read grants no authority.
+        static std::string CreationEligibility(ManagedChallengeRewardMail const& p)
+        {
+            if (!A::Valid(p.fence) || p.fence.revision==std::numeric_limits<uint64>::max() ||
+                !p.operation || !p.generation || !p.activated || !p.schema || !p.handler ||
+                p.level<2 || p.level>255 || (p.disableLevel && p.level>p.disableLevel) ||
+                p.rule.empty() || p.rule.size()>64 ||
+                p.rule.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=std::string::npos ||
+                !p.entry || !p.count) throw std::invalid_argument("invalid reward creation preflight");
+            return A::Current(p.fence)+" AND "+ClearHolds(p)+" AND "+Eligibility(p)+
+                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_reward_claim WHERE "+ClaimKey(p)+")";
+        }
+
         static bool Valid(ManagedChallengeRewardMail const& p)
         {
             return A::Valid(p.fence) && p.fence.revision<std::numeric_limits<uint64>::max() &&

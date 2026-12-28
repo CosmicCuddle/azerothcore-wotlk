@@ -23,6 +23,7 @@
 #include "ItemTemplate.h"
 #include "LootMgr.h"
 #include "Object.h"
+#include <memory>
 
 class SpellInfo;
 class Bag;
@@ -367,7 +368,14 @@ public:
 
     std::string GetDebugInfo() const override;
 private:
+    friend class WorldSession;
     friend class MailDraft;
+    // The exact new object is retained before native creation hooks run.
+    // Only this object defers ordinary update-queue admission during
+    // construction. The existing factory and other items are unchanged.
+    static Item* CreateItemInternal(uint32 item,uint32 count,Player const* player,
+        bool clone,uint32 randomPropertyId,std::unique_ptr<Item>* retainedReward);
+    bool _deferManagedRewardQueue=false;
     CharacterDatabasePreparedStatement* BuildItemRow(CharacterDatabaseStatements statement) const;
     // Insert a detached fresh reward only. Never consume the Item's
     // dirty state, overwrite an existing GUID, or commit independently.

@@ -2175,6 +2175,91 @@ WorldSession::ManagedChallengeRewardBatchResult WorldSession::ConfirmManagedChal
 WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedChallengeRewardMail(
     ManagedChallengeMailRequest request,std::unique_ptr<Item>& original)
 {
+    if (_challengeRewardCreationActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem)
+        return {};
+    return RequestManagedChallengeRewardMailInternal(std::move(request),original,0);
+}
+
+WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedChallengeRewardMail(
+    ManagedChallengeMailRequest request)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Submission=ManagedChallengeMailSubmission;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto const coverage=_commissionedChallengeRewardCoverage;
+    if (!coordinator || !coverage || _challengeRewardCreationActive || _challengeRewardRequestActive ||
+        _challengeRewardCaptureActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem ||
+        _pendingChallengeRewardMail || _pendingChallengeRewardItem || _completedChallengeRewardMail ||
+        _pendingChallengeHardcoreDeath || _pendingChallengeRewardBatch || _pendingChallengeSemiPenalty ||
+        !_managedSessionToken || !IsAltProgressionOwnerCallback(player) ||
+        !player->GetGUID().IsPlayer() || !request.activated || !request.schema || !request.handler ||
+        request.level<2 || request.level>player->GetLevel() ||
+        (request.disableLevel && request.level>request.disableLevel) ||
+        request.rule.empty() || request.rule.size()>64 ||
+        request.rule.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=std::string::npos ||
+        !request.entry || !request.count || player->m_itemUpdateQueueBlocked)
+        return {};
+    auto const* proto=sObjectMgr->GetItemTemplate(request.entry);
+    if (!proto || request.count>proto->GetMaxStackSize()) return {};
+    auto const generation=_altOwnerAttachmentGeneration;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,generation};
+    auto fence=coordinator->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),attachment);
+    if (!fence) return {};
+    auto sameOwner=[&]()
+    {
+        return _commissionedChallengeRewardCoverage==coverage &&
+            generation==_altOwnerAttachmentGeneration &&
+            MatchesManagedCharacterAttachment(*coordinator,*fence,player) &&
+            coordinator->MatchesAttachedFence(*fence) && !player->m_itemUpdateQueueBlocked &&
+            request.level<=player->GetLevel();
+    };
+    _challengeRewardCreationActive=true;
+    struct ResetCreation { bool& active; ~ResetCreation(){active=false;} } reset{_challengeRewardCreationActive};
+    // The independent coverage must include actual Item::Create and
+    // random-property/creation hook side effects, before any creation.
+    if (!sameOwner() || !coverage(player) || !sameOwner()) return {};
+    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+    if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull()) return {};
+    auto const operation=ids->Fetch()[0].Get<uint64>();
+    if (!operation || !sameOwner()) return {};
+    W::ManagedChallengeRewardMail preflight{};
+    preflight.fence=*fence; preflight.operation=operation; preflight.generation=generation;
+    preflight.activated=request.activated; preflight.schema=request.schema; preflight.handler=request.handler;
+    preflight.xpBits=request.xpBits; preflight.disableLevel=request.disableLevel; preflight.level=request.level;
+    preflight.rule=request.rule; preflight.entry=request.entry; preflight.count=request.count;
+    auto eligible=CharacterDatabase.Query("SELECT IF(({}),1,0)",W::ManagedChallengeRewardMailSql::CreationEligibility(preflight));
+    if (!eligible || eligible->GetRowCount()!=1 || eligible->GetFieldCount()!=1 ||
+        eligible->Fetch()[0].IsNull() || eligible->Fetch()[0].Get<uint32>()!=1 ||
+        !sameOwner() || !coverage(player) || !sameOwner()) return {};
+    // From here on retain the immutable attempt even if native creation
+    // refuses or throws. The exact object is retained before Create.
+    _heldChallengeRewardCreation.emplace(RetainedChallengeRewardCreation{
+        operation,generation,fence->key.guid,fence->key.account,request});
+    try
+    {
+        auto* item=Item::CreateItemInternal(request.entry,request.count,player,false,0,
+            &_heldChallengeRewardCreationItem);
+        if (!item || item!=_heldChallengeRewardCreationItem.get() || !sameOwner() ||
+            item->IsInUpdateQueue() || !ChallengeRewardQueueMatches(*player,*item) ||
+            !coverage(player) || !sameOwner())
+            return {Submission::Held,operation};
+        auto result=RequestManagedChallengeRewardMailInternal(std::move(request),_heldChallengeRewardCreationItem,operation);
+        if (result.state==Submission::Pending && result.operation==operation &&
+            !_heldChallengeRewardCreationItem)
+        {
+            _heldChallengeRewardCreation.reset();
+            return result;
+        }
+        // No reissue or ordinary save, including pre-publication refusal.
+        return {Submission::Held,operation};
+    }
+    catch (...) { return {Submission::Held,operation}; }
+}
+
+WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedChallengeRewardMailInternal(
+    ManagedChallengeMailRequest request,std::unique_ptr<Item>& original,uint64 operation)
+{
     namespace W=Acore::CharacterWriteOrdering;
     using Submission=ManagedChallengeMailSubmission;
     auto const coverage=_commissionedChallengeRewardCoverage;
@@ -2241,10 +2326,15 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
         player->m_itemUpdateQueueBlocked || !ChallengeRewardQueueMatches(*player,*originalItem))
         return {};
 
-    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
-    if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull())
-        return {};
-    plan.operation=ids->Fetch()[0].Get<uint64>();
+    if (operation)
+        plan.operation=operation;
+    else
+    {
+        auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+        if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull())
+            return {};
+        plan.operation=ids->Fetch()[0].Get<uint64>();
+    }
     if (!plan.operation || !sameOwner()) return {};
     plan.mail=sObjectMgr->GenerateMailID();
     auto const now=GameTime::GetGameTime().count();
@@ -2422,6 +2512,13 @@ WorldSession::ManagedChallengeMailResult WorldSession::TakeManagedChallengeMailR
         return Result::Verified;
     }
 
+    // An original creation that never reached a positive submission is
+    // still held, not proof of absence or permission to create again.
+    if (_heldChallengeRewardCreation && _heldChallengeRewardCreation->operation==operation &&
+        _heldChallengeRewardCreation->generation==_altOwnerAttachmentGeneration &&
+        _heldChallengeRewardCreation->guid==player->GetGUID().GetCounter() &&
+        _heldChallengeRewardCreation->account==GetAccountId())
+        return Result::Held;
     auto const pending=_pendingChallengeRewardMail;
     if (!pending || !matchesOriginal(*pending))
         return Result::Unknown;

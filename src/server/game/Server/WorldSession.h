@@ -1315,6 +1315,13 @@ public:                                                 // opcodes handlers
     [[nodiscard]] ManagedChallengeMailSubmissionResult RequestManagedChallengeRewardMail(
         ManagedChallengeMailRequest request,std::unique_ptr<Item>& original);
 
+    // Value-only native creation and handoff. The module never owns an
+    // Item pointer. Held retains the original operation and any created
+    // object; no retry, delete, or ordinary mail fallback.
+#define COSMIC_MANAGED_CHALLENGE_MAIL_CREATION_API_VERSION 1
+    [[nodiscard]] ManagedChallengeMailSubmissionResult RequestManagedChallengeRewardMail(
+        ManagedChallengeMailRequest request);
+
     // Immutable original OnPlayerJustDied event, delivered by a reviewed
     // owner continuation. Never reconstruct from a later login or level.
 #define COSMIC_MANAGED_CHALLENGE_HARDCORE_DEATH_API_VERSION 1
@@ -1557,6 +1564,17 @@ private:
     bool MatchesManagedChallengeDeathCoverage(
         Acore::CharacterWriteOrdering::ManagedChallengeHardcoreDeath const& plan,bool reconciled);
     bool _challengeRewardRequestActive=false;
+    bool _challengeRewardCreationActive=false;
+    struct RetainedChallengeRewardCreation
+    {
+        uint64 operation=0,generation=0;
+        uint32 guid=0,account=0;
+        ManagedChallengeMailRequest request;
+    };
+    std::optional<RetainedChallengeRewardCreation> _heldChallengeRewardCreation;
+    std::unique_ptr<Item> _heldChallengeRewardCreationItem;
+    ManagedChallengeMailSubmissionResult RequestManagedChallengeRewardMailInternal(
+        ManagedChallengeMailRequest request,std::unique_ptr<Item>& original,uint64 operation);
     bool SubmitManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
         std::unique_ptr<Item>& original,ChallengeRewardCoverageCheck coverage);
     void PollManagedChallengeRewardMail();
