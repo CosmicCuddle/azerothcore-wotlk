@@ -45,6 +45,87 @@ namespace Acore::CharacterWriteOrdering
             return Valid(fence.key) && fence.epoch && fence.revision;
         }
 
+        struct StartupOwnerInventory
+        {
+            bool schemaPresent=false;
+            uint64 active=0;
+            uint64 unreleased=0;
+            uint64 invalidReleases=0;
+
+            bool AllowsOrdinaryStartup() const
+            {
+                return active==0 && unreleased==0 && invalidReleases==0;
+            }
+        };
+
+        // Before the normal startup reset or module startup hooks. An
+        // entirely absent optional owner schema preserves legacy startup.
+        // Partial/unreadable schema is never interpreted as absence.
+        static std::optional<StartupOwnerInventory> ReadStartupOwnerInventory()
+        {
+            auto metadata=CharacterDatabase.Query(
+                "SELECT (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
+                " AND BINARY TABLE_NAME IN ('cosmic_character_owner_epoch','cosmic_character_owner_active','cosmic_character_owner_release')),"
+                "(SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
+                " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME IN"
+                " ('cosmic_character_owner_epoch','cosmic_character_owner_active','cosmic_character_owner_release')),"
+                "(SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ("
+                "(BINARY TABLE_NAME=BINARY 'cosmic_character_owner_epoch' AND BINARY COLUMN_NAME IN ('epoch','guid','account_id','claim_token'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_active' AND BINARY COLUMN_NAME IN ('epoch','guid','account_id','revision'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_release' AND BINARY COLUMN_NAME IN ('epoch','guid','account_id','final_revision'))))");
+            if (!metadata || metadata->GetRowCount()!=1 || metadata->GetFieldCount()!=3) return std::nullopt;
+            auto* fields=metadata->Fetch();
+            for (unsigned i=0;i<3;++i) if (fields[i].IsNull()) return std::nullopt;
+            auto const present=fields[0].Get<uint64>(), innodb=fields[1].Get<uint64>(), columns=fields[2].Get<uint64>();
+            if (!present && !innodb && !columns) return StartupOwnerInventory{};
+            if (present!=3 || innodb!=3 || columns!=12) return std::nullopt;
+
+            auto rows=CharacterDatabase.Query(
+                "SELECT (SELECT COUNT(*) FROM cosmic_character_owner_active),"
+                "(SELECT COUNT(*) FROM cosmic_character_owner_epoch e WHERE e.epoch IS NULL OR e.epoch=0"
+                " OR e.guid IS NULL OR e.guid=0 OR e.account_id IS NULL OR e.account_id=0"
+                " OR e.claim_token IS NULL OR OCTET_LENGTH(e.claim_token)<>16 OR e.claim_token=UNHEX(REPEAT('00',16))"
+                " OR NOT EXISTS (SELECT 1 FROM cosmic_character_owner_release r WHERE r.epoch=e.epoch"
+                " AND r.guid=e.guid AND r.account_id=e.account_id AND r.final_revision>0)),"
+                "(SELECT COUNT(*) FROM cosmic_character_owner_release r WHERE r.final_revision IS NULL OR r.final_revision=0"
+                " OR NOT EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch=r.epoch"
+                " AND e.guid=r.guid AND e.account_id=r.account_id))");
+            if (!rows || rows->GetRowCount()!=1 || rows->GetFieldCount()!=3) return std::nullopt;
+            fields=rows->Fetch();
+            for (unsigned i=0;i<3;++i) if (fields[i].IsNull()) return std::nullopt;
+            return StartupOwnerInventory{true,fields[0].Get<uint64>(),fields[1].Get<uint64>(),fields[2].Get<uint64>()};
+        }
+
+        // Optional module tables cannot safely be referenced before
+        // metadata-only verification: the native SQL missing-table path
+        // is fatal. This is a minimum shape check, not schema acceptance.
+        static bool HasColdStartSchema()
+        {
+            auto row=CharacterDatabase.Query(
+                "SELECT IF((SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
+                " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME IN ("
+                "'characters','cosmic_character_owner_epoch','cosmic_character_owner_active','cosmic_character_owner_release',"
+                "'cosmic_character_money_save','cosmic_character_money_save_check','cosmic_character_full_save',"
+                "'cosmic_character_reference_change','ip_alt_active_operation','ip_alt_allocation_intent',"
+                "'ip_alt_settlement_intent','naxx_challenge_payment_attempt','naxx_challenge_semi_pending',"
+                "'naxx_challenge_semi_pending_item'))=14"
+                " AND (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ("
+                "(BINARY TABLE_NAME=BINARY 'characters' AND BINARY COLUMN_NAME='online')"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_epoch' AND BINARY COLUMN_NAME IN ('epoch','guid','account_id','claim_token'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_active' AND BINARY COLUMN_NAME IN ('epoch','guid','account_id','revision'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_release' AND BINARY COLUMN_NAME IN ('epoch','guid','account_id','final_revision'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_money_save' AND BINARY COLUMN_NAME='save_id')"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_money_save_check' AND BINARY COLUMN_NAME IN ('save_id','ok'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_full_save' AND BINARY COLUMN_NAME='ok')"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_reference_change' AND BINARY COLUMN_NAME='ok')"
+                " OR (BINARY TABLE_NAME=BINARY 'ip_alt_active_operation' AND BINARY COLUMN_NAME='buyer_guid')"
+                " OR (BINARY TABLE_NAME=BINARY 'ip_alt_allocation_intent' AND BINARY COLUMN_NAME='state')"
+                " OR (BINARY TABLE_NAME=BINARY 'ip_alt_settlement_intent' AND BINARY COLUMN_NAME='state')"
+                " OR (BINARY TABLE_NAME=BINARY 'naxx_challenge_payment_attempt' AND BINARY COLUMN_NAME IN ('resolution','open_guid'))))=23,1,0)");
+            return row && row->GetRowCount()==1 && row->GetFieldCount()==1 &&
+                !row->Fetch()[0].IsNull() && row->Fetch()[0].Get<uint32>()==1;
+        }
+
         // Conservative cold-start veto, not crash recovery. A fresh
         // dispatcher must not be created over retained operations or an
         // incomplete durable owner history. All reads share one statement.
@@ -69,8 +150,8 @@ namespace Acore::CharacterWriteOrdering
                 " AND NOT EXISTS (SELECT 1 FROM cosmic_character_money_save m WHERE NOT EXISTS"
                 " (SELECT 1 FROM cosmic_character_money_save_check c WHERE c.save_id=m.save_id AND c.ok=1))"
                 " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation)"
-                " AND NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE state=0 OR state IS NULL)"
-                " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state=0 OR state IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE state NOT IN (1,2) OR state IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state NOT IN (1,2) OR state IS NULL)"
                 " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE resolution=0 OR resolution IS NULL OR open_guid IS NOT NULL)"
                 " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending)"
                 " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending_item),1,0)");

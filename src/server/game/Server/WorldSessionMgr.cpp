@@ -120,9 +120,15 @@ bool WorldSessionMgr::InitializeManagedCharacterCoordinator(uint64 dispatcherEpo
         !_nativeAdmissionCoverage || !_nativeAutosaveCoverage || !_nativeFinalCoverage ||
         !_sessions.empty() || !_offlineSessions.empty() || !_addSessQueue.empty())
         return false;
+    using Admission=Acore::CharacterWriteOrdering::ManagedCharacterAdmissionSql;
+    if (!Admission::HasColdStartSchema()) return false;
+    auto inventory=Admission::ReadStartupOwnerInventory();
+    if (!inventory || !inventory->schemaPresent || !inventory->AllowsOrdinaryStartup()) return false;
+    // The separate metadata/inventory reads above are deliberately
+    // outside the one-read publication stamp window.
     auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
     if (!stamp) return false;
-    auto clearance=Acore::CharacterWriteOrdering::ManagedCharacterAdmissionSql::ReadColdStartClearance();
+    auto clearance=Admission::ReadColdStartClearance();
     if (!clearance || clearance->GetRowCount()!=1 || clearance->GetFieldCount()!=1 ||
         clearance->Fetch()[0].IsNull() || clearance->Fetch()[0].Get<uint32>()!=1)
         return false;

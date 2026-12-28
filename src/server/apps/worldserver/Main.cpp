@@ -29,6 +29,7 @@
 #include "Common.h"
 #include "Config.h"
 #include "DatabaseEnv.h"
+#include "ManagedCharacterAdmissionSql.h"
 #include "DatabaseLoader.h"
 #include "GitRevision.h"
 #include "IoContext.h"
@@ -451,6 +452,25 @@ int main(int argc, char** argv)
     return World::GetExitCode();
 }
 
+// No takeover, repair, mutation or automatic retry here. Stop before
+// ordinary startup hooks/reset when a durable native owner survives.
+static bool PreserveManagedStartupEvidence()
+{
+    auto inventory=Acore::CharacterWriteOrdering::ManagedCharacterAdmissionSql::ReadStartupOwnerInventory();
+    if (!inventory)
+    {
+        LOG_ERROR("server.loading","Managed owner startup inventory unavailable or partial; refusing ordinary startup");
+        return false;
+    }
+    if (!inventory->AllowsOrdinaryStartup())
+    {
+        LOG_ERROR("server.loading","Managed owner recovery required before startup (active={}, unreleased={}, inconsistent releases={})",
+            inventory->active,inventory->unreleased,inventory->invalidReleases);
+        return false;
+    }
+    return true;
+}
+
 /// Initialize connection to the databases
 bool StartDB()
 {
@@ -464,6 +484,11 @@ bool StartDB()
         .AddDatabase(WorldDatabase, "World");
 
     if (!loader.Load())
+        return false;
+
+    // This is independent of feature switches: disabling a managed
+    // mode cannot erase or authorize takeover of its retained owners.
+    if (!PreserveManagedStartupEvidence())
         return false;
 
     if (!sScriptMgr->OnModuleDatabasesLoading())
@@ -489,6 +514,11 @@ bool StartDB()
 
     LOG_INFO("server.loading", "Loading World Information...");
     LOG_INFO("server.loading", "> RealmID:              {}", realm.Id.Realm);
+
+    // A module database-loading hook may have changed the schema.
+    // Recheck before the normal online-status reset, not after it.
+    if (!PreserveManagedStartupEvidence())
+        return false;
 
     ///- Clean the database before starting.
     /// Cluster.Enabled is read from config here because sToCloud9Sidecar->Init()
