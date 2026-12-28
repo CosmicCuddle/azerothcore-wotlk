@@ -318,8 +318,12 @@ namespace Acore::CharacterWriteOrdering
                 " AND NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE state NOT IN (1,2) OR state IS NULL)"
                 " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state NOT IN (1,2) OR state IS NULL)"
                 " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending)"
-                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending_item)",
-                k.guid,f.epoch,f.epoch,f.revision+1,f.epoch,f.revision+1,f.epoch,f.revision+1);
+                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending_item)"
+                " AND EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid={}"
+                " AND (resolution NOT IN (1,2,3) OR resolution IS NULL OR open_guid IS NOT NULL))",
+                k.guid,f.epoch,f.epoch,f.revision+1,f.epoch,f.revision+1,f.epoch,f.revision+1,
+                k.guid,k.account,k.guid);
         }
 
         // Read-only inspection of an operator-specified original identity.

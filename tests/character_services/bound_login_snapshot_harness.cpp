@@ -2780,10 +2780,151 @@ static bool ReconcileStoppedRealmFixtures()
             " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1291)");
 }
 
+// Independent fresh-process fixture; requires a NEW disposable database
+// with the full reviewed IP/Challenge and native candidate schemas.
+// Do not mix with older deliberately inconsistent stopped-realm fixtures.
+static DurableClaimKey NativeFinalFixtureKey(uint32 guid)
+{
+    return {guid,94,std::string(28,'A')+std::to_string(guid)};
+}
+static std::optional<DurableCharacterFence> NativeFinalFixtureFence(uint32 guid)
+{
+    auto k=NativeFinalFixtureKey(guid);
+    auto row=CharacterDatabase.Query(
+        "SELECT epoch FROM cosmic_character_owner_epoch WHERE guid={} AND account_id={} AND claim_token=UNHEX('{}')",
+        k.guid,k.account,k.token);
+    if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=1 || row->Fetch()[0].IsNull()) return {};
+    DurableCharacterFence f{k,row->Fetch()[0].Get<uint64>(),1};
+    if (!ManagedCharacterAdmissionSql::Valid(f)) return {};
+    return f;
+}
+static bool SeedNativeFinalFixtures()
+{
+    using A=ManagedCharacterAdmissionSql;
+    using S=ManagedFullSaveSql;
+    if (!A::HasColdStartSchema() || !A::HasStoppedFinalRecoverySchema() ||
+        !Predicate("NOT EXISTS (SELECT 1 FROM characters WHERE guid BETWEEN 1390 AND 1398)"
+            " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_active)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE state NOT IN (1,2) OR state IS NULL)"
+            " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state NOT IN (1,2) OR state IS NULL)"
+            " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending)"
+            " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending_item)"))
+        return false;
+    auto seed=CharacterDatabase.BeginTransaction();
+    for (uint32 guid=1390;guid<=1398;++guid)
+        seed->Append(StringFormat("INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)"
+            " VALUES ({},94,'FinTest{}',1,1,0,60,750000,'',0,1)",guid,guid));
+    if (!Execute(seed)) return false;
+    for (uint32 guid=1390;guid<=1398;++guid)
+    {
+        if (!Execute(A::BuildClaim(NativeFinalFixtureKey(guid),true))) return false;
+        auto fence=NativeFinalFixtureFence(guid);
+        if (!fence || !Predicate(A::Current(*fence))) return false;
+        ManagedFullSave save{*fence,10000u+guid,750000,740000};
+        bool final=guid!=1391;
+        auto tx=S::Begin(save,true,final);
+        tx->Append(StringFormat("UPDATE characters SET money=740000,online=0 WHERE guid={} AND account=94",guid));
+        S::Finish(tx,save,true,final);
+        if (!Execute(tx) || !Predicate(S::Proof(save,true,final))) return false;
+    }
+    // Deliberate fixture-only contradictions after verified transactions.
+    // The pet flag is a negative test, NOT a simulated native pet save.
+    auto faults=CharacterDatabase.BeginTransaction();
+    faults->Append("UPDATE cosmic_character_full_save SET save_kind=0 WHERE guid=1392");
+    faults->Append("UPDATE cosmic_character_full_save SET has_current_pet=1 WHERE guid=1393");
+    faults->Append("INSERT INTO ip_alt_operation(operation_id,buyer_guid,buyer_account,session_epoch,service,start_stage,target_stage,"
+        "ceiling_stage,reference_guid,reference_revision,state_revision,policy_revision,charge_copper,before_money,before_rewarded_mask,"
+        "before_purchased_mask,before_travel_operation,before_expansion_raw,purchase_epoch)"
+        " VALUES (21394,1394,94,9999,0,0,1,1,1390,1,1,1,10000,740000,0,0,0,NULL,1800000000)");
+    faults->Append("INSERT INTO ip_alt_active_operation(buyer_guid,operation_id) VALUES (1394,21394)");
+    faults->Append("UPDATE characters SET money=739999 WHERE guid=1395");
+    faults->Append("UPDATE characters SET online=1 WHERE guid=1396");
+    faults->Append("INSERT INTO naxx_challenge_run(guid,schema_version,activated_at) VALUES (1397,3,1800000000)");
+    faults->Append("INSERT INTO naxx_challenge_rule(guid,rule_id,handler_version,xp_multiplier_bits,disable_level,item_reward_amount)"
+        " VALUES (1397,'cost-of-living',1,1065353216,0,0)");
+    faults->Append("INSERT INTO naxx_challenge_cost_profile(guid,riding_quarters,mount_quarters,class_quarters,"
+        "profession_quarters,vendor_quarters,flight_quarters,repair_quarters) VALUES (1397,4,4,4,4,4,4,4)");
+    faults->Append("INSERT INTO naxx_challenge_payment_attempt(guid,service_kind,npc_guid,offer_id,quantity,copper,balance_before,prepared_at)"
+        " VALUES (1397,1,1,1,1,10000,740000,1800000000)");
+    faults->Append("UPDATE cosmic_character_owner_active SET revision=3 WHERE guid=1398 AND revision=2");
+    return Execute(faults) && Predicate("(SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 1390 AND 1398)=9"
+        " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_release WHERE guid BETWEEN 1390 AND 1398)");
+}
+static bool ReconcileNativeFinalFixtures()
+{
+    using A=ManagedCharacterAdmissionSql;
+    using S=ManagedFullSaveSql;
+    using R=decltype(CharacterDatabase)::ExclusiveIdleResult;
+    if (!A::HasColdStartSchema() || !A::HasStoppedFinalRecoverySchema() ||
+        !Predicate("(SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 1390 AND 1398)=9"
+            " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_release WHERE guid BETWEEN 1390 AND 1398)"))
+        return false;
+    constexpr char const* refusals[]={"ordinary receipt","historical receipt","pet-bearing receipt",
+        "active IP purchase","changed gold","online character","unresolved Challenge payment","later owner revision"};
+    for (uint32 guid=1391;guid<=1398;++guid)
+    {
+        auto original=NativeFinalFixtureFence(guid);
+        bool refused=original && !S::BuildStoppedFinalDisposition(*original,10000u+guid);
+        Check(refused,refusals[guid-1391]);
+        if (!refused) return false;
+    }
+    auto original=NativeFinalFixtureFence(1390);
+    if (!original) return false;
+    auto wrong=*original; ++wrong.key.account;
+    if (S::BuildStoppedFinalDisposition(wrong,11390) || S::BuildStoppedFinalDisposition(*original,11391)) return false;
+    wrong=*original; ++wrong.revision;
+    if (S::BuildStoppedFinalDisposition(wrong,11390)) return false;
+    wrong=*original; wrong.key.token[0]='B';
+    if (S::BuildStoppedFinalDisposition(wrong,11390)) return false;
+
+    auto stale=S::BuildStoppedFinalDisposition(*original,11390);
+    if (!stale || !Predicate(stale->precondition)) return false;
+    auto change=CharacterDatabase.BeginTransaction();
+    change->Append("UPDATE characters SET money=739998 WHERE guid=1390 AND money=740000");
+    if (!Execute(change)) return false;
+    // Only this isolated test injects drift between build and execute.
+    // Busy is not a successful refusal: wait only before the SQL attempt.
+    auto once=[](S::StoppedFinalDisposition const& disposition)
+    {
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        do
+        {
+            auto result=CharacterDatabase.TryExclusiveIdleTransactionOnce(
+                disposition.precondition,disposition.transaction,disposition.proof);
+            if (result!=R::Busy) return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now()<deadline);
+        return R::Busy;
+    };
+    if (once(*stale)!=R::PreconditionRejected ||
+        !Predicate("EXISTS (SELECT 1 FROM cosmic_character_owner_active WHERE guid=1390 AND revision=2)"
+            " AND EXISTS (SELECT 1 FROM characters WHERE guid=1390 AND money=739998)"
+            " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_release WHERE guid=1390)")) return false;
+    auto restore=CharacterDatabase.BeginTransaction();
+    restore->Append("UPDATE characters SET money=740000 WHERE guid=1390 AND money=739998");
+    if (!Execute(restore)) return false;
+    auto disposition=S::BuildStoppedFinalDisposition(*original,11390);
+    if (!disposition || !Predicate(disposition->precondition) ||
+        once(*disposition)!=R::VerifiedCommit || !Predicate(disposition->proof) ||
+        S::BuildStoppedFinalDisposition(*original,11390)) return false;
+    // No second mutation on replay; negative cases retain their holds.
+    return Predicate("(SELECT COUNT(*) FROM cosmic_character_owner_release WHERE guid BETWEEN 1390 AND 1398)=1"
+        " AND EXISTS (SELECT 1 FROM cosmic_character_owner_release WHERE guid=1390 AND final_revision=2)"
+        " AND (SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 1391 AND 1398)=8"
+        " AND EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1394 AND operation_id=21394)"
+        " AND EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid=1397 AND resolution=0)"
+        " AND EXISTS (SELECT 1 FROM characters WHERE guid=1390 AND account=94 AND money=740000 AND online=0)"
+        " AND EXISTS (SELECT 1 FROM characters WHERE guid=1395 AND money=739999)"
+        " AND EXISTS (SELECT 1 FROM characters WHERE guid=1396 AND online=1)");
+}
+
 int main(int argc,char** argv)
 {
     if ((argc!=2 && argc!=3) || !SafeConnection(argv[1]) ||
-        (argc==3 && std::string_view(argv[2])!="--reconcile-disposable-fixtures")) return 2;
+        (argc==3 && std::string_view(argv[2])!="--reconcile-disposable-fixtures" &&
+            std::string_view(argv[2])!="--seed-native-final-fixtures" &&
+            std::string_view(argv[2])!="--reconcile-native-final-fixtures")) return 2;
     MySQL::Library_Init();
     CharacterDatabase.SetConnectionInfo(argv[1],2,1);
     if (CharacterDatabase.Open() || !CharacterDatabase.PrepareStatements()) return 2;
@@ -2795,7 +2936,13 @@ int main(int argc,char** argv)
 
     if (argc==3)
     {
-        Check(ReconcileStoppedRealmFixtures(),"fresh process exact stopped-realm dispositions preserve balances and refuse inconsistent hold");
+        auto mode=std::string_view(argv[2]);
+        if (mode=="--seed-native-final-fixtures")
+            Check(SeedNativeFinalFixtures(),"seed isolated native final-save recovery cases");
+        else if (mode=="--reconcile-native-final-fixtures")
+            Check(ReconcileNativeFinalFixtures(),"fresh process native final retirement preserves gold and refuses stale/held receipts");
+        else
+            Check(ReconcileStoppedRealmFixtures(),"fresh process exact stopped-realm dispositions preserve balances and refuse inconsistent hold");
         CharacterDatabase.Close(); MySQL::Library_End();
         return failures?1:0;
     }
