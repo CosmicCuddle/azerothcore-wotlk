@@ -25,6 +25,7 @@
 #include "Group.h"
 #include "InstanceScript.h"
 #include "Log.h"
+#include "ManagedCurrentPetSaveImage.h"
 #include "ObjectMgr.h"
 #include "PetPackets.h"
 #include "Player.h"
@@ -37,6 +38,7 @@
 #include "Util.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <limits>
 
 Pet::Pet(Player* owner, PetType type) : Guardian(nullptr, owner ? owner->GetGUID() : ObjectGuid::Empty),
     m_usedTalentCount(0),
@@ -503,7 +505,8 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
 // commit boundaries and cache publication. The managed preparation
 // caller must not publish an unacknowledged stable-cache image.
 void Pet::AppendPetSlotAndRow(CharacterDatabaseTransaction const& trans,Player& owner,
-    PetSaveMode mode,uint32 curhealth,uint32 curmana,bool updateLegacyCache)
+    PetSaveMode mode,uint32 curhealth,uint32 curmana,bool updateLegacyCache,
+    Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image)
 {
     ObjectGuid::LowType ownerLowGUID = GetOwnerGUID().GetCounter();
     // remove current data
@@ -556,8 +559,32 @@ void Pet::AppendPetSlotAndRow(CharacterDatabaseTransaction const& trans,Player& 
     stmt->SetData(12, curhealth);
     stmt->SetData(13, curmana);
     stmt->SetData(14, GetPower(POWER_HAPPINESS));
-    stmt->SetData(15, GameTime::GetGameTime().count());
+    auto const savedAt=GameTime::GetGameTime().count();
+    stmt->SetData(15, savedAt);
     stmt->SetData(16, actionBar);
+    // Capture the same time and values used by the native row serializer,
+    // never reconstruct a later image from advancing pet timers.
+    if (image)
+    {
+        if (savedAt<=0 || static_cast<uint64>(savedAt)>std::numeric_limits<uint32>::max())
+            throw std::invalid_argument("invalid pet save time");
+        image->owner=ownerLowGUID;
+        image->id=m_charmInfo->GetPetNumber();
+        image->entry=GetEntry();
+        image->model=GetNativeDisplayId();
+        image->createdBySpell=GetUInt32Value(UNIT_CREATED_BY_SPELL);
+        image->type=uint8(getPetType());
+        image->level=GetLevel();
+        image->experience=GetUInt32Value(UNIT_FIELD_PETEXPERIENCE);
+        image->react=uint8(GetReactState());
+        image->name=GetName();
+        image->renamed=uint8(HasByteFlag(UNIT_FIELD_BYTES_2, 2, UNIT_CAN_BE_RENAMED) ? 0 : 1);
+        image->health=curhealth;
+        image->mana=curmana;
+        image->happiness=GetPower(POWER_HAPPINESS);
+        image->savedAt=static_cast<uint32>(savedAt);
+        image->actionBar=actionBar;
+    }
 
     trans->Append(stmt);
 }
@@ -567,7 +594,8 @@ void Pet::AppendPetSlotAndRow(CharacterDatabaseTransaction const& trans,Player& 
 // consumption or stable-cache publication. Only an independently verified
 // held owner may eventually invoke this; slot transitions, temporary pets,
 // removal and logout still need their own exact coverage.
-bool Pet::AppendManagedCurrentPetSave(CharacterDatabaseTransaction const& trans,Player& owner)
+bool Pet::AppendManagedCurrentPetSave(CharacterDatabaseTransaction const& trans,Player& owner,
+    Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage& result)
 {
     if (!trans || GetOwner()!=&owner || owner.GetPet()!=this ||
         !GetOwnerGUID().IsPlayer() || GetOwnerGUID()!=owner.GetGUID() ||
@@ -581,10 +609,13 @@ bool Pet::AppendManagedCurrentPetSave(CharacterDatabaseTransaction const& trans,
 
     auto const health=GetHealth();
     auto const mana=GetPower(POWER_MANA);
-    _SaveAuras(trans);
-    AppendPetSpells(trans,false);
-    AppendPetSpellCooldowns(trans,false);
-    AppendPetSlotAndRow(trans,owner,PET_SAVE_AS_CURRENT,health,mana,false);
+    Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage captured;
+    AppendPetAuras(trans,&captured);
+    AppendPetSpells(trans,false,&captured);
+    AppendPetSpellCooldowns(trans,false,&captured);
+    AppendPetSlotAndRow(trans,owner,PET_SAVE_AS_CURRENT,health,mana,false,&captured);
+    if (!captured.Valid()) return false; // discard the entire unsubmitted transaction
+    result=std::move(captured);
     return true;
 }
 
@@ -1590,7 +1621,8 @@ void Pet::_SaveSpellCooldowns(CharacterDatabaseTransaction trans)
     AppendPetSpellCooldowns(trans,true);
 }
 
-void Pet::AppendPetSpellCooldowns(CharacterDatabaseTransaction const& trans,bool consume)
+void Pet::AppendPetSpellCooldowns(CharacterDatabaseTransaction const& trans,bool consume,
+    Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image)
 {
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PET_SPELL_COOLDOWNS);
     stmt->SetData(0, m_charmInfo->GetPetNumber());
@@ -1621,6 +1653,7 @@ void Pet::AppendPetSpellCooldowns(CharacterDatabaseTransaction const& trans,bool
             stmt->SetData(2, itr2->second.category);
             stmt->SetData(3, cooldown);
             trans->Append(stmt);
+            if (image) image->cooldowns.push_back({static_cast<uint32>(itr2->first),static_cast<uint32>(itr2->second.category),cooldown});
         }
     }
 }
@@ -1643,7 +1676,8 @@ void Pet::_SaveSpells(CharacterDatabaseTransaction trans)
     AppendPetSpells(trans,true);
 }
 
-void Pet::AppendPetSpells(CharacterDatabaseTransaction const& trans,bool consume)
+void Pet::AppendPetSpells(CharacterDatabaseTransaction const& trans,bool consume,
+    Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image)
 {
     // rewrite the whole spell book: pet numbers are recycled, so an incremental save would let a
     // new pet inherit the rows of whichever pet held the number before it
@@ -1671,6 +1705,7 @@ void Pet::AppendPetSpells(CharacterDatabaseTransaction const& trans,bool consume
         stmt->SetData(1, itr->first);
         stmt->SetData(2, itr->second.active);
         trans->Append(stmt);
+        if (image) image->spells.push_back({itr->first,static_cast<uint32>(itr->second.active)});
 
         if (consume)
             itr->second.state = PETSPELL_UNCHANGED;
@@ -1759,6 +1794,12 @@ void Pet::_LoadAuras(PreparedQueryResult result, uint32 timediff)
 
 void Pet::_SaveAuras(CharacterDatabaseTransaction trans)
 {
+    AppendPetAuras(trans,nullptr);
+}
+
+void Pet::AppendPetAuras(CharacterDatabaseTransaction const& trans,
+    Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image)
+{
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PET_AURAS);
     stmt->SetData(0, m_charmInfo->GetPetNumber());
     trans->Append(stmt);
@@ -1836,6 +1877,10 @@ void Pet::_SaveAuras(CharacterDatabaseTransaction trans)
         stmt2->SetData(index++, itr->second->GetDuration());
         stmt2->SetData(index++, itr->second->GetCharges());
         trans->Append(stmt2);
+        if (image) image->auras.push_back({casterGUID.GetRawValue(),itr->second->GetId(),
+            effMask,recalculateMask,itr->second->GetStackAmount(),
+            {damage[0],damage[1],damage[2]},{baseDamage[0],baseDamage[1],baseDamage[2]},
+            itr->second->GetMaxDuration(),itr->second->GetDuration(),itr->second->GetCharges()});
     }
 }
 

@@ -36,6 +36,7 @@ typedef std::unordered_map<uint32, PetSpell> PetSpellMap;
 typedef std::vector<uint32> AutoSpellList;
 
 class Player;
+namespace Acore::CharacterWriteOrdering { struct ManagedCurrentPetSaveImage; }
 
 class Pet : public Guardian
 {
@@ -165,11 +166,17 @@ protected:
 private:
     friend class Player;
     // Preparation only. No publication or new owner authority.
-    [[nodiscard]] bool AppendManagedCurrentPetSave(CharacterDatabaseTransaction const& trans,Player& owner);
+    [[nodiscard]] bool AppendManagedCurrentPetSave(CharacterDatabaseTransaction const& trans,Player& owner,
+        Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage& result);
     void AppendPetSlotAndRow(CharacterDatabaseTransaction const& trans,Player& owner,
-        PetSaveMode mode,uint32 curhealth,uint32 curmana,bool updateLegacyCache);
-    void AppendPetSpells(CharacterDatabaseTransaction const& trans,bool consume);
-    void AppendPetSpellCooldowns(CharacterDatabaseTransaction const& trans,bool consume);
+        PetSaveMode mode,uint32 curhealth,uint32 curmana,bool updateLegacyCache,
+        Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image=nullptr);
+    void AppendPetSpells(CharacterDatabaseTransaction const& trans,bool consume,
+        Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image=nullptr);
+    void AppendPetSpellCooldowns(CharacterDatabaseTransaction const& trans,bool consume,
+        Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image=nullptr);
+    void AppendPetAuras(CharacterDatabaseTransaction const& trans,
+        Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image);
     void SaveToDB(uint32, uint8, uint32) override                // override of Creature::SaveToDB     - must not be called
     {
         ABORT();
