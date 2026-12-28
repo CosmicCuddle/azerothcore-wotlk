@@ -11,6 +11,7 @@
 #include "ManagedChallengeRewardMailSql.h"
 #include "ManagedChallengeHardcoreDeathSql.h"
 #include "ManagedChallengeRewardBatchSql.h"
+#include "ManagedChallengeSemiPenaltySql.h"
 #include "ManagedRepairFixtureSql.h"
 #include "SharedServiceAdmissionFixtureSql.h"
 #include "GeneratedRepairReservationFixtureSql.h"
@@ -34,7 +35,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld, RepairNoDebitReleaseProof, RepairNoDebitReleaseReady, ChallengeRewardMailSaving, ChallengeRewardMailProof, ChallengeRewardMailHeld, ChallengeRewardMailReleaseProof, ChallengeRewardMailReleaseReady, ChallengeHardcoreDeathSaving, ChallengeHardcoreDeathProof, ChallengeHardcoreDeathHeld, ChallengeHardcoreDeathReleaseProof, ChallengeHardcoreDeathReleaseReady, ChallengeRewardBatchSaving, ChallengeRewardBatchProof, ChallengeRewardBatchHeld, ChallengeRewardBatchReleaseProof, ChallengeRewardBatchReleaseReady };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld, RepairNoDebitReleaseProof, RepairNoDebitReleaseReady, ChallengeRewardMailSaving, ChallengeRewardMailProof, ChallengeRewardMailHeld, ChallengeRewardMailReleaseProof, ChallengeRewardMailReleaseReady, ChallengeHardcoreDeathSaving, ChallengeHardcoreDeathProof, ChallengeHardcoreDeathHeld, ChallengeHardcoreDeathReleaseProof, ChallengeHardcoreDeathReleaseReady, ChallengeRewardBatchSaving, ChallengeRewardBatchProof, ChallengeRewardBatchHeld, ChallengeRewardBatchReleaseProof, ChallengeRewardBatchReleaseReady, ChallengeSemiIntentSaving, ChallengeSemiIntentProof, ChallengeSemiIntentHeld };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -2114,6 +2115,55 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // Phase one: capture durable debt, never destroy equipment or
+        // release the original lane. Intent alone is not a penalty result.
+        bool SubmitChallengeSemiIntent(ManagedChallengeSemiPenalty plan,
+            ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            if (!e || !RequiresNativeSharedChecks(*e) || !ManagedChallengeSemiPenaltySql::Valid(plan) ||
+                plan.generation!=session.generation || !MatchesSessionAttachment(plan.fence,session) ||
+                !MatchesAttachedFence(plan.fence)) return false;
+            auto held=BeginMoneySave(plan.fence.key,plan.operation);
+            if (!held) return false;
+            if (!e->savePermit || !SameFence(*held,plan.fence) ||
+                !MatchesMoneySavePreparation(plan.fence,plan.operation))
+            {
+                if (e->savePermit) _dispatcher.AbandonPreparation(*e->savePermit);
+                e->savePermit.reset();
+                e->state=State::Blocked;
+                return false;
+            }
+            auto permit=*e->savePermit;
+            e->savePermit.reset();
+            e->challengeSemiPenalty=std::move(plan);
+            try
+            {
+                if (!_dispatcher.MarkChallengeSemiIntent(permit))
+                { _dispatcher.AbandonPreparation(permit); e->state=State::Blocked; return false; }
+                auto tx=ManagedChallengeSemiPenaltySql::BuildIntent(*e->challengeSemiPenalty);
+                if (!SubmitOrdered(*e,permit,std::move(tx)))
+                { e->state=State::Blocked; return false; }
+                e->state=State::ChallengeSemiIntentSaving;
+                return true;
+            }
+            catch (...) { _dispatcher.AbandonPreparation(permit); e->state=State::Blocked; return false; }
+        }
+
+        bool MatchesChallengeSemiIntentHeld(ManagedChallengeSemiPenalty const& plan,
+            ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            return e && e->state==State::ChallengeSemiIntentHeld && e->challengeSemiPenalty &&
+                e->saveDelivery && plan.generation==session.generation && MatchesSessionAttachment(plan.fence,session) &&
+                ManagedChallengeSemiPenaltySql::Same(*e->challengeSemiPenalty,plan) &&
+                _leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,plan.operation) &&
+                e->saveDelivery->request.operationId==plan.operation &&
+                e->saveDelivery->request.purchasePhase==PurchasePhase::ChallengeSemiIntent &&
+                e->saveDelivery->request.observation==Observation::Acknowledged &&
+                e->saveDelivery->outcome==ReconciledOutcome::VerifiedCommit;
+        }
+
         bool SubmitChallengeRewardMail(ManagedChallengeRewardMail plan,
             ManagedSessionAttachment const& session,
             std::function<bool(CharacterDatabaseTransaction const&)> const& stageOriginalMail)
@@ -2258,6 +2308,7 @@ namespace Acore::CharacterWriteOrdering
             std::optional<ManagedMoneySave> save;
             std::optional<ManagedFullSave> fullSave;
             std::optional<ManagedReferenceChange> reference;
+            std::optional<ManagedChallengeSemiPenalty> challengeSemiPenalty;
             std::optional<ManagedChallengeRewardBatch> challengeRewardBatch;
             std::optional<uint64> challengeBatchReleaseStamp;
             std::optional<ManagedChallengeHardcoreDeath> challengeHardcoreDeath;
@@ -2845,6 +2896,20 @@ namespace Acore::CharacterWriteOrdering
                 case State::ChallengeHardcoreDeathReleaseProof:
                     if (!PollProof(e)) return;
                     e.state=State::ChallengeHardcoreDeathReleaseReady;
+                    return;
+                case State::ChallengeSemiIntentSaving:
+                    if (!request || !e.challengeSemiPenalty) return;
+                    if (request->observation!=Observation::Acknowledged || request->operationId!=e.challengeSemiPenalty->operation ||
+                        request->purchasePhase!=PurchasePhase::ChallengeSemiIntent)
+                    { e.state=State::Blocked; return; }
+                    StartProof(e,ManagedChallengeSemiPenaltySql::ReadIntentProof(*e.challengeSemiPenalty),State::ChallengeSemiIntentProof);
+                    return;
+                case State::ChallengeSemiIntentProof:
+                    if (!request || !PollProof(e)) return;
+                    if (!_dispatcher.AcceptVerifiedChallengeSemiIntent(*request))
+                    { e.state=State::Blocked; return; }
+                    e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
+                    e.state=e.saveDelivery?State::ChallengeSemiIntentHeld:State::Blocked;
                     return;
                 case State::ChallengeRewardBatchSaving:
                     if (!request || !e.challengeRewardBatch) return;

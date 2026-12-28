@@ -27,7 +27,7 @@ namespace Acore::CharacterWriteOrdering
         Waiting, NeverSubmitted, Acknowledged, MissingAcknowledgement, SnapshotFutureReady
     };
 
-    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence, RepairTerminal, RepairNoDebitFence, RepairNoDebitTerminal };
+    enum class PurchasePhase : std::uint8_t { Single, Reservation, ReservationCancellation, Effect, RejectionFence, Settlement, AdmissionClaim, RepairReservation, RepairEffect, RepairReconciliationEvidence, RepairTerminal, RepairNoDebitFence, RepairNoDebitTerminal, ChallengeSemiIntent, ChallengeSemiEffect };
     // No-effect candidate is NOT a terminal no-effect proof. Settlement
     // must durably fence the original revision and prove exact preimage.
     enum class PurchasePhaseProof : std::uint8_t { AdmissionClaimVerified, ReservationVerified, ReservationAbsentCandidate, ReservationCancelled, ReservationWonCancellationRace, EffectObservedCommit, EffectNoEffectCandidate, RejectionFenced, EffectWonRejectionRace, SettlementCommit, SettlementNoEffect, RepairReservationVerified, RepairEffectVerified, RepairReconciliationEvidenceVerified, RepairTerminalVerified, RepairNoDebitFenceVerified, RepairNoDebitTerminalVerified };
@@ -715,7 +715,7 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             auto it = _pending.find(delivery.request.ticket);
             if (it == _pending.end() || !Matches(delivery.request,it->second) ||
-                it->second.snapshot || (it->second.purchasePhase==PurchasePhase::RepairEffect || it->second.purchasePhase==PurchasePhase::RepairReconciliationEvidence || it->second.purchasePhase==PurchasePhase::RepairTerminal || it->second.purchasePhase==PurchasePhase::RepairNoDebitFence || it->second.purchasePhase==PurchasePhase::RepairNoDebitTerminal) ||
+                it->second.snapshot || (it->second.purchasePhase==PurchasePhase::RepairEffect || it->second.purchasePhase==PurchasePhase::RepairReconciliationEvidence || it->second.purchasePhase==PurchasePhase::RepairTerminal || it->second.purchasePhase==PurchasePhase::RepairNoDebitFence || it->second.purchasePhase==PurchasePhase::RepairNoDebitTerminal || it->second.purchasePhase==PurchasePhase::ChallengeSemiIntent || it->second.purchasePhase==PurchasePhase::ChallengeSemiEffect) ||
                 !it->second.deliveryTaken || it->second.verified != delivery.outcome)
                 return false;
             return FinishDelivery(delivery.request.ticket,it->second,ownerStateReconciled);
@@ -787,6 +787,31 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         friend class ManagedCharacterCoordinator;
+
+        // A penalty intent is never an ordinary terminal delivery.
+        // Bind the existing original single-key reservation to its
+        // explicit phase, before any SQL can be submitted.
+        bool MarkChallengeSemiIntent(PreparationPermit& permit)
+        {
+            auto* e=MatchPreparation(permit);
+            if (!e || e->snapshot || e->purchasePhase!=PurchasePhase::Single) return false;
+            e->purchasePhase=permit.purchasePhase=PurchasePhase::ChallengeSemiIntent;
+            return true;
+        }
+
+        bool AcceptVerifiedChallengeSemiIntent(RecoveryRequest const& request)
+        {
+            if (!OnOwner() || _pumping || _order.State(request.ticket)!=Phase::Uncertain) return false;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second)) return false;
+            auto& e=it->second;
+            if (e.snapshot || !e.generation || e.purchasePhase!=PurchasePhase::ChallengeSemiIntent ||
+                e.observation!=Observation::Acknowledged || e.verified ||
+                !_order.Reconciled(request.ticket,ReconciledOutcome::VerifiedCommit)) return false;
+            e.verified=ReconciledOutcome::VerifiedCommit;
+            e.deliveryTaken=false;
+            return true;
+        }
 
         // Private continuation of the original frozen lane only. The
         // coordinator must have an exact positive historical reservation
