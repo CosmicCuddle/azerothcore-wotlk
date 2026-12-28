@@ -498,6 +498,10 @@ namespace Acore::CharacterWriteOrdering::Fence
             if (e.lifecycle!=Lifecycle::Attached || e.epoch!=token.epoch ||
                 e.nativeExclusive || e.quarantine!=QuarantineReason::None || e.uncertain)
                 return false;
+            // Keep the pre-existing managed classification sticky.
+            // Untagged stale producers cannot become legacy writers
+            // merely because the original native owner retired.
+            e.managed=true;
             e.nativeExclusive=true;
             return true;
         }
@@ -661,7 +665,7 @@ namespace Acore::CharacterWriteOrdering::Fence
         struct Entry
         {
             Lifecycle lifecycle{Lifecycle::Detached};
-            bool managed{false};   // has been in a purchase in this process
+            bool managed{false};   // has been in a protected purchase or native owner in this process
             bool nativeExclusive{false}; // original load owned by native ordered dispatcher
             Epoch epoch{0};
             OperationId operation{0};

@@ -508,6 +508,12 @@ namespace
         assert(retired.EndNativeOwnership(old.token));
         assert(!retired.CheckPublication({{ElementKind::Keyed,G,old.token}}, {old.token}).allowed);
 
+        Registry untagged;
+        auto previous=untagged.AdmitLoad(G);
+        assert(previous.Allowed() && untagged.BeginNativeOwnership(previous.token));
+        assert(untagged.EndNativeOwnership(previous.token));
+        assert(!untagged.CheckPublication({Keyed(G)}, {}).allowed);
+
         for (int kind=0;kind<4;++kind)
         {
             Registry held;
