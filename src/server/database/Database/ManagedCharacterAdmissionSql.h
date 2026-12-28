@@ -126,6 +126,26 @@ namespace Acore::CharacterWriteOrdering
                 !row->Fetch()[0].IsNull() && row->Fetch()[0].Get<uint32>()==1;
         }
 
+        // Additional columns used by the stopped final-save recovery
+        // candidate. Check before referencing any of them in a data query.
+        static bool HasStoppedFinalRecoverySchema()
+        {
+            auto row=CharacterDatabase.Query(
+                "SELECT IF((SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
+                " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME='character_settings')=1"
+                " AND (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ("
+                "(BINARY TABLE_NAME=BINARY 'characters' AND BINARY COLUMN_NAME IN ('guid','account','money'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_full_save' AND BINARY COLUMN_NAME IN"
+                " ('save_id','guid','account_id','epoch','prior_revision','settled_revision','claim_token',"
+                "'before_money','requested_money','boss_observation','quest_observation'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_money_save' AND BINARY COLUMN_NAME IN ('epoch','settled_revision'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_reference_change' AND BINARY COLUMN_NAME IN ('epoch','settled_revision'))"
+                " OR (BINARY TABLE_NAME=BINARY 'naxx_challenge_payment_attempt' AND BINARY COLUMN_NAME='guid')"
+                " OR (BINARY TABLE_NAME=BINARY 'character_settings' AND BINARY COLUMN_NAME IN ('guid','source','data'))))=22,1,0)");
+            return row && row->GetRowCount()==1 && row->GetFieldCount()==1 &&
+                !row->Fetch()[0].IsNull() && row->Fetch()[0].Get<uint32>()==1;
+        }
+
         // Conservative cold-start veto, not crash recovery. A fresh
         // dispatcher must not be created over retained operations or an
         // incomplete durable owner history. All reads share one statement.

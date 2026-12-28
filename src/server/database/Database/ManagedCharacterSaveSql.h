@@ -299,7 +299,7 @@ namespace Acore::CharacterWriteOrdering
         // final, non-pet receipts. A former ordinary save, a missing
         // receipt, or a pet image that exists only in lost memory cannot
         // be reconstructed from the current database and called final.
-        static std::string StoppedFinalRecoveryGuard(ManagedFullSave const& s)
+        static std::string StoppedFinalRecoveryGuard(ManagedFullSave const& s,bool retired=false)
         {
             if (!CompletePayload(s,true) || s.currentPet)
                 throw std::invalid_argument("unsupported stopped final save");
@@ -308,8 +308,9 @@ namespace Acore::CharacterWriteOrdering
             // Require all outstanding module intents to be resolved
             // independently. No recovery authority is inferred from a
             // missing active slot or from the offline flag alone.
-            return StringFormat(
-                "NOT EXISTS (SELECT 1 FROM cosmic_character_owner_release WHERE epoch={})"
+            auto release=retired?std::string("1=1"):
+                StringFormat("NOT EXISTS (SELECT 1 FROM cosmic_character_owner_release WHERE epoch={})",f.epoch);
+            return release+StringFormat(
                 " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_epoch WHERE guid={} AND epoch>{})"
                 " AND NOT EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE epoch={} AND settled_revision>{})"
                 " AND NOT EXISTS (SELECT 1 FROM cosmic_character_money_save WHERE epoch={} AND settled_revision>={})"
@@ -318,7 +319,7 @@ namespace Acore::CharacterWriteOrdering
                 " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state NOT IN (1,2) OR state IS NULL)"
                 " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending)"
                 " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending_item)",
-                f.epoch,k.guid,f.epoch,f.epoch,f.revision+1,f.epoch,f.revision+1,f.epoch,f.revision+1);
+                k.guid,f.epoch,f.epoch,f.revision+1,f.epoch,f.revision+1,f.epoch,f.revision+1);
         }
 
         // Read-only inspection of an operator-specified original identity.
@@ -329,7 +330,8 @@ namespace Acore::CharacterWriteOrdering
             DurableCharacterFence const& original,uint64 saveId)
         {
             if (!ManagedCharacterSaveSql::Valid({original,saveId,0,0}) ||
-                !ManagedCharacterAdmissionSql::HasColdStartSchema())
+                !ManagedCharacterAdmissionSql::HasColdStartSchema() ||
+                !ManagedCharacterAdmissionSql::HasStoppedFinalRecoverySchema())
                 return std::nullopt;
             auto const& k=original.key;
             auto row=CharacterDatabase.Query(
@@ -371,7 +373,7 @@ namespace Acore::CharacterWriteOrdering
             return StoppedFinalDisposition{
                 Proof(*saved,true,true)+" AND "+StoppedFinalRecoveryGuard(*saved),
                 BuildFinalRetirement(*saved,true),
-                FinalRetirementProof(*saved)};
+                FinalRetirementProof(*saved)+" AND "+StoppedFinalRecoveryGuard(*saved,true)};
         }
 
     private:
