@@ -24,6 +24,7 @@
 #include "DatabaseEnv.h"
 #include "ObjectGuid.h"
 #include <map>
+#include <optional>
 #include <string>
 
 typedef std::list<AchievementCriteriaEntry const*> AchievementCriteriaEntryList;
@@ -317,6 +318,19 @@ public:
     CompletedAchievementMap const& GetCompletedAchievements();
 
 private:
+    friend class Player;
+    friend class WorldSession;
+    struct ManagedSaveImage
+    {
+        CompletedAchievementMap achievements;
+        CriteriaProgressMap criteria;
+    };
+    std::optional<ManagedSaveImage> _managedSave;
+    void AppendSave(CharacterDatabaseTransaction trans, bool managed);
+    bool PrepareManagedSave(CharacterDatabaseTransaction trans);
+    bool MatchesManagedSave() const;
+    void AcknowledgeManagedSave();
+
     enum ProgressType { PROGRESS_SET, PROGRESS_ACCUMULATE, PROGRESS_HIGHEST, PROGRESS_RESET };
     void SendAchievementEarned(AchievementEntry const* achievement) const;
     void SendCriteriaUpdate(AchievementCriteriaEntry const* entry, CriteriaProgress const* progress, uint32 timeElapsed, bool timedCompleted) const;

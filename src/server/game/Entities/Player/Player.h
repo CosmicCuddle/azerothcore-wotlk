@@ -1656,7 +1656,7 @@ public:
     // Preparation only: consumes dirty state, calls existing save hooks and
     // may submit independent pet work. None of these outcomes proves a commit.
     enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave,
-        UncoveredPetSaveRefused };
+        UncoveredPetSaveRefused, ManagedAchievementSaveRefused };
     enum class QuestSaveDirtyHandling { LegacyConsume, RetainPending };
     // RetainPending preserves quest dirty state and refuses independent
     // current-pet save submission. Other serializers and hooks still

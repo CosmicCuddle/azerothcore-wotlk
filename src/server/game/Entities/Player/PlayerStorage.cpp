@@ -7452,7 +7452,13 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     _SaveActions(trans);
     _SaveAuras(trans, logout);
     _SaveSkills(trans);
-    m_achievementMgr->SaveToDB(trans);
+    if (managedCapture)
+    {
+        if (!m_achievementMgr->PrepareManagedSave(trans))
+            return FullSavePreparation::ManagedAchievementSaveRefused;
+    }
+    else
+        m_achievementMgr->SaveToDB(trans);
     m_reputationMgr->SaveToDB(trans);
     _SaveEquipmentSets(trans);
     GetSession()->SaveTutorialsData(trans);                 // changed only while character in game
@@ -7464,6 +7470,11 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     // save stats can be out of transaction
     if (m_session->IsLoggingOut() || !sWorld->getBoolConfig(CONFIG_STATS_SAVE_ONLY_ON_LOGOUT))
         _SaveStats(trans);
+
+    // Later native hooks must not invalidate the retained achievement
+    // image before submission. Other dirty serializers still need coverage.
+    if (managedCapture && !m_achievementMgr->MatchesManagedSave())
+        return FullSavePreparation::ManagedAchievementSaveRefused;
 
     // Check again after hooks and all other preparation, including
     // disappearance or replacement of the original current pet.

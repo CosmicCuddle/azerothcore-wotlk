@@ -566,9 +566,57 @@ void AchievementMgr::DeleteFromDB(ObjectGuid::LowType lowguid)
 
 void AchievementMgr::SaveToDB(CharacterDatabaseTransaction trans)
 {
-    if (!_completedAchievements.empty())
+    AppendSave(trans,false);
+}
+
+bool AchievementMgr::PrepareManagedSave(CharacterDatabaseTransaction trans)
+{
+    if (!trans || _managedSave) return false;
+    // Copy original values before any hook; the live dirty flags remain
+    // intact even if preparation, submission or acknowledgement fails.
+    _managedSave.emplace(ManagedSaveImage{_completedAchievements,_criteriaProgress});
+    AppendSave(trans,true);
+    return MatchesManagedSave();
+}
+
+bool AchievementMgr::MatchesManagedSave() const
+{
+    if (!_managedSave || _managedSave->achievements.size()!=_completedAchievements.size() ||
+        _managedSave->criteria.size()!=_criteriaProgress.size()) return false;
+    for (auto const& [id,saved]:_managedSave->achievements)
     {
-        for (CompletedAchievementMap::iterator iter = _completedAchievements.begin(); iter != _completedAchievements.end(); ++iter)
+        auto current=_completedAchievements.find(id);
+        if (current==_completedAchievements.end() || current->second.date!=saved.date ||
+            current->second.changed!=saved.changed) return false;
+    }
+    for (auto const& [id,saved]:_managedSave->criteria)
+    {
+        auto current=_criteriaProgress.find(id);
+        if (current==_criteriaProgress.end() || current->second.date!=saved.date ||
+            current->second.counter!=saved.counter || current->second.changed!=saved.changed) return false;
+    }
+    return true;
+}
+
+// Only the independently held original owner calls this after positive
+// transaction acknowledgement and existing full-save proof. No hooks
+// or gameplay writes during reconciliation.
+void AchievementMgr::AcknowledgeManagedSave()
+{
+    for (auto& [id,data]:_completedAchievements)
+        data.changed=false;
+    for (auto& [id,data]:_criteriaProgress)
+        data.changed=false;
+    _managedSave.reset();
+}
+
+void AchievementMgr::AppendSave(CharacterDatabaseTransaction trans,bool managed)
+{
+    auto& achievements=managed?_managedSave->achievements:_completedAchievements;
+    auto& criteria=managed?_managedSave->criteria:_criteriaProgress;
+    if (!achievements.empty())
+    {
+        for (CompletedAchievementMap::iterator iter = achievements.begin(); iter != achievements.end(); ++iter)
         {
             if (!iter->second.changed)
                 continue;
@@ -584,15 +632,16 @@ void AchievementMgr::SaveToDB(CharacterDatabaseTransaction trans)
             stmt->SetData(2, uint32(iter->second.date));
             trans->Append(stmt);
 
-            iter->second.changed = false;
-
-            sScriptMgr->OnPlayerAchievementSave(trans, GetPlayer(), iter->first, iter->second);
+            if (!managed) iter->second.changed = false;
+            auto hookData=iter->second;
+            hookData.changed=false; // preserve original by-value hook payload
+            sScriptMgr->OnPlayerAchievementSave(trans, GetPlayer(), iter->first, hookData);
         }
     }
 
-    if (!_criteriaProgress.empty())
+    if (!criteria.empty())
     {
-        for (CriteriaProgressMap::iterator iter = _criteriaProgress.begin(); iter != _criteriaProgress.end(); ++iter)
+        for (CriteriaProgressMap::iterator iter = criteria.begin(); iter != criteria.end(); ++iter)
         {
             if (!iter->second.changed)
                 continue;
@@ -613,9 +662,10 @@ void AchievementMgr::SaveToDB(CharacterDatabaseTransaction trans)
                 trans->Append(stmt);
             }
 
-            iter->second.changed = false;
-
-            sScriptMgr->OnPlayerCriteriaSave(trans, GetPlayer(), iter->first, iter->second);
+            if (!managed) iter->second.changed = false;
+            auto hookData=iter->second;
+            hookData.changed=false;
+            sScriptMgr->OnPlayerCriteriaSave(trans, GetPlayer(), iter->first, hookData);
         }
     }
 }
