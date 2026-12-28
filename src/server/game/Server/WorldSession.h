@@ -1290,6 +1290,25 @@ public:                                                 // opcodes handlers
     // This interface neither submits work nor authorizes another award.
     enum class ManagedChallengeMailResult : uint8 { Unknown, Pending, Held, Verified };
     [[nodiscard]] ManagedChallengeMailResult TakeManagedChallengeMailResult(uint64 operation);
+    // Typed milestone values only; native owner captures fence and IDs.
+    // Refused means no submission attempted. Held is NOT proof of no effect.
+    // Caller retains original on refusal; never destroy a queued item.
+#define COSMIC_MANAGED_CHALLENGE_MAIL_REQUEST_API_VERSION 1
+    struct ManagedChallengeMailRequest
+    {
+        uint64 activated=0;
+        uint32 schema=0, handler=0, xpBits=0, disableLevel=0, level=0;
+        std::string rule;
+        uint32 entry=0, count=0;
+    };
+    enum class ManagedChallengeMailSubmission : uint8 { Refused, Pending, Held };
+    struct ManagedChallengeMailSubmissionResult
+    {
+        ManagedChallengeMailSubmission state=ManagedChallengeMailSubmission::Refused;
+        uint64 operation=0;
+    };
+    [[nodiscard]] ManagedChallengeMailSubmissionResult RequestManagedChallengeRewardMail(
+        ManagedChallengeMailRequest request,std::unique_ptr<Item>& original);
     // Experimental managed admission, not called by normal login yet.
     bool BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
@@ -1418,6 +1437,11 @@ private:
     // A successful submission transfers the detached item to this session.
     // On refusal the caller still owns the original; no legacy fallback.
     using ChallengeRewardCoverageCheck = bool (*)(Player const*) noexcept;
+    // Native commissioning must independently establish schema, complete
+    // producer and hook coverage. No module setter or reference-coverage
+    // inheritance. Uncommissioned sessions always refuse.
+    ChallengeRewardCoverageCheck _commissionedChallengeRewardCoverage=nullptr;
+    bool _challengeRewardRequestActive=false;
     bool SubmitManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
         std::unique_ptr<Item>& original,ChallengeRewardCoverageCheck coverage);
     void PollManagedChallengeRewardMail();

@@ -1546,6 +1546,7 @@ void WorldSession::SetPlayer(Player* player)
         // for this session's remaining lifetime. Never resume publication
         // against a replacement Player or infer completion from detachment.
         _pendingChallengeRewardCoverage=nullptr;
+        _commissionedChallengeRewardCoverage=nullptr;
         _completedChallengeRewardMail.reset(); // never deliver a result to a replacement attachment
         // The coordinator retains the durable operation for recovery.
         // Never treat a detached session as successful delivery.
@@ -1656,6 +1657,101 @@ namespace
                 if (attachment.item_guid==p.item) return false;
         return true;
     }
+}
+
+WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedChallengeRewardMail(
+    ManagedChallengeMailRequest request,std::unique_ptr<Item>& original)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Submission=ManagedChallengeMailSubmission;
+    auto const coverage=_commissionedChallengeRewardCoverage;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto* originalItem=original.get();
+    if (_challengeRewardRequestActive || _challengeRewardCaptureActive || _pendingChallengeRewardMail ||
+        _pendingChallengeRewardItem || _completedChallengeRewardMail || !coverage || !coordinator ||
+        !_managedSessionToken || !IsAltProgressionOwnerCallback(player) || !originalItem ||
+        !player->GetGUID().IsPlayer() || !request.activated || !request.schema || !request.handler ||
+        request.level<2 || request.level>player->GetLevel() ||
+        (request.disableLevel && request.level>request.disableLevel) ||
+        request.rule.empty() || request.rule.size()>64 ||
+        request.rule.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=std::string::npos ||
+        !request.entry || !request.count || originalItem->GetEntry()!=request.entry ||
+        originalItem->GetCount()!=request.count || !originalItem->GetTemplate() ||
+        request.count>originalItem->GetTemplate()->GetMaxStackSize())
+        return {};
+
+    _challengeRewardRequestActive=true;
+    struct ResetRequest { bool& active; ~ResetRequest(){active=false;} } reset{_challengeRewardRequestActive};
+    auto const generation=_altOwnerAttachmentGeneration;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,generation};
+    auto fence=coordinator->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),attachment);
+    if (!fence) return {};
+    auto sameOwner=[&]()
+    {
+        return _commissionedChallengeRewardCoverage==coverage &&
+            original.get()==originalItem && generation==_altOwnerAttachmentGeneration &&
+            MatchesManagedCharacterAttachment(*coordinator,*fence,player) &&
+            coordinator->MatchesAttachedFence(*fence);
+    };
+    if (!sameOwner() || !coverage(player) || !sameOwner()) return {};
+
+    W::ManagedChallengeRewardMail plan{};
+    plan.fence=*fence;
+    plan.generation=generation;
+    plan.activated=request.activated;
+    plan.schema=request.schema;
+    plan.handler=request.handler;
+    plan.xpBits=request.xpBits;
+    plan.disableLevel=request.disableLevel;
+    plan.level=request.level;
+    plan.rule=request.rule;
+    plan.entry=request.entry;
+    plan.count=request.count;
+    auto const itemGuid=originalItem->GetGUID().GetCounter();
+    if (!itemGuid || itemGuid>std::numeric_limits<uint32>::max()) return {};
+    plan.item=static_cast<uint32>(itemGuid);
+    plan.creator=originalItem->GetGuidValue(ITEM_FIELD_CREATOR).GetCounter();
+    plan.giftCreator=originalItem->GetGuidValue(ITEM_FIELD_GIFTCREATOR).GetCounter();
+    plan.duration=originalItem->GetUInt32Value(ITEM_FIELD_DURATION);
+    plan.flags=originalItem->GetUInt32Value(ITEM_FIELD_FLAGS);
+    plan.durability=originalItem->GetUInt32Value(ITEM_FIELD_DURABILITY);
+    plan.played=originalItem->GetUInt32Value(ITEM_FIELD_CREATE_PLAYED_TIME);
+    plan.randomProperty=originalItem->GetItemRandomPropertyId();
+    plan.enchantments=originalItem->GetEnchantmentsString();
+    plan.text=originalItem->GetText();
+    std::ostringstream charges;
+    for (uint8 i=0;i<MAX_ITEM_PROTO_SPELLS;++i)
+        charges<<originalItem->GetSpellCharges(i)<<' ';
+    plan.charges=charges.str();
+    if (!MatchesOriginalChallengeRewardItem(plan,*player,*originalItem,true) ||
+        player->m_itemUpdateQueueBlocked || !ChallengeRewardQueueMatches(*player,*originalItem))
+        return {};
+
+    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+    if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull())
+        return {};
+    plan.operation=ids->Fetch()[0].Get<uint64>();
+    if (!plan.operation || !sameOwner()) return {};
+    plan.mail=sObjectMgr->GenerateMailID();
+    auto const now=GameTime::GetGameTime().count();
+    if (now<=0 || static_cast<uint64>(now)<request.activated ||
+        static_cast<uint64>(now)>std::numeric_limits<uint32>::max()) return {};
+    MailDraft draft("Challenge milestone reward","Your earned challenge reward.");
+    draft.AddItem(originalItem);
+    auto const lifetime=draft.ResolveExpirationDelay(MailSender(uint32(34337)),0);
+    if (!lifetime || lifetime>std::numeric_limits<uint32>::max()-static_cast<uint64>(now))
+        return {};
+    plan.claimed=static_cast<uint64>(now);
+    plan.delivered=static_cast<uint32>(now);
+    plan.expires=plan.delivered+lifetime;
+    if (!W::ManagedChallengeRewardMailSql::Valid(plan) || !sameOwner() ||
+        !coverage(player) || !sameOwner()) return {};
+
+    // The private adapter may retain an uncertain lane even on refusal.
+    // Return the original operation ID, never authorize a second award.
+    return {SubmitManagedChallengeRewardMail(plan,original,coverage) ?
+        Submission::Pending : Submission::Held,plan.operation};
 }
 
 bool WorldSession::SubmitManagedChallengeRewardMail(
