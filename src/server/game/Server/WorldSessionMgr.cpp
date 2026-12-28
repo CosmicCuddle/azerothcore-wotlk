@@ -405,10 +405,14 @@ void WorldSessionMgr::AddSession_(WorldSession* session)
 
     // Do not replace a connected controlled-relog session while its
     // final save is pending. This save-only lane does not charge gold.
-    if (auto* existing=FindSession(session->GetAccountId()); existing &&
-        (existing->HasControlledRelogSavePending() || existing->HasManagedNativeLifecycle()))
+    auto retainedSession=[](WorldSession* existing)
     {
-        session->KickPlayer("Controlled character relog save pending");
+        return existing && (existing->HasControlledRelogSavePending() || existing->HasManagedNativeLifecycle());
+    };
+    if (retainedSession(FindSession(session->GetAccountId())) ||
+        retainedSession(FindOfflineSession(session->GetAccountId())))
+    {
+        session->KickPlayer("Protected character lifecycle retained");
         delete session;
         return;
     }

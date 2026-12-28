@@ -437,11 +437,7 @@ void WorldSession::HandleLogoutRequestOpcode(WorldPackets::Character::LogoutRequ
 {
     LOG_DEBUG("network", "WORLD: Recvd CMSG_LOGOUT_REQUEST Message, security - {}", GetSecurity());
 
-    if (HasManagedNativeLifecycle())
-    {
-        RequestManagedNativeLogout();
-        return;
-    }
+    if (_managedNativeLogoutRequested.load()) return;
 
     if (ObjectGuid lguid = GetPlayer()->GetLootGUID())
         DoLootRelease(lguid);
@@ -480,7 +476,8 @@ void WorldSession::HandleLogoutRequestOpcode(WorldPackets::Character::LogoutRequ
     //instant logout in taverns/cities or on taxi or for admins, gm's, mod's if its enabled in worldserver.conf
     if (instantLogout)
     {
-        LogoutPlayer(true);
+        if (HasManagedNativeLifecycle()) RequestManagedNativeLogout();
+        else LogoutPlayer(true);
         return;
     }
 
@@ -505,8 +502,9 @@ void WorldSession::HandlePlayerLogoutOpcode(WorldPackets::Character::PlayerLogou
 
 void WorldSession::HandleLogoutCancelOpcode(WorldPackets::Character::LogoutCancel& /*logoutCancel*/)
 {
-    // Player have already logged out serverside, too late to cancel
-    if (!GetPlayer())
+    // A retained native final-save request cannot be undone by a late
+    // cancel packet. Ordinary countdown cancellation is unchanged.
+    if (!GetPlayer() || _managedNativeLogoutRequested.load())
         return;
 
     SetLogoutStartTime(0);

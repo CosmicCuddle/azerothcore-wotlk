@@ -2805,7 +2805,10 @@ bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering:
     bool exclusiveDrainVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
-    if (ProtectedWriteOwnershipEnabled() ||
+    if (!HasManagedNativeLifecycle() || _managedNativeAdmissionPhase!=ManagedNativeAdmissionPhase::Claiming ||
+        !_managedNativeAdmissionKey || _managedNativeAdmissionKey->guid!=key.guid ||
+        _managedNativeAdmissionKey->account!=key.account || _managedNativeAdmissionKey->token!=key.token ||
+        ProtectedWriteOwnershipEnabled() ||
         sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
         !exclusiveDrainVerified || !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
         !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
@@ -2847,7 +2850,10 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
     bool exclusiveReferenceWritersVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
-    if (sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
+    if (!HasManagedNativeLifecycle() || _managedNativeAdmissionPhase!=ManagedNativeAdmissionPhase::Claiming ||
+        !_managedNativeAdmissionKey || _managedNativeAdmissionKey->guid!=key.guid ||
+        _managedNativeAdmissionKey->account!=key.account || _managedNativeAdmissionKey->token!=key.token ||
+        sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
         !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
         !_managedSessionToken || GetPlayer() || key.account!=GetAccountId())
         return false;
@@ -4271,7 +4277,7 @@ void WorldSession::PollManagedNativeFinalLogout()
             player->IsBeingTeleportedNear() || player->IsBeingTeleportedFar()) return;
         auto fence=owner->ReadAttachedFence(key->guid,key->account,
             {_managedSessionToken,_altOwnerAttachmentGeneration});
-        if (!fence || !owner->MatchesNativeLoadLease(fence->key,player->_characterWriteLease) ||
+        if (!fence || fence->key.token!=key->token || !owner->MatchesNativeLoadLease(fence->key,player->_characterWriteLease) ||
             !coverage(*this,*fence,Coverage::Prepare) || manager->_nativeFinalCoverage!=coverage)
             return;
         auto money=CharacterDatabase.Query(
