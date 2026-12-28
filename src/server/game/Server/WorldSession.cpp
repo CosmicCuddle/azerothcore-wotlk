@@ -1602,7 +1602,8 @@ void WorldSession::SetPlayer(Player* player)
         _commissionedChallengeRewardCoverage=nullptr;
         _commissionedChallengeDeathCoverage=nullptr;
         _commissionedChallengeBatchCoverage=nullptr;
-        // Retain original death and reward plans on detachment; never replay it for
+        _commissionedChallengeSemiCoverage=nullptr;
+        // Retain original death, penalty and reward plans on detachment; never replay it for
         // a replacement attachment or infer no effect from a disconnect.
         _completedChallengeRewardMail.reset(); // never deliver a result to a replacement attachment
         // The coordinator retains the durable operation for recovery.
@@ -1849,6 +1850,94 @@ WorldSession::ManagedChallengeDeathResult WorldSession::ConfirmManagedChallengeH
     if (!owner->CompleteChallengeHardcoreDeathRelease(*plan,session)) return Result::Held;
     _pendingChallengeHardcoreDeath.reset();
     return Result::Verified;
+}
+
+// Compare all original equipment slots, including empty slots.
+bool WorldSession::MatchesManagedChallengeSemiPreimage(
+    Acore::CharacterWriteOrdering::ManagedChallengeSemiPenalty const& plan)
+{
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto const coverage=_commissionedChallengeSemiCoverage;
+    if (!coverage || !owner || !MatchesManagedCharacterAttachment(*owner,plan.fence,player) ||
+        _altOwnerAttachmentGeneration!=plan.generation || player->IsAlive() ||
+        player->GetLevel()!=plan.request.deathLevel || player->GetMoney()!=plan.request.money ||
+        player->GetTradeData() || player->m_itemUpdateQueueBlocked)
+        return false;
+    if (!coverage(player,plan.request) || _commissionedChallengeSemiCoverage!=coverage ||
+        !MatchesManagedCharacterAttachment(*owner,plan.fence,player) ||
+        _altOwnerAttachmentGeneration!=plan.generation || player->IsAlive() ||
+        player->GetLevel()!=plan.request.deathLevel || player->GetMoney()!=plan.request.money ||
+        player->GetTradeData() || player->m_itemUpdateQueueBlocked)
+        return false;
+    static_assert(EQUIPMENT_SLOT_END==19);
+    for (uint8 slot=0;slot<EQUIPMENT_SLOT_END;++slot)
+    {
+        auto const& expected=plan.request.worn[slot];
+        auto const* item=player->GetItemByPos(INVENTORY_SLOT_BAG_0,slot);
+        if (bool(item)!=bool(expected.item)) return false;
+        if (item && (!item->IsEquipped() || item->GetOwnerGUID()!=player->GetGUID() ||
+            item->GetGUID().GetCounter()!=expected.item || item->GetEntry()!=expected.entry ||
+            item->GetCount()!=expected.count || item->GetBagSlot()!=INVENTORY_SLOT_BAG_0 || item->GetSlot()!=slot))
+            return false;
+    }
+    return true;
+}
+
+WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedChallengeSemiIntent(
+    Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const& request)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Submission=ManagedChallengeMailSubmission;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!owner || !_commissionedChallengeSemiCoverage || _challengeSemiRequestActive ||
+        _pendingChallengeSemiPenalty || _pendingChallengeHardcoreDeath || _pendingChallengeRewardBatch ||
+        _pendingChallengeRewardMail || _completedChallengeRewardMail ||
+        !_managedSessionToken || !IsAltProgressionOwnerCallback(player) ||
+        !W::ManagedChallengeSemiPenaltySql::ValidRequest(request)) return {};
+    auto const now=GameTime::GetGameTime().count();
+    if (now<=0 || request.diedAt>static_cast<uint64>(now)) return {};
+    _challengeSemiRequestActive=true;
+    struct Reset { bool& active; ~Reset(){active=false;} } reset{_challengeSemiRequestActive};
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto fence=owner->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),session);
+    if (!fence) return {};
+    W::ManagedChallengeSemiPenalty plan{*fence,0,session.generation,request};
+    if (!MatchesManagedChallengeSemiPreimage(plan) || !owner->MatchesAttachedFence(*fence)) return {};
+    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+    if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull()) return {};
+    plan.operation=ids->Fetch()[0].Get<uint64>();
+    if (!W::ManagedChallengeSemiPenaltySql::Valid(plan) ||
+        !MatchesManagedChallengeSemiPreimage(plan) || !owner->MatchesAttachedFence(*fence)) return {};
+    _pendingChallengeSemiPenalty=std::make_shared<W::ManagedChallengeSemiPenalty const>(plan);
+    return {owner->SubmitChallengeSemiIntent(std::move(plan),session)?
+        Submission::Pending:Submission::Held,_pendingChallengeSemiPenalty->operation};
+}
+
+WorldSession::ManagedChallengeSemiIntentResult WorldSession::InspectManagedChallengeSemiIntent(uint64 operation)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Result=ManagedChallengeSemiIntentResult;
+    using State=W::ManagedCharacterCoordinator::State;
+    auto const plan=_pendingChallengeSemiPenalty;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!operation || !plan || plan->operation!=operation) return Result::Unknown;
+    if (!owner || !_commissionedChallengeSemiCoverage ||
+        !MatchesManagedCharacterAttachment(*owner,plan->fence,GetPlayer()) ||
+        plan->generation!=_altOwnerAttachmentGeneration) return Result::Held;
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    switch (owner->Status(plan->fence.key.guid).value_or(State::Blocked))
+    {
+        case State::ChallengeSemiIntentSaving:
+        case State::ChallengeSemiIntentProof:
+            return Result::Pending;
+        case State::ChallengeSemiIntentHeld:
+            return owner->MatchesChallengeSemiIntentHeld(*plan,session)?
+                Result::IntentVerified:Result::Held;
+        default:
+            return Result::Held;
+    }
 }
 
 bool WorldSession::MatchesManagedChallengeBatchCoverage(

@@ -50,6 +50,7 @@
 
 namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; struct ManagedRepairFixture;
     struct FrozenRepairQuoteFixture; struct ManagedChallengeRewardMail; struct ManagedChallengeHardcoreDeath; struct ManagedChallengeRewardBatch; struct ChallengeRewardRequest;
+    struct ManagedChallengeSemiPenalty; struct ChallengeSemiPenaltyRequest;
     class RepairProducerInterruptionSignal;
     struct ManagedCurrentPetSaveIdentity; struct ManagedCurrentPetSaveImage; }
 
@@ -1339,6 +1340,15 @@ public:                                                 // opcodes handlers
         Acore::CharacterWriteOrdering::ChallengeRewardRequest const& request);
     [[nodiscard]] ManagedChallengeRewardBatchResult InspectManagedChallengeRewardBatch(uint64 operation);
     [[nodiscard]] ManagedChallengeRewardBatchResult ConfirmManagedChallengeRewardBatch(uint64 operation);
+
+    // Phase one only: IntentVerified means the original penalty debt is
+    // durably recorded AND still held. It is not permission to destroy
+    // items, clear the pending row, resume play or issue another request.
+#define COSMIC_MANAGED_CHALLENGE_SEMI_INTENT_API_VERSION 1
+    enum class ManagedChallengeSemiIntentResult : uint8 { Unknown, Pending, Held, IntentVerified };
+    [[nodiscard]] ManagedChallengeMailSubmissionResult RequestManagedChallengeSemiIntent(
+        Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const& request);
+    [[nodiscard]] ManagedChallengeSemiIntentResult InspectManagedChallengeSemiIntent(uint64 operation);
     // Experimental managed admission, not called by normal login yet.
     bool BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
@@ -1520,6 +1530,15 @@ private:
         Acore::CharacterWriteOrdering::ChallengeRewardRequest const&,bool reconciled) noexcept;
     ChallengeBatchCoverageCheck _commissionedChallengeBatchCoverage=nullptr;
     bool _challengeBatchRequestActive=false;
+    using ChallengeSemiCoverageCheck=bool (*)(Player const*,
+        Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const&) noexcept;
+    // Separate native event and complete producer coverage, not enabled
+    // by any of the existing reward callbacks or a module-supplied flag.
+    ChallengeSemiCoverageCheck _commissionedChallengeSemiCoverage=nullptr;
+    bool _challengeSemiRequestActive=false;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeSemiPenalty const> _pendingChallengeSemiPenalty;
+    bool MatchesManagedChallengeSemiPreimage(
+        Acore::CharacterWriteOrdering::ManagedChallengeSemiPenalty const& plan);
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeRewardBatch const> _pendingChallengeRewardBatch;
     bool MatchesManagedChallengeBatchCoverage(
         Acore::CharacterWriteOrdering::ManagedChallengeRewardBatch const& plan,bool reconciled);

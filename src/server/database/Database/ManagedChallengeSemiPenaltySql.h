@@ -2,6 +2,7 @@
 // Durable intent is NOT authority to remove equipment until original
 // acknowledgement and proof. Effect and native producer hold are separate.
 #pragma once
+#include "ManagedChallengeSemiPenaltyRequest.h"
 #include "ManagedCharacterSaveSql.h"
 #include <array>
 #include <sstream>
@@ -9,20 +10,6 @@
 
 namespace Acore::CharacterWriteOrdering
 {
-    struct ChallengeSemiPenaltyRequest
-    {
-        struct Worn
-        {
-            uint32 item=0,entry=0,count=0;
-            bool operator==(Worn const&) const=default;
-        };
-        uint64 activated=0,diedAt=0;
-        uint32 schema=0,handler=0,xpBits=0,disableLevel=0,itemRewardAmount=0,deathLevel=0,money=0;
-        // Exact complete original equipment slots 0..18; zero item means empty.
-        std::array<Worn,19> worn{};
-        bool operator==(ChallengeSemiPenaltyRequest const&) const=default;
-    };
-
     struct ManagedChallengeSemiPenalty
     {
         DurableCharacterFence fence;
