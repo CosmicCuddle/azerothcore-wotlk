@@ -7430,6 +7430,10 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     // Hook side effects already performed are not rolled back here.
     if (managedCapture && !matchesOriginalPet())
         return FullSavePreparation::UncoveredPetSaveRefused;
+    // Refuse unsupported inventory preparation before any of the
+    // character serializers consume dirty state.
+    if (managedCapture && (_managedInventorySave || !CaptureManagedInventorySave()))
+        return FullSavePreparation::ManagedInventorySaveRefused;
 
     _SaveCharacter(create, trans);
 
@@ -7437,7 +7441,13 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         _SaveMail(trans);
 
     _SaveEntryPoint(trans);
-    _SaveInventory(trans);
+    if (managedCapture)
+    {
+        if (!PrepareManagedInventorySave(trans))
+            return FullSavePreparation::ManagedInventorySaveRefused;
+    }
+    else
+        _SaveInventory(trans);
     if (questDirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
         _SaveQuestStatus(trans);
     else
@@ -7475,6 +7485,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     // image before submission. Other dirty serializers still need coverage.
     if (managedCapture && !m_achievementMgr->MatchesManagedSave())
         return FullSavePreparation::ManagedAchievementSaveRefused;
+    if (managedCapture && !MatchesManagedInventorySave())
+        return FullSavePreparation::ManagedInventorySaveRefused;
 
     // Check again after hooks and all other preparation, including
     // disappearance or replacement of the original current pet.
@@ -7490,6 +7502,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
                 !pet->AppendManagedCurrentPetSave(trans,*this,*petImage) ||
                 !petImage->MatchesIdentity(*originalPet))
                 return FullSavePreparation::UncoveredPetSaveRefused;
+            if (!MatchesManagedInventorySave())
+                return FullSavePreparation::ManagedInventorySaveRefused;
             return FullSavePreparation::CharacterTransactionPrepared;
         }
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);
@@ -7691,6 +7705,128 @@ void Player::_SaveAuras(CharacterDatabaseTransaction trans, bool logout)
         stmt->SetData(index, itr->second->GetCharges());
         trans->Append(stmt);
     }
+}
+
+// Managed single-owner inventory only. The existing legacy serializer
+// has independent buyback/loot/refund/enchantment side effects; do not
+// silently omit these or attempt multi-owner trade/mail here.
+std::optional<std::vector<Player::ManagedInventoryItemImage>> Player::CaptureManagedInventorySave() const
+{
+    if (m_itemUpdateQueueBlocked || GetTradeData() || GetLootGUID() ||
+        !m_refundableItems.empty() || !m_enchantDuration.empty())
+        return std::nullopt;
+    for (uint8 slot=BUYBACK_SLOT_START;slot<BUYBACK_SLOT_END;++slot)
+        if (m_items[slot]) return std::nullopt;
+
+    std::vector<ManagedInventoryItemImage> image;
+    image.reserve(m_itemUpdateQueue.size());
+    std::set<uint64> seen;
+    for (std::size_t pos=0;pos<m_itemUpdateQueue.size();++pos)
+    {
+        auto* item=m_itemUpdateQueue[pos];
+        if (!item) { image.emplace_back(); continue; }
+        if (!item->GetGUID().GetCounter() || !seen.insert(item->GetGUID().GetRawValue()).second ||
+            item->GetOwnerGUID()!=GetGUID() || !item->IsInUpdateQueue() || item->GetQueuePos()!=pos ||
+            !item->GetTemplate() || item->IsInTrade() || item->IsWrapped() ||
+            item->IsRefundable() || item->IsBOPTradable() ||
+            item->GetTemplate()->HasFlag(ITEM_FLAG_HAS_LOOT))
+            return std::nullopt;
+        auto state=item->GetState();
+        if (state==ITEM_REMOVED)
+        {
+            // Only an ordinary already-detached object, with no live
+            // references that legacy removal would need to clear.
+            if (item->GetContainer() || item->IsInWorld() || item->IsBag() ||
+                GetItemByGuid(item->GetGUID()) ||
+                std::find(m_itemDuration.begin(),m_itemDuration.end(),item)!=m_itemDuration.end() ||
+                std::find(m_itemSoulboundTradeable.begin(),m_itemSoulboundTradeable.end(),item)!=m_itemSoulboundTradeable.end())
+                return std::nullopt;
+        }
+        else if ((state!=ITEM_NEW && state!=ITEM_CHANGED && state!=ITEM_UNCHANGED) ||
+            GetItemByPos(item->GetBagSlot(),item->GetSlot())!=item ||
+            !item->GetCount() || item->GetCount()>item->GetTemplate()->GetMaxStackSize())
+            return std::nullopt;
+
+        ManagedInventoryItemImage row;
+        row.guid=item->GetGUID().GetRawValue();
+        row.owner=item->GetOwnerGUID().GetRawValue();
+        row.bag=item->GetContainer()?item->GetContainer()->GetGUID().GetRawValue():0;
+        row.position=item->GetPos();
+        row.state=state;
+        row.entry=item->GetEntry();
+        row.count=item->GetCount();
+        row.creator=item->GetGuidValue(ITEM_FIELD_CREATOR).GetCounter();
+        row.giftCreator=item->GetGuidValue(ITEM_FIELD_GIFTCREATOR).GetCounter();
+        row.duration=item->GetUInt32Value(ITEM_FIELD_DURATION);
+        row.flags=item->GetUInt32Value(ITEM_FIELD_FLAGS);
+        row.durability=item->GetUInt32Value(ITEM_FIELD_DURABILITY);
+        row.played=item->GetUInt32Value(ITEM_FIELD_CREATE_PLAYED_TIME);
+        row.randomProperty=item->GetItemRandomPropertyId();
+        for (uint8 i=0;i<MAX_ITEM_PROTO_SPELLS;++i)
+            row.charges+=std::to_string(item->GetSpellCharges(i))+" ";
+        row.enchantments=item->GetEnchantmentsString();
+        row.text=item->GetText();
+        image.push_back(std::move(row));
+    }
+    return image;
+}
+
+bool Player::PrepareManagedInventorySave(CharacterDatabaseTransaction const& trans)
+{
+    if (!trans || _managedInventorySave) return false;
+    auto image=CaptureManagedInventorySave();
+    if (!image) return false;
+    _managedInventorySave=std::move(*image);
+    for (std::size_t pos=0;pos<_managedInventorySave->size();++pos)
+    {
+        auto const& row=(*_managedInventorySave)[pos];
+        auto* item=m_itemUpdateQueue[pos];
+        if (!item) continue;
+        CharacterDatabasePreparedStatement* stmt=nullptr;
+        if (row.state==ITEM_NEW || row.state==ITEM_CHANGED)
+        {
+            stmt=CharacterDatabase.GetPreparedStatement(CHAR_REP_INVENTORY_ITEM);
+            stmt->SetData(0,GetGUID().GetRawValue());
+            stmt->SetData(1,item->GetContainer()?item->GetContainer()->GetGUID().GetCounter():0);
+            stmt->SetData(2,item->GetSlot());
+            stmt->SetData(3,item->GetGUID().GetCounter());
+            trans->Append(stmt);
+            trans->Append(item->BuildItemRow(row.state==ITEM_NEW?CHAR_REP_ITEM_INSTANCE:CHAR_UPD_ITEM_INSTANCE));
+        }
+        else if (row.state==ITEM_REMOVED)
+        {
+            stmt=CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_INVENTORY_BY_ITEM);
+            stmt->SetData(0,item->GetGUID().GetCounter());
+            trans->Append(stmt);
+            stmt=CharacterDatabase.GetPreparedStatement(CHAR_DEL_ITEM_INSTANCE);
+            stmt->SetData(0,item->GetGUID().GetCounter());
+            trans->Append(stmt);
+        }
+    }
+    return MatchesManagedInventorySave();
+}
+
+bool Player::MatchesManagedInventorySave() const
+{
+    if (!_managedInventorySave) return false;
+    auto current=CaptureManagedInventorySave();
+    return current && *current==*_managedInventorySave;
+}
+
+// Exact image checked by original owner immediately before positive
+// full-save acknowledgement. No allocation, new writes or callbacks.
+void Player::AcknowledgeManagedInventorySave()
+{
+    for (auto* item:m_itemUpdateQueue)
+    {
+        if (!item) continue;
+        if (item->GetState()==ITEM_REMOVED)
+            delete item;
+        else
+            item->SetState(ITEM_UNCHANGED);
+    }
+    m_itemUpdateQueue.clear();
+    _managedInventorySave.reset();
 }
 
 void Player::_SaveInventory(CharacterDatabaseTransaction trans)

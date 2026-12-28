@@ -1656,7 +1656,7 @@ public:
     // Preparation only: consumes dirty state, calls existing save hooks and
     // may submit independent pet work. None of these outcomes proves a commit.
     enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave,
-        UncoveredPetSaveRefused, ManagedAchievementSaveRefused };
+        UncoveredPetSaveRefused, ManagedAchievementSaveRefused, ManagedInventorySaveRefused };
     enum class QuestSaveDirtyHandling { LegacyConsume, RetainPending };
     // RetainPending preserves quest dirty state and refuses independent
     // current-pet save submission. Other serializers and hooks still
@@ -2943,6 +2943,23 @@ protected:
         ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage);
     void _SaveAuras(CharacterDatabaseTransaction trans, bool logout);
     void _SaveInventory(CharacterDatabaseTransaction trans);
+    // Retain only original value images, never raw item pointers, across
+    // the asynchronous acknowledgement. Queue slots are part of identity.
+    struct ManagedInventoryItemImage
+    {
+        uint64 guid=0,owner=0,bag=0;
+        uint32 entry=0,count=0,creator=0,giftCreator=0,duration=0,flags=0,durability=0,played=0;
+        int32 randomProperty=0;
+        uint16 position=0;
+        ItemUpdateState state=ITEM_UNCHANGED;
+        std::string charges,enchantments,text;
+        bool operator==(ManagedInventoryItemImage const&) const=default;
+    };
+    std::optional<std::vector<ManagedInventoryItemImage>> _managedInventorySave;
+    std::optional<std::vector<ManagedInventoryItemImage>> CaptureManagedInventorySave() const;
+    bool PrepareManagedInventorySave(CharacterDatabaseTransaction const& trans);
+    bool MatchesManagedInventorySave() const;
+    void AcknowledgeManagedInventorySave();
     void DestroyItemInternal(uint8 bag,uint8 slot,bool update,CharacterDatabaseTransaction trans);
     bool AppendManagedSemiPenaltyEffect(CharacterDatabaseTransaction const& trans,
         Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const& request);

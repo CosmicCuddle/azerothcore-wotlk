@@ -370,6 +370,7 @@ public:
 private:
     friend class WorldSession;
     friend class MailDraft;
+    friend class Player; // original held inventory serializer; no independent submission
     // The exact new object is retained before native creation hooks run.
     // Only this object defers ordinary update-queue admission during
     // construction. The existing factory and other items are unchanged.
