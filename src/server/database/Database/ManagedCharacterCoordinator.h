@@ -520,6 +520,7 @@ namespace Acore::CharacterWriteOrdering
             return e && RequiresNativeSharedChecks(*e) && e->state==expected && e->purchase &&
                 e->purchaseOutcome && e->saveDelivery && MatchesSessionAttachment(fence,session) &&
                 SameFence(e->purchase->fence,fence) && e->purchase->operation==operation &&
+                _leases.HasCompletedPurchaseReconciliation(Identity(fence),fence.revision,operation,*e->purchaseOutcome) &&
                 e->saveDelivery->request.operationId==operation &&
                 e->saveDelivery->request.purchasePhase==PurchasePhase::Settlement &&
                 e->saveDelivery->request.observation==Observation::Acknowledged &&

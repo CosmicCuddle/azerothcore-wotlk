@@ -1557,6 +1557,8 @@ private:
     IpPurchaseCoverageCheck _commissionedIpPurchaseCoverage=nullptr;
     bool _managedIpPurchaseActive=false;
     std::shared_ptr<IndividualProgressionManagedPurchase::Plan const> _pendingManagedIpPurchase;
+    bool MatchesManagedIpPurchaseContext(IndividualProgressionManagedPurchase::Plan const& plan,
+        ManagedIpPurchasePhase phase,bool requireRetained);
     // Independently reviewed native grant/restriction/cache coverage.
     // The callback must inspect only local retained evidence (no SQL,
     // publication or hook side effects), especially after the fresh proof.

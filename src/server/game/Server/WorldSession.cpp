@@ -1747,6 +1747,7 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
     auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!owner || !_commissionedChallengeDeathCoverage || _challengeDeathRequestActive ||
+        _managedIpPurchaseActive || _pendingManagedIpPurchase ||
         _challengeRewardCreationActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem ||
         _pendingChallengeHardcoreDeath || !_managedSessionToken || !IsAltProgressionOwnerCallback(player) ||
         player->IsAlive() || player->GetLevel()!=event.deathLevel ||
@@ -1894,6 +1895,7 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
     auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!owner || !_commissionedChallengeSemiCoverage || _challengeSemiRequestActive ||
+        _managedIpPurchaseActive || _pendingManagedIpPurchase ||
         _challengeRewardCreationActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem ||
         _pendingChallengeSemiPenalty || _pendingChallengeHardcoreDeath || _pendingChallengeRewardBatch ||
         _pendingChallengeRewardMail || _completedChallengeRewardMail ||
@@ -2072,6 +2074,7 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
     auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!owner || !_commissionedChallengeBatchCoverage || _challengeBatchRequestActive ||
+        _managedIpPurchaseActive || _pendingManagedIpPurchase ||
         _challengeRewardCreationActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem ||
         _pendingChallengeRewardBatch || _pendingChallengeHardcoreDeath ||
         _pendingChallengeRewardMail || _completedChallengeRewardMail ||
@@ -2179,7 +2182,8 @@ WorldSession::ManagedChallengeRewardBatchResult WorldSession::ConfirmManagedChal
 WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedChallengeRewardMail(
     ManagedChallengeMailRequest request,std::unique_ptr<Item>& original)
 {
-    if (_challengeRewardCreationActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem)
+    if (_managedIpPurchaseActive || _pendingManagedIpPurchase ||
+        _challengeRewardCreationActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem)
         return {};
     return RequestManagedChallengeRewardMailInternal(std::move(request),original,0);
 }
@@ -2192,7 +2196,8 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     auto const coverage=_commissionedChallengeRewardCoverage;
-    if (!coordinator || !coverage || _challengeRewardCreationActive || _challengeRewardRequestActive ||
+    if (!coordinator || !coverage || _managedIpPurchaseActive || _pendingManagedIpPurchase ||
+        _challengeRewardCreationActive || _challengeRewardRequestActive ||
         _challengeRewardCaptureActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem ||
         _pendingChallengeRewardMail || _pendingChallengeRewardItem || _completedChallengeRewardMail ||
         _pendingChallengeHardcoreDeath || _pendingChallengeRewardBatch || _pendingChallengeSemiPenalty ||
