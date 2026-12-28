@@ -214,6 +214,16 @@ namespace Acore::CharacterWriteOrdering
 
     private:
         template<class Pool> friend class TransactionDispatcher;
+        // A private native one-owner publication cannot borrow a
+        // multi-key permit or another character's running ticket.
+        bool MatchesRunningSingleKey(Ticket ticket,Key key) const
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it=_entries.find(ticket);
+            return key && it!=_entries.end() && it->second.phase==Phase::Running &&
+                it->second.keys.size()==1 && it->second.keys.front()==key;
+        }
+
         // Running means reserved by the dispatcher, not necessarily SQL
         // submitted. Only its exact never-submitted preparation check may
         // use this path. No recovery/uncertain/delivering ticket is erased.

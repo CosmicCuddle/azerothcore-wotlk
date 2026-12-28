@@ -630,12 +630,39 @@ TransactionCallback DatabaseWorkerPool<T>::AsyncCommitTransactionOnce(SQLTransac
     return TransactionCallback(std::move(result));
 }
 
+// The exact original attached load token is checked by the pool under
+// the publication gate, even if the typed transaction contains only raw
+// SQL. Raw classification/taint remains unchanged, never an exemption.
+template <class T>
+TransactionCallback DatabaseWorkerPool<T>::AsyncCommitNativeCharacterOnce(SQLTransaction<T> transaction,
+    CharacterWriteToken originalOwner,std::optional<uint64> expectedIdlePublication)
+{
+    if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
+        return RefusedTransaction();
+    else
+    {
+        if (!transaction || !originalOwner.guid || !originalOwner.epoch)
+            return RefusedTransaction();
+        std::vector<Fence::Element> elements;
+        for (auto const& query:transaction->m_queries)
+            elements.push_back(ClassifyCharacterElement(query));
+        auto task=std::make_unique<TransactionOnceTask>(std::move(transaction));
+        auto result=task->GetFuture();
+        if (!PublishCharacterWrite(task.get(),elements,{originalOwner},"AsyncCommitNativeCharacterOnce",false,
+            expectedIdlePublication,nullptr,originalOwner))
+            return RefusedTransaction();
+        task.release();
+        return TransactionCallback(std::move(result));
+    }
+}
+
 // Same original queue and one-shot transaction semantics. A claim refusal
 // is explicitly distinguished; all other failures retain existing
 // conservative recovery behavior. Nothing invokes gameplay under the gate.
 template <class T>
 TransactionCallback DatabaseWorkerPool<T>::AsyncCommitFrozenRepairOnce(SQLTransaction<T> transaction,
-    std::optional<uint64> expectedIdlePublication,RepairClaim& claim)
+    std::optional<uint64> expectedIdlePublication,RepairClaim& claim,
+    std::optional<CharacterWriteToken> originalOwner)
 {
     claim.refused=false;
     if constexpr (!std::is_same_v<T, CharacterDatabaseConnection>)
@@ -648,8 +675,10 @@ TransactionCallback DatabaseWorkerPool<T>::AsyncCommitFrozenRepairOnce(SQLTransa
                 elements.push_back(ClassifyCharacterElement(query));
         auto task=std::make_unique<TransactionOnceTask>(std::move(transaction));
         TransactionFuture result=task->GetFuture();
-        if (!PublishCharacterWrite(task.get(),elements,{},"AsyncCommitFrozenRepairOnce",false,
-                expectedIdlePublication,&claim))
+        std::vector<CharacterWriteToken> tokens;
+        if (originalOwner) tokens.push_back(*originalOwner);
+        if (!PublishCharacterWrite(task.get(),elements,tokens,"AsyncCommitFrozenRepairOnce",false,
+                expectedIdlePublication,&claim,originalOwner))
             return RefusedTransaction();
         task.release();
         return TransactionCallback(std::move(result));
@@ -1479,9 +1508,26 @@ typename DatabaseWorkerPool<T>::CharacterWriteDiagnostics DatabaseWorkerPool<T>:
 template <class T>
 bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<Fence::Element> const& elements,
     std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly,
-    std::optional<uint64> expectedIdlePublication,RepairClaim* claim)
+    std::optional<uint64> expectedIdlePublication,RepairClaim* claim,
+    std::optional<CharacterWriteToken> originalOwner)
 {
     std::lock_guard<std::mutex> gate(_characterSubmissionGate);
+    // Bind only the original local load, never a successor or another
+    // character's keyed statement. Validate before the stateful fence or
+    // repair claim; an unbound legacy statement cannot borrow this token.
+    if (originalOwner)
+    {
+        auto const& owner=*originalOwner;
+        if (tokens.size()!=1 || tokens.front().guid!=owner.guid || tokens.front().epoch!=owner.epoch ||
+            !_characterFence.OwnsLoad(owner))
+            return false;
+        for (auto const& element:elements)
+            if (element.kind==Fence::ElementKind::Malformed ||
+                (element.kind==Fence::ElementKind::Keyed &&
+                    (element.guid!=owner.guid || (element.preparedToken &&
+                        (element.preparedToken->guid!=owner.guid || element.preparedToken->epoch!=owner.epoch)))))
+                return false;
+    }
     // Validate the original idle observation under the SAME gate as queue
     // publication. No intervening routed write or outstanding task can
     // sneak between the check and submission. This is not a lifetime lock.

@@ -423,11 +423,16 @@ private:
         RepairInterruption::Phase phase;
         bool refused=false;
     };
+    // Private ordered dispatcher only, not a generic module commit API.
+    TransactionCallback AsyncCommitNativeCharacterOnce(SQLTransaction<T> transaction,
+        CharacterWriteToken originalOwner,std::optional<uint64> expectedIdlePublication);
     TransactionCallback AsyncCommitFrozenRepairOnce(SQLTransaction<T> transaction,
-        std::optional<uint64> expectedIdlePublication,RepairClaim& claim);
+        std::optional<uint64> expectedIdlePublication,RepairClaim& claim,
+        std::optional<CharacterWriteToken> originalOwner=std::nullopt);
     bool PublishCharacterWrite(SQLOperation* op, std::vector<Acore::CharacterWriteOrdering::Fence::Element> const& elements,
         std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly=false,
-        std::optional<uint64> expectedIdlePublication=std::nullopt,RepairClaim* claim=nullptr);
+        std::optional<uint64> expectedIdlePublication=std::nullopt,RepairClaim* claim=nullptr,
+        std::optional<CharacterWriteToken> originalOwner=std::nullopt);
     // Direct (synchronous) writes and possibly-writing sync queries: check
     // under the gate and count as outstanding until finished, so an
     // exclusive step cannot overlap them.

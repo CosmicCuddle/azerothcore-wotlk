@@ -7,6 +7,7 @@
 #pragma once
 
 #include "CharacterWriteOrdering.h"
+#include "CharacterWriteFence.h"
 #include "RepairPublicationInterruption.h"
 #include <chrono>
 #include <cstdint>
@@ -435,6 +436,13 @@ namespace Acore::CharacterWriteOrdering
         bool SubmitPrepared(PreparationPermit const& permit, Transaction tx,
             std::optional<std::uint64_t> expectedIdlePublication=std::nullopt)
         {
+            return SubmitPreparedInternal(permit,std::move(tx),expectedIdlePublication,std::nullopt);
+        }
+
+    private:
+        bool SubmitPreparedInternal(PreparationPermit const& permit,Transaction tx,
+            std::optional<std::uint64_t> expectedIdlePublication,std::optional<Fence::Token> originalOwner)
+        {
             Entry* entry = MatchPreparation(permit);
             if (!entry)
                 return false;
@@ -448,8 +456,27 @@ namespace Acore::CharacterWriteOrdering
                     HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
                     return false;
                 }
+                if (originalOwner && (!originalOwner->epoch ||
+                    !_order.MatchesRunningSingleKey(permit.ticket,originalOwner->guid)))
+                {
+                    HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
+                    return false;
+                }
                 attempted = true;
-                if (expectedIdlePublication)
+                if (originalOwner)
+                {
+                    if constexpr (requires { _pool.AsyncCommitNativeCharacterOnce(std::move(tx),*originalOwner,expectedIdlePublication); })
+                    {
+                        auto result=_pool.AsyncCommitNativeCharacterOnce(std::move(tx),*originalOwner,expectedIdlePublication);
+                        entry->future=std::move(result.m_future);
+                    }
+                    else
+                    {
+                        HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
+                        return false;
+                    }
+                }
+                else if (expectedIdlePublication)
                 {
                     if constexpr (requires { _pool.AsyncCommitTransactionOnce(std::move(tx),expectedIdlePublication); })
                     {
@@ -476,6 +503,7 @@ namespace Acore::CharacterWriteOrdering
             return false;
         }
 
+    public:
         // Preparation failed, deferred or threw before SQL submission.
         // Even a known no-submission requires explicit owner reconciliation.
         bool AbandonPreparation(PreparationPermit const& permit)
@@ -861,7 +889,8 @@ namespace Acore::CharacterWriteOrdering
         // selects the claim; a caller cannot choose a different SQL phase.
         bool SubmitPreparedFrozenRepair(PreparationPermit const& permit,Transaction tx,
             RepairPublicationInterruption& token,std::uint64_t attachmentGeneration,
-            std::optional<std::uint64_t> expectedIdlePublication)
+            std::optional<std::uint64_t> expectedIdlePublication,
+            std::optional<Fence::Token> originalOwner=std::nullopt)
         {
             auto* entry=MatchPreparation(permit);
             if (!entry || !attachmentGeneration ||
@@ -877,18 +906,40 @@ namespace Acore::CharacterWriteOrdering
                     HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
                     return false;
                 }
+                if (originalOwner && (!originalOwner->epoch ||
+                    !_order.MatchesRunningSingleKey(permit.ticket,originalOwner->guid)))
+                {
+                    HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
+                    return false;
+                }
                 typename Pool::RepairClaim claim{token,permit.operationId,attachmentGeneration,
                     permit.purchasePhase==PurchasePhase::RepairReservation
                         ?RepairPublicationInterruption::Phase::Reservation
                         :RepairPublicationInterruption::Phase::Effect};
                 attempted=true;
-                auto result=_pool.AsyncCommitFrozenRepairOnce(std::move(tx),expectedIdlePublication,claim);
+                if (originalOwner)
+                {
+                    if constexpr (requires { _pool.AsyncCommitFrozenRepairOnce(std::move(tx),expectedIdlePublication,claim,originalOwner); })
+                    {
+                        auto result=_pool.AsyncCommitFrozenRepairOnce(std::move(tx),expectedIdlePublication,claim,originalOwner);
+                        entry->future=std::move(result.m_future);
+                    }
+                    else
+                    {
+                        HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
+                        return false;
+                    }
+                }
+                else
+                {
+                    auto result=_pool.AsyncCommitFrozenRepairOnce(std::move(tx),expectedIdlePublication,claim);
+                    entry->future=std::move(result.m_future);
+                }
                 if (claim.refused)
                 {
                     HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
                     return false;
                 }
-                entry->future=std::move(result.m_future);
                 if (entry->future.valid()) return true;
             }
             catch (...) { /* claim or enqueue may have occurred; retain original lane */ }
