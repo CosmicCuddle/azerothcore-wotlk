@@ -477,6 +477,47 @@ namespace
         }
     }
 
+    // A valid current token must not borrow the native ordered lane.
+    void NativeExclusiveOwnership()
+    {
+        Registry r;
+        auto a=r.AdmitLoad(G);
+        auto other=r.AdmitLoad(H);
+        assert(a.Allowed() && other.Allowed());
+        assert(!r.BeginNativeOwnership({G,a.token.epoch+1}));
+        assert(r.BeginNativeOwnership(a.token));
+        assert(!r.BeginNativeOwnership(a.token));
+        assert(r.BlocksAdmission(G));
+        assert(r.ReleaseLoad(a.token)==ReleaseResult::Stale);
+        assert(r.OwnsLoad(a.token));
+        assert(r.CheckPublication({Keyed(G)}, {a.token},a.token).allowed);
+        assert(r.CheckPublication({Keyed(H)}, {other.token}).allowed);
+        assert(r.CheckPublication({Plain()}, {}).allowed);
+        assert(!r.EndNativeOwnership({G,a.token.epoch+1}));
+        assert(r.EndNativeOwnership(a.token));
+        assert(!r.EndNativeOwnership(a.token));
+        assert(r.CheckPublication({Keyed(G)}, {a.token}).allowed);
+        assert(r.ReleaseLoad(a.token)==ReleaseResult::Released);
+
+        for (int kind=0;kind<4;++kind)
+        {
+            Registry held;
+            auto original=held.AdmitLoad(G);
+            assert(original.Allowed() && held.BeginNativeOwnership(original.token));
+            auto element=Keyed(G);
+            if (kind==1) element.preparedToken=original.token;
+            auto elements=std::vector<Element>{element};
+            if (kind==2) elements.push_back(Keyed(H));
+            auto owner=kind==3?std::optional<Token>{Token{G,original.token.epoch+1}}:std::nullopt;
+            auto publication=held.CheckPublication(elements,kind==0?std::vector<Token>{}:std::vector<Token>{original.token},owner);
+            assert(!publication.allowed && publication.refusedKeyed);
+            assert(held.IsQuarantined(G));
+            assert(!held.EndNativeOwnership(original.token));
+            assert(held.ReleaseLoad(original.token)==ReleaseResult::Stale);
+            assert(!held.CheckPublication({Keyed(G)},{original.token},original.token).allowed);
+        }
+    }
+
     // Concurrent admissions of one character: exactly one attachment.
     void AdmissionRace()
     {
@@ -516,6 +557,7 @@ int main()
     DiagnosticsAreCounts();
     PublicationRaceWithBegin();
     AdmissionRace();
+    NativeExclusiveOwnership();
     std::puts("character_write_fence: all cases passed");
     return 0;
 }

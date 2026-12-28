@@ -1754,7 +1754,7 @@ namespace Acore::CharacterWriteOrdering
         bool ForgetRetired(DurableClaimKey const& key)
         {
             auto* e=FindKey(key);
-            if (!e || e->state!=State::Retired) return false;
+            if (!e || e->state!=State::Retired || RequiresNativeSharedChecks(*e)) return false;
             return _entries.erase(key.guid)==1;
         }
 
@@ -1817,6 +1817,14 @@ namespace Acore::CharacterWriteOrdering
             e.nativeLoadLease=std::move(originalLoad);
             auto permit=_dispatcher.TryReserveAdmissionPreparation(guid,operation);
             if (!permit) { _entries.erase(it); return false; }
+            // Reserve the local publication boundary before the first
+            // durable claim. Failed idle observation has no SQL effect.
+            if (nativeShared && !CharacterDatabase.BeginNativeCharacterOwnership(e.nativeLoadLease->Token()))
+            {
+                _dispatcher.AbandonPreparation(*permit);
+                _entries.erase(it);
+                return false;
+            }
             e.ticket=permit->ticket;
             if (sharedChecks)
             {
@@ -1865,7 +1873,10 @@ namespace Acore::CharacterWriteOrdering
                 !SameFence(*e->fence,settled) || !e->fullSave || e->fullSave->saveId!=saveId ||
                 !ManagedFullSaveSql::CompletePayload(*e->fullSave,true))
                 return false;
-            return ForgetRetired(settled.key);
+            if (!RequiresNativeSharedChecks(*e) || !e->nativeLoadLease ||
+                !CharacterDatabase.EndNativeCharacterOwnership(e->nativeLoadLease->Token()))
+                return false;
+            return _entries.erase(settled.key.guid)==1;
         }
 
         // Native session only: one captured identity and the original

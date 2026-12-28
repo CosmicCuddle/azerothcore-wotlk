@@ -53,7 +53,7 @@ class SQLOperation;
 class WorldSession;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
-namespace Acore::CharacterWriteOrdering { template<class Pool> class TransactionDispatcher; class ManagedNeutralRepairRead; }
+namespace Acore::CharacterWriteOrdering { template<class Pool> class TransactionDispatcher; class ManagedNeutralRepairRead; class ManagedCharacterCoordinator; }
 namespace IndividualProgressionNokhorRouteRead { struct Preimage; }
 namespace Acore::AltProgressionTrustedSave { struct DurableSettlementIntentPlan; struct QuestAllocationIdentity; struct NokhorRetryCursor; struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
 
@@ -448,6 +448,9 @@ private:
     // gate across local completion. No SQL, hooks or other pool calls while
     // the returned lock is owned. Never waits for a worker or connection.
     friend class WorldSession;
+    friend class Acore::CharacterWriteOrdering::ManagedCharacterCoordinator;
+    [[nodiscard]] bool BeginNativeCharacterOwnership(CharacterWriteToken token);
+    [[nodiscard]] bool EndNativeCharacterOwnership(CharacterWriteToken token);
     friend struct RepairReleasePoolFixtureAccess; // disposable connector harness only
     [[nodiscard]] std::unique_lock<std::mutex> TryAcquireRepairReleasePoolGate(uint64 stamp,bool& changed);
     void LogRawEffect(Acore::CharacterWriteOrdering::Fence::Publication const& decision, char const* api);

@@ -1506,6 +1506,31 @@ typename DatabaseWorkerPool<T>::CharacterWriteDiagnostics DatabaseWorkerPool<T>:
 }
 
 template <class T>
+bool DatabaseWorkerPool<T>::BeginNativeCharacterOwnership(CharacterWriteToken token)
+{
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+        return false;
+    else
+    {
+        std::unique_lock<std::mutex> gate(_characterSubmissionGate,std::try_to_lock);
+        return gate.owns_lock() && _characterOutstanding->load()==0 && _queue->Empty() &&
+            _characterFence.BeginNativeOwnership(token);
+    }
+}
+
+template <class T>
+bool DatabaseWorkerPool<T>::EndNativeCharacterOwnership(CharacterWriteToken token)
+{
+    if constexpr (!std::is_same_v<T,CharacterDatabaseConnection>)
+        return false;
+    else
+    {
+        std::lock_guard<std::mutex> gate(_characterSubmissionGate);
+        return _characterFence.EndNativeOwnership(token);
+    }
+}
+
+template <class T>
 bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<Fence::Element> const& elements,
     std::vector<CharacterWriteToken> const& tokens, char const* api,bool reviewedReadOnly,
     std::optional<uint64> expectedIdlePublication,RepairClaim* claim,
@@ -1543,7 +1568,7 @@ bool DatabaseWorkerPool<T>::PublishCharacterWrite(SQLOperation* op, std::vector<
         claim->refused=true;
         return false;
     }
-    auto decision = _characterFence.CheckPublication(elements, tokens);
+    auto decision = _characterFence.CheckPublication(elements, tokens,originalOwner);
     if (!decision.allowed)
     {
         LOG_ERROR("sql.sql", "Character write fence refused {} ({} keyed, {} malformed): {}. Nothing was published.",

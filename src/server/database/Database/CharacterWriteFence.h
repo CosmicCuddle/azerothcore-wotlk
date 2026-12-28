@@ -294,7 +294,7 @@ namespace Acore::CharacterWriteOrdering::Fence
             std::lock_guard<std::mutex> lock(_mutex);
             auto it = _entries.find(token.guid);
             if (!token.guid || it == _entries.end() || it->second.lifecycle != Lifecycle::Attached ||
-                it->second.epoch != token.epoch || !Advance(it->second))
+                it->second.epoch != token.epoch || it->second.nativeExclusive || !Advance(it->second))
             {
                 ++_diagnostics.staleReleases;
                 return ReleaseResult::Stale;
@@ -486,12 +486,43 @@ namespace Acore::CharacterWriteOrdering::Fence
                 it->second.quarantine==QuarantineReason::None && !it->second.uncertain;
         }
 
+        // Called under the existing pool publication gate after prior
+        // writers have drained. This is an overlay on the original load,
+        // not a new load, epoch, or durable owner.
+        bool BeginNativeOwnership(Token token)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it=_entries.find(token.guid);
+            if (!token.guid || !token.epoch || it==_entries.end()) return false;
+            auto& e=it->second;
+            if (e.lifecycle!=Lifecycle::Attached || e.epoch!=token.epoch ||
+                e.nativeExclusive || e.quarantine!=QuarantineReason::None || e.uncertain)
+                return false;
+            e.nativeExclusive=true;
+            return true;
+        }
+
+        // Only exact verified native retirement may remove the overlay.
+        // Ordinary ReleaseLoad cannot discard an unresolved owner.
+        bool EndNativeOwnership(Token token)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            auto it=_entries.find(token.guid);
+            if (!token.guid || !token.epoch || it==_entries.end()) return false;
+            auto& e=it->second;
+            if (e.lifecycle!=Lifecycle::Attached || e.epoch!=token.epoch ||
+                !e.nativeExclusive || e.quarantine!=QuarantineReason::None || e.uncertain)
+                return false;
+            e.nativeExclusive=false;
+            return true;
+        }
+
         [[nodiscard]] bool BlocksAdmission(Guid guid) const
         {
             std::lock_guard<std::mutex> lock(_mutex);
             auto it = _entries.find(guid);
             return it != _entries.end() && (it->second.quarantine != QuarantineReason::None ||
-                it->second.uncertain || it->second.lifecycle == Lifecycle::Protected);
+                it->second.uncertain || it->second.nativeExclusive || it->second.lifecycle == Lifecycle::Protected);
         }
 
         [[nodiscard]] bool IsQuarantined(Guid guid) const
@@ -521,7 +552,8 @@ namespace Acore::CharacterWriteOrdering::Fence
         // because that character's write was lost. Raw elements are never
         // refused; if the operation is published they taint or quarantine
         // the purchases they could have raced.
-        Publication CheckPublication(std::vector<Element> const& elements, std::vector<Token> const& tokens)
+        Publication CheckPublication(std::vector<Element> const& elements, std::vector<Token> const& tokens,
+            std::optional<Token> orderedNativeOwner=std::nullopt)
         {
             Publication result;
             std::lock_guard<std::mutex> lock(_mutex);
@@ -545,7 +577,7 @@ namespace Acore::CharacterWriteOrdering::Fence
                         // ownership even before the first purchase. Never
                         // treat an expired or forged claim as legacy.
                         if (!element.preparedToken &&
-                            (it == _entries.end() || !it->second.managed))
+                            (it == _entries.end() || (!it->second.managed && !it->second.nativeExclusive)))
                             break; // untagged legacy producer; coverage pending
                         if (it == _entries.end())
                         {
@@ -563,8 +595,13 @@ namespace Acore::CharacterWriteOrdering::Fence
                         bool const bound = element.preparedToken
                             ? matches(*element.preparedToken)
                             : std::any_of(tokens.begin(), tokens.end(), matches);
+                        // A current token alone is insufficient once the
+                        // original load is owned by the native dispatcher.
+                        // Ordinary, mixed and direct writes fail atomically.
+                        bool const ordered=!e.nativeExclusive ||
+                            (orderedNativeOwner && matches(*orderedNativeOwner));
                         bool fresh = e.quarantine == QuarantineReason::None && !e.uncertain &&
-                            e.lifecycle == Lifecycle::Attached && bound;
+                            e.lifecycle == Lifecycle::Attached && bound && ordered;
                         if (!fresh)
                         {
                             ++result.refusedKeyed;
@@ -623,6 +660,7 @@ namespace Acore::CharacterWriteOrdering::Fence
         {
             Lifecycle lifecycle{Lifecycle::Detached};
             bool managed{false};   // has been in a purchase in this process
+            bool nativeExclusive{false}; // original load owned by native ordered dispatcher
             Epoch epoch{0};
             OperationId operation{0};
             bool holdCommitted{false}, reserveCommitted{false}, terminalCommitted{false};
