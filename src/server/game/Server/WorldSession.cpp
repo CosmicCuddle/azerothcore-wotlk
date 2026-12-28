@@ -1800,15 +1800,14 @@ WorldSession::ManagedChallengeMailResult WorldSession::TakeManagedChallengeMailR
     auto const completed=_completedChallengeRewardMail;
     if (completed && matchesOriginal(*completed))
     {
-        // Verify the same durable owner at the exact settled revision.
-        // A later operation, replacement attachment or unverifiable
-        // coordinator state does not permit consuming this result.
-        auto next=completed->fence;
-        if (next.revision==std::numeric_limits<uint64>::max())
-            return Result::Held;
-        ++next.revision;
-        if (!MatchesManagedCharacterAttachment(*owner,next,player) ||
-            !owner->MatchesAttachedFence(next))
+        // This is a historical result, not a new permission to grant.
+        // A later verified save under the SAME original owner may advance
+        // the revision without undoing the already delivered reward.
+        auto const& before=completed->fence;
+        auto current=owner->ReadAttachedFence(before.key.guid,before.key.account,
+            {_managedSessionToken,_altOwnerAttachmentGeneration});
+        if (!current || current->epoch!=before.epoch || current->key.token!=before.key.token ||
+            current->revision<=before.revision)
             return Result::Held;
         _completedChallengeRewardMail.reset();
         return Result::Verified;
@@ -1820,7 +1819,7 @@ WorldSession::ManagedChallengeMailResult WorldSession::TakeManagedChallengeMailR
     if (!_pendingChallengeRewardCoverage || !_pendingChallengeRewardItem ||
         !MatchesManagedCharacterAttachment(*owner,pending->fence,player))
         return Result::Held;
-    switch (owner->Status(pending->fence.key.guid))
+    switch (owner->Status(pending->fence.key.guid).value_or(State::Blocked))
     {
         case State::ChallengeRewardMailSaving:
         case State::ChallengeRewardMailProof:
