@@ -9,6 +9,7 @@
 #include "RepairProducerUpdateFixtureSql.h"
 #include "ManagedCharacterSaveSql.h"
 #include "ManagedChallengeRewardMailSql.h"
+#include "ManagedChallengeHardcoreDeathSql.h"
 #include "ManagedRepairFixtureSql.h"
 #include "SharedServiceAdmissionFixtureSql.h"
 #include "GeneratedRepairReservationFixtureSql.h"
@@ -32,7 +33,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld, RepairNoDebitReleaseProof, RepairNoDebitReleaseReady, ChallengeRewardMailSaving, ChallengeRewardMailProof, ChallengeRewardMailHeld, ChallengeRewardMailReleaseProof, ChallengeRewardMailReleaseReady };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld, RepairNoDebitReleaseProof, RepairNoDebitReleaseReady, ChallengeRewardMailSaving, ChallengeRewardMailProof, ChallengeRewardMailHeld, ChallengeRewardMailReleaseProof, ChallengeRewardMailReleaseReady, ChallengeHardcoreDeathSaving, ChallengeHardcoreDeathProof, ChallengeHardcoreDeathHeld, ChallengeHardcoreDeathReleaseProof, ChallengeHardcoreDeathReleaseReady };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -1912,6 +1913,101 @@ namespace Acore::CharacterWriteOrdering
         // transaction submission. The native caller must verify stable
         // schema, original complete run, hook outcome and producer drain.
         // No active caller or commissioning attestation is introduced.
+        // Fixed Hardcore lifecycle transition. No module SQL or Player
+        // callback can enter this path. The caller must retain the original
+        // native event and independently commission all relevant producers.
+        bool SubmitChallengeHardcoreDeath(ManagedChallengeHardcoreDeath plan,
+            ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            if (!e || !RequiresNativeSharedChecks(*e) || !ManagedChallengeHardcoreDeathSql::Valid(plan) ||
+                plan.generation!=session.generation || !MatchesSessionAttachment(plan.fence,session) ||
+                !MatchesAttachedFence(plan.fence)) return false;
+            auto held=BeginMoneySave(plan.fence.key,plan.operation,true);
+            if (!held) return false;
+            if (!e->savePermit || !SameFence(*held,plan.fence))
+            { e->state=State::Blocked; return false; }
+            auto permit=*e->savePermit;
+            e->savePermit.reset();
+            e->challengeHardcoreDeath=std::move(plan);
+            try
+            {
+                auto tx=ManagedChallengeHardcoreDeathSql::Build(*e->challengeHardcoreDeath);
+                if (!SubmitOrdered(*e,permit,std::move(tx)))
+                { e->state=State::Blocked; return false; }
+                e->state=State::ChallengeHardcoreDeathSaving;
+                return true;
+            }
+            catch (...) { _dispatcher.AbandonPreparation(permit); e->state=State::Blocked; return false; }
+        }
+
+        bool MatchesChallengeHardcoreDeathHeld(ManagedChallengeHardcoreDeath const& plan,
+            ManagedSessionAttachment const& session,State expected)
+        {
+            auto* e=FindKey(plan.fence.key);
+            return e && e->state==expected && e->challengeHardcoreDeath && e->saveDelivery &&
+                plan.generation==session.generation && MatchesSessionAttachment(plan.fence,session) &&
+                ManagedChallengeHardcoreDeathSql::Same(*e->challengeHardcoreDeath,plan) &&
+                _leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,plan.operation) &&
+                e->saveDelivery->request.operationId==plan.operation &&
+                e->saveDelivery->request.observation==Observation::Acknowledged &&
+                e->saveDelivery->outcome==ReconciledOutcome::VerifiedCommit;
+        }
+
+        bool BeginChallengeHardcoreDeathRelease(ManagedChallengeHardcoreDeath const& plan,
+            ManagedSessionAttachment const& session,uint64 stamp)
+        {
+            if (!stamp || stamp>=std::numeric_limits<uint64>::max()-1 ||
+                !MatchesChallengeHardcoreDeathHeld(plan,session,State::ChallengeHardcoreDeathHeld)) return false;
+            auto* e=FindKey(plan.fence.key);
+            try
+            {
+                e->challengeDeathReleaseStamp=stamp;
+                StartProof(*e,ManagedChallengeHardcoreDeathSql::ReadProof(plan),State::ChallengeHardcoreDeathReleaseProof);
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
+        std::optional<uint64> ReadChallengeHardcoreDeathReleaseStamp(ManagedChallengeHardcoreDeath const& plan,
+            ManagedSessionAttachment const& session)
+        {
+            if (!MatchesChallengeHardcoreDeathHeld(plan,session,State::ChallengeHardcoreDeathReleaseReady))
+                return std::nullopt;
+            return FindKey(plan.fence.key)->challengeDeathReleaseStamp;
+        }
+
+        void BlockChallengeHardcoreDeath(ManagedChallengeHardcoreDeath const& plan,
+            ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            if (e && e->challengeHardcoreDeath && MatchesSessionAttachment(plan.fence,session) &&
+                ManagedChallengeHardcoreDeathSql::Same(*e->challengeHardcoreDeath,plan))
+                e->state=State::Blocked;
+        }
+
+        // Only the native owner continuation under the unchanged
+        // publication gate, AFTER actual module cache/mirror recovery.
+        bool CompleteChallengeHardcoreDeathRelease(ManagedChallengeHardcoreDeath const& plan,
+            ManagedSessionAttachment const& session)
+        {
+            if (!MatchesChallengeHardcoreDeathHeld(plan,session,State::ChallengeHardcoreDeathReleaseReady))
+                return false;
+            auto* e=FindKey(plan.fence.key);
+            if (!e->proofResult || !e->proofResult->value_or(false) || !e->challengeDeathReleaseStamp)
+            { e->state=State::Blocked; return false; }
+            auto next=plan.fence; ++next.revision;
+            if (!_dispatcher.CompleteDelivery(*e->saveDelivery,true) ||
+                !_leases.ResolveSave({Identity(plan.fence),plan.fence.revision,plan.operation,next.revision,
+                    MutationOutcome::VerifiedCommit,true,true,true}))
+            { e->state=State::Blocked; return false; }
+            e->fence=std::move(next);
+            e->challengeHardcoreDeath.reset(); e->challengeDeathReleaseStamp.reset();
+            e->saveDelivery.reset(); e->proofResult.reset(); e->ticket=0;
+            e->state=State::Attached;
+            return true;
+        }
+
         bool SubmitChallengeRewardMail(ManagedChallengeRewardMail plan,
             ManagedSessionAttachment const& session,
             std::function<bool(CharacterDatabaseTransaction const&)> const& stageOriginalMail)
@@ -2056,6 +2152,8 @@ namespace Acore::CharacterWriteOrdering
             std::optional<ManagedMoneySave> save;
             std::optional<ManagedFullSave> fullSave;
             std::optional<ManagedReferenceChange> reference;
+            std::optional<ManagedChallengeHardcoreDeath> challengeHardcoreDeath;
+            std::optional<uint64> challengeDeathReleaseStamp;
             std::optional<ManagedChallengeRewardMail> challengeRewardMail;
             std::optional<uint64> challengeRewardReleaseStamp;
             std::optional<ManagedRepairFixture> repairFixture;
@@ -2622,6 +2720,23 @@ namespace Acore::CharacterWriteOrdering
                 case State::RepairProducerReleaseProof:
                     if (!PollProof(e)) return;
                     e.state=State::RepairProducerReleaseReady;
+                    return;
+                case State::ChallengeHardcoreDeathSaving:
+                    if (!request || !e.challengeHardcoreDeath) return;
+                    if (request->observation!=Observation::Acknowledged || request->operationId!=e.challengeHardcoreDeath->operation)
+                    { e.state=State::Blocked; return; }
+                    StartProof(e,ManagedChallengeHardcoreDeathSql::ReadProof(*e.challengeHardcoreDeath),State::ChallengeHardcoreDeathProof);
+                    return;
+                case State::ChallengeHardcoreDeathProof:
+                    if (!request || !PollProof(e)) return;
+                    if (!_dispatcher.AcceptVerifiedOutcome(*request,ReconciledOutcome::VerifiedCommit))
+                    { e.state=State::Blocked; return; }
+                    e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
+                    e.state=e.saveDelivery?State::ChallengeHardcoreDeathHeld:State::Blocked;
+                    return;
+                case State::ChallengeHardcoreDeathReleaseProof:
+                    if (!PollProof(e)) return;
+                    e.state=State::ChallengeHardcoreDeathReleaseReady;
                     return;
                 case State::ChallengeRewardMailSaving:
                     if (!request || !e.challengeRewardMail) return;
