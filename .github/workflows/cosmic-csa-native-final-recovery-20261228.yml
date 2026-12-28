@@ -1,0 +1,207 @@
+# CosmicCuddle: isolated native final-save recovery only. Explicit approval before publication.
+name: Cosmic CSA and Challenge Modes - isolated native final recovery
+on:
+  push:
+    branches:
+      - test/alt-progression-disposable-mysql-20261216
+    paths:
+      - .github/workflows/cosmic-csa-native-final-recovery-20261228.yml
+permissions:
+  contents: read
+jobs:
+  native-final-recovery:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Verify hosted-only scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/alt-progression-disposable-mysql-20261216
+      - name: Checkout exact core
+        uses: actions/checkout@v4
+        with:
+          ref: 7bda4de0b88dc0961c5c251ce5d4917b0841c271
+          path: core
+          persist-credentials: false
+      - name: Checkout exact ip
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: f39bf66894b373d4833bb8b5991d2c7cedb557a1
+          path: ip
+          persist-credentials: false
+      - name: Checkout exact cs
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: 48b956e44bb37d914e9b67b95f5684cd7c60c912
+          path: cs
+          persist-credentials: false
+      - name: Checkout exact challenge
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-challenge-modes
+          ref: 1a617dc0debab7b9616da7f7637a9ea35a17591e
+          path: challenge
+          persist-credentials: false
+      - name: Build only the native recovery test harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = 7bda4de0b88dc0961c5c251ce5d4917b0841c271
+          test "$(git -C ip rev-parse HEAD)" = f39bf66894b373d4833bb8b5991d2c7cedb557a1
+          test "$(git -C cs rev-parse HEAD)" = 48b956e44bb37d914e9b67b95f5684cd7c60c912
+          test "$(git -C challenge rev-parse HEAD)" = 1a617dc0debab7b9616da7f7637a9ea35a17591e
+          test "$(git -C core hash-object tests/character_services/bound_login_snapshot_harness.cpp)" = 1f54e7ca025d773bb2f862a6d7d2a3a9d8ab1c92
+          packages=(cmake ninja-build make gcc g++ clang-18 lld-18 binutils file libboost-all-dev libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev)
+          missing=()
+          for package in "${packages[@]}"; do
+            if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo timeout 120 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update
+            sudo apt-get -s --no-install-recommends --no-upgrade install "${missing[@]}" | tee "$RUNNER_TEMP/native-dependency-plan.txt"
+            if grep -Eq '^Inst (mysql-server|mysql-client|libmysqlclient|libssl|openssl)([^ ]*) \[' "$RUNNER_TEMP/native-dependency-plan.txt"; then
+              echo 'Refusing unrelated installed database/TLS package upgrades in disposable recovery job' >&2
+              exit 1
+            fi
+            sudo timeout 300 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y --no-install-recommends --no-upgrade "${missing[@]}"
+          fi
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/native-final-build" \
+            -DAPPS_BUILD=auth-only -DSCRIPTS=none -DMODULES=none -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
+            -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
+            -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs"
+          cmake --build "$RUNNER_TEMP/native-final-build" --target alt_bound_login_snapshot_harness -j4
+          test -x "$RUNNER_TEMP/native-final-build/alt-progression-tests/alt_bound_login_snapshot_harness"
+      - name: Provision fresh MySQL and execute separate native recovery processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          # Ubuntu-hosted runner is disposable; never connect to an external DB.
+          # Use its packaged MySQL, avoiding Docker Hub authentication entirely.
+          sudo systemctl start mysql
+          ROOT=(sudo mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          if ! "${ROOT[@]}" -N -e 'SELECT 1' >/dev/null 2>&1; then
+            # Standard GitHub Ubuntu runner's synthetic local root password.
+            ROOT=(env MYSQL_PWD=root mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          fi
+          mysql_root() { "${ROOT[@]}" "$@"; }
+          mysql_root -e 'SELECT VERSION(), @@sql_mode, @@port, @@bind_address'
+          test "$(mysql_root -N -e 'SELECT VERSION()' | cut -d. -f1-2)" = 8.0
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          port="$(mysql_root -N -e 'SELECT @@port')"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='ip_paid_harness'")" = 0
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM mysql.user WHERE User='harness'")" = 0
+          mysql_root <<'SQL'
+          CREATE DATABASE ip_paid_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER 'harness'@'127.0.0.1' IDENTIFIED BY 'harness';
+          CREATE USER 'harness'@'localhost' IDENTIFIED BY 'harness';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'127.0.0.1';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'localhost';
+          SQL
+          # The base schema may contain DROP TABLE; require empty new schema.
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ip_paid_harness'")" = 0
+          MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -e 'SELECT CURRENT_USER(), DATABASE(), VERSION()'
+          for f in "$GITHUB_WORKSPACE"/core/data/sql/base/db_characters/*.sql; do
+            mysql_root ip_paid_harness < "$f"
+          done
+          # Base updates.sql records 2026_06_01_00 as its final applied update.
+          # Apply the seven subsequent pinned Core character migrations in
+          # release order, BEFORE adding any synthetic characters/fixtures.
+          # This is a fresh runner-only schema, not the server updater.
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT MAX(name) FROM updates')" = 2026_06_01_00.sql
+          for migration in 2026_06_24_00.sql 2026_07_18_00.sql 2026_07_21_00.sql 2026_07_22_00.sql 2026_08_15_00.sql 2026_10_31_00.sql 2026_11_03_00.sql; do
+            f="$GITHUB_WORKSPACE/core/data/sql/updates/db_characters/$migration"
+            test -f "$f"
+            echo "APPLY pinned character migration $migration"
+            mysql_root ip_paid_harness < "$f"
+          done
+          test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='recovery_item' AND column_name IN ('ItemGuid','Source','Money','RandomPropertyId','Enchantments','CreatorGuid','Bound')")" = 7
+          test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='recovery_item_loot' AND engine='InnoDB'")" = 1
+          test "$(git -C ip hash-object tests/db_harness/alt_purchase_schema_candidate.sql)" = db378f0f2481ba34eb42f66343d191ae1229f9ba
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_purchase_schema_candidate.sql"
+          test "$(git -C ip hash-object tests/db_harness/alt_session_lease_schema.sql)" = eabab0d4c59e52878f65b6c6cbe3159113122a67
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_session_lease_schema.sql"
+          test "$(git -C core hash-object tests/character_services/managed_character_admission_candidate.sql)" = 897db46ae5e6a314ac86c3eae4e24813186da1cc
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
+          test "$(git -C core hash-object tests/character_services/alt_allocation_intent_candidate.sql)" = 7d303ce6b1826dab2f7751ca6735321a88f81df6
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/alt_allocation_intent_candidate.sql"
+          test "$(git -C core hash-object tests/character_services/alt_settlement_intent_candidate.sql)" = 54f4c8d54ae3bd834c5f39733cc3c3c3dff8e2c0
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/alt_settlement_intent_candidate.sql"
+          test "$(git -C challenge hash-object development/stage-02/character_schema.sql)" = 428295ee20b40fac6c8c443b9c99b079e8acee2a
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/challenge/development/stage-02/character_schema.sql"
+          test "$(git -C challenge hash-object development/stage-03/character_pricing_schema.sql)" = 7f1056d03460ed351da318e9a2030052b9ce6ae2
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/challenge/development/stage-03/character_pricing_schema.sql"
+          # Only the minimum baseline row required by the harness entry guard.
+          # Do not load older fixtures containing intentionally retained holds.
+          mysql_root ip_paid_harness <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (1220,1,'FinBaseline',1,1,0,60,750000,'',0,0);
+          SQL
+          # The real pool prepares its entire pinned statement catalogue, not just
+          # the statements used by these tests. Diagnose preparation without
+          # executing any of those statements or weakening safety guards.
+          export ALT_TEST_PORT="$port"
+          python3 - <<'PY'
+          import ast, os, pathlib, re, subprocess, sys
+          source = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "core/src/server/database/Database/Implementation/CharacterDatabase.cpp"
+          text = source.read_text()
+          pattern = r'PrepareStatement\(\s*(\w+)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),\s*(CONNECTION_\w+)\s*\);'
+          entries = re.findall(pattern, text)
+          assert len(entries) == text.count("PrepareStatement(") == 492, "unexpected statement catalogue"
+          command = ["mysql", "--no-defaults", "--protocol=tcp", "-h127.0.0.1", "-P"+os.environ["ALT_TEST_PORT"], "-uharness", "ip_paid_harness"]
+          env = dict(os.environ, MYSQL_PWD="harness")
+          permitted = {"CHAR_DEL_GUILD_MEMBER_WITHDRAW": "guild_member_withdraw", "CHAR_DEL_ALL_GM_TICKETS": "gm_ticket"}
+          missing = []
+          failures = []
+          for name, literal, flags in entries:
+              sql = "".join(ast.literal_eval(x) for x in re.findall(r'"(?:[^"\\]|\\.)*"', literal))
+              probe = "SET @probe=CONVERT(0x"+sql.encode().hex()+" USING utf8mb4); PREPARE probe FROM @probe; DEALLOCATE PREPARE probe;"
+              result = subprocess.run(command, input=probe, text=True, capture_output=True, env=env, timeout=10)
+              if result.returncode:
+                  print(f"PREPARE FAILED {name}: {result.stderr.strip()}", flush=True)
+                  if name in permitted and re.search(r"ERROR 1142 .*DROP command denied", result.stderr, re.I):
+                      missing.append(permitted[name])
+                  else:
+                      failures.append(name)
+          if failures:
+              print("Unresolved prepare failures:", failures, flush=True)
+              sys.exit(1)
+          pathlib.Path(os.environ["RUNNER_TEMP"], "alt_prepare_missing_drop").write_text("\n".join(missing)+"\n" if missing else "")
+          print(f"Prepared {len(entries)-len(missing)}/{len(entries)} statements; {len(missing)} expected table-specific permission omissions.", flush=True)
+          PY
+          # TRUNCATE requires DROP on its specific table. Only add the two
+          # known missing grants if the real PREPARE probe proves this error.
+          # Never grant schema-wide DROP, CREATE, ALTER or administrative rights.
+          while IFS= read -r table; do
+            case "$table" in guild_member_withdraw|gm_ticket) ;; *) exit 2;; esac
+            mysql_root -e "GRANT DROP ON ip_paid_harness.$table TO 'harness'@'127.0.0.1', 'harness'@'localhost'"
+            MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -e "PREPARE probe FROM 'TRUNCATE TABLE $table'; DEALLOCATE PREPARE probe;"
+            echo "PASS prepare-only permission correction: $table"
+          done < "$RUNNER_TEMP/alt_prepare_missing_drop"
+          CONN="127.0.0.1;$port;harness;harness;ip_paid_harness"
+          BIN="$RUNNER_TEMP/native-final-build/alt-progression-tests/alt_bound_login_snapshot_harness"
+          timeout 180 "$BIN" "$CONN" --seed-native-final-fixtures
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 1390 AND 1398')" = 9
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_owner_release WHERE guid BETWEEN 1390 AND 1398')" = 0
+          echo 'PASS native final receipt seed process exited'
+          timeout 180 "$BIN" "$CONN" --reconcile-native-final-fixtures
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_owner_release WHERE guid=1390 AND account_id=94 AND final_revision=2')" = 1
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 1391 AND 1398')" = 8
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM characters WHERE guid=1390 AND account=94 AND online=0 AND money=740000')" = 1
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid=1397 AND resolution=0')" = 1
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid=1394 AND operation_id=21394')" = 1
+          echo 'PASS separate-process native final recovery and independent SQL postimage'
+          # No cleanup/reuse: this entire hosted runner is discarded.
