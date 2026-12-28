@@ -17,5 +17,15 @@ CREATE TABLE cosmic_challenge_semi_penalty_receipt (
     CONSTRAINT semi_penalty_owner_identity FOREIGN KEY (guid,account_id,epoch)
         REFERENCES cosmic_character_owner_epoch(guid,account_id,epoch),
     CHECK (operation_id>0 AND prior_revision>0 AND settled_revision=prior_revision+1
-        AND attachment_generation>0 AND died_at>0 AND OCTET_LENGTH(payload)>0 AND phase IN (0,1,2))
+        AND attachment_generation>0 AND died_at>0 AND OCTET_LENGTH(payload)>0 AND phase IN (0,1,2,3))
+) ENGINE=InnoDB;
+
+-- Phase 3 and ok=0 are in-transaction guards; neither is a valid
+-- recovered/released penalty. A restart must quarantine either.
+CREATE TABLE cosmic_challenge_semi_penalty_effect_check (
+    operation_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    ok TINYINT UNSIGNED NOT NULL,
+    CONSTRAINT semi_effect_original_intent FOREIGN KEY (operation_id)
+        REFERENCES cosmic_challenge_semi_penalty_receipt(operation_id),
+    CHECK (ok IN (0,1))
 ) ENGINE=InnoDB;

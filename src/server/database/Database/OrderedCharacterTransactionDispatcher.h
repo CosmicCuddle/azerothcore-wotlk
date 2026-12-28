@@ -813,6 +813,53 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+        // One original ticket, same operation and held owner revision.
+        // No ordinary delivery or successor reservation between intent
+        // and effect. A second continuation is rejected.
+        std::optional<PreparationPermit> ContinueChallengeSemiEffect(Delivery const& delivery)
+        {
+            if (!OnOwner() || _pumping) return std::nullopt;
+            auto it=_pending.find(delivery.request.ticket);
+            if (it==_pending.end() || !Matches(delivery.request,it->second)) return std::nullopt;
+            auto& e=it->second;
+            if (e.snapshot || e.purchasePhase!=PurchasePhase::ChallengeSemiIntent ||
+                !e.deliveryTaken || e.verified!=ReconciledOutcome::VerifiedCommit ||
+                delivery.outcome!=ReconciledOutcome::VerifiedCommit || e.observation!=Observation::Acknowledged ||
+                !e.generation || e.generation==std::numeric_limits<std::uint64_t>::max() ||
+                !_order.ContinueHeldDelivery(delivery.request.ticket)) return std::nullopt;
+            e.verified.reset(); e.readbackVerified.reset(); e.deliveryTaken=false;
+            e.purchasePhase=PurchasePhase::ChallengeSemiEffect;
+            ++e.generation;
+            e.observation=Observation::Waiting; e.preparing=true;
+            return PreparationPermit{delivery.request.ticket,_dispatcherEpoch,e.operationId,e.generation,e.purchasePhase};
+        }
+
+        bool AcceptVerifiedChallengeSemiEffect(RecoveryRequest const& request)
+        {
+            if (!OnOwner() || _pumping || _order.State(request.ticket)!=Phase::Uncertain) return false;
+            auto it=_pending.find(request.ticket);
+            if (it==_pending.end() || !Matches(request,it->second)) return false;
+            auto& e=it->second;
+            if (e.snapshot || !e.generation || e.purchasePhase!=PurchasePhase::ChallengeSemiEffect ||
+                e.observation!=Observation::Acknowledged || e.verified ||
+                !_order.Reconciled(request.ticket,ReconciledOutcome::VerifiedCommit)) return false;
+            e.verified=ReconciledOutcome::VerifiedCommit; e.deliveryTaken=false;
+            return true;
+        }
+
+        bool CompleteChallengeSemiEffect(Delivery const& delivery)
+        {
+            if (!OnOwner() || _pumping) return false;
+            auto it=_pending.find(delivery.request.ticket);
+            if (it==_pending.end() || !Matches(delivery.request,it->second)) return false;
+            auto& e=it->second;
+            if (e.snapshot || e.purchasePhase!=PurchasePhase::ChallengeSemiEffect ||
+                !e.deliveryTaken || e.verified!=ReconciledOutcome::VerifiedCommit ||
+                delivery.outcome!=ReconciledOutcome::VerifiedCommit || e.observation!=Observation::Acknowledged)
+                return false;
+            return FinishDelivery(delivery.request.ticket,e,true);
+        }
+
         // Private continuation of the original frozen lane only. The
         // coordinator must have an exact positive historical reservation
         // observation and sticky pre-effect interruption. A failed live

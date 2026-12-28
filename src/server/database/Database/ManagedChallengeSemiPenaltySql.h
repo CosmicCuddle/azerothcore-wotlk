@@ -161,7 +161,70 @@ namespace Acore::CharacterWriteOrdering
             return tx;
         }
 
+        static std::string EffectImage(ManagedChallengeSemiPenalty const& p)
+        {
+            auto const guid=p.fence.key.guid;
+            auto guard=A::Current(Next(p))+" AND "+Shared(p)+" AND "+Pending(p,false)+" AND "+
+                ManagedCharacterSaveSql::ExactMoney({p.fence,p.operation,0,0},0)+
+                StringFormat(" AND NOT EXISTS (SELECT 1 FROM character_inventory WHERE guid={} AND bag=0 AND slot<19)",guid);
+            for (auto const& row:p.request.worn)
+                if (row.item)
+                    guard+=StringFormat(" AND NOT EXISTS (SELECT 1 FROM character_inventory WHERE item={})"
+                        " AND NOT EXISTS (SELECT 1 FROM item_instance WHERE guid={})"
+                        " AND NOT EXISTS (SELECT 1 FROM character_gifts WHERE item_guid={})"
+                        " AND NOT EXISTS (SELECT 1 FROM item_refund_instance WHERE item_guid={})"
+                        " AND NOT EXISTS (SELECT 1 FROM item_soulbound_trade_data WHERE itemGuid={})"
+                        " AND NOT EXISTS (SELECT 1 FROM item_loot_storage WHERE containerGUID={})",
+                        row.item,row.item,row.item,row.item,row.item,row.item);
+            return guard;
+        }
+
+        static CharacterDatabaseTransaction BeginEffect(ManagedChallengeSemiPenalty const& p)
+        {
+            if (!Valid(p)) throw std::invalid_argument("invalid Semi-Hardcore effect");
+            auto tx=CharacterDatabase.BeginTransaction();
+            // Lock the original receipt and prove the original durable
+            // intent/preimage again. The revision was advanced in phase
+            // one: never advance a second time or create a new operation.
+            // Phase 3 is an in-transaction guard, never a released state.
+            // Do not select the UPDATE target in its own subquery.
+            auto const& f=p.fence; auto const& k=f.key;
+            tx->Append(StringFormat("UPDATE cosmic_challenge_semi_penalty_receipt SET phase=3"
+                " WHERE operation_id={} AND guid={} AND account_id={} AND epoch={} AND prior_revision={}"
+                " AND settled_revision={} AND claim_token=UNHEX('{}') AND attachment_generation={}"
+                " AND died_at={} AND payload=UNHEX('{}') AND phase=1 AND {}",
+                p.operation,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,p.generation,
+                p.request.diedAt,Payload(p.request),IntentImage(p)));
+            // Mandatory immediate row-count guard; zero rows cannot be
+            // mistaken for a successful native destructive effect.
+            tx->Append(StringFormat("INSERT INTO cosmic_challenge_semi_penalty_effect_check(operation_id,ok)"
+                " VALUES ({},IF(ROW_COUNT()=1,0,NULL))",p.operation));
+            return tx;
+        }
+
+        static void FinishEffect(CharacterDatabaseTransaction const& tx,ManagedChallengeSemiPenalty const& p)
+        {
+            if (!tx || !Valid(p)) throw std::invalid_argument("invalid Semi-Hardcore effect finish");
+            tx->Append(StringFormat("DELETE FROM naxx_challenge_semi_pending WHERE guid={} AND died_at={}",
+                p.fence.key.guid,p.request.diedAt));
+            tx->Append(StringFormat("UPDATE cosmic_challenge_semi_penalty_receipt SET phase=2"
+                " WHERE operation_id={} AND phase=3",p.operation));
+            // Check native item/gold writes AND exact receipt and parent /
+            // child clearance. Strict NOT NULL forces whole effect rollback.
+            tx->Append(StringFormat("UPDATE cosmic_challenge_semi_penalty_effect_check SET ok=IF(({}),1,NULL)"
+                " WHERE operation_id={} AND ok=0",Receipt(p,2)+" AND "+EffectImage(p),p.operation));
+        }
+
     public:
+        static std::string EffectProof(ManagedChallengeSemiPenalty const& p)
+        {
+            if (!Valid(p)) throw std::invalid_argument("invalid Semi-Hardcore effect proof");
+            return Receipt(p,2)+" AND "+EffectImage(p)+StringFormat(
+                " AND EXISTS (SELECT 1 FROM cosmic_challenge_semi_penalty_effect_check WHERE operation_id={} AND ok=1)",p.operation);
+        }
+        static QueryCallback ReadEffectProof(ManagedChallengeSemiPenalty const& p)
+        { return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",EffectProof(p))); }
+
         static std::string IntentProof(ManagedChallengeSemiPenalty const& p)
         {
             if (!Valid(p)) throw std::invalid_argument("invalid Semi-Hardcore intent proof");
