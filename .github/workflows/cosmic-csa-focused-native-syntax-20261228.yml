@@ -1,0 +1,148 @@
+# CosmicCuddle - owner-approved single focused native compiler validation, 2026-12-28.
+# Isolated syntax-only successor to accepted run 51976710377. Existing workflows remain unchanged.
+name: Cosmic CSA - focused native syntax validation
+on:
+  push:
+    branches: [test/alt-progression-disposable-mysql-20261216]
+    paths:
+      - .github/workflows/cosmic-csa-focused-native-syntax-20261228.yml
+permissions:
+  contents: read
+jobs:
+  native-owner-syntax:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Verify approved hosted scope before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/alt-progression-disposable-mysql-20261216
+      - uses: actions/checkout@v4
+        with:
+          ref: 8e7c91b1146f85d33843144e112938fd3d047f3e
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
+          path: ip
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: e152c2b02b0b4edb15943215d74aa870deee6ecc
+          path: cs
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: e36a75f8540e44829db61771cc0b79eddfd7002b
+          path: pb
+          persist-credentials: false
+      - name: Check exact native C++ translation units (syntax only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = 8e7c91b1146f85d33843144e112938fd3d047f3e
+          test "$(git -C ip rev-parse HEAD)" = 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
+          test "$(git -C cs rev-parse HEAD)" = e152c2b02b0b4edb15943215d74aa870deee6ecc
+          test "$(git -C pb rev-parse HEAD)" = e36a75f8540e44829db61771cc0b79eddfd7002b
+          # Exact pinned-source inventory, not a claim of exhaustive dynamic coverage.
+          for repo in core ip cs pb; do
+            echo "=== Repair API callsites: $repo ==="
+            git -C "$repo" grep -n -E 'DurabilityRepair(All)?[[:space:]]*\(' -- '*.cpp' '*.h' '*.hpp' '*.cc' '*.cxx' || test "$?" -eq 1
+          done
+          # Syntax-only: retain installed SDK versions; never upgrade MySQL server.
+          packages=(cmake make gcc g++ clang-18 libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev)
+          missing=()
+          for package in "${packages[@]}"; do
+            if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo timeout 120 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update
+            sudo apt-get -s --no-install-recommends --no-upgrade install "${missing[@]}" | tee "$RUNNER_TEMP/native-dependency-plan.txt"
+            if grep -Eq '^Inst (mysql-server|mysql-client|libmysqlclient|libssl|openssl)([^ ]*) \[' "$RUNNER_TEMP/native-dependency-plan.txt"; then
+              echo 'Refusing unrelated installed database/TLS package upgrades in syntax-only job' >&2
+              exit 1
+            fi
+            sudo timeout 300 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y --no-install-recommends --no-upgrade "${missing[@]}"
+          fi
+          for module in mod-individual-progression mod-character-services mod-playerbots; do
+            test ! -e "core/modules/$module"
+          done
+          cp -a ip core/modules/mod-individual-progression
+          cp -a cs core/modules/mod-character-services
+          cp -a pb core/modules/mod-playerbots
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/repair-owner-syntax" \
+            -DAPPS_BUILD=world-only -DSCRIPTS=static -DMODULES=static -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=OFF -DCOSMIC_DYNAMIC_PASS_BY_BUFF_BUILD=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            '-DCMAKE_CXX_FLAGS=-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1 -DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1'
+          python3 - <<'PY'
+          import concurrent.futures,json,os,pathlib,shlex,subprocess
+          root=pathlib.Path(os.environ["GITHUB_WORKSPACE"],"core").resolve()
+          build=pathlib.Path(os.environ["RUNNER_TEMP"],"repair-owner-syntax").resolve()
+          entries=json.loads((build/"compile_commands.json").read_text())
+          sources=[
+              "src/server/game/Entities/Player/PlayerStorage.cpp",
+              "src/server/game/Server/WorldSession.cpp",
+              "src/server/game/Entities/Player/Player.cpp",
+              "src/server/game/Entities/Item/Item.cpp",
+              "src/server/game/Scripting/ScriptDefines/PlayerScript.cpp",
+              "src/server/game/Handlers/NPCHandler.cpp",
+              "src/server/game/Entities/Player/KillRewarder.cpp",
+              "src/server/game/Entities/Player/PlayerQuest.cpp",
+              "src/server/game/Entities/Unit/Unit.cpp",
+              "src/server/game/Handlers/CharacterHandler.cpp",
+              "src/server/game/Handlers/MiscHandler.cpp",
+              "src/server/game/Reputation/ReputationMgr.cpp",
+              "modules/mod-playerbots/src/Ai/Base/Actions/AcceptResurrectAction.cpp",
+              "modules/mod-playerbots/src/Ai/Base/Actions/ReviveFromCorpseAction.cpp",
+              "modules/mod-playerbots/src/Bot/Factory/PlayerbotFactory.cpp",
+              "modules/mod-playerbots/src/Bot/RandomPlayerbotMgr.cpp",
+              "src/server/database/Database/DatabaseWorkerPool.cpp",
+              "src/server/database/Database/Implementation/CharacterDatabase.cpp",
+              "src/server/game/Entities/Creature/Trainer.cpp",
+              "src/server/game/Entities/Pet/Pet.cpp",
+              "src/server/game/Entities/Player/PlayerSettings.cpp",
+              "src/server/game/Handlers/ItemHandler.cpp",
+              "src/server/game/Mails/Mail.cpp",
+              "src/server/game/Server/WorldSessionMgr.cpp",
+          ]
+          assert len(sources)==len(set(sources))==24
+          def check(relative):
+              matches=[e for e in entries if pathlib.Path(e["file"]).resolve()==(root/relative).resolve()]
+              assert len(matches)==1,(relative,len(matches))
+              e=matches[0]
+              args=e.get("arguments") or shlex.split(e["command"])
+              assert pathlib.Path(args[0]).name=="clang++-18"
+              assert "-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1" in args
+              assert "-DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1" in args
+              assert args.count("-c")==1 and args.count("-o")==1 and "-fsyntax-only" not in args
+              i=args.index("-o")
+              del args[i:i+2]
+              args.remove("-c")
+              args.append("-fsyntax-only")
+              assert pathlib.Path(e["directory"]).resolve().is_relative_to(build)
+              try:
+                  result=subprocess.run(args,cwd=e["directory"],text=True,capture_output=True,timeout=300)
+                  return relative,result.returncode,result.stdout,result.stderr
+              except subprocess.TimeoutExpired as exc:
+                  return relative,124,str(exc.stdout or ""),str(exc.stderr or "")+"\nCompiler timeout"
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              results=list(pool.map(check,sources))
+          for relative,code,out,err in results:
+              print(out,err,sep="\n")
+              print("PASS" if code==0 else "FAIL",relative,flush=True)
+          if any(code for _,code,_,_ in results): raise SystemExit(1)
+          print("PASS 24/24 focused native translation units; syntax only, no link, installation, database or game execution",flush=True)
+          PY
