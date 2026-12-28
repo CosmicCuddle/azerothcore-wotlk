@@ -43,6 +43,9 @@
 #include "GuildMgr.h"
 #include "Hyperlinks.h"
 #include "Item.h"
+#include "Mail.h"
+#include "MailMgr.h"
+#include <sstream>
 #include "Log.h"
 #include "MapMgr.h"
 #include "Metric.h"
@@ -1586,6 +1589,165 @@ bool WorldSession::HasManagedPersistentAdmissionOwner(Player const* player) cons
         return false;
     return observation->owner->MatchesTakenAdmissionSnapshot(*observation->key,*observation->holder,
         {_managedSessionToken,observation->generation});
+}
+
+namespace
+{
+    bool MatchesOriginalChallengeRewardItem(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& p,
+        Player const& receiver,Item const& item)
+    {
+        // Match the identical fields used by Item::BuildItemRow. The
+        // existing owner column is low GUID on this non-crossrealm lane.
+        if (receiver.GetGUID().GetRawValue()!=p.fence.key.guid ||
+            item.GetOwnerGUID()!=receiver.GetGUID() || item.GetGUID().GetCounter()!=p.item ||
+            item.GetEntry()!=p.entry || item.GetCount()!=p.count ||
+            item.GetState()!=ITEM_NEW || item.IsInWorld() || item.IsInUpdateQueue() ||
+            item.IsInBag() || item.IsInTrade() || item.IsWrapped() ||
+            item.GetGuidValue(ITEM_FIELD_CREATOR).GetCounter()!=p.creator ||
+            item.GetGuidValue(ITEM_FIELD_GIFTCREATOR).GetCounter()!=p.giftCreator ||
+            item.GetUInt32Value(ITEM_FIELD_DURATION)!=p.duration ||
+            item.GetUInt32Value(ITEM_FIELD_FLAGS)!=p.flags ||
+            item.GetUInt32Value(ITEM_FIELD_DURABILITY)!=p.durability ||
+            item.GetUInt32Value(ITEM_FIELD_CREATE_PLAYED_TIME)!=p.played ||
+            item.GetItemRandomPropertyId()!=p.randomProperty ||
+            item.GetEnchantmentsString()!=p.enchantments || item.GetText()!=p.text)
+            return false;
+        std::ostringstream charges;
+        for (uint8 i=0;i<MAX_ITEM_PROTO_SPELLS;++i)
+            charges<<item.GetSpellCharges(i)<<' ';
+        return charges.str()==p.charges;
+    }
+
+    bool ChallengeRewardMailboxVacant(Player& receiver,
+        Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& p,Item const& original)
+    {
+        if (receiver.GetMail(p.mail) || receiver.GetMItem(p.item) ||
+            receiver.GetItemByGuid(original.GetGUID()))
+            return false;
+        for (auto const* mail:receiver.GetMails())
+            for (auto const& attachment:mail->items)
+                if (attachment.item_guid==p.item) return false;
+        return true;
+    }
+}
+
+bool WorldSession::SubmitManagedChallengeRewardMail(
+    Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,Item& original,
+    bool exclusiveCoverageAndHookVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveCoverageAndHookVerified || !coordinator ||
+        !W::ManagedChallengeRewardMailSql::Valid(plan) ||
+        !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        plan.generation!=_altOwnerAttachmentGeneration ||
+        !MatchesOriginalChallengeRewardItem(plan,*player,original) ||
+        !ChallengeRewardMailboxVacant(*player,plan,original))
+        return false;
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    // No hooks run here. Their exact original outcome must be reviewed
+    // upstream before this call; caller retains the detached item.
+    MailDraft draft("Challenge milestone reward","Your earned challenge reward.");
+    draft.AddItem(&original);
+    return coordinator->SubmitChallengeRewardMail(plan,session,[&](CharacterDatabaseTransaction const& tx)
+    {
+        return draft.AppendManagedChallengeRewardRows(tx,player->GetGUID(),plan.item,
+            plan.entry,plan.count,plan.mail,plan.delivered,plan.expires);
+    });
+}
+
+bool WorldSession::BeginManagedChallengeRewardRelease(
+    Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,Item const& original,
+    bool exclusiveCoverageStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!exclusiveCoverageStillVerified || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        !MatchesOriginalChallengeRewardItem(plan,*player,original) ||
+        !ChallengeRewardMailboxVacant(*player,plan,original))
+        return false;
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    return stamp && coordinator->BeginChallengeRewardMailRelease(plan,session,*stamp);
+}
+
+bool WorldSession::PublishManagedChallengeRewardMail(
+    Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,std::unique_ptr<Item>& original,
+    bool exclusiveCoverageStillVerified)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!coordinator || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player))
+        return false;
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto stamp=coordinator->ReadChallengeRewardReleaseStamp(plan,session);
+    if (!stamp) return false;
+    bool changed=false;
+    auto gate=CharacterDatabase.TryAcquireRepairReleasePoolGate(*stamp,changed);
+    if (!gate.owns_lock())
+    {
+        if (changed) coordinator->BlockChallengeRewardRelease(plan,session);
+        return false;
+    }
+    if (!exclusiveCoverageStillVerified || !original ||
+        plan.expires<=static_cast<uint64>(GameTime::GetGameTime().count()) ||
+        !MatchesOriginalChallengeRewardItem(plan,*player,*original) ||
+        !ChallengeRewardMailboxVacant(*player,plan,*original))
+    {
+        coordinator->BlockChallengeRewardRelease(plan,session);
+        return false;
+    }
+
+    // Preallocate the exact persisted mailbox entry. The original Item
+    // stays uniquely owned until both local containers accept it.
+    // An allocation failure must not leave a dangling item or mail row.
+    try
+    {
+        auto mail=std::make_unique<Mail>();
+        mail->messageID=plan.mail;
+        mail->mailTemplateId=0;
+        mail->subject="Challenge milestone reward";
+        mail->body="Your earned challenge reward.";
+        mail->money=0; mail->COD=0;
+        mail->AddItem(plan.item,plan.entry);
+        mail->messageType=MAIL_CREATURE;
+        mail->stationery=MAIL_STATIONERY_DEFAULT;
+        mail->sender=34337;
+        mail->receiver=plan.fence.key.guid;
+        mail->expire_time=plan.expires;
+        mail->deliver_time=plan.delivered;
+        mail->checked=MAIL_CHECK_MASK_COPIED;
+        mail->state=MAIL_STATE_UNCHANGED;
+        if (!player->mMitems.emplace(plan.item,original.get()).second)
+        {
+            coordinator->BlockChallengeRewardRelease(plan,session);
+            return false;
+        }
+        try { player->AddMail(mail.get()); }
+        catch (...) { player->mMitems.erase(plan.item); throw; }
+        original->FSetState(ITEM_UNCHANGED);
+        original.release();
+        mail.release();
+    }
+    catch (...)
+    {
+        coordinator->BlockChallengeRewardRelease(plan,session);
+        return false;
+    }
+
+    // Both local containers own the committed objects now. If completion
+    // fails, retain the blocked owner and those objects for recovery;
+    // never delete the durable reward or repeat insertion/announcement.
+    if (!coordinator->CompleteChallengeRewardMailRelease(plan,session))
+        return false;
+    gate.unlock();
+    sMailMgr->OnMailSent(plan.fence.key.guid);
+    player->AddNewMailDeliverTime(plan.delivered);
+    return true;
 }
 
 bool WorldSession::HasManagedRepairProfileOwner(Player const* player) const

@@ -49,7 +49,7 @@
 #include <utility>
 
 namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; struct ManagedRepairFixture;
-    struct FrozenRepairQuoteFixture; class RepairProducerInterruptionSignal; }
+    struct FrozenRepairQuoteFixture; struct ManagedChallengeRewardMail; class RepairProducerInterruptionSignal; }
 
 class Creature;
 class GameObject;
@@ -1401,6 +1401,16 @@ private:
         bool exclusiveWriterDrainAndQuoteVerified);
     bool DecideManagedRepairIntentFixture(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
         bool exclusiveWritersAndQuoteStillVerified);
+    // Dormant private reward-mail owner adapter. The caller must retain
+    // the original unpublished Item in unique ownership, and prove the
+    // original hook decision, complete producer coverage and stable schema.
+    // Never a replacement for a legacy raw commit or mail-send API.
+    bool SubmitManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
+        Item& original,bool exclusiveCoverageAndHookVerified);
+    bool BeginManagedChallengeRewardRelease(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
+        Item const& original,bool exclusiveCoverageStillVerified);
+    bool PublishManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
+        std::unique_ptr<Item>& original,bool exclusiveCoverageStillVerified);
     bool MatchesFrozenRepairQuoteLocalContext(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
         uint64 localIdentity);
     bool MatchesFrozenRepairQuotePrice(Acore::CharacterWriteOrdering::FrozenRepairQuoteFixture const& quote,
