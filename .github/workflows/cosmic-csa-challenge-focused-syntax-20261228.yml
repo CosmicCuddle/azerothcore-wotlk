@@ -1,5 +1,5 @@
-# CosmicCuddle - proposed focused combined native/module syntax gate; NOT authorized to dispatch yet.
-name: Cosmic CSA and Challenge Modes - focused combined syntax
+# CosmicCuddle - successor focused combined syntax and standalone fence regression; approval required.
+name: Cosmic CSA and Challenge Modes - successor focused syntax and fence regression
 on:
   push:
     branches:
@@ -14,11 +14,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      PIN_CORE: 348955c78724078608802bcd8bdfdce1ac970018
-      PIN_IP: 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
-      PIN_CS: e152c2b02b0b4edb15943215d74aa870deee6ecc
+      PIN_CORE: a6a611e60d1387884372d486871475d3d6632d6f
+      PIN_IP: f39bf66894b373d4833bb8b5991d2c7cedb557a1
+      PIN_CS: 48b956e44bb37d914e9b67b95f5684cd7c60c912
       PIN_PB: e36a75f8540e44829db61771cc0b79eddfd7002b
-      PIN_CHALLENGE: d0f78749131ee37003a65a87bd6e6c846ca6824a
+      PIN_CHALLENGE: 1a617dc0debab7b9616da7f7637a9ea35a17591e
       PIN_BRIDGE: 9f0e8ba767c65f7959a615f70e61ec0980266780
       PIN_DXP: 06d5d370aa7d8d8644ed241f03a986e28195c2f4
       PIN_IXP: 503471f766bc4f21dca0aa05e6a9d3d40718a780
@@ -46,21 +46,21 @@ jobs:
       - name: Checkout exact Core
         uses: actions/checkout@v4
         with:
-          ref: 348955c78724078608802bcd8bdfdce1ac970018
+          ref: a6a611e60d1387884372d486871475d3d6632d6f
           path: core
           persist-credentials: false
       - name: Checkout exact Individual Progression
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-individual-progression
-          ref: 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
+          ref: f39bf66894b373d4833bb8b5991d2c7cedb557a1
           path: ip
           persist-credentials: false
       - name: Checkout exact Character Services
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-character-services
-          ref: e152c2b02b0b4edb15943215d74aa870deee6ecc
+          ref: 48b956e44bb37d914e9b67b95f5684cd7c60c912
           path: cs
           persist-credentials: false
       - name: Checkout exact Playerbots
@@ -74,7 +74,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-challenge-modes
-          ref: d0f78749131ee37003a65a87bd6e6c846ca6824a
+          ref: 1a617dc0debab7b9616da7f7637a9ea35a17591e
           path: challenge
           persist-credentials: false
       - name: Checkout exact mod-multibot-bridge
@@ -284,8 +284,14 @@ jobs:
               "modules/mod-autobalance/src/ABAllMapScript.cpp",
               "src/server/game/Handlers/QuestHandler.cpp",
               "src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_cthun.cpp",
+              "src/server/game/Entities/Player/PlayerUpdates.cpp",
+              "modules/mod-individual-progression/src/IndividualProgression.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionPlayer.cpp",
+              "modules/mod-individual-progression/src/IndividualProgression_loader.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionF14CurrentCoreLifecycle.cpp",
+              "modules/mod-individual-progression/src/cs_individualProgression.cpp",
           ]
-          assert len(sources)==len(set(sources))==38
+          assert len(sources)==len(set(sources))==44
           def check(relative):
               matches=[e for e in entries if pathlib.Path(e["file"]).resolve()==(root/relative).resolve()]
               assert len(matches)==1,(relative,len(matches))
@@ -314,5 +320,16 @@ jobs:
               print(out,err,sep="\n")
               print("PASS" if code==0 else "FAIL",relative,flush=True)
           if any(code for _,code,_,_ in results): raise SystemExit(1)
-          print("PASS 38/38 focused native translation units; syntax only, no link, installation, database or game execution",flush=True)
+          print("PASS 44/44 focused native translation units; syntax only, no link, installation, database or game execution",flush=True)
           PY
+      - name: Run standalone native publication fence regression (no database or worldserver)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core hash-object src/server/database/Database/CharacterWriteFence.h)" = ace31c3ce9ad23149acca4978e20e0c8f79715d1
+          test "$(git -C core hash-object tests/character_services/character_write_fence.cpp)" = a8bb4a2ba0bdad7260fd7d669645bf6a20e6e598
+          clang++-18 -std=c++20 -O1 -g -pthread -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=all -UNDEBUG \
+            core/tests/character_services/character_write_fence.cpp -o "$RUNNER_TEMP/csa-native-fence-regression"
+          timeout 120 "$RUNNER_TEMP/csa-native-fence-regression"
+          echo 'PASS standalone character write fence regression (assertions enabled; UBSan)'
