@@ -556,9 +556,17 @@ namespace Acore::CharacterWriteOrdering
         void BlockNativePurchase(DurableCharacterFence const& fence,ManagedSessionAttachment const& session,uint64 operation)
         {
             auto* e=FindKey(fence.key);
-            if (e && RequiresNativeSharedChecks(*e) && e->purchase && e->purchase->operation==operation &&
-                SameFence(e->purchase->fence,fence) && MatchesSessionAttachment(fence,session))
-                e->state=State::Blocked;
+            if (!e || !RequiresNativeSharedChecks(*e) || !MatchesSessionAttachment(fence,session)) return;
+            bool const retained=e->purchase && e->purchase->operation==operation && SameFence(e->purchase->fence,fence);
+            bool const preparing=e->state==State::PurchasePreparing && e->purchasePermit &&
+                e->purchasePermit->operationId==operation;
+            if (!retained && !preparing) return;
+            if (e->purchasePermit)
+            {
+                _dispatcher.AbandonPreparation(*e->purchasePermit);
+                e->purchasePermit.reset();
+            }
+            e->state=State::Blocked;
         }
 
         // Exact typed native owner verifies local postimage before this
