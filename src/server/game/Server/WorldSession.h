@@ -1416,6 +1416,11 @@ private:
         Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* originalPet,
         ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage);
     void ClearNativeLogoutBuyback(Player& player);
+    // Native final preparation only. The manager must establish the
+    // exclusive logout hold, keep the original Player alive through proof
+    // and finish native detach before retirement. No runtime caller yet.
+    bool SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,uint32 expectedPersistedMoney,bool allProducersHeld);
     bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
     bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
     void ProcessQueryCallbacksInternal(bool fromWorldManager);

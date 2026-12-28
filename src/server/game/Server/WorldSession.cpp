@@ -3334,6 +3334,71 @@ bool WorldSession::CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOr
     return true;
 }
 
+// Native final-save preparation. The manager must own the exact logout
+// boundary and keep the Player alive, quiescent and recoverable through
+// the positive proof; this does not detach or retire the character.
+bool WorldSession::SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,uint32 expectedPersistedMoney,bool allProducersHeld)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!allProducersHeld || !coordinator || !saveId || !player ||
+        !PlayerLogout() || !m_playerSave || PlayerLoading() || IsHeadless() ||
+        HasControlledRelogSavePending() || !_managedSessionToken ||
+        !W::OwnerCallbackContext::Matches(this,player,_altOwnerAttachmentGeneration) ||
+        player->GetSession()!=this || player->GetGUID().GetCounter()!=fence.key.guid ||
+        GetAccountId()!=fence.key.account || player->IsBeingTeleportedFar() ||
+        player->IsBeingTeleportedNear() || !coordinator->MatchesAttachedFence(fence))
+        return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->MatchesSessionAttachment(fence,attachment)) return false;
+
+    std::optional<W::ManagedCurrentPetSaveIdentity> originalPet;
+    ObjectGuid originalGuid=ObjectGuid::Empty;
+    if (auto* pet=player->GetPet())
+    {
+        if (pet->GetOwner()!=player || pet->GetOwnerGUID()!=player->GetGUID() ||
+            !pet->GetCharmInfo() || !pet->isControlled() || pet->isBeingLoaded() ||
+            pet->isTemporarySummoned() || pet->m_removed) return false;
+        originalPet=W::ManagedCurrentPetSaveIdentity{fence.key.guid,
+            pet->GetCharmInfo()->GetPetNumber(),pet->GetEntry(),uint32(pet->getPetType())};
+        originalGuid=pet->GetGUID();
+        if (!originalPet->Valid() || !originalGuid) return false;
+    }
+    auto reserved=coordinator->BeginFinalFullSave(fence,saveId,attachment,true);
+    if (!reserved) return false;
+    W::ManagedFullSave captured{*reserved,saveId,expectedPersistedMoney,player->GetMoney()};
+    captured.currentPet=originalPet;
+    captured.currentPetNativeGuid=originalGuid.GetRawValue();
+    (void)player->CaptureAltProgressionObservations(captured.bossObservation,captured.questObservation);
+    // Capture before reserving the exact journal image; if native hooks
+    // alter it, refuse rather than persisting stale evidence or balance.
+    auto prepare=[this,player,originalPet,originalGuid,money=captured.requested,
+        boss=captured.bossObservation,quest=captured.questObservation]
+        (CharacterDatabaseTransaction const& tx,W::ManagedCurrentPetSaveImage* image)
+    {
+        if (GetPlayer()!=player ||
+            !PrepareNativePlayerLogout(false,tx,originalPet?&*originalPet:nullptr,originalGuid,image) ||
+            GetPlayer()!=player || player->GetPet()) return false;
+        ClearNativeLogoutBuyback(*player);
+        auto const result=player->PrepareFullSaveTransaction(tx,false,true,
+            Player::QuestSaveDirtyHandling::RetainPending);
+        if (GetPlayer()!=player || player->GetPet() ||
+            result!=Player::FullSavePreparation::CharacterTransactionPrepared ||
+            player->GetMoney()!=money || !PlayerLogout()) return false;
+        std::string nowBoss,nowQuest;
+        (void)player->CaptureAltProgressionObservations(nowBoss,nowQuest);
+        return nowBoss==boss && nowQuest==quest;
+    };
+    if (originalPet)
+        return coordinator->SubmitFinalFullSaveWithCurrentPet(std::move(captured),
+            [&](CharacterDatabaseTransaction const& tx,W::ManagedCurrentPetSaveImage& image)
+            { return prepare(tx,&image); });
+    return coordinator->SubmitFullSave(std::move(captured),
+        [&](CharacterDatabaseTransaction const& tx){ return prepare(tx,nullptr); });
+}
+
 bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
     uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered)
 {

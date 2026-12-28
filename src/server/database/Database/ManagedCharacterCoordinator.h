@@ -1628,6 +1628,7 @@ namespace Acore::CharacterWriteOrdering
             if (!e || !e->finalFullSave || e->state!=State::FullSaveReady ||
                 !e->session || !e->session->IsNext(detached) || !e->fence || !SameFence(*e->fence,fence) ||
                 !e->fullSave || !SameFence(e->fullSave->fence,fence) || e->fullSave->saveId!=saveId ||
+                !ManagedFullSaveSql::CompletePayload(*e->fullSave,true) ||
                 !e->saveDelivery || !finalStateAndDetachmentVerified ||
                 !_leases.HasFinalSaveHold(Identity(fence),fence.revision,saveId)) return false;
             auto next=fence; ++next.revision;
@@ -1747,8 +1748,27 @@ namespace Acore::CharacterWriteOrdering
             catch (...) { e->state=State::Blocked; return false; }
         }
 
+        // Separate native final route. The synchronous callback must
+        // stage the original pet at native removal, detach it, then
+        // prepare the actual Player logout save. No fixture may enter it.
+        bool SubmitFinalFullSaveWithCurrentPet(ManagedFullSave save,
+            std::function<bool(CharacterDatabaseTransaction const&,ManagedCurrentPetSaveImage&)> append)
+        {
+            if (!save.currentPet || save.currentPetImage || save.currentPetRemovedForLogout || !append)
+                return false;
+            return SubmitFullSaveInternal(std::move(save),[&](CharacterDatabaseTransaction const& tx,
+                std::optional<ManagedCurrentPetSaveImage>& image)
+            {
+                ManagedCurrentPetSaveImage captured;
+                if (!append(tx,captured)) return false;
+                image=std::move(captured);
+                return true;
+            },true);
+        }
+
         bool SubmitFullSaveInternal(ManagedFullSave save,
-            std::function<bool(CharacterDatabaseTransaction const&,std::optional<ManagedCurrentPetSaveImage>&)> append)
+            std::function<bool(CharacterDatabaseTransaction const&,std::optional<ManagedCurrentPetSaveImage>&)> append,
+            bool finalPetCapture=false)
         {
             auto* e=FindKey(save.fence.key);
             if (!e || e->state!=State::FullSavePreparing || !e->fence || !e->savePermit ||
@@ -1756,8 +1776,10 @@ namespace Acore::CharacterWriteOrdering
                 !(e->finalFullSave?
                     _leases.HasFinalSaveHold(Identity(save.fence),save.fence.revision,save.saveId):
                     _leases.HasOrdinarySaveHold(Identity(save.fence),save.fence.revision,save.saveId)) ||
-                !ManagedFullSaveSql::Valid(save) || !append || save.currentPetImage ||
-                (save.currentPet && (e->sharedSaveFixture || e->finalFullSave || !e->session))) return false;
+                !ManagedFullSaveSql::Valid(save) || !append || save.currentPetImage || save.currentPetRemovedForLogout ||
+                (finalPetCapture && (!e->finalFullSave || !save.currentPet)) ||
+                (save.currentPet && (e->sharedSaveFixture || !e->session || e->finalFullSave!=finalPetCapture)))
+                return false;
             // Never retain a Player callback or permit reentrant work.
             _pumping=true;
             struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
@@ -1765,8 +1787,10 @@ namespace Acore::CharacterWriteOrdering
             {
                 auto tx=ManagedFullSaveSql::Begin(save,e->sharedSaveFixture || e->finalFullSave);
                 auto initial=tx->GetSize();
-                if (!append(tx,save.currentPetImage) || tx->GetSize()<=initial ||
-                    !ManagedFullSaveSql::CompletePayload(save,e->finalFullSave))
+                if (!append(tx,save.currentPetImage) || tx->GetSize()<=initial)
+                { e->state=State::Blocked; return false; }
+                save.currentPetRemovedForLogout=finalPetCapture;
+                if (!ManagedFullSaveSql::CompletePayload(save,e->finalFullSave))
                 { e->state=State::Blocked; return false; }
                 ManagedFullSaveSql::Finish(tx,save,e->sharedSaveFixture || e->finalFullSave,e->finalFullSave);
                 e->fullSave=std::move(save);

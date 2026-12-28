@@ -144,6 +144,8 @@ namespace Acore::CharacterWriteOrdering
         std::optional<ManagedCurrentPetSaveImage> currentPetImage{};
         // Native attachment identity; not a persistent pet number.
         uint64 currentPetNativeGuid=0;
+        // Set only after successful native final removal and serialization.
+        bool currentPetRemovedForLogout=false;
     };
 
     class ManagedFullSaveSql
@@ -174,6 +176,7 @@ namespace Acore::CharacterWriteOrdering
                 ValidObservation(s.bossObservation,s.fence.key.account) &&
                 ValidObservation(s.questObservation,s.fence.key.account) &&
                 bool(s.currentPet)==bool(s.currentPetNativeGuid) &&
+                (!s.currentPetRemovedForLogout || bool(s.currentPetImage)) &&
                 (!s.currentPet || (s.currentPet->Valid() && s.currentPet->owner==s.fence.key.guid)) &&
                 (!s.currentPetImage || (s.currentPet && s.currentPetImage->Valid() &&
                     s.currentPetImage->MatchesIdentity(*s.currentPet)));
@@ -181,15 +184,16 @@ namespace Acore::CharacterWriteOrdering
 
         static bool CompletePayload(ManagedFullSave const& s,bool finalSave)
         {
-            // Pet removal/final logout is NOT covered by this narrow
-            // current-pet route. Never accept a missing image at Finish.
+            // Final current-pet payload is distinct from an ordinary
+            // attached save. The native removal must have completed.
             return Valid(s) && bool(s.currentPet)==bool(s.currentPetImage) &&
-                (!finalSave || !s.currentPet);
+                s.currentPetRemovedForLogout==(finalSave && bool(s.currentPet));
         }
 
         static std::string PetRows(ManagedFullSave const& s)
         {
-            if (!CompletePayload(s,false)) throw std::invalid_argument("incomplete pet save payload");
+            if (!CompletePayload(s,s.currentPetRemovedForLogout))
+                throw std::invalid_argument("incomplete pet save payload");
             return s.currentPetImage?" AND "+s.currentPetImage->Rows():std::string{};
         }
 
@@ -213,7 +217,8 @@ namespace Acore::CharacterWriteOrdering
         }
         static CharacterDatabaseTransaction Begin(ManagedFullSave const& s,bool sharedRepairFixture=false)
         {
-            if (!Valid(s) || s.currentPetImage) throw std::invalid_argument("invalid managed full save");
+            if (!Valid(s) || s.currentPetImage || s.currentPetRemovedForLogout)
+                throw std::invalid_argument("invalid managed full save");
             auto const& f=s.fence;
             auto const& k=f.key;
             ManagedMoneySave money{f,s.saveId,s.before,s.requested};
@@ -266,7 +271,8 @@ namespace Acore::CharacterWriteOrdering
         }
         static std::string Receipt(ManagedFullSave const& s)
         {
-            if (!CompletePayload(s,false)) throw std::invalid_argument("invalid full save receipt");
+            if (!CompletePayload(s,s.currentPetRemovedForLogout))
+                throw std::invalid_argument("invalid full save receipt");
             auto const& f=s.fence;
             auto const& k=f.key;
             return StringFormat("EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE save_id={} AND guid={} AND account_id={}"
@@ -305,7 +311,7 @@ namespace Acore::CharacterWriteOrdering
                 " AND e.guid={} AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {} AND {} AND {} AND {}",
                 k.guid,k.account,next.epoch,next.revision,next.epoch,k.guid,k.account,k.token,
                 Receipt(s),ManagedCharacterSaveSql::ClearSaveHolds(money,true),
-                ManagedCharacterSaveSql::ExactMoney(money,s.requested),ObservationRows(s),Offline(s)));
+                ManagedCharacterSaveSql::ExactMoney(money,s.requested),ObservationRows(s)+PetRows(s),Offline(s)));
             tx->Append(StringFormat("INSERT INTO cosmic_character_owner_release(epoch,guid,account_id,final_revision)"
                 " VALUES ({},{},{},IF(ROW_COUNT()=1,{},NULL))",
                 next.epoch,k.guid,k.account,next.revision));
@@ -319,7 +325,7 @@ namespace Acore::CharacterWriteOrdering
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             return ManagedCharacterAdmissionSql::Retired(ManagedCharacterSaveSql::SettledFence(money))+
                 " AND "+Receipt(s)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,true)+
-                " AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+" AND "+Offline(s);
+                " AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+PetRows(s)+" AND "+Offline(s);
         }
     };
 
