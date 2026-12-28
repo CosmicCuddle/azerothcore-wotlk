@@ -49,7 +49,7 @@
 #include <utility>
 
 namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; struct ManagedRepairFixture;
-    struct FrozenRepairQuoteFixture; struct ManagedChallengeRewardMail; struct ManagedChallengeHardcoreDeath;
+    struct FrozenRepairQuoteFixture; struct ManagedChallengeRewardMail; struct ManagedChallengeHardcoreDeath; struct ManagedChallengeRewardBatch; struct ChallengeRewardRequest;
     class RepairProducerInterruptionSignal;
     struct ManagedCurrentPetSaveIdentity; struct ManagedCurrentPetSaveImage; }
 
@@ -1329,6 +1329,16 @@ public:                                                 // opcodes handlers
     // After module verifies its entire original run/postimage and
     // reconciles its local cache/mirror. Pending is not success.
     [[nodiscard]] ManagedChallengeDeathResult ConfirmManagedChallengeHardcoreDeath(uint64 operation);
+
+    // Defined in ManagedChallengeRewardRequest.h (value types only).
+    // NonItem and Completion are distinct typed requests; item delivery
+    // remains exclusively in the protected mail route.
+#define COSMIC_MANAGED_CHALLENGE_REWARD_BATCH_API_VERSION 1
+    using ManagedChallengeRewardBatchResult=ManagedChallengeDeathResult;
+    [[nodiscard]] ManagedChallengeMailSubmissionResult RequestManagedChallengeRewardBatch(
+        Acore::CharacterWriteOrdering::ChallengeRewardRequest const& request);
+    [[nodiscard]] ManagedChallengeRewardBatchResult InspectManagedChallengeRewardBatch(uint64 operation);
+    [[nodiscard]] ManagedChallengeRewardBatchResult ConfirmManagedChallengeRewardBatch(uint64 operation);
     // Experimental managed admission, not called by normal login yet.
     bool BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
@@ -1503,6 +1513,16 @@ private:
     // reconciled=true. No public setter or inherited mail authority.
     using ChallengeDeathCoverageCheck=bool (*)(Player const*,ManagedChallengeHardcoreDeathRequest const&,bool reconciled) noexcept;
     ChallengeDeathCoverageCheck _commissionedChallengeDeathCoverage=nullptr;
+    // Independently reviewed native grant/restriction/cache coverage.
+    // The callback must inspect only local retained evidence (no SQL,
+    // publication or hook side effects), especially after the fresh proof.
+    using ChallengeBatchCoverageCheck=bool (*)(Player const*,
+        Acore::CharacterWriteOrdering::ChallengeRewardRequest const&,bool reconciled) noexcept;
+    ChallengeBatchCoverageCheck _commissionedChallengeBatchCoverage=nullptr;
+    bool _challengeBatchRequestActive=false;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeRewardBatch const> _pendingChallengeRewardBatch;
+    bool MatchesManagedChallengeBatchCoverage(
+        Acore::CharacterWriteOrdering::ManagedChallengeRewardBatch const& plan,bool reconciled);
     bool _challengeDeathRequestActive=false;
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeHardcoreDeath const> _pendingChallengeHardcoreDeath;
     bool MatchesManagedChallengeDeathCoverage(

@@ -1601,7 +1601,8 @@ void WorldSession::SetPlayer(Player* player)
         _pendingChallengeRewardCoverage=nullptr;
         _commissionedChallengeRewardCoverage=nullptr;
         _commissionedChallengeDeathCoverage=nullptr;
-        // Retain original death plan on detachment; never replay it for
+        _commissionedChallengeBatchCoverage=nullptr;
+        // Retain original death and reward plans on detachment; never replay it for
         // a replacement attachment or infer no effect from a disconnect.
         _completedChallengeRewardMail.reset(); // never deliver a result to a replacement attachment
         // The coordinator retains the durable operation for recovery.
@@ -1847,6 +1848,133 @@ WorldSession::ManagedChallengeDeathResult WorldSession::ConfirmManagedChallengeH
     }
     if (!owner->CompleteChallengeHardcoreDeathRelease(*plan,session)) return Result::Held;
     _pendingChallengeHardcoreDeath.reset();
+    return Result::Verified;
+}
+
+bool WorldSession::MatchesManagedChallengeBatchCoverage(
+    Acore::CharacterWriteOrdering::ManagedChallengeRewardBatch const& plan,bool reconciled)
+{
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto const coverage=_commissionedChallengeBatchCoverage;
+    if (!coverage || !owner || !MatchesManagedCharacterAttachment(*owner,plan.fence,player) ||
+        _altOwnerAttachmentGeneration!=plan.generation ||
+        player->GetLevel()!=plan.request.observedLevel) return false;
+    if (!coverage(player,plan.request,reconciled) || _commissionedChallengeBatchCoverage!=coverage ||
+        !MatchesManagedCharacterAttachment(*owner,plan.fence,player) ||
+        _altOwnerAttachmentGeneration!=plan.generation ||
+        player->GetLevel()!=plan.request.observedLevel) return false;
+    return true;
+}
+
+WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedChallengeRewardBatch(
+    Acore::CharacterWriteOrdering::ChallengeRewardRequest const& request)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Submission=ManagedChallengeMailSubmission;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!owner || !_commissionedChallengeBatchCoverage || _challengeBatchRequestActive ||
+        _pendingChallengeRewardBatch || _pendingChallengeHardcoreDeath ||
+        _pendingChallengeRewardMail || _completedChallengeRewardMail ||
+        !_managedSessionToken || !IsAltProgressionOwnerCallback(player) ||
+        player->GetLevel()!=request.observedLevel ||
+        !W::ManagedChallengeRewardBatchSql::ValidRequest(request)) return {};
+    auto const now=GameTime::GetGameTime().count();
+    if (now<=0 || request.requestedAt>static_cast<uint64>(now)) return {};
+    _challengeBatchRequestActive=true;
+    struct Reset { bool& active; ~Reset(){active=false;} } reset{_challengeBatchRequestActive};
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto fence=owner->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),session);
+    if (!fence) return {};
+    W::ManagedChallengeRewardBatch plan{*fence,0,session.generation,request};
+    if (!MatchesManagedChallengeBatchCoverage(plan,false) || !owner->MatchesAttachedFence(*fence)) return {};
+    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+    if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull())
+        return {};
+    plan.operation=ids->Fetch()[0].Get<uint64>();
+    if (!W::ManagedChallengeRewardBatchSql::Valid(plan) ||
+        !MatchesManagedChallengeBatchCoverage(plan,false) || !owner->MatchesAttachedFence(*fence)) return {};
+    _pendingChallengeRewardBatch=std::make_shared<W::ManagedChallengeRewardBatch const>(plan);
+    return {owner->SubmitChallengeRewardBatch(std::move(plan),session)?
+        Submission::Pending:Submission::Held,_pendingChallengeRewardBatch->operation};
+}
+
+WorldSession::ManagedChallengeRewardBatchResult WorldSession::InspectManagedChallengeRewardBatch(uint64 operation)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Result=ManagedChallengeRewardBatchResult;
+    using State=W::ManagedCharacterCoordinator::State;
+    auto const plan=_pendingChallengeRewardBatch;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!operation || !plan || plan->operation!=operation) return Result::Unknown;
+    if (!owner || !MatchesManagedCharacterAttachment(*owner,plan->fence,GetPlayer()) ||
+        plan->generation!=_altOwnerAttachmentGeneration || !_commissionedChallengeBatchCoverage)
+        return Result::Held;
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto state=owner->Status(plan->fence.key.guid).value_or(State::Blocked);
+    switch (state)
+    {
+        case State::ChallengeRewardBatchSaving:
+        case State::ChallengeRewardBatchProof:
+        case State::ChallengeRewardBatchReleaseProof:
+            return Result::Pending;
+        case State::ChallengeRewardBatchHeld:
+        case State::ChallengeRewardBatchReleaseReady:
+            return owner->MatchesChallengeRewardBatchHeld(*plan,session,state)?
+                Result::NeedsReconciliation:Result::Held;
+        default:
+            return Result::Held;
+    }
+}
+
+WorldSession::ManagedChallengeRewardBatchResult WorldSession::ConfirmManagedChallengeRewardBatch(uint64 operation)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Result=ManagedChallengeRewardBatchResult;
+    using State=W::ManagedCharacterCoordinator::State;
+    if (_challengeBatchRequestActive) return Result::Held;
+    auto const status=InspectManagedChallengeRewardBatch(operation);
+    if (status!=Result::NeedsReconciliation) return status;
+    auto const plan=_pendingChallengeRewardBatch;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    _challengeBatchRequestActive=true;
+    struct Reset { bool& active; ~Reset(){active=false;} } reset{_challengeBatchRequestActive};
+    // Module verifies full original run and ledger and reconciles native
+    // titles/talents/achievements or completion restrictions ONCE, before
+    // this call. The independent coverage check must be local-only.
+    if (!MatchesManagedChallengeBatchCoverage(*plan,true) || _pendingChallengeRewardBatch!=plan)
+    {
+        owner->BlockChallengeRewardBatch(*plan,session);
+        return Result::Held;
+    }
+    auto state=owner->Status(plan->fence.key.guid);
+    if (state==State::ChallengeRewardBatchHeld)
+    {
+        auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+        if (!stamp) return Result::Pending;
+        return owner->BeginChallengeRewardBatchRelease(*plan,session,*stamp)?
+            Result::Pending:Result::Held;
+    }
+    auto stamp=owner->ReadChallengeRewardBatchReleaseStamp(*plan,session);
+    if (!stamp) return Result::Held;
+    bool changed=false;
+    auto gate=CharacterDatabase.TryAcquireRepairReleasePoolGate(*stamp,changed);
+    if (!gate.owns_lock())
+    {
+        if (changed) owner->BlockChallengeRewardBatch(*plan,session);
+        return changed?Result::Held:Result::Pending;
+    }
+    if (_pendingChallengeRewardBatch!=plan || !MatchesManagedCharacterAttachment(*owner,plan->fence,player) ||
+        player->GetLevel()!=plan->request.observedLevel)
+    {
+        owner->BlockChallengeRewardBatch(*plan,session);
+        return Result::Held;
+    }
+    if (!owner->CompleteChallengeRewardBatchRelease(*plan,session)) return Result::Held;
+    _pendingChallengeRewardBatch.reset();
     return Result::Verified;
 }
 
