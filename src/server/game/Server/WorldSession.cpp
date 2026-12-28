@@ -1675,7 +1675,13 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
     // ordinary SaveToDB. No queue mutation before lane reservation.
     return coordinator->SubmitChallengeRewardMail(plan,session,[&](CharacterDatabaseTransaction const& tx)
     {
-        if (!MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+        // The coordinator deliberately refuses reentrant lookups while
+        // staging. Its retained lane/fence is checked before _pumping;
+        // recheck only local owner context here, never reenter FindKey.
+        if (sWorldSessionMgr->GetManagedCharacterCoordinator()!=coordinator ||
+            !IsAltProgressionOwnerCallback(player) ||
+            !_managedSessionToken || _managedSessionToken!=session.token ||
+            _altOwnerAttachmentGeneration!=session.generation ||
             !MatchesOriginalChallengeRewardItem(plan,*player,*original,true) ||
             !ChallengeRewardMailboxVacant(*player,plan,*original) ||
             player->m_itemUpdateQueueBlocked || !ChallengeRewardQueueMatches(*player,*original))

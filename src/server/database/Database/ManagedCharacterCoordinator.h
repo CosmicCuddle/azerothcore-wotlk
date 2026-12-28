@@ -1725,7 +1725,17 @@ namespace Acore::CharacterWriteOrdering
             auto fence=BeginMoneySave(plan.fence.key,plan.operation,true);
             if (!fence) return false;
             auto* e=FindKey(plan.fence.key);
+            if (!e || !e->savePermit) return false; // retain lane for recovery
             auto permit=*e->savePermit;
+            if (!SameFence(*fence,plan.fence) ||
+                !MatchesMoneySavePreparation(plan.fence,plan.operation) ||
+                !MatchesSessionAttachment(plan.fence,session))
+            {
+                _dispatcher.AbandonPreparation(permit);
+                e->savePermit.reset();
+                e->state=State::Blocked;
+                return false;
+            }
             e->savePermit.reset();
             e->challengeRewardMail=std::move(plan);
             _pumping=true;
