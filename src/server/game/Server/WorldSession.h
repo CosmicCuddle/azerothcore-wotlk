@@ -1283,6 +1283,13 @@ public:                                                 // opcodes handlers
     // complete writer/historical-coverage authority.
     [[nodiscard]] bool HasManagedPersistentAdmissionOwner(Player const* player) const;
     [[nodiscard]] bool HasManagedRepairProfileOwner(Player const* player) const;
+
+    // An exact original mail operation's local continuation result.
+    // Unknown is deliberately NOT a statement that nothing committed.
+    // Verified is delivered once, only to the original attached owner.
+    // This interface neither submits work nor authorizes another award.
+    enum class ManagedChallengeMailResult : uint8 { Unknown, Pending, Held, Verified };
+    [[nodiscard]] ManagedChallengeMailResult TakeManagedChallengeMailResult(uint64 operation);
     // Experimental managed admission, not called by normal login yet.
     bool BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
@@ -1415,6 +1422,7 @@ private:
         std::unique_ptr<Item>& original,ChallengeRewardCoverageCheck coverage);
     void PollManagedChallengeRewardMail();
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const> _pendingChallengeRewardMail;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const> _completedChallengeRewardMail;
     std::unique_ptr<Item> _pendingChallengeRewardItem;
     ChallengeRewardCoverageCheck _pendingChallengeRewardCoverage=nullptr;
     bool _challengeRewardCaptureActive=false;

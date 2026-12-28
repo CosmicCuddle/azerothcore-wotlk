@@ -1546,6 +1546,7 @@ void WorldSession::SetPlayer(Player* player)
         // for this session's remaining lifetime. Never resume publication
         // against a replacement Player or infer completion from detachment.
         _pendingChallengeRewardCoverage=nullptr;
+        _completedChallengeRewardMail.reset(); // never deliver a result to a replacement attachment
         // The coordinator retains the durable operation for recovery.
         // Never treat a detached session as successful delivery.
         _submittedManagedReferenceChange.reset();
@@ -1665,6 +1666,7 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (_challengeRewardCaptureActive || _pendingChallengeRewardMail || _pendingChallengeRewardItem ||
+        _completedChallengeRewardMail ||
         !coverage || !coordinator || !original ||
         !W::ManagedChallengeRewardMailSql::Valid(plan) ||
         !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
@@ -1768,11 +1770,67 @@ void WorldSession::PollManagedChallengeRewardMail()
     }
     if (PublishManagedChallengeRewardMail(*plan,_pendingChallengeRewardItem,true))
     {
+        // Retain the exact verified result until the original owner
+        // consumes it. No new reward can replace it in the meantime.
+        _completedChallengeRewardMail=plan;
         _pendingChallengeRewardMail.reset();
         _pendingChallengeRewardCoverage=nullptr;
     }
     else if (!_pendingChallengeRewardItem)
         _pendingChallengeRewardCoverage=nullptr; // insertion occurred; do not replay
+}
+
+WorldSession::ManagedChallengeMailResult WorldSession::TakeManagedChallengeMailResult(uint64 operation)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Result=ManagedChallengeMailResult;
+    using State=W::ManagedCharacterCoordinator::State;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!operation || !owner || !_managedSessionToken ||
+        !IsAltProgressionOwnerCallback(player) || !player->GetGUID().IsPlayer())
+        return Result::Unknown;
+
+    auto matchesOriginal=[&](W::ManagedChallengeRewardMail const& p)
+    {
+        return p.operation==operation && p.generation==_altOwnerAttachmentGeneration &&
+            p.fence.key.guid==player->GetGUID().GetCounter() &&
+            p.fence.key.account==GetAccountId();
+    };
+    auto const completed=_completedChallengeRewardMail;
+    if (completed && matchesOriginal(*completed))
+    {
+        // Verify the same durable owner at the exact settled revision.
+        // A later operation, replacement attachment or unverifiable
+        // coordinator state does not permit consuming this result.
+        auto next=completed->fence;
+        if (next.revision==std::numeric_limits<uint64>::max())
+            return Result::Held;
+        ++next.revision;
+        if (!MatchesManagedCharacterAttachment(*owner,next,player) ||
+            !owner->MatchesAttachedFence(next))
+            return Result::Held;
+        _completedChallengeRewardMail.reset();
+        return Result::Verified;
+    }
+
+    auto const pending=_pendingChallengeRewardMail;
+    if (!pending || !matchesOriginal(*pending))
+        return Result::Unknown;
+    if (!_pendingChallengeRewardCoverage || !_pendingChallengeRewardItem ||
+        !MatchesManagedCharacterAttachment(*owner,pending->fence,player))
+        return Result::Held;
+    switch (owner->Status(pending->fence.key.guid))
+    {
+        case State::ChallengeRewardMailSaving:
+        case State::ChallengeRewardMailProof:
+        case State::ChallengeRewardMailHeld:
+        case State::ChallengeRewardMailReleaseProof:
+        case State::ChallengeRewardMailReleaseReady:
+            return Result::Pending;
+        default:
+            return Result::Held;
+    }
 }
 
 bool WorldSession::BeginManagedChallengeRewardRelease(
