@@ -108,7 +108,8 @@ namespace Acore::CharacterWriteOrdering
                 "'cosmic_character_money_save','cosmic_character_money_save_check','cosmic_character_full_save',"
                 "'cosmic_character_reference_change','ip_alt_active_operation','ip_alt_allocation_intent',"
                 "'ip_alt_settlement_intent','naxx_challenge_payment_attempt','naxx_challenge_semi_pending',"
-                "'naxx_challenge_semi_pending_item'))=14"
+                "'naxx_challenge_semi_pending_item','cosmic_character_full_save_item','item_instance','character_inventory',"
+                "'mail_items','auctionhouse','guild_bank_item','character_gifts','item_refund_instance','item_soulbound_trade_data'))=23"
                 " AND (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ("
                 "(BINARY TABLE_NAME=BINARY 'characters' AND BINARY COLUMN_NAME='online')"
                 " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_epoch' AND BINARY COLUMN_NAME IN ('epoch','guid','account_id','claim_token'))"
@@ -116,12 +117,23 @@ namespace Acore::CharacterWriteOrdering
                 " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_release' AND BINARY COLUMN_NAME IN ('epoch','guid','account_id','final_revision'))"
                 " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_money_save' AND BINARY COLUMN_NAME='save_id')"
                 " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_money_save_check' AND BINARY COLUMN_NAME IN ('save_id','ok'))"
-                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_full_save' AND BINARY COLUMN_NAME IN ('ok','save_kind','has_current_pet'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_full_save' AND BINARY COLUMN_NAME IN ('ok','save_kind','has_current_pet','inventory_count'))"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_full_save_item' AND BINARY COLUMN_NAME IN"
+                " ('save_id','item','owner','bag','slot','kind','entry','item_count','creator','gift_creator','duration','flags','durability','played','random_property','charges','enchantments','item_text'))"
+                " OR (BINARY TABLE_NAME=BINARY 'item_instance' AND BINARY COLUMN_NAME IN"
+                " ('guid','owner_guid','itemEntry','count','creatorGuid','giftCreatorGuid','duration','flags','durability','playedTime','randomPropertyId','charges','enchantments','text'))"
+                " OR (BINARY TABLE_NAME=BINARY 'character_inventory' AND BINARY COLUMN_NAME IN ('guid','bag','slot','item'))"
+                " OR (BINARY TABLE_NAME=BINARY 'mail_items' AND BINARY COLUMN_NAME='item_guid')"
+                " OR (BINARY TABLE_NAME=BINARY 'auctionhouse' AND BINARY COLUMN_NAME='itemguid')"
+                " OR (BINARY TABLE_NAME=BINARY 'guild_bank_item' AND BINARY COLUMN_NAME='item_guid')"
+                " OR (BINARY TABLE_NAME=BINARY 'character_gifts' AND BINARY COLUMN_NAME='item_guid')"
+                " OR (BINARY TABLE_NAME=BINARY 'item_refund_instance' AND BINARY COLUMN_NAME='item_guid')"
+                " OR (BINARY TABLE_NAME=BINARY 'item_soulbound_trade_data' AND BINARY COLUMN_NAME='itemGuid')"
                 " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_reference_change' AND BINARY COLUMN_NAME='ok')"
                 " OR (BINARY TABLE_NAME=BINARY 'ip_alt_active_operation' AND BINARY COLUMN_NAME='buyer_guid')"
                 " OR (BINARY TABLE_NAME=BINARY 'ip_alt_allocation_intent' AND BINARY COLUMN_NAME='state')"
                 " OR (BINARY TABLE_NAME=BINARY 'ip_alt_settlement_intent' AND BINARY COLUMN_NAME='state')"
-                " OR (BINARY TABLE_NAME=BINARY 'naxx_challenge_payment_attempt' AND BINARY COLUMN_NAME IN ('resolution','open_guid'))))=25,1,0)");
+                " OR (BINARY TABLE_NAME=BINARY 'naxx_challenge_payment_attempt' AND BINARY COLUMN_NAME IN ('resolution','open_guid'))))=68,1,0)");
             return row && row->GetRowCount()==1 && row->GetFieldCount()==1 &&
                 !row->Fetch()[0].IsNull() && row->Fetch()[0].Get<uint32>()==1;
         }

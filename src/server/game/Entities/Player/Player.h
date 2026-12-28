@@ -2940,7 +2940,7 @@ protected:
     [[nodiscard]] FullSavePreparation PrepareFullSaveTransactionInternal(CharacterDatabaseTransaction trans,
         bool create,bool logout,QuestSaveDirtyHandling dirtyHandling,
         Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* originalPet,
-        ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage);
+        ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage,uint64 managedSaveId=0);
     void _SaveAuras(CharacterDatabaseTransaction trans, bool logout);
     void _SaveInventory(CharacterDatabaseTransaction trans);
     // Retain only original value images, never raw item pointers, across
@@ -2957,7 +2957,7 @@ protected:
     };
     std::optional<std::vector<ManagedInventoryItemImage>> _managedInventorySave;
     std::optional<std::vector<ManagedInventoryItemImage>> CaptureManagedInventorySave() const;
-    bool PrepareManagedInventorySave(CharacterDatabaseTransaction const& trans);
+    bool PrepareManagedInventorySave(CharacterDatabaseTransaction const& trans,uint64 saveId);
     bool MatchesManagedInventorySave() const;
     void AcknowledgeManagedInventorySave();
     void DestroyItemInternal(uint8 bag,uint8 slot,bool update,CharacterDatabaseTransaction trans);

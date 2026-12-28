@@ -8,6 +8,7 @@
 #include "ManagedCharacterAdmissionSql.h"
 #include "CharacterSessionLeases.h"
 #include "ManagedCurrentPetSaveImage.h"
+#include "ManagedInventorySaveSql.h"
 #include <charconv>
 #include <string_view>
 
@@ -267,7 +268,7 @@ namespace Acore::CharacterWriteOrdering
             tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND save_kind={} AND has_current_pet={} AND ok=0",
                 ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave || bool(s.currentPet))+" AND "+
                     ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+PetRows(s)+
-                    (finalSave?" AND "+Offline(s):std::string{}),s.saveId,finalSave?2:1,s.currentPet?1:0));
+                    " AND "+ManagedInventorySaveSql::Rows(s.saveId,s.fence.key.guid)+(finalSave?" AND "+Offline(s):std::string{}),s.saveId,finalSave?2:1,s.currentPet?1:0));
         }
         static std::string Receipt(ManagedFullSave const& s,bool finalSave=false)
         {
@@ -288,7 +289,8 @@ namespace Acore::CharacterWriteOrdering
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             return Receipt(s,finalSave)+" AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
                 " AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave || bool(s.currentPet))+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
-                " AND "+ObservationRows(s)+PetRows(s)+(finalSave?" AND "+Offline(s):std::string{});
+                " AND "+ObservationRows(s)+PetRows(s)+" AND "+ManagedInventorySaveSql::Rows(s.saveId,s.fence.key.guid)+
+                (finalSave?" AND "+Offline(s):std::string{});
         }
         static QueryCallback ReadProof(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
         {
@@ -397,7 +399,8 @@ namespace Acore::CharacterWriteOrdering
                 " AND e.guid={} AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {} AND {} AND {} AND {}",
                 k.guid,k.account,next.epoch,next.revision,next.epoch,k.guid,k.account,k.token,
                 Receipt(s,true),ManagedCharacterSaveSql::ClearSaveHolds(money,true),
-                ManagedCharacterSaveSql::ExactMoney(money,s.requested),ObservationRows(s)+PetRows(s),
+                ManagedCharacterSaveSql::ExactMoney(money,s.requested),
+                ObservationRows(s)+PetRows(s)+" AND "+ManagedInventorySaveSql::Rows(s.saveId,s.fence.key.guid),
                 Offline(s)+(stoppedRecovery?" AND "+StoppedFinalRecoveryGuard(s):std::string{})));
             tx->Append(StringFormat("INSERT INTO cosmic_character_owner_release(epoch,guid,account_id,final_revision)"
                 " VALUES ({},{},{},IF(ROW_COUNT()=1,{},NULL))",
@@ -412,7 +415,8 @@ namespace Acore::CharacterWriteOrdering
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             return ManagedCharacterAdmissionSql::Retired(ManagedCharacterSaveSql::SettledFence(money))+
                 " AND "+Receipt(s,true)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,true)+
-                " AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+PetRows(s)+" AND "+Offline(s);
+                " AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+PetRows(s)+
+                " AND "+ManagedInventorySaveSql::Rows(s.saveId,s.fence.key.guid)+" AND "+Offline(s);
         }
     };
 

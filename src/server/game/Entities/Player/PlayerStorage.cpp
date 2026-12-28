@@ -45,6 +45,7 @@
 #include "Language.h"
 #include "Log.h"
 #include "LootItemStorage.h"
+#include "ManagedInventorySaveSql.h"
 #include "MailMgr.h"
 #include "ManagedCharacterCoordinator.h"
 #include "ManagedCharacterSaveSql.h"
@@ -7379,10 +7380,12 @@ Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabase
 Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(CharacterDatabaseTransaction trans,
     bool create,bool logout,QuestSaveDirtyHandling questDirtyHandling,
     Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* originalPet,
-    ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage)
+    ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage,uint64 managedSaveId)
 {
     _repairProducerActivity.RecordMandatory();
     bool const managedCapture = questDirtyHandling == QuestSaveDirtyHandling::RetainPending;
+    if (managedCapture!=bool(managedSaveId))
+        return FullSavePreparation::ManagedInventorySaveRefused;
     if (bool(originalPet)!=bool(petImage) || (originalPet && (!managedCapture || create || logout ||
         !originalPet->Valid() || originalPet->owner!=GetGUID().GetCounter() || !originalPetGuid)))
         return FullSavePreparation::UncoveredPetSaveRefused;
@@ -7443,7 +7446,7 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     _SaveEntryPoint(trans);
     if (managedCapture)
     {
-        if (!PrepareManagedInventorySave(trans))
+        if (!PrepareManagedInventorySave(trans,managedSaveId))
             return FullSavePreparation::ManagedInventorySaveRefused;
     }
     else
@@ -7771,36 +7774,49 @@ std::optional<std::vector<Player::ManagedInventoryItemImage>> Player::CaptureMan
     return image;
 }
 
-bool Player::PrepareManagedInventorySave(CharacterDatabaseTransaction const& trans)
+bool Player::PrepareManagedInventorySave(CharacterDatabaseTransaction const& trans,uint64 saveId)
 {
-    if (!trans || _managedInventorySave) return false;
+    if (!trans || !saveId || _managedInventorySave) return false;
     auto image=CaptureManagedInventorySave();
     if (!image) return false;
     _managedInventorySave=std::move(*image);
+    namespace W=Acore::CharacterWriteOrdering;
+    std::vector<W::ManagedInventorySaveRow> evidence;
     for (std::size_t pos=0;pos<_managedInventorySave->size();++pos)
     {
         auto const& row=(*_managedInventorySave)[pos];
         auto* item=m_itemUpdateQueue[pos];
         if (!item) continue;
-        CharacterDatabasePreparedStatement* stmt=nullptr;
+        uint32 kind=row.state==ITEM_NEW?1:row.state==ITEM_CHANGED?2:row.state==ITEM_REMOVED?3:4;
+        evidence.push_back({item->GetGUID().GetCounter(),GetGUID().GetCounter(),
+            item->GetContainer()?item->GetContainer()->GetGUID().GetCounter():0,item->GetSlot(),
+            kind,row.entry,row.count,row.creator,row.giftCreator,row.duration,row.flags,row.durability,row.played,
+            row.randomProperty,row.charges,row.enchantments,row.text});
+    }
+    if (!W::ManagedInventorySaveSql::AppendEvidence(trans,saveId,GetGUID().GetCounter(),evidence))
+        return false;
+    // Vacate only the verified original changed/removed rows first.
+    // Allows swaps inside this batch; INSERT cannot displace untouched
+    // slots or a different owner. No REPLACE on this managed path.
+    for (auto const& v:evidence)
+        if (v.kind==2 || v.kind==3)
+            trans->Append("DELETE FROM character_inventory WHERE guid={} AND item={}",v.owner,v.item);
+    for (std::size_t pos=0;pos<_managedInventorySave->size();++pos)
+    {
+        auto const& row=(*_managedInventorySave)[pos];
+        auto* item=m_itemUpdateQueue[pos];
+        if (!item) continue;
         if (row.state==ITEM_NEW || row.state==ITEM_CHANGED)
         {
-            stmt=CharacterDatabase.GetPreparedStatement(CHAR_REP_INVENTORY_ITEM);
-            stmt->SetData(0,GetGUID().GetRawValue());
-            stmt->SetData(1,item->GetContainer()?item->GetContainer()->GetGUID().GetCounter():0);
-            stmt->SetData(2,item->GetSlot());
-            stmt->SetData(3,item->GetGUID().GetCounter());
-            trans->Append(stmt);
-            trans->Append(item->BuildItemRow(row.state==ITEM_NEW?CHAR_REP_ITEM_INSTANCE:CHAR_UPD_ITEM_INSTANCE));
+            trans->Append(item->BuildItemRow(row.state==ITEM_NEW?CHAR_INS_MANAGED_REWARD_ITEM:CHAR_UPD_ITEM_INSTANCE));
+            trans->Append("INSERT INTO character_inventory (guid,bag,slot,item) VALUES ({},{},{},{})",
+                GetGUID().GetCounter(),item->GetContainer()?item->GetContainer()->GetGUID().GetCounter():0,
+                uint32(item->GetSlot()),item->GetGUID().GetCounter());
         }
         else if (row.state==ITEM_REMOVED)
         {
-            stmt=CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_INVENTORY_BY_ITEM);
-            stmt->SetData(0,item->GetGUID().GetCounter());
-            trans->Append(stmt);
-            stmt=CharacterDatabase.GetPreparedStatement(CHAR_DEL_ITEM_INSTANCE);
-            stmt->SetData(0,item->GetGUID().GetCounter());
-            trans->Append(stmt);
+            trans->Append("DELETE FROM item_instance WHERE guid={} AND owner_guid={}",
+                item->GetGUID().GetCounter(),GetGUID().GetCounter());
         }
     }
     return MatchesManagedInventorySave();

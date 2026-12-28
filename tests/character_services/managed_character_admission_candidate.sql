@@ -73,12 +73,40 @@ CREATE TABLE cosmic_character_full_save (
     -- 1 = ordinary full save, 2 = final logout, captured before serialization.
     save_kind TINYINT UNSIGNED NOT NULL DEFAULT 0,
     has_current_pet TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    inventory_count INT UNSIGNED NOT NULL DEFAULT 0,
     ok TINYINT UNSIGNED NOT NULL,
     UNIQUE KEY owner_full_save_revision (epoch,prior_revision),
     CONSTRAINT cosmic_full_save_identity FOREIGN KEY (guid,account_id,epoch)
         REFERENCES cosmic_character_owner_epoch(guid,account_id,epoch),
     CHECK (save_id>0 AND prior_revision>0 AND settled_revision=prior_revision+1 AND ok IN (0,1)
-        AND save_kind IN (0,1,2) AND has_current_pet IN (0,1))
+        AND save_kind IN (0,1,2) AND has_current_pet IN (0,1) AND inventory_count<=4096)
+) ENGINE=InnoDB;
+
+-- Immutable exact inventory evidence attached to the original save.
+-- New=1, changed=2, removed=3, unchanged=4. Never installed live.
+CREATE TABLE cosmic_character_full_save_item (
+    save_id BIGINT UNSIGNED NOT NULL,
+    item INT UNSIGNED NOT NULL,
+    owner INT UNSIGNED NOT NULL,
+    bag INT UNSIGNED NOT NULL,
+    slot TINYINT UNSIGNED NOT NULL,
+    kind TINYINT UNSIGNED NOT NULL,
+    entry INT UNSIGNED NOT NULL,
+    item_count INT UNSIGNED NOT NULL,
+    creator INT UNSIGNED NOT NULL,
+    gift_creator INT UNSIGNED NOT NULL,
+    duration INT NOT NULL,
+    flags INT UNSIGNED NOT NULL,
+    durability SMALLINT UNSIGNED NOT NULL,
+    played INT UNSIGNED NOT NULL,
+    random_property SMALLINT NOT NULL,
+    charges VARBINARY(255) NOT NULL,
+    enchantments BLOB NOT NULL,
+    item_text BLOB NOT NULL,
+    PRIMARY KEY (save_id,item),
+    CONSTRAINT cosmic_full_save_item_identity FOREIGN KEY (save_id) REFERENCES cosmic_character_full_save(save_id),
+    CHECK (item>0 AND owner>0 AND entry>0 AND bag<>item AND kind IN (1,2,3,4)
+        AND (kind=3 OR item_count>0) AND duration>=0)
 ) ENGINE=InnoDB;
 
 -- Disposable-only journal for free automatic/unlink changes. No gold,

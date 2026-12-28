@@ -4014,9 +4014,10 @@ bool WorldSession::SubmitManagedFullSave(Acore::CharacterWriteOrdering::DurableC
     // A malformed or foreign-account record stays untouched. No evidence
     // is claimed for it; unrelated character state can still be saved.
     (void)player->CaptureAltProgressionObservations(captured.bossObservation,captured.questObservation);
-    return coordinator->SubmitFullSave(std::move(captured),[player](CharacterDatabaseTransaction const& tx)
+    return coordinator->SubmitFullSave(std::move(captured),[player,saveId](CharacterDatabaseTransaction const& tx)
     {
-        return player->PrepareFullSaveTransaction(tx,false,false,Player::QuestSaveDirtyHandling::RetainPending)
+        return player->PrepareFullSaveTransactionInternal(tx,false,false,Player::QuestSaveDirtyHandling::RetainPending,
+            nullptr,ObjectGuid::Empty,nullptr,saveId)
             ==Player::FullSavePreparation::CharacterTransactionPrepared;
     });
 }
@@ -4047,11 +4048,11 @@ bool WorldSession::SubmitManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrde
     captured.currentPetNativeGuid=originalGuid.GetRawValue();
     (void)player->CaptureAltProgressionObservations(captured.bossObservation,captured.questObservation);
     return coordinator->SubmitFullSaveWithCurrentPet(std::move(captured),
-        [this,player,original,originalGuid](CharacterDatabaseTransaction const& tx,W::ManagedCurrentPetSaveImage& image)
+        [this,player,original,originalGuid,saveId](CharacterDatabaseTransaction const& tx,W::ManagedCurrentPetSaveImage& image)
     {
         if (GetPlayer()!=player) return false;
         auto const result=player->PrepareFullSaveTransactionInternal(tx,false,false,
-            Player::QuestSaveDirtyHandling::RetainPending,&original,originalGuid,&image);
+            Player::QuestSaveDirtyHandling::RetainPending,&original,originalGuid,&image,saveId);
         return GetPlayer()==player && result==Player::FullSavePreparation::CharacterTransactionPrepared;
     });
 }
@@ -4158,7 +4159,7 @@ bool WorldSession::SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering:
     (void)player->CaptureAltProgressionObservations(captured.bossObservation,captured.questObservation);
     // Capture before reserving the exact journal image; if native hooks
     // alter it, refuse rather than persisting stale evidence or balance.
-    auto prepare=[this,player,originalPet,originalGuid,money=captured.requested,
+    auto prepare=[this,player,originalPet,originalGuid,saveId,money=captured.requested,
         boss=captured.bossObservation,quest=captured.questObservation]
         (CharacterDatabaseTransaction const& tx,W::ManagedCurrentPetSaveImage* image)
     {
@@ -4166,8 +4167,8 @@ bool WorldSession::SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering:
             !PrepareNativePlayerLogout(false,tx,originalPet?&*originalPet:nullptr,originalGuid,image) ||
             GetPlayer()!=player || player->GetPet()) return false;
         ClearNativeLogoutBuyback(*player);
-        auto const result=player->PrepareFullSaveTransaction(tx,false,true,
-            Player::QuestSaveDirtyHandling::RetainPending);
+        auto const result=player->PrepareFullSaveTransactionInternal(tx,false,true,
+            Player::QuestSaveDirtyHandling::RetainPending,nullptr,ObjectGuid::Empty,nullptr,saveId);
         if (GetPlayer()!=player || player->GetPet() ||
             result!=Player::FullSavePreparation::CharacterTransactionPrepared ||
             player->GetMoney()!=money || !PlayerLogout()) return false;
