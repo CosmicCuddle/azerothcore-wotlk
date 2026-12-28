@@ -1511,32 +1511,10 @@ namespace Acore::CharacterWriteOrdering
         bool SubmitFullSave(ManagedFullSave save,
             std::function<bool(CharacterDatabaseTransaction const&)> append)
         {
-            auto* e=FindKey(save.fence.key);
-            if (!e || e->state!=State::FullSavePreparing || !e->fence || !e->savePermit ||
-                save.saveId!=e->savePermit->operationId || !SameFence(*e->fence,save.fence) ||
-                !(e->finalFullSave?
-                    _leases.HasFinalSaveHold(Identity(save.fence),save.fence.revision,save.saveId):
-                    _leases.HasOrdinarySaveHold(Identity(save.fence),save.fence.revision,save.saveId)) ||
-                !ManagedFullSaveSql::Valid(save) || !append) return false;
-            // Never retain a Player callback or permit reentrant work.
-            _pumping=true;
-            struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
-            try
-            {
-                auto tx=ManagedFullSaveSql::Begin(save,e->sharedSaveFixture || e->finalFullSave);
-                auto initial=tx->GetSize();
-                if (!append(tx) || tx->GetSize()<=initial)
-                { e->state=State::Blocked; return false; }
-                ManagedFullSaveSql::Finish(tx,save,e->sharedSaveFixture || e->finalFullSave,e->finalFullSave);
-                e->fullSave=std::move(save);
-                auto permit=*e->savePermit;
-                e->savePermit.reset();
-                if (!_dispatcher.SubmitPrepared(permit,std::move(tx)))
-                { e->state=State::Blocked; return false; }
-                e->state=State::FullSaving;
-                return true;
-            }
-            catch (...) { e->state=State::Blocked; return false; }
+            // The generic existing entry cannot manufacture a pet image.
+            if (!append || save.currentPet || save.currentPetImage) return false;
+            return SubmitFullSaveInternal(std::move(save),[&](CharacterDatabaseTransaction const& tx,
+                std::optional<ManagedCurrentPetSaveImage>&){ return append(tx); });
         }
 
         // Transaction commit alone cannot release dirty state or authorize
@@ -1548,7 +1526,7 @@ namespace Acore::CharacterWriteOrdering
             if (!e || e->sharedSaveFixture || e->finalFullSave || e->state!=State::FullSaveReady || !e->fullSave || !e->saveDelivery ||
                 !e->fence || !SameFence(*e->fence,fence) || !SameFence(e->fullSave->fence,fence) ||
                 e->fullSave->saveId!=saveId || e->fullSave->requested!=currentMoney ||
-                !allOwnerStateAndIndependentWritersRecovered) return false;
+                e->fullSave->currentPet || !allOwnerStateAndIndependentWritersRecovered) return false;
             auto next=fence; ++next.revision;
             if (!_leases.ResolveSave({Identity(fence),fence.revision,saveId,next.revision,
                 MutationOutcome::VerifiedCommit,true,true,true}) ||
@@ -1716,6 +1694,56 @@ namespace Acore::CharacterWriteOrdering
     private:
         friend class ::WorldSession;
         friend struct ManagedChallengeRewardMailFixtureAccess;
+
+        // Native session only: one captured identity and the original
+        // serializer's value image, retained with the existing save receipt.
+        // No raw SQL predicate or callback is retained across world ticks.
+        bool SubmitFullSaveWithCurrentPet(ManagedFullSave save,
+            std::function<bool(CharacterDatabaseTransaction const&,ManagedCurrentPetSaveImage&)> append)
+        {
+            if (!save.currentPet || save.currentPetImage || !append) return false;
+            return SubmitFullSaveInternal(std::move(save),[&](CharacterDatabaseTransaction const& tx,
+                std::optional<ManagedCurrentPetSaveImage>& image)
+            {
+                ManagedCurrentPetSaveImage captured;
+                if (!append(tx,captured)) return false;
+                image=std::move(captured);
+                return true;
+            });
+        }
+
+        bool SubmitFullSaveInternal(ManagedFullSave save,
+            std::function<bool(CharacterDatabaseTransaction const&,std::optional<ManagedCurrentPetSaveImage>&)> append)
+        {
+            auto* e=FindKey(save.fence.key);
+            if (!e || e->state!=State::FullSavePreparing || !e->fence || !e->savePermit ||
+                save.saveId!=e->savePermit->operationId || !SameFence(*e->fence,save.fence) ||
+                !(e->finalFullSave?
+                    _leases.HasFinalSaveHold(Identity(save.fence),save.fence.revision,save.saveId):
+                    _leases.HasOrdinarySaveHold(Identity(save.fence),save.fence.revision,save.saveId)) ||
+                !ManagedFullSaveSql::Valid(save) || !append || save.currentPetImage ||
+                (save.currentPet && (e->sharedSaveFixture || e->finalFullSave || !e->session))) return false;
+            // Never retain a Player callback or permit reentrant work.
+            _pumping=true;
+            struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
+            try
+            {
+                auto tx=ManagedFullSaveSql::Begin(save,e->sharedSaveFixture || e->finalFullSave);
+                auto initial=tx->GetSize();
+                if (!append(tx,save.currentPetImage) || tx->GetSize()<=initial ||
+                    !ManagedFullSaveSql::CompletePayload(save,e->finalFullSave))
+                { e->state=State::Blocked; return false; }
+                ManagedFullSaveSql::Finish(tx,save,e->sharedSaveFixture || e->finalFullSave,e->finalFullSave);
+                e->fullSave=std::move(save);
+                auto permit=*e->savePermit;
+                e->savePermit.reset();
+                if (!_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                { e->state=State::Blocked; return false; }
+                e->state=State::FullSaving;
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
 
         // Retain the exact original admission when the native session
         // cannot consume or attach its snapshot. This is quarantine only:
@@ -2378,7 +2406,8 @@ namespace Acore::CharacterWriteOrdering
                     return;
                 case State::FullSaving:
                     if (!request || !e.fullSave) return;
-                    if ((e.sharedSaveFixture || e.finalFullSave) && request->observation!=Observation::Acknowledged)
+                    if ((e.sharedSaveFixture || e.finalFullSave || e.fullSave->currentPet) &&
+                        request->observation!=Observation::Acknowledged)
                     { e.state=State::Blocked; return; }
                     StartProof(e,ManagedFullSaveSql::ReadProof(*e.fullSave,e.sharedSaveFixture,e.finalFullSave),State::FullSaveProof);
                     return;
