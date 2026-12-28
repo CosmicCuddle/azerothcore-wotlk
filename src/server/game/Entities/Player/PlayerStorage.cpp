@@ -7286,6 +7286,12 @@ Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabase
     QuestSaveDirtyHandling questDirtyHandling)
 {
     _repairProducerActivity.RecordMandatory();
+    bool const managedCapture = questDirtyHandling == QuestSaveDirtyHandling::RetainPending;
+    // Managed preparation cannot authorize a separate pet transaction.
+    // Refuse before timers, hooks or dirty-state consumption where possible.
+    // The caller retains the original ordered hold; no legacy retry.
+    if (managedCapture && GetPet())
+        return FullSavePreparation::UncoveredPetSaveRefused;
     // delay auto save at any saves (manual, in code, or autosave)
     m_nextSave = sWorld->getIntConfig(CONFIG_INTERVAL_SAVE);
 
@@ -7313,6 +7319,12 @@ Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabase
 
     if (!create)
         sScriptMgr->OnPlayerSave(this);
+
+    // A save hook can change the Player's pet after the caller's original
+    // precheck. Do not enter the character serializers in that case.
+    // Hook side effects already performed are not rolled back here.
+    if (managedCapture && GetPet())
+        return FullSavePreparation::UncoveredPetSaveRefused;
 
     _SaveCharacter(create, trans);
 
@@ -7352,6 +7364,11 @@ Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabase
     // This existing path may enqueue separate transactions, not covered by trans.
     if (Pet* pet = GetPet())
     {
+        // Recheck at the actual independent producer boundary, even if
+        // earlier checks passed. A managed refusal may have consumed
+        // other serializer state: keep the operation blocked for recovery.
+        if (managedCapture)
+            return FullSavePreparation::UncoveredPetSaveRefused;
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);
         return FullSavePreparation::CharacterTransactionPreparedWithIndependentPetSave;
     }

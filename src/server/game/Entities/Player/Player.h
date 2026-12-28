@@ -1652,10 +1652,12 @@ public:
     void SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logout);
     // Preparation only: consumes dirty state, calls existing save hooks and
     // may submit independent pet work. None of these outcomes proves a commit.
-    enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave };
+    enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave,
+        UncoveredPetSaveRefused };
     enum class QuestSaveDirtyHandling { LegacyConsume, RetainPending };
-    // RetainPending preserves quest dirty state only; other serializers and
-    // hooks still require recovery coverage before managed full-save use.
+    // RetainPending preserves quest dirty state and refuses independent
+    // current-pet save submission. Other serializers and hooks still
+    // require recovery coverage before managed full-save use.
     [[nodiscard]] FullSavePreparation PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout,
         QuestSaveDirtyHandling questDirtyHandling = QuestSaveDirtyHandling::LegacyConsume);
     void SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans);                    // fast save function for item/money cheating preventing
