@@ -1306,6 +1306,11 @@ void Item::SetSoulboundTradeable(AllowedLooterSet& allowedLooters)
 
 void Item::ClearSoulboundTradeable(Player* currentOwner)
 {
+    ClearSoulboundTradeable(currentOwner,{});
+}
+
+void Item::ClearSoulboundTradeable(Player* currentOwner,CharacterDatabaseTransaction const& trans)
+{
     RemoveFlag(ITEM_FIELD_FLAGS, ITEM_FIELD_FLAG_BOP_TRADEABLE);
     if (allowedGUIDs.empty())
         return;
@@ -1314,7 +1319,8 @@ void Item::ClearSoulboundTradeable(Player* currentOwner)
     SetState(ITEM_CHANGED, currentOwner);
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_ITEM_BOP_TRADE);
     stmt->SetData(0, GetGUID().GetCounter());
-    CharacterDatabase.Execute(stmt);
+    if (trans) trans->Append(stmt);
+    else CharacterDatabase.Execute(stmt);
 }
 
 bool Item::CheckSoulboundTradeExpire()

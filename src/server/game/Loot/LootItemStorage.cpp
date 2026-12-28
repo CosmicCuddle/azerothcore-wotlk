@@ -278,12 +278,18 @@ void LootItemStorage::RemoveStoredLootMoney(ObjectGuid containerGUID, Loot* loot
 void LootItemStorage::RemoveStoredLoot(ObjectGuid containerGUID)
 {
     lootItemStore.erase(containerGUID);
-
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_ITEMCONTAINER_CONTAINER);
     stmt->SetData(0, containerGUID.GetCounter());
     trans->Append(stmt);
-
     CharacterDatabase.CommitTransaction(trans);
+}
+
+void LootItemStorage::RemoveStoredLoot(ObjectGuid containerGUID,CharacterDatabaseTransaction const& trans)
+{
+    if (!trans) { RemoveStoredLoot(containerGUID); return; }
+    lootItemStore.erase(containerGUID);
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_ITEMCONTAINER_CONTAINER);
+    stmt->SetData(0, containerGUID.GetCounter());
+    trans->Append(stmt);
 }

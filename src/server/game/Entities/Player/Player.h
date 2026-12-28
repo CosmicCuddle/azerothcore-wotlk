@@ -61,6 +61,7 @@ namespace Acore::CharacterWriteOrdering
     struct ManagedRepairFixture;
     struct ManagedCurrentPetSaveIdentity;
     struct ManagedCurrentPetSaveImage;
+    struct ChallengeSemiPenaltyRequest;
 }
 
 struct CreatureTemplate;
@@ -2942,6 +2943,9 @@ protected:
         ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage);
     void _SaveAuras(CharacterDatabaseTransaction trans, bool logout);
     void _SaveInventory(CharacterDatabaseTransaction trans);
+    void DestroyItemInternal(uint8 bag,uint8 slot,bool update,CharacterDatabaseTransaction trans);
+    bool AppendManagedSemiPenaltyEffect(CharacterDatabaseTransaction const& trans,
+        Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const& request);
     void _SaveMail(CharacterDatabaseTransaction trans);
     void _SaveQuestStatus(CharacterDatabaseTransaction trans);
     void _SaveDailyQuestStatus(CharacterDatabaseTransaction trans);

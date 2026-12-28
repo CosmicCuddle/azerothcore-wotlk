@@ -356,6 +356,7 @@ public:
     // Soulbound trade system
     void SetSoulboundTradeable(AllowedLooterSet& allowedLooters);
     void ClearSoulboundTradeable(Player* currentOwner);
+    void ClearSoulboundTradeable(Player* currentOwner,CharacterDatabaseTransaction const& trans);
     bool CheckSoulboundTradeExpire();
 
     void BuildUpdate(UpdateDataMapType& data_map) override;

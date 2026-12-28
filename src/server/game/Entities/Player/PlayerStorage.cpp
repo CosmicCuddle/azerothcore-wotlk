@@ -3138,6 +3138,11 @@ Item* Player::MoveItemToInventory(ItemPosCountVec const& dest, Item* pItem, bool
 
 void Player::DestroyItem(uint8 bag, uint8 slot, bool update)
 {
+    DestroyItemInternal(bag,slot,update,{});
+}
+
+void Player::DestroyItemInternal(uint8 bag,uint8 slot,bool update,CharacterDatabaseTransaction trans)
+{
     Item* pItem = GetItemByPos(bag, slot);
     if (pItem)
     {
@@ -3146,20 +3151,21 @@ void Player::DestroyItem(uint8 bag, uint8 slot, bool update)
         // This if () prevents item saving crashes if the condition for a bag to be empty before being destroyed was bypassed somehow.
         if (pItem->IsNotEmptyBag())
             for (uint8 i = 0; i < MAX_BAG_SIZE; ++i)
-                DestroyItem(slot, i, update);
+                DestroyItemInternal(slot,i,update,trans);
 
         if (pItem->IsWrapped())
         {
             CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_GIFT);
             stmt->SetData(0, pItem->GetGUID().GetCounter());
-            CharacterDatabase.Execute(stmt);
+            if (trans) trans->Append(stmt);
+            else CharacterDatabase.Execute(stmt);
         }
 
         RemoveEnchantmentDurations(pItem);
         RemoveItemDurations(pItem);
 
-        pItem->SetNotRefundable(this);
-        pItem->ClearSoulboundTradeable(this);
+        pItem->SetNotRefundable(this,true,trans?&trans:nullptr);
+        pItem->ClearSoulboundTradeable(this,trans);
         RemoveTradeableItem(pItem);
 
         ApplyItemObtainSpells(pItem, false);
@@ -3214,7 +3220,7 @@ void Player::DestroyItem(uint8 bag, uint8 slot, bool update)
         // Xinef: item is removed, remove loot from storage if any
         if (ItemTemplate const* proto = pItem->GetTemplate())
             if (proto->HasFlag(ITEM_FLAG_HAS_LOOT))
-                sLootItemStorage->RemoveStoredLoot(pItem->GetGUID());
+                sLootItemStorage->RemoveStoredLoot(pItem->GetGUID(),trans);
 
         if (IsInWorld() && update)
         {
@@ -3227,6 +3233,75 @@ void Player::DestroyItem(uint8 bag, uint8 slot, bool update)
         pItem->SetSlot(NULL_SLOT);
         pItem->SetState(ITEM_REMOVED, this);
     }
+}
+
+
+// Native targeted destruction, not a sweep of unrelated inventory or
+// buyback changes. The caller holds the original owner/penalty lane.
+bool Player::AppendManagedSemiPenaltyEffect(CharacterDatabaseTransaction const& trans,
+    Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const& request)
+{
+    if (!trans || IsAlive() || GetMoney()!=request.money || GetTradeData() || m_itemUpdateQueueBlocked)
+        return false;
+    static_assert(EQUIPMENT_SLOT_END==19);
+    auto matches=[&](uint8 slot)
+    {
+        auto const& expected=request.worn[slot];
+        auto* item=GetItemByPos(INVENTORY_SLOT_BAG_0,slot);
+        if (!item) return !expected.item;
+        if (!expected.item || item->GetGUID().GetCounter()!=expected.item ||
+            item->GetOwnerGUID()!=GetGUID() || item->GetEntry()!=expected.entry ||
+            item->GetCount()!=expected.count || item->GetState()==ITEM_NEW ||
+            item->GetState()==ITEM_REMOVED || item->IsInTrade() || item->IsBag() ||
+            item->GetBagSlot()!=INVENTORY_SLOT_BAG_0 || item->GetSlot()!=slot)
+            return false;
+        auto count=std::count(m_itemUpdateQueue.begin(),m_itemUpdateQueue.end(),item);
+        return item->IsInUpdateQueue()?
+            count==1 && item->GetQueuePos()<m_itemUpdateQueue.size() &&
+                m_itemUpdateQueue[item->GetQueuePos()]==item : count==0;
+    };
+    for (uint8 slot=0;slot<EQUIPMENT_SLOT_END;++slot)
+        if (!matches(slot)) return false;
+
+    for (uint8 slot=0;slot<EQUIPMENT_SLOT_END;++slot)
+    {
+        if (!matches(slot) || GetMoney()!=request.money || GetTradeData() || m_itemUpdateQueueBlocked)
+            return false;
+        auto* item=GetItemByPos(INVENTORY_SLOT_BAG_0,slot);
+        if (!item) continue;
+        auto const guid=request.worn[slot].item;
+        // Original native removal performs item/quest/script/aura/client
+        // cleanup once. Known direct DB cleanup joins this transaction.
+        // The caller must separately exclude all remaining hook writers.
+        DestroyItemInternal(INVENTORY_SLOT_BAG_0,slot,true,trans);
+        if (GetItemByPos(INVENTORY_SLOT_BAG_0,slot) || item->GetState()!=ITEM_REMOVED ||
+            !item->IsInUpdateQueue() || item->GetQueuePos()>=m_itemUpdateQueue.size() ||
+            m_itemUpdateQueue[item->GetQueuePos()]!=item ||
+            std::count(m_itemUpdateQueue.begin(),m_itemUpdateQueue.end(),item)!=1)
+            return false;
+        item->RemoveFromUpdateQueueOf(this);
+        if (item->IsInUpdateQueue()) return false;
+        Item::DeleteFromInventoryDB(trans,guid);
+        // Ensure all original per-item ancillary rows are gone even if
+        // stale flags did not request a conditional native cleanup.
+        for (auto id:{CHAR_DEL_GIFT,CHAR_DEL_ITEM_REFUND_INSTANCE,CHAR_DEL_ITEM_BOP_TRADE})
+        {
+            auto* stmt=CharacterDatabase.GetPreparedStatement(id);
+            stmt->SetData(0,guid);
+            trans->Append(stmt);
+        }
+        // Native SaveToDB(ITEM_REMOVED) appends deletion and destroys
+        // this object. No pointer is kept or used afterwards.
+        item->SaveToDB(trans);
+    }
+    for (uint8 slot=0;slot<EQUIPMENT_SLOT_END;++slot)
+        if (GetItemByPos(INVENTORY_SLOT_BAG_0,slot)) return false;
+    if (GetMoney()!=request.money || GetTradeData() || m_itemUpdateQueueBlocked)
+        return false;
+    SetMoney(0);
+    if (GetMoney()!=0) return false;
+    SaveGoldToDB(trans);
+    return true;
 }
 
 void Player::DestroyItemCount(uint32 itemEntry, uint32 count, bool update, bool unequip_check)
