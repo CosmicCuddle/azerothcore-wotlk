@@ -1,0 +1,114 @@
+{
+  "scope": "hosted combined Core/Challenge disposable startup only; owner approval 2026-12-28, checkpoint 341 continuation",
+  "core": "238b153b37b94d8c17f63348f7417ff8f19823cd",
+  "ip": "1a88f7f0d7b3dc471ca7165137b0b7ad6063a043",
+  "cs": "e152c2b02b0b4edb15943215d74aa870deee6ecc",
+  "pb": "e36a75f8540e44829db61771cc0b79eddfd7002b",
+  "naxx_schema": "3ce4f4c8392c351fd796892527e28bd6f12187bd",
+  "schema_blob": "68ed653a1989f321add0eb2ab577a2c232fde500",
+  "build": {
+    "compiler": "clang-18",
+    "parallel": 4,
+    "macros": [
+      "COSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1",
+      "COSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1",
+      "NAXX_CHALLENGE_REQUIRE_PLAYERBOTS=1",
+      "NAXX_CHALLENGE_RECOVERY_PREVIEW=1",
+      "NAXX_CHALLENGE_LEVEL_OBSERVATION=1"
+    ],
+    "optimization": "O1",
+    "sidecar": "stub"
+  },
+  "data": {
+    "url": "https://github.com/wowgaming/client-data/releases/download/v20.0/Data.zip",
+    "sha256": "a3d4df635ae6c2c8f08052c32a79e0f806955150ad36b014a823dd08a32a4610",
+    "reference": "Challenge Stage4 hosted startup 50697615956; not owner's custom assets"
+  },
+  "startup": {
+    "bind": "127.0.0.1",
+    "port": 18085,
+    "schemas": [
+      "acore_auth",
+      "acore_world",
+      "acore_characters",
+      "acore_playerbots"
+    ],
+    "world": {
+      "BindIP": "127.0.0.1",
+      "WorldServerPort": 18085,
+      "MaxPlayerLevel": 60,
+      "EnablePlayerSettings": 1,
+      "CharacterDatabase.WorkerThreads": 1,
+      "Updates.EnableDatabases": 0,
+      "Updates.AutoSetup": 0,
+      "Cluster.Enabled": 0,
+      "Ra.Enable": 0,
+      "SOAP.Enabled": 0,
+      "Console.Enable": 0,
+      "CosmicAltProgression.ExperimentalLoginSnapshot": 0,
+      "CosmicAltProgression.ExperimentalWriteOwnership": 0,
+      "CosmicAltProgression.ExperimentalControlledRelogPayments": 0,
+      "CosmicAltProgression.ExperimentalVezrathPurchases": 0
+    },
+    "ip": {
+      "IndividualProgression.Enable": 1,
+      "IndividualProgression.PaidExpansion.Enable": 0,
+      "IndividualProgression.PersonalXPAwardCap.Enable": 0
+    },
+    "cs": {
+      "CharacterServices.Enable": 1,
+      "CharacterServices.AltProgression.Enable": 0,
+      "CharacterServices.ProgressionTier.Enable": 0,
+      "CharacterServices.NameChange.Enable": 0,
+      "CharacterServices.AppearanceChange.Enable": 0,
+      "CharacterServices.RaceChange.Enable": 0,
+      "CharacterServices.FactionChange.Enable": 0
+    },
+    "pb": {
+      "Playerbots.Enabled": 1,
+      "Playerbots.RandomBotAutologin": 0,
+      "Playerbots.MinRandomBots": 0,
+      "Playerbots.MaxRandomBots": 0,
+      "Playerbots.RandomBotAccountCount": 0,
+      "Playerbots.AddClassAccountPoolSize": 0,
+      "Playerbots.AddClassCommand": 0,
+      "Playerbots.DeleteRandomBotAccounts": 0,
+      "Playerbots.DeleteRandomBotGuilds": 0
+    },
+    "challenge": {
+      "ChallengeModes.Enable": 1,
+      "ChallengeModes.DevelopmentSnapshotRead": 0,
+      "ChallengeModes.DevelopmentLevelLedgerDiagnostic": 0,
+      "ChallengeModes.DevelopmentBoonRepairDiagnostic": 0,
+      "ChallengeModes.DevelopmentBoonDurabilityDiagnostic": 0,
+      "ChallengeModes.DevelopmentBoonReputationDiagnostic": 0,
+      "ChallengeModes.DevelopmentXPAttemptDiagnostic": 0,
+      "ChallengeModes.DevelopmentTarnishedSoulDiagnostic": 0,
+      "ChallengeModes.DevelopmentUnbrokenSoulDiagnostic": 0,
+      "ChallengeModes.DevelopmentShrinePreview": 0,
+      "ChallengeModes.DevelopmentShrinePresetPreview": 0,
+      "ChallengeModes.DevelopmentShrineExport": 0,
+      "ChallengeModes.DevelopmentShrineVersion": 0,
+      "ChallengeModes.DevelopmentShrineMasks": "",
+      "ChallengeModes.DevelopmentShrineCheckpointVersion": 0,
+      "ChallengeModes.DevelopmentShrineCheckpointSHA256": ""
+    }
+  },
+  "challenge": "8aed38d858879f41c86f7fb7ecb10ae84fc9ddb5",
+  "bridge": "9f0e8ba767c65f7959a615f70e61ec0980266780",
+  "dxp": "06d5d370aa7d8d8644ed241f03a986e28195c2f4",
+  "ixp": "503471f766bc4f21dca0aa05e6a9d3d40718a780",
+  "ab": "73d4ad3c379fbfc35c63b5b9b44fba1f7d9e213d",
+  "challenge_schema": {
+    "development/stage-02/character_schema.sql": "428295ee20b40fac6c8c443b9c99b079e8acee2a",
+    "development/stage-03/character_pricing_schema.sql": "7f1056d03460ed351da318e9a2030052b9ce6ae2",
+    "development/stage-04/character_recovery_schema.sql": "b1c9e30195c8569523c2f09ba3e4dc20efc00656",
+    "development/stage-04/character_milestone_schema.sql": "67a129fac531e499af22cccc6b0d3c18f034b428"
+  },
+  "patches": {
+    "development/stage-02/multibot-bridge-maintenance.patch": "78f4bcaf0ccf3cea1d21b2abb1586c694dfdf9fe",
+    "development/stage-03/playerbots-pricing-refusal-e36a75f.patch": "26cf5dd2d3f5be054cc157257e51709194c327f1",
+    "development/stage-03/multibot-bridge-pricing-refusal-9f0e8ba.patch": "a107805ef8406879410354827d35cfe23e4de026",
+    "development/stage-02/individual-xp-string-locale.patch": "b2051797ea548f126aaf4d0102730340ea32f470"
+  }
+}
