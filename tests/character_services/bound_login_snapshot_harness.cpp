@@ -1174,7 +1174,12 @@ static bool CoordinatorPurchase(bool commit)
     ManagedSessionAttachment initial{std::make_shared<ManagedSessionToken const>(),1};
     ManagedSessionAttachment wrongSession{std::make_shared<ManagedSessionToken const>(),1};
     auto attached=initial; ++attached.generation;
-    if (!c.BeginAdmission(key,op+1000,Holder(guid),true,initial) || !wait(C::State::Ready) ||
+    // Both synthetic characters belong to account 1. A second native
+    // admission must refuse before reserving another lane for that account.
+    DurableClaimKey sameAccount{commit?1244u:1243u,1,"C05C0000000000000000000000000991"};
+    if (!c.BeginAdmission(key,op+1000,Holder(guid),true,initial) ||
+        c.BeginAdmission(sameAccount,op+1001,Holder(sameAccount.guid),true,wrongSession) ||
+        c.Status(sameAccount.guid) || !wait(C::State::Ready) ||
         c.TakeReadySnapshot(key) || c.TakeReadySnapshot(key,wrongSession) || !c.TakeReadySnapshot(key,initial) ||
         c.ConfirmAttachment(key,true,true,initial) || c.ConfirmAttachment(key,true,true) ||
         !c.ConfirmAttachment(key,true,true,attached)) return false;

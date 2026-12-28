@@ -2043,7 +2043,7 @@ bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering:
         !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
         GetPlayer() || PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
         !holder || key.account!=GetAccountId() || holder->GetAccountId()!=key.account ||
-        !holder->GetGuid().IsPlayer() || holder->GetGuid().GetCounter()!=key.guid ||
+        !holder->GetGuid().IsPlayer() || holder->GetGuid()!=ObjectGuid::Create<HighGuid::Player>(key.guid) ||
         !CharacterDatabase.HasSingleAsyncConnection() || sToCloud9Sidecar->ClusterModeEnabled() ||
         sToCloud9Sidecar->IsCrossrealm() || GetSecurity()!=SEC_PLAYER ||
         !IsLegitCharacterForAccount(holder->GetGuid()) ||
@@ -2116,7 +2116,11 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
         return false;
     };
     try { HandlePlayerLoginFromDBInternal(*holder,&coordinator,&key); }
-    catch (...) { return refuseAfterHydration(); }
+    catch (...)
+    {
+        (void)refuseAfterHydration();
+        throw; // retain the native exception policy; do not mask failed initialization
+    }
     auto* player=GetPlayer();
     if (!player || player->GetSession()!=this || player->GetGUID()!=guid ||
         PlayerLoading() || IsKicked() || IsSocketClosed() || !player->HasPaidExpansionSnapshotLoad())
