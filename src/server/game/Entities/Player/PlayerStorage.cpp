@@ -7285,12 +7285,29 @@ void Player::SaveToDB(CharacterDatabaseTransaction trans, bool create, bool logo
 Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabaseTransaction trans, bool create, bool logout,
     QuestSaveDirtyHandling questDirtyHandling)
 {
+    return PrepareFullSaveTransactionInternal(trans,create,logout,questDirtyHandling,nullptr,ObjectGuid::Empty,nullptr);
+}
+
+Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(CharacterDatabaseTransaction trans,
+    bool create,bool logout,QuestSaveDirtyHandling questDirtyHandling,
+    Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* originalPet,
+    ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage)
+{
     _repairProducerActivity.RecordMandatory();
     bool const managedCapture = questDirtyHandling == QuestSaveDirtyHandling::RetainPending;
-    // Managed preparation cannot authorize a separate pet transaction.
-    // Refuse before timers, hooks or dirty-state consumption where possible.
-    // The caller retains the original ordered hold; no legacy retry.
-    if (managedCapture && GetPet())
+    if (bool(originalPet)!=bool(petImage) || (originalPet && (!managedCapture || create || logout ||
+        !originalPet->Valid() || originalPet->owner!=GetGUID().GetCounter() || !originalPetGuid)))
+        return FullSavePreparation::UncoveredPetSaveRefused;
+    auto matchesOriginalPet=[&]()
+    {
+        auto const* pet=GetPet();
+        if (!originalPet) return pet==nullptr;
+        return pet && pet->GetGUID()==originalPetGuid && pet->GetOwner()==this &&
+            pet->GetOwnerGUID()==GetGUID() && pet->GetEntry()==originalPet->entry &&
+            uint32(pet->getPetType())==originalPet->type && pet->GetCharmInfo() &&
+            pet->GetCharmInfo()->GetPetNumber()==originalPet->id;
+    };
+    if (managedCapture && !matchesOriginalPet())
         return FullSavePreparation::UncoveredPetSaveRefused;
     // delay auto save at any saves (manual, in code, or autosave)
     m_nextSave = sWorld->getIntConfig(CONFIG_INTERVAL_SAVE);
@@ -7323,7 +7340,7 @@ Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabase
     // A save hook can change the Player's pet after the caller's original
     // precheck. Do not enter the character serializers in that case.
     // Hook side effects already performed are not rolled back here.
-    if (managedCapture && GetPet())
+    if (managedCapture && !matchesOriginalPet())
         return FullSavePreparation::UncoveredPetSaveRefused;
 
     _SaveCharacter(create, trans);
@@ -7360,15 +7377,22 @@ Player::FullSavePreparation Player::PrepareFullSaveTransaction(CharacterDatabase
     if (m_session->IsLoggingOut() || !sWorld->getBoolConfig(CONFIG_STATS_SAVE_ONLY_ON_LOGOUT))
         _SaveStats(trans);
 
+    // Check again after hooks and all other preparation, including
+    // disappearance or replacement of the original current pet.
+    if (managedCapture && !matchesOriginalPet())
+        return FullSavePreparation::UncoveredPetSaveRefused;
+
     // save pet (hunter pet level and experience and all type pets health/mana).
-    // This existing path may enqueue separate transactions, not covered by trans.
     if (Pet* pet = GetPet())
     {
-        // Recheck at the actual independent producer boundary, even if
-        // earlier checks passed. A managed refusal may have consumed
-        // other serializer state: keep the operation blocked for recovery.
         if (managedCapture)
-            return FullSavePreparation::UncoveredPetSaveRefused;
+        {
+            if (!originalPet || !petImage ||
+                !pet->AppendManagedCurrentPetSave(trans,*this,*petImage) ||
+                !petImage->MatchesIdentity(*originalPet))
+                return FullSavePreparation::UncoveredPetSaveRefused;
+            return FullSavePreparation::CharacterTransactionPrepared;
+        }
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);
         return FullSavePreparation::CharacterTransactionPreparedWithIndependentPetSave;
     }

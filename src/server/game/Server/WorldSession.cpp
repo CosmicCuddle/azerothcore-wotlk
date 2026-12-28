@@ -3215,6 +3215,40 @@ bool WorldSession::SubmitManagedFullSave(Acore::CharacterWriteOrdering::DurableC
     });
 }
 
+// Native serializer connection, not a commissioned autosave route.
+bool WorldSession::SubmitManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,uint32 expectedPersistedMoney,bool allWritersAndOwnerStateHeld)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!allWritersAndOwnerStateHeld || !coordinator || !saveId ||
+        IsLoggingOut() || HasControlledRelogSavePending() ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player) ||
+        !coordinator->MatchesAttachedFence(fence)) return false;
+    auto* pet=player->GetPet();
+    if (!pet || pet->GetOwner()!=player || pet->GetOwnerGUID()!=player->GetGUID() ||
+        !pet->GetCharmInfo() || !pet->isControlled() || pet->isBeingLoaded() ||
+        pet->isTemporarySummoned() || pet->m_removed) return false;
+    W::ManagedCurrentPetSaveIdentity const original{fence.key.guid,
+        pet->GetCharmInfo()->GetPetNumber(),pet->GetEntry(),uint32(pet->getPetType())};
+    auto const originalGuid=pet->GetGUID();
+    if (!original.Valid() || !originalGuid) return false;
+    auto reserved=coordinator->BeginFullSave(fence.key,saveId);
+    if (!reserved) return false;
+    W::ManagedFullSave captured{*reserved,saveId,expectedPersistedMoney,player->GetMoney()};
+    captured.currentPet=original;
+    (void)player->CaptureAltProgressionObservations(captured.bossObservation,captured.questObservation);
+    return coordinator->SubmitFullSaveWithCurrentPet(std::move(captured),
+        [this,player,original,originalGuid](CharacterDatabaseTransaction const& tx,W::ManagedCurrentPetSaveImage& image)
+    {
+        if (GetPlayer()!=player) return false;
+        auto const result=player->PrepareFullSaveTransactionInternal(tx,false,false,
+            Player::QuestSaveDirtyHandling::RetainPending,&original,originalGuid,&image);
+        return GetPlayer()==player && result==Player::FullSavePreparation::CharacterTransactionPrepared;
+    });
+}
+
 bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
     uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered)
 {

@@ -59,6 +59,8 @@ namespace Acore::CharacterWriteOrdering
     struct DurableCharacterFence;
     struct ManagedMoneySave;
     struct ManagedRepairFixture;
+    struct ManagedCurrentPetSaveIdentity;
+    struct ManagedCurrentPetSaveImage;
 }
 
 struct CreatureTemplate;
@@ -2926,6 +2928,12 @@ protected:
     /*********************************************************/
 
     void _SaveActions(CharacterDatabaseTransaction trans);
+    // Private native current-pet route. The public managed path still
+    // refuses pets when no original identity is supplied.
+    [[nodiscard]] FullSavePreparation PrepareFullSaveTransactionInternal(CharacterDatabaseTransaction trans,
+        bool create,bool logout,QuestSaveDirtyHandling dirtyHandling,
+        Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* originalPet,
+        ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage);
     void _SaveAuras(CharacterDatabaseTransaction trans, bool logout);
     void _SaveInventory(CharacterDatabaseTransaction trans);
     void _SaveMail(CharacterDatabaseTransaction trans);

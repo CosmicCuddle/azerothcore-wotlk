@@ -1400,6 +1400,10 @@ public:                                                 // opcodes handlers
 
 private:
     friend class WorldSessionMgr;
+    // Not commissioned: the manager must independently verify both
+    // character and current-pet writer coverage before routing here.
+    bool SubmitManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,uint32 expectedPersistedMoney,bool allWritersAndOwnerStateHeld);
     bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
     bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
     void ProcessQueryCallbacksInternal(bool fromWorldManager);
