@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      PIN_CORE: a6a611e60d1387884372d486871475d3d6632d6f
+      PIN_CORE: b994645d7547d1c18d6a52ea570932b47680de75
       PIN_IP: f39bf66894b373d4833bb8b5991d2c7cedb557a1
       PIN_CS: 48b956e44bb37d914e9b67b95f5684cd7c60c912
       PIN_PB: e36a75f8540e44829db61771cc0b79eddfd7002b
@@ -46,7 +46,7 @@ jobs:
       - name: Checkout exact Core
         uses: actions/checkout@v4
         with:
-          ref: a6a611e60d1387884372d486871475d3d6632d6f
+          ref: b994645d7547d1c18d6a52ea570932b47680de75
           path: core
           persist-credentials: false
       - name: Checkout exact Individual Progression
@@ -235,6 +235,17 @@ jobs:
               assert (root/rel).resolve() in files, rel
           print(f"PASS consistent experimental compile definitions across {len(files)} C++ sources and exact matched module entrypoints")
           PY
+      - name: Run standalone native publication fence regression (no database or worldserver)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core hash-object src/server/database/Database/CharacterWriteFence.h)" = ace31c3ce9ad23149acca4978e20e0c8f79715d1
+          test "$(git -C core hash-object tests/character_services/character_write_fence.cpp)" = a8bb4a2ba0bdad7260fd7d669645bf6a20e6e598
+          clang++-18 -std=c++20 -O1 -g -pthread -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=all -UNDEBUG \
+            core/tests/character_services/character_write_fence.cpp -o "$RUNNER_TEMP/csa-native-fence-regression"
+          timeout 120 "$RUNNER_TEMP/csa-native-fence-regression"
+          echo 'PASS standalone character write fence regression (assertions enabled; UBSan)'
       - name: Focused native and module compiler check (no link or runtime)
         shell: bash
         run: |
@@ -322,14 +333,3 @@ jobs:
           if any(code for _,code,_,_ in results): raise SystemExit(1)
           print("PASS 44/44 focused native translation units; syntax only, no link, installation, database or game execution",flush=True)
           PY
-      - name: Run standalone native publication fence regression (no database or worldserver)
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core hash-object src/server/database/Database/CharacterWriteFence.h)" = ace31c3ce9ad23149acca4978e20e0c8f79715d1
-          test "$(git -C core hash-object tests/character_services/character_write_fence.cpp)" = a8bb4a2ba0bdad7260fd7d669645bf6a20e6e598
-          clang++-18 -std=c++20 -O1 -g -pthread -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=all -UNDEBUG \
-            core/tests/character_services/character_write_fence.cpp -o "$RUNNER_TEMP/csa-native-fence-regression"
-          timeout 120 "$RUNNER_TEMP/csa-native-fence-regression"
-          echo 'PASS standalone character write fence regression (assertions enabled; UBSan)'
