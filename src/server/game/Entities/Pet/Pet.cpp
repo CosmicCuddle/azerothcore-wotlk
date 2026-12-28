@@ -499,6 +499,95 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
     return true;
 }
 
+// Shared native row serializer: the legacy caller keeps its original
+// commit boundaries and cache publication. The managed preparation
+// caller must not publish an unacknowledged stable-cache image.
+void Pet::AppendPetSlotAndRow(CharacterDatabaseTransaction const& trans,Player& owner,
+    PetSaveMode mode,uint32 curhealth,uint32 curmana,bool updateLegacyCache)
+{
+    ObjectGuid::LowType ownerLowGUID = GetOwnerGUID().GetCounter();
+    // remove current data
+
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_PET_BY_ID);
+    stmt->SetData(0, m_charmInfo->GetPetNumber());
+    trans->Append(stmt);
+
+    // prevent existence another hunter pet in PET_SAVE_AS_CURRENT and PET_SAVE_NOT_IN_SLOT
+    if (getPetType() == HUNTER_PET && (mode == PET_SAVE_AS_CURRENT || mode > PET_SAVE_LAST_STABLE_SLOT))
+    {
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_PET_BY_SLOT);
+        stmt->SetData(0, ownerLowGUID);
+        stmt->SetData(1, uint8(PET_SAVE_AS_CURRENT));
+        stmt->SetData(2, uint8(PET_SAVE_LAST_STABLE_SLOT));
+        trans->Append(stmt);
+    }
+    // other pets keep their rows when unsummoned, so only move them out of the current slot
+    else if (mode == PET_SAVE_AS_CURRENT)
+    {
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_SLOT_EXCLUDE_ID);
+        stmt->SetData(0, uint8(PET_SAVE_NOT_IN_SLOT));
+        stmt->SetData(1, ownerLowGUID);
+        stmt->SetData(2, uint8(PET_SAVE_AS_CURRENT));
+        stmt->SetData(3, m_charmInfo->GetPetNumber());
+        trans->Append(stmt);
+    }
+
+    // save pet
+    std::string actionBar = GenerateActionBarData();
+
+    if (updateLegacyCache && owner.GetPetStable()->CurrentPet && owner.GetPetStable()->CurrentPet->PetNumber == m_charmInfo->GetPetNumber())
+    {
+        FillPetInfo(&owner.GetPetStable()->CurrentPet.value());
+    }
+
+    stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_CHAR_PET);
+    stmt->SetData(0, m_charmInfo->GetPetNumber());
+    stmt->SetData(1, GetEntry());
+    stmt->SetData(2, ownerLowGUID);
+    stmt->SetData(3, GetNativeDisplayId());
+    stmt->SetData(4, GetUInt32Value(UNIT_CREATED_BY_SPELL));
+    stmt->SetData(5, uint8(getPetType()));
+    stmt->SetData(6, GetLevel());
+    stmt->SetData(7, GetUInt32Value(UNIT_FIELD_PETEXPERIENCE));
+    stmt->SetData(8, uint8(GetReactState()));
+    stmt->SetData(9, GetName());
+    stmt->SetData(10, uint8(HasByteFlag(UNIT_FIELD_BYTES_2, 2, UNIT_CAN_BE_RENAMED) ? 0 : 1));
+    stmt->SetData(11, uint8(mode));
+    stmt->SetData(12, curhealth);
+    stmt->SetData(13, curmana);
+    stmt->SetData(14, GetPower(POWER_HAPPINESS));
+    stmt->SetData(15, GameTime::GetGameTime().count());
+    stmt->SetData(16, actionBar);
+
+    trans->Append(stmt);
+}
+
+// Narrow native current-pet preparation. All pet rows join the caller's
+// transaction, with no independent submission, aura removal, dirty-state
+// consumption or stable-cache publication. Only an independently verified
+// held owner may eventually invoke this; slot transitions, temporary pets,
+// removal and logout still need their own exact coverage.
+bool Pet::AppendManagedCurrentPetSave(CharacterDatabaseTransaction const& trans,Player& owner)
+{
+    if (!trans || GetOwner()!=&owner || owner.GetPet()!=this ||
+        !GetOwnerGUID().IsPlayer() || GetOwnerGUID()!=owner.GetGUID() ||
+        !GetEntry() || !isControlled() || m_loading || m_removed ||
+        isTemporarySummoned() || !m_charmInfo || !m_charmInfo->GetPetNumber() ||
+        !owner.GetPetStable() || !owner.GetPetStable()->CurrentPet ||
+        owner.GetPetStable()->CurrentPet->PetNumber!=m_charmInfo->GetPetNumber() ||
+        (owner.GetTemporaryUnsummonedPetNumber() &&
+         owner.GetTemporaryUnsummonedPetNumber()!=m_charmInfo->GetPetNumber()))
+        return false;
+
+    auto const health=GetHealth();
+    auto const mana=GetPower(POWER_MANA);
+    _SaveAuras(trans);
+    AppendPetSpells(trans,false);
+    AppendPetSpellCooldowns(trans,false);
+    AppendPetSlotAndRow(trans,owner,PET_SAVE_AS_CURRENT,health,mana,false);
+    return true;
+}
+
 void Pet::SavePetToDB(PetSaveMode mode)
 {
     // not save not player pets
@@ -558,62 +647,8 @@ void Pet::SavePetToDB(PetSaveMode mode)
     // current/stable/not_in_slot
     if (mode >= PET_SAVE_AS_CURRENT)
     {
-        ObjectGuid::LowType ownerLowGUID = GetOwnerGUID().GetCounter();
         trans = CharacterDatabase.BeginTransaction();
-        // remove current data
-
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_PET_BY_ID);
-        stmt->SetData(0, m_charmInfo->GetPetNumber());
-        trans->Append(stmt);
-
-        // prevent existence another hunter pet in PET_SAVE_AS_CURRENT and PET_SAVE_NOT_IN_SLOT
-        if (getPetType() == HUNTER_PET && (mode == PET_SAVE_AS_CURRENT || mode > PET_SAVE_LAST_STABLE_SLOT))
-        {
-            stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_PET_BY_SLOT);
-            stmt->SetData(0, ownerLowGUID);
-            stmt->SetData(1, uint8(PET_SAVE_AS_CURRENT));
-            stmt->SetData(2, uint8(PET_SAVE_LAST_STABLE_SLOT));
-            trans->Append(stmt);
-        }
-        // other pets keep their rows when unsummoned, so only move them out of the current slot
-        else if (mode == PET_SAVE_AS_CURRENT)
-        {
-            stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_PET_SLOT_BY_SLOT_EXCLUDE_ID);
-            stmt->SetData(0, uint8(PET_SAVE_NOT_IN_SLOT));
-            stmt->SetData(1, ownerLowGUID);
-            stmt->SetData(2, uint8(PET_SAVE_AS_CURRENT));
-            stmt->SetData(3, m_charmInfo->GetPetNumber());
-            trans->Append(stmt);
-        }
-
-        // save pet
-        std::string actionBar = GenerateActionBarData();
-
-        if (owner->GetPetStable()->CurrentPet && owner->GetPetStable()->CurrentPet->PetNumber == m_charmInfo->GetPetNumber())
-        {
-            FillPetInfo(&owner->GetPetStable()->CurrentPet.value());
-        }
-
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_CHAR_PET);
-        stmt->SetData(0, m_charmInfo->GetPetNumber());
-        stmt->SetData(1, GetEntry());
-        stmt->SetData(2, ownerLowGUID);
-        stmt->SetData(3, GetNativeDisplayId());
-        stmt->SetData(4, GetUInt32Value(UNIT_CREATED_BY_SPELL));
-        stmt->SetData(5, uint8(getPetType()));
-        stmt->SetData(6, GetLevel());
-        stmt->SetData(7, GetUInt32Value(UNIT_FIELD_PETEXPERIENCE));
-        stmt->SetData(8, uint8(GetReactState()));
-        stmt->SetData(9, GetName());
-        stmt->SetData(10, uint8(HasByteFlag(UNIT_FIELD_BYTES_2, 2, UNIT_CAN_BE_RENAMED) ? 0 : 1));
-        stmt->SetData(11, uint8(mode));
-        stmt->SetData(12, curhealth);
-        stmt->SetData(13, curmana);
-        stmt->SetData(14, GetPower(POWER_HAPPINESS));
-        stmt->SetData(15, GameTime::GetGameTime().count());
-        stmt->SetData(16, actionBar);
-
-        trans->Append(stmt);
+        AppendPetSlotAndRow(trans,*owner,mode,curhealth,curmana,true);
         CharacterDatabase.CommitTransaction(trans);
     }
     // delete
@@ -1552,6 +1587,11 @@ void Pet::_LoadSpellCooldowns(PreparedQueryResult result)
 
 void Pet::_SaveSpellCooldowns(CharacterDatabaseTransaction trans)
 {
+    AppendPetSpellCooldowns(trans,true);
+}
+
+void Pet::AppendPetSpellCooldowns(CharacterDatabaseTransaction const& trans,bool consume)
+{
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PET_SPELL_COOLDOWNS);
     stmt->SetData(0, m_charmInfo->GetPetNumber());
     trans->Append(stmt);
@@ -1569,7 +1609,8 @@ void Pet::_SaveSpellCooldowns(CharacterDatabaseTransaction trans)
 
         if (itr2->second.end <= curMSTime + 1000)
         {
-            m_CreatureSpellCooldowns.erase(itr2);
+            if (consume)
+                m_CreatureSpellCooldowns.erase(itr2);
         }
         else if (itr2->second.end <= infTime)
         {
@@ -1599,6 +1640,11 @@ void Pet::_LoadSpells(PreparedQueryResult result)
 
 void Pet::_SaveSpells(CharacterDatabaseTransaction trans)
 {
+    AppendPetSpells(trans,true);
+}
+
+void Pet::AppendPetSpells(CharacterDatabaseTransaction const& trans,bool consume)
+{
     // rewrite the whole spell book: pet numbers are recycled, so an incremental save would let a
     // new pet inherit the rows of whichever pet held the number before it
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PET_SPELLS);
@@ -1615,7 +1661,8 @@ void Pet::_SaveSpells(CharacterDatabaseTransaction trans)
 
         if (itr->second.state == PETSPELL_REMOVED)
         {
-            m_spells.erase(itr);
+            if (consume)
+                m_spells.erase(itr);
             continue;
         }
 
@@ -1625,7 +1672,8 @@ void Pet::_SaveSpells(CharacterDatabaseTransaction trans)
         stmt->SetData(2, itr->second.active);
         trans->Append(stmt);
 
-        itr->second.state = PETSPELL_UNCHANGED;
+        if (consume)
+            itr->second.state = PETSPELL_UNCHANGED;
     }
 }
 

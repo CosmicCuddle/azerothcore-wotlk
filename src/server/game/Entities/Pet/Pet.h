@@ -163,6 +163,13 @@ protected:
     uint32     m_tempspell;
 
 private:
+    friend class Player;
+    // Preparation only. No publication or new owner authority.
+    [[nodiscard]] bool AppendManagedCurrentPetSave(CharacterDatabaseTransaction const& trans,Player& owner);
+    void AppendPetSlotAndRow(CharacterDatabaseTransaction const& trans,Player& owner,
+        PetSaveMode mode,uint32 curhealth,uint32 curmana,bool updateLegacyCache);
+    void AppendPetSpells(CharacterDatabaseTransaction const& trans,bool consume);
+    void AppendPetSpellCooldowns(CharacterDatabaseTransaction const& trans,bool consume);
     void SaveToDB(uint32, uint8, uint32) override                // override of Creature::SaveToDB     - must not be called
     {
         ABORT();
