@@ -1403,10 +1403,11 @@ private:
         bool exclusiveWritersAndQuoteStillVerified);
     // Dormant private reward-mail owner adapter. The caller must retain
     // the original unpublished Item in unique ownership, and prove the
-    // original hook decision, complete producer coverage and stable schema.
+    // complete producer coverage (including the existing native mail hook)
+    // and stable schema. Do not invoke the mail hook before this adapter.
     // Never a replacement for a legacy raw commit or mail-send API.
     bool SubmitManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
-        std::unique_ptr<Item>& original,bool exclusiveCoverageAndHookVerified);
+        std::unique_ptr<Item>& original,bool exclusiveCoverageVerified);
     bool BeginManagedChallengeRewardRelease(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
         Item const& original,bool exclusiveCoverageStillVerified);
     bool PublishManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,

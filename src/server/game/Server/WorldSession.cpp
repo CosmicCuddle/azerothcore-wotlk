@@ -1655,12 +1655,12 @@ namespace
 
 bool WorldSession::SubmitManagedChallengeRewardMail(
     Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,std::unique_ptr<Item>& original,
-    bool exclusiveCoverageAndHookVerified)
+    bool exclusiveCoverageVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
-    if (!exclusiveCoverageAndHookVerified || !coordinator || !original ||
+    if (!exclusiveCoverageVerified || !coordinator || !original ||
         !W::ManagedChallengeRewardMailSql::Valid(plan) ||
         !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
         plan.generation!=_altOwnerAttachmentGeneration ||
@@ -1669,8 +1669,9 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
         player->m_itemUpdateQueueBlocked || !ChallengeRewardQueueMatches(*player,*original))
         return false;
     W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
-    // No hooks run here. Their exact original outcome must be reviewed
-    // upstream before this call. The caller retains unique ownership
+    // The existing mail hook runs once inside reserved preparation.
+    // Its producer coverage must be reviewed independently before entry.
+    // The caller retains unique ownership
     // even on refusal; never delete a still-queued item or fall back to
     // ordinary SaveToDB. No queue mutation before lane reservation.
     return coordinator->SubmitChallengeRewardMail(plan,session,[&](CharacterDatabaseTransaction const& tx)
@@ -1693,6 +1694,19 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
             return false;
         MailDraft draft("Challenge milestone reward","Your earned challenge reward.");
         draft.AddItem(original.get());
+        if (!draft.CheckManagedChallengeRewardHook(player,plan.delivered,plan.expires))
+            return false;
+        // Hooks may change the item, attachment or local queue. Verify
+        // the original immutable plan again before appending any mail
+        // rows. This does not undo side effects of unreviewed hooks.
+        if (sWorldSessionMgr->GetManagedCharacterCoordinator()!=coordinator ||
+            !IsAltProgressionOwnerCallback(player) ||
+            _managedSessionToken!=session.token ||
+            _altOwnerAttachmentGeneration!=session.generation ||
+            !MatchesOriginalChallengeRewardItem(plan,*player,*original) ||
+            !ChallengeRewardMailboxVacant(*player,plan,*original) ||
+            !ChallengeRewardQueueMatches(*player,*original))
+            return false;
         return draft.AppendManagedChallengeRewardRows(tx,player->GetGUID(),plan.item,
             plan.entry,plan.count,plan.mail,plan.delivered,plan.expires);
     });

@@ -242,6 +242,52 @@ bool MailDraft::AppendManagedChallengeRewardRows(CharacterDatabaseTransaction co
     return true; // rows staged only; no commit or client notification
 }
 
+uint32 MailDraft::ResolveExpirationDelay(MailSender const& sender, uint32 custom_expiration) const
+{
+    //expire time if COD 3 days, if no COD 30 days, if auction sale pending 1 hour
+    uint32 expire_delay;
+
+    // auction mail without any items and money
+    if (sender.GetMailMessageType() == MAIL_AUCTION && m_items.empty() && !m_money)
+        expire_delay = sWorld->getIntConfig(CONFIG_MAIL_DELIVERY_DELAY);
+    // mail from battlemaster (rewardmarks) should last only one day
+    else if (sender.GetMailMessageType() == MAIL_CREATURE && sBattlegroundMgr->GetBattleMasterBG(sender.GetSenderId()) != BATTLEGROUND_TYPE_NONE)
+        expire_delay = DAY;
+    // default case: expire time if COD 3 days, if no COD 30 days (or 90 days if sender is a game master)
+    else if (m_COD)
+        expire_delay = 3 * DAY;
+    else if (custom_expiration > 0)
+        expire_delay = custom_expiration * DAY;
+    else
+    {
+        Player* pSender = ObjectAccessor::FindPlayerByLowGUID(sender.GetSenderId());
+        expire_delay = pSender && pSender->GetSession()->GetSecurity() ? 90 * DAY : 30 * DAY;
+    }
+
+    return expire_delay;
+}
+
+bool MailDraft::CheckManagedChallengeRewardHook(Player* receiver, time_t deliverTime, time_t expireTime)
+{
+    if (!receiver || deliverTime<=0 || expireTime<=deliverTime)
+        return false;
+    MailReceiver const target(receiver);
+    MailSender const sender(uint32(34337));
+    MailCheckMask checked=MAIL_CHECK_MASK_COPIED;
+    uint32 delay=0, customExpiration=0;
+    bool deleteItems=false, sendMail=true;
+    sScriptMgr->OnBeforeMailDraftSendMailTo(this,target,sender,checked,delay,customExpiration,deleteItems,sendMail);
+    // Do not execute the legacy deletion path or commit the claim
+    // without its original mail. Modified delivery policies require
+    // a reviewed typed plan; never silently discard a hook's change.
+    if (!sendMail || deleteItems || checked!=MAIL_CHECK_MASK_COPIED || delay || customExpiration)
+        return false;
+    auto const now=GameTime::GetGameTime().count();
+    auto const lifetime=ResolveExpirationDelay(sender,0);
+    return deliverTime==now &&
+        static_cast<uint64>(expireTime)-static_cast<uint64>(deliverTime)==lifetime;
+}
+
 void MailDraft::SendMailTo(CharacterDatabaseTransaction trans, MailReceiver const& receiver, MailSender const& sender, MailCheckMask checked, uint32 deliver_delay, uint32 custom_expiration, bool deleteMailItemsFromDB, bool sendMail)
 {
     sScriptMgr->OnBeforeMailDraftSendMailTo(this, receiver, sender, checked, deliver_delay, custom_expiration, deleteMailItemsFromDB, sendMail);
@@ -267,25 +313,7 @@ void MailDraft::SendMailTo(CharacterDatabaseTransaction trans, MailReceiver cons
 
     time_t deliver_time = GameTime::GetGameTime().count() + deliver_delay;
 
-    //expire time if COD 3 days, if no COD 30 days, if auction sale pending 1 hour
-    uint32 expire_delay;
-
-    // auction mail without any items and money
-    if (sender.GetMailMessageType() == MAIL_AUCTION && m_items.empty() && !m_money)
-        expire_delay = sWorld->getIntConfig(CONFIG_MAIL_DELIVERY_DELAY);
-    // mail from battlemaster (rewardmarks) should last only one day
-    else if (sender.GetMailMessageType() == MAIL_CREATURE && sBattlegroundMgr->GetBattleMasterBG(sender.GetSenderId()) != BATTLEGROUND_TYPE_NONE)
-        expire_delay = DAY;
-    // default case: expire time if COD 3 days, if no COD 30 days (or 90 days if sender is a game master)
-    else if (m_COD)
-        expire_delay = 3 * DAY;
-    else if (custom_expiration > 0)
-        expire_delay = custom_expiration * DAY;
-    else
-    {
-        Player* pSender = ObjectAccessor::FindPlayerByLowGUID(sender.GetSenderId());
-        expire_delay = pSender && pSender->GetSession()->GetSecurity() ? 90 * DAY : 30 * DAY;
-    }
+    uint32 expire_delay = ResolveExpirationDelay(sender, custom_expiration);
 
     time_t expire_time = deliver_time + expire_delay;
 
