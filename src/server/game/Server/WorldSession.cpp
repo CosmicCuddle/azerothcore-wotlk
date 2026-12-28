@@ -2043,7 +2043,14 @@ bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering:
         !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
         GetPlayer() || PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
         !holder || key.account!=GetAccountId() || holder->GetAccountId()!=key.account ||
-        !holder->GetGuid().IsPlayer() || holder->GetGuid().GetCounter()!=key.guid)
+        !holder->GetGuid().IsPlayer() || holder->GetGuid().GetCounter()!=key.guid ||
+        !CharacterDatabase.HasSingleAsyncConnection() || sToCloud9Sidecar->ClusterModeEnabled() ||
+        sToCloud9Sidecar->IsCrossrealm() || GetSecurity()!=SEC_PLAYER ||
+        !IsLegitCharacterForAccount(holder->GetGuid()) ||
+        sWorldSessionMgr->FindSession(GetAccountId())!=this ||
+        sWorldSessionMgr->FindOfflineSession(GetAccountId()) ||
+        sWorldSessionMgr->FindOfflineSessionForCharacterGUID(key.guid) ||
+        ObjectAccessor::FindConnectedPlayer(holder->GetGuid()))
         return false;
     if (!_managedSessionToken) _managedSessionToken=std::make_shared<W::ManagedSessionToken const>();
     if (!_loginSubmissionOwner.Begin(holder->_submission,W::LoginReadMode::ExperimentalSnapshot)) return false;
@@ -2061,23 +2068,61 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
     bool exclusiveReferenceWritersVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
-    if (ProtectedWriteOwnershipEnabled() ||
-        sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
-        !initializationWritersCovered || !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
-        !_managedSessionToken || GetPlayer() || !PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
-        key.account!=GetAccountId() || !_loginSubmissionOwner.HasPending())
+    if (sWorldSessionMgr->GetManagedCharacterCoordinator()!=&coordinator ||
+        !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
+        !_managedSessionToken || GetPlayer() || key.account!=GetAccountId())
         return false;
-    auto holder=std::dynamic_pointer_cast<LoginQueryHolder>(coordinator.TakeReadySnapshot(key,
-        W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}));
-    if (!holder || holder->GetAccountId()!=key.account || holder->GetGuid().GetCounter()!=key.guid) return false;
+    W::ManagedSessionAttachment const original{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto refuseBeforeHydration=[&]()
+    {
+        // A wrong key or a non-original attachment must not cancel the
+        // real pending login. Only exact native admission may be held.
+        if (coordinator.BlockNativeAdmission(key,original))
+        {
+            _loginSubmissionOwner.Cancel();
+            m_playerLoading=false;
+            KickPlayer("Managed character admission requires recovery");
+        }
+        return false;
+    };
+    auto const guid=ObjectGuid::Create<HighGuid::Player>(key.guid);
+    if (ProtectedWriteOwnershipEnabled() ||
+        !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
+        !initializationWritersCovered || !PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
+        !_loginSubmissionOwner.HasPending() || !CharacterDatabase.HasSingleAsyncConnection() ||
+        sToCloud9Sidecar->ClusterModeEnabled() || sToCloud9Sidecar->IsCrossrealm() ||
+        GetSecurity()!=SEC_PLAYER || !IsLegitCharacterForAccount(guid) ||
+        sWorldSessionMgr->FindSession(GetAccountId())!=this ||
+        sWorldSessionMgr->FindOfflineSession(GetAccountId()) ||
+        sWorldSessionMgr->FindOfflineSessionForCharacterGUID(key.guid) ||
+        ObjectAccessor::FindConnectedPlayer(guid))
+        return refuseBeforeHydration();
+
+    auto snapshot=coordinator.TakeReadySnapshot(key,original);
+    if (!snapshot) return false; // not ready, wrong identity or already consumed
+    auto holder=std::dynamic_pointer_cast<LoginQueryHolder>(snapshot);
+    if (!holder || holder->GetAccountId()!=key.account || holder->GetGuid()!=guid)
+        return refuseBeforeHydration();
     // The normal handler consumes the exact previously bound holder. Its
     // initialization side effects MUST be covered before calling this.
-    HandlePlayerLoginFromDBInternal(*holder,&coordinator,&key);
-    auto* player=GetPlayer();
-    if (!player || player->GetSession()!=this || player->GetGUID().GetCounter()!=key.guid ||
-        PlayerLoading() || IsKicked() || IsSocketClosed() || !player->HasPaidExpansionSnapshotLoad()) return false;
-    if (!coordinator.ConfirmAttachment(key,true,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
+    // A failed hydration is not permission to release the original hold.
+    auto refuseAfterHydration=[&]()
+    {
+        (void)coordinator.BlockNativeAdmission(key,original);
+        // Do not leave an unconfirmed player accepting client packets.
+        // Native final-save/cleanup coverage is still a commissioning
+        // prerequisite; kicking alone does not establish writer drain.
+        KickPlayer("Managed character attachment requires recovery");
         return false;
+    };
+    try { HandlePlayerLoginFromDBInternal(*holder,&coordinator,&key); }
+    catch (...) { return refuseAfterHydration(); }
+    auto* player=GetPlayer();
+    if (!player || player->GetSession()!=this || player->GetGUID()!=guid ||
+        PlayerLoading() || IsKicked() || IsSocketClosed() || !player->HasPaidExpansionSnapshotLoad())
+        return refuseAfterHydration();
+    if (!coordinator.ConfirmAttachment(key,true,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
+        return refuseAfterHydration();
     // This is a separate ongoing writer-coverage attestation from the
     // genuine admission authority. Its default is false; neither startup
     // snapshot success nor ordinary login proves it.

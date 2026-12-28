@@ -63,6 +63,12 @@ namespace Acore::CharacterWriteOrdering
                 _entries.size()>=_limit || _entries.count(key.guid) ||
                 holder->GetBufferStatus()!=QueryHolderBufferStatus::NotChecked ||
                 (session && (!session->Valid() || session->generation>=std::numeric_limits<uint64>::max()-1))) return false;
+            // Native authenticated sessions cannot hold two characters for
+            // one account. The ordinary manager already rejects duplicate
+            // account login; preserve that boundary inside native admission.
+            // Shared/unbound disposable fixtures are not native sessions.
+            if (session && !sharedAdmissionFixture && BlocksLegacyAdmission(key.account,key.guid))
+                return false;
             CharacterDatabaseTransaction tx;
             if (!sharedAdmissionFixture) tx=ManagedCharacterAdmissionSql::BuildClaim(key);
             auto guid=key.guid;
@@ -1710,6 +1716,29 @@ namespace Acore::CharacterWriteOrdering
     private:
         friend class ::WorldSession;
         friend struct ManagedChallengeRewardMailFixtureAccess;
+
+        // Retain the exact original admission when the native session
+        // cannot consume or attach its snapshot. This is quarantine only:
+        // no transaction retry, lease release, or legacy-login permission.
+        bool BlockNativeAdmission(DurableClaimKey const& key,ManagedSessionAttachment const& original)
+        {
+            auto* e=FindKey(key);
+            if (!e || e->sharedAdmissionFixture || !e->session || !e->session->Same(original))
+                return false;
+            switch (e->state)
+            {
+                case State::Claim:
+                case State::ClaimProof:
+                case State::Snapshot:
+                case State::SnapshotProof:
+                case State::Ready:
+                case State::Blocked:
+                    e->state=State::Blocked;
+                    return true;
+                default:
+                    return false;
+            }
+        }
 
         // Only exact native owner adapter or guarded fixture. No public raw
         // transaction submission. The native caller must verify stable
