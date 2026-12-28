@@ -1604,6 +1604,7 @@ void WorldSession::SetPlayer(Player* player)
         _commissionedChallengeBatchCoverage=nullptr;
         _commissionedChallengeSemiCoverage=nullptr;
         _commissionedIpPurchaseCoverage=nullptr; // original retained plan cannot move to another attachment
+        _managedIpPurchasePoll=nullptr; // retain pending flag and plan; never replay on replacement
         // Retain original death, penalty and reward plans on detachment; never replay it for
         // a replacement attachment or infer no effect from a disconnect.
         _completedChallengeRewardMail.reset(); // never deliver a result to a replacement attachment
@@ -4189,6 +4190,7 @@ uint32 WorldSession::StageControlledRelogOffer(ObjectGuid npc,uint8 service,Cont
     auto* player=GetPlayer();
     if (!player || !review || !player->IsInWorld() || IsSocketClosed() || IsKicked() ||
         IsHeadless() || PlayerLoading() || IsLoggingOut() || HasControlledRelogSavePending() ||
+        HasManagedIpPurchasePending() ||
         !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
         !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false))
         return 0;
@@ -4202,7 +4204,7 @@ uint32 WorldSession::StageControlledRelogOffer(ObjectGuid npc,uint8 service,Cont
 bool WorldSession::ConfirmControlledRelogOffer(ObjectGuid npc,uint8 service,uint32 token)
 {
     auto* player=GetPlayer();
-    if (!player || !_controlledOfferReview || HasControlledRelogSavePending() ||
+    if (!player || !_controlledOfferReview || HasControlledRelogSavePending() || HasManagedIpPurchasePending() ||
         !_controlledRelogOffer.Confirm(token,_altOwnerAttachmentGeneration,
             player->GetGUID().GetCounter(),GetAccountId(),npc.GetRawValue(),service,
             std::chrono::steady_clock::now()))
@@ -4218,7 +4220,7 @@ void WorldSession::PollControlledRelogOffer()
     auto* player=GetPlayer();
     auto npc=ObjectGuid(_controlledRelogOffer.Npc());
     auto review=std::move(_controlledOfferReview);
-    if (!IsAltProgressionOwnerCallback(player) || HasControlledRelogSavePending() ||
+    if (!IsAltProgressionOwnerCallback(player) || HasControlledRelogSavePending() || HasManagedIpPurchasePending() ||
         !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
         !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false) ||
         !review || !player->GetNPCIfCanInteractWith(npc,UNIT_NPC_FLAG_GOSSIP))
@@ -4241,12 +4243,15 @@ void WorldSession::PollControlledRelogOffer()
     try { review(player); }
     catch (...)
     {
-        // Only a queued relog can have been created by this callback;
-        // payment cannot execute until the subsequent manager poll.
-        CancelControlledRelogSave();
+        // A managed reservation may already have been submitted. Retain
+        // its original attempt and never claim a proven no-charge here.
+        bool const managedPending=HasManagedIpPurchasePending();
+        if (!managedPending) CancelControlledRelogSave();
         LOG_ERROR("server","Controlled relog offer callback failed for account {}",GetAccountId());
         if (GetPlayer()==player)
-            player->SendSystemMessage("Passage offer could not be processed. No gold was charged.");
+            player->SendSystemMessage(managedPending?
+                "Purchase retained for verification. Do not repeat the purchase.":
+                "Passage offer could not be processed. No gold was charged.");
     }
     ClearControlledRelogOffer();
 }
@@ -4281,6 +4286,67 @@ std::optional<WorldSession::ControlledQuoteIdentity> WorldSession::AllocateContr
     _controlledQuoteIdentity=ControlledQuoteIdentity{operation,epoch,confirmed.sequence,
         confirmed.guid,confirmed.account,service};
     return _controlledQuoteIdentity;
+}
+
+bool WorldSession::ManagedIpOfferModeRequested()
+{
+    return !ProtectedWriteOwnershipEnabled() &&
+        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) &&
+        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalVezrathPurchases",false) &&
+        sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false) &&
+        sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) &&
+        sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false);
+}
+
+std::shared_ptr<Acore::CharacterWriteOrdering::DurableCharacterFence const>
+WorldSession::ReadConfirmedManagedIpFence(Player* player,uint8 service)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!owner || !ManagedIpOfferModeRequested() || !_commissionedIpPurchaseCoverage ||
+        !_controlledConfirmation || _controlledQuoteAllocationAttempted ||
+        HasManagedIpPurchasePending() || HasControlledRelogSavePending() ||
+        !IsAltProgressionOwnerCallback(player) || !_managedSessionToken ||
+        _controlledConfirmation->service!=service ||
+        _controlledConfirmation->generation!=_altOwnerAttachmentGeneration ||
+        _controlledConfirmation->guid!=player->GetGUID().GetCounter() ||
+        _controlledConfirmation->account!=GetAccountId()) return {};
+    auto fence=owner->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),
+        {_managedSessionToken,_altOwnerAttachmentGeneration});
+    if (!fence || !MatchesManagedCharacterAttachment(*owner,*fence,player)) return {};
+    return std::make_shared<W::DurableCharacterFence const>(*fence);
+}
+
+std::optional<WorldSession::ControlledQuoteIdentity> WorldSession::AllocateManagedIpQuoteIdentity(
+    Player* player,uint8 service,Acore::CharacterWriteOrdering::DurableCharacterFence const& fence)
+{
+    auto current=ReadConfirmedManagedIpFence(player,service);
+    if (!current || current->key.guid!=fence.key.guid || current->key.account!=fence.key.account ||
+        current->key.token!=fence.key.token || current->epoch!=fence.epoch ||
+        current->revision!=fence.revision) return std::nullopt;
+    auto id=AllocateControlledQuoteIdentity(player,service);
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!id || !owner || id->operationId==fence.epoch ||
+        !MatchesManagedCharacterAttachment(*owner,fence,player) || !owner->MatchesAttachedFence(fence))
+        return std::nullopt;
+    // A native quote uses the actual durable owner epoch. The original
+    // confirmed offer sequence and operation ID are retained unchanged.
+    id->sessionEpoch=fence.epoch;
+    _controlledQuoteIdentity=*id;
+    return id;
+}
+
+void WorldSession::PollManagedIpPurchase()
+{
+    if (!_managedIpPurchasePoll || !_pendingManagedIpPurchase || !_commissionedIpPurchaseCoverage ||
+        !IsAltProgressionOwnerCallback(GetPlayer())) return;
+    auto poll=_managedIpPurchasePoll;
+    try { poll(*this); }
+    catch (...)
+    {
+        _managedIpPurchasePoll=nullptr; // keep original attempt and pending flag
+        LOG_ERROR("server","Managed IP purchase continuation retained for account {}",GetAccountId());
+    }
 }
 
 bool WorldSession::MatchesControlledQuoteIdentity(Player const* player,ControlledQuoteIdentity const& id) const
@@ -4341,7 +4407,7 @@ bool WorldSession::QueueControlledRelogSave(uint64 operationId,ControlledRelogRe
     ControlledRelogDeliver deliver)
 {
     auto* player=GetPlayer();
-    if (!operationId || !revalidate || !player || HasControlledRelogSavePending() ||
+    if (!operationId || !revalidate || !player || HasControlledRelogSavePending() || HasManagedIpPurchasePending() ||
         (deliver && (!ProtectedWriteOwnershipEnabled() ||
             !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalVezrathPurchases",false) ||
             !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalControlledRelogPayments",false) ||
@@ -4875,6 +4941,7 @@ void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
         PollManagedReferenceChoice();
         PollExclusiveReferenceChoice();
         PollControlledRelogOffer();
+        PollManagedIpPurchase();
         PollControlledRelogSave();
     }
 }

@@ -1378,6 +1378,10 @@ public:                                                 // opcodes handlers
     // authoritative typed policy. No generic SQL callback crosses this
     // public interface. Missing commissioning always refuses.
 #define COSMIC_MANAGED_IP_EXPANSION_PURCHASE_API_VERSION 1
+#define COSMIC_MANAGED_IP_CONFIRMED_OFFER_API_VERSION 1
+    // Display eligibility only; does not establish ownership or coverage.
+    static bool ManagedIpOfferModeRequested();
+    bool HasManagedIpPurchasePending() const { return _managedIpPurchasePendingFlag.load(); }
     enum class ManagedIpPurchasePhase : uint8 { Reserve, Decide, Reconcile, Release };
     [[nodiscard]] bool BeginManagedIpExpansionPurchase(IndividualProgressionManagedPurchase::Plan const& plan);
     [[nodiscard]] bool DecideManagedIpExpansionPurchase(IndividualProgressionManagedPurchase::Plan const& plan,
@@ -1554,7 +1558,17 @@ private:
     // all relevant producer coverage. Local-only, no SQL or mutation.
     using IpPurchaseCoverageCheck=bool (*)(Player const*,IndividualProgressionManagedPurchase::Plan const&,
         ManagedIpPurchasePhase) noexcept;
+    friend class IndividualProgression;
     IpPurchaseCoverageCheck _commissionedIpPurchaseCoverage=nullptr;
+    std::atomic<bool> _managedIpPurchasePendingFlag{false};
+    // Set only by the fixed typed IP adapter, called on the real owner
+    // context. No direct link dependency on an optional module.
+    void (*_managedIpPurchasePoll)(WorldSession&)=nullptr;
+    void PollManagedIpPurchase();
+    void AdvanceManagedIpPurchase();
+    std::shared_ptr<Acore::CharacterWriteOrdering::DurableCharacterFence const> ReadConfirmedManagedIpFence(Player* player,uint8 service);
+    std::optional<ControlledQuoteIdentity> AllocateManagedIpQuoteIdentity(Player* player,uint8 service,
+        Acore::CharacterWriteOrdering::DurableCharacterFence const& fence);
     bool _managedIpPurchaseActive=false;
     std::shared_ptr<IndividualProgressionManagedPurchase::Plan const> _pendingManagedIpPurchase;
     bool MatchesManagedIpPurchaseContext(IndividualProgressionManagedPurchase::Plan const& plan,
