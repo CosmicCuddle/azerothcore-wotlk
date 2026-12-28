@@ -7,6 +7,7 @@
 #pragma once
 #include "ManagedCharacterAdmissionSql.h"
 #include "CharacterSessionLeases.h"
+#include "ManagedCurrentPetSaveImage.h"
 #include <charconv>
 #include <string_view>
 
@@ -137,6 +138,10 @@ namespace Acore::CharacterWriteOrdering
         // Pending observations, NOT verified natural/legacy progression.
         std::string bossObservation{};
         std::string questObservation{};
+        // Original identity exists before native serialization; exact
+        // postimage is filled by that same serializer, not by a later read.
+        std::optional<ManagedCurrentPetSaveIdentity> currentPet{};
+        std::optional<ManagedCurrentPetSaveImage> currentPetImage{};
     };
 
     class ManagedFullSaveSql
@@ -165,8 +170,26 @@ namespace Acore::CharacterWriteOrdering
         {
             return ManagedCharacterSaveSql::Valid({s.fence,s.saveId,s.before,s.requested}) &&
                 ValidObservation(s.bossObservation,s.fence.key.account) &&
-                ValidObservation(s.questObservation,s.fence.key.account);
+                ValidObservation(s.questObservation,s.fence.key.account) &&
+                (!s.currentPet || (s.currentPet->Valid() && s.currentPet->owner==s.fence.key.guid)) &&
+                (!s.currentPetImage || (s.currentPet && s.currentPetImage->Valid() &&
+                    s.currentPetImage->MatchesIdentity(*s.currentPet)));
         }
+
+        static bool CompletePayload(ManagedFullSave const& s,bool finalSave)
+        {
+            // Pet removal/final logout is NOT covered by this narrow
+            // current-pet route. Never accept a missing image at Finish.
+            return Valid(s) && bool(s.currentPet)==bool(s.currentPetImage) &&
+                (!finalSave || !s.currentPet);
+        }
+
+        static std::string PetRows(ManagedFullSave const& s)
+        {
+            if (!CompletePayload(s,false)) throw std::invalid_argument("incomplete pet save payload");
+            return s.currentPetImage?" AND "+s.currentPetImage->Rows():std::string{};
+        }
+
         static std::string ObservationLiteral(std::string const& bytes)
         {
             // Only called after Valid(), which limits bytes to decimal and spaces.
@@ -187,7 +210,7 @@ namespace Acore::CharacterWriteOrdering
         }
         static CharacterDatabaseTransaction Begin(ManagedFullSave const& s,bool sharedRepairFixture=false)
         {
-            if (!Valid(s)) throw std::invalid_argument("invalid managed full save");
+            if (!Valid(s) || s.currentPetImage) throw std::invalid_argument("invalid managed full save");
             auto const& f=s.fence;
             auto const& k=f.key;
             ManagedMoneySave money{f,s.saveId,s.before,s.requested};
@@ -197,7 +220,9 @@ namespace Acore::CharacterWriteOrdering
                 " AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={} AND e.guid={}"
                 " AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {}",
                 k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,
-                ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture),ManagedCharacterSaveSql::ExactMoney(money,s.before)));
+                ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture),
+                ManagedCharacterSaveSql::ExactMoney(money,s.before)+
+                    (s.currentPet?" AND "+s.currentPet->ExistingOwnerAndSlots():std::string{})));
             // Must immediately follow the CAS. Journal and payload are in
             // one transaction; no success on zero affected ownership rows.
             tx->Append(StringFormat("INSERT INTO cosmic_character_full_save(save_id,guid,account_id,epoch,"
@@ -215,7 +240,7 @@ namespace Acore::CharacterWriteOrdering
 
         static void Finish(CharacterDatabaseTransaction const& tx,ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
         {
-            if (!tx || !Valid(s)) throw std::invalid_argument("invalid full save completion");
+            if (!tx || !CompletePayload(s,finalSave)) throw std::invalid_argument("invalid full save completion");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             auto next=ManagedCharacterSaveSql::SettledFence(money);
             // Only the exact ordered transaction may persist these rows.
@@ -233,12 +258,12 @@ namespace Acore::CharacterWriteOrdering
             // NULL forces rollback if owner, purchase slot, gold or supplied evidence differs.
             tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND ok=0",
                 ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave)+" AND "+
-                    ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+
+                    ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+PetRows(s)+
                     (finalSave?" AND "+Offline(s):std::string{}),s.saveId));
         }
         static std::string Receipt(ManagedFullSave const& s)
         {
-            if (!Valid(s)) throw std::invalid_argument("invalid full save receipt");
+            if (!CompletePayload(s,false)) throw std::invalid_argument("invalid full save receipt");
             auto const& f=s.fence;
             auto const& k=f.key;
             return StringFormat("EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE save_id={} AND guid={} AND account_id={}"
@@ -249,10 +274,11 @@ namespace Acore::CharacterWriteOrdering
         }
         static std::string Proof(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
         {
+            if (!CompletePayload(s,finalSave)) throw std::invalid_argument("invalid full save proof");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             return Receipt(s)+" AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
                 " AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave)+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
-                " AND "+ObservationRows(s)+(finalSave?" AND "+Offline(s):std::string{});
+                " AND "+ObservationRows(s)+PetRows(s)+(finalSave?" AND "+Offline(s):std::string{});
         }
         static QueryCallback ReadProof(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
         {
@@ -266,7 +292,7 @@ namespace Acore::CharacterWriteOrdering
         // offline flag alone. Require both module holds to remain clear.
         static CharacterDatabaseTransaction BuildFinalRetirement(ManagedFullSave const& s)
         {
-            if (!Valid(s)) throw std::invalid_argument("invalid final retirement");
+            if (!CompletePayload(s,true)) throw std::invalid_argument("invalid final retirement");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             auto next=ManagedCharacterSaveSql::SettledFence(money);
             auto const& k=next.key;
@@ -286,6 +312,7 @@ namespace Acore::CharacterWriteOrdering
     public:
         static std::string FinalRetirementProof(ManagedFullSave const& s)
         {
+            if (!CompletePayload(s,true)) throw std::invalid_argument("invalid final retirement proof");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             return ManagedCharacterAdmissionSql::Retired(ManagedCharacterSaveSql::SettledFence(money))+
                 " AND "+Receipt(s)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,true)+

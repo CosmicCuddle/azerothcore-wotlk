@@ -11,6 +11,20 @@
 
 namespace Acore::CharacterWriteOrdering
 {
+    struct ManagedCurrentPetSaveIdentity
+    {
+        uint32 owner=0,id=0,entry=0,type=0;
+        bool Valid() const { return owner && id && entry && type<=1; }
+        std::string ExistingOwnerAndSlots() const
+        {
+            if (!Valid()) throw std::invalid_argument("invalid current pet identity");
+            // SUMMON_PET=0, HUNTER_PET=1, current slot=0, last stable=4
+            return StringFormat("EXISTS (SELECT 1 FROM character_pet WHERE id={} AND owner={} AND slot=0 AND entry={} AND PetType={})"
+                " AND NOT EXISTS (SELECT 1 FROM character_pet WHERE owner={} AND id<>{} AND (slot=0{}))",
+                id,owner,entry,type,owner,id,type==1?" OR slot>4":"");
+        }
+    };
+
     struct ManagedCurrentPetSaveImage
     {
         uint32 owner=0,id=0,entry=0,model=0,createdBySpell=0,type=0,level=0,
@@ -65,10 +79,13 @@ namespace Acore::CharacterWriteOrdering
         std::string ExistingOwnerAndSlots() const
         {
             if (!Valid()) throw std::invalid_argument("invalid current pet image");
-            // SUMMON_PET=0, HUNTER_PET=1, current slot=0, last stable=4
-            return StringFormat("EXISTS (SELECT 1 FROM character_pet WHERE id={} AND owner={} AND slot=0 AND entry={} AND PetType={})"
-                " AND NOT EXISTS (SELECT 1 FROM character_pet WHERE owner={} AND id<>{} AND (slot=0{}))",
-                id,owner,entry,type,owner,id,type==1?" OR slot>4":"");
+            return ManagedCurrentPetSaveIdentity{owner,id,entry,type}.ExistingOwnerAndSlots();
+        }
+
+        bool MatchesIdentity(ManagedCurrentPetSaveIdentity const& original) const
+        {
+            return original.Valid() && owner==original.owner && id==original.id &&
+                entry==original.entry && type==original.type;
         }
 
         // Exact persisted postimage; count checks exclude surplus child
