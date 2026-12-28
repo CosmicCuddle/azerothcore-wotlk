@@ -51,6 +51,7 @@ class ProducerConsumerQueue;
 
 class SQLOperation;
 class WorldSession;
+class WorldSessionMgr;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
 namespace Acore::CharacterWriteOrdering { template<class Pool> class TransactionDispatcher; class ManagedNeutralRepairRead; class ManagedCharacterCoordinator; class CharacterLoadLease; }
@@ -448,6 +449,7 @@ private:
     // gate across local completion. No SQL, hooks or other pool calls while
     // the returned lock is owned. Never waits for a worker or connection.
     friend class WorldSession;
+    friend class WorldSessionMgr; // cold-start readback under existing publication gate
     friend class Acore::CharacterWriteOrdering::ManagedCharacterCoordinator;
     friend class Acore::CharacterWriteOrdering::CharacterLoadLease;
     [[nodiscard]] bool BeginNativeCharacterOwnership(CharacterWriteToken token);

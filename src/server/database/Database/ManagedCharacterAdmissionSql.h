@@ -45,6 +45,37 @@ namespace Acore::CharacterWriteOrdering
             return Valid(fence.key) && fence.epoch && fence.revision;
         }
 
+        // Conservative cold-start veto, not crash recovery. A fresh
+        // dispatcher must not be created over retained operations or an
+        // incomplete durable owner history. All reads share one statement.
+        // Missing tables/columns fail the read; never repair or clear here.
+        static QueryResult ReadColdStartClearance()
+        {
+            return CharacterDatabase.Query(
+                "SELECT IF((SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()"
+                " AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME IN ("
+                "'characters','cosmic_character_owner_epoch','cosmic_character_owner_active','cosmic_character_owner_release',"
+                "'cosmic_character_money_save','cosmic_character_money_save_check','cosmic_character_full_save',"
+                "'cosmic_character_reference_change','ip_alt_active_operation','ip_alt_allocation_intent',"
+                "'ip_alt_settlement_intent','naxx_challenge_payment_attempt','naxx_challenge_semi_pending',"
+                "'naxx_challenge_semi_pending_item'))=14"
+                " AND NOT EXISTS (SELECT 1 FROM characters WHERE online<>0 OR online IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_active)"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE NOT EXISTS"
+                " (SELECT 1 FROM cosmic_character_owner_release r WHERE r.epoch=e.epoch AND r.guid=e.guid"
+                " AND r.account_id=e.account_id AND r.final_revision>0))"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE ok<>1 OR ok IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_reference_change WHERE ok<>1 OR ok IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_money_save m WHERE NOT EXISTS"
+                " (SELECT 1 FROM cosmic_character_money_save_check c WHERE c.save_id=m.save_id AND c.ok=1))"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation)"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE state=0 OR state IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state=0 OR state IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE resolution=0 OR resolution IS NULL OR open_guid IS NOT NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending)"
+                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending_item),1,0)");
+        }
+
         // Metadata-only preflight: never query an absent optional module
         // table. Core's normal SQL missing-table path is fatal. This is
         // not permission to change/drop commissioned schema after admission.

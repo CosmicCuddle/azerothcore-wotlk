@@ -111,7 +111,24 @@ WorldSession* WorldSessionMgr::FindOfflineSessionForCharacterGUID(ObjectGuid::Lo
 
 bool WorldSessionMgr::InitializeManagedCharacterCoordinator(uint64 dispatcherEpoch,bool startupRecoveryVerified)
 {
-    if (activeWorldSessionUpdate!=this || !dispatcherEpoch || !startupRecoveryVerified || _managedCharacterCoordinator)
+    // Independent stopped-realm recovery and producer commissioning
+    // remain required. Neither a caller's bool nor an empty active table
+    // alone establishes safe startup. Do not initialize mid-session.
+    if (activeWorldSessionUpdate!=this || !dispatcherEpoch || !startupRecoveryVerified || _managedCharacterCoordinator ||
+        !_nativeAdmissionCoverage || !_nativeAutosaveCoverage || !_nativeFinalCoverage ||
+        !_sessions.empty() || !_offlineSessions.empty() || !_addSessQueue.empty())
+        return false;
+    auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+    if (!stamp) return false;
+    auto clearance=Acore::CharacterWriteOrdering::ManagedCharacterAdmissionSql::ReadColdStartClearance();
+    if (!clearance || clearance->GetRowCount()!=1 || clearance->GetFieldCount()!=1 ||
+        clearance->Fetch()[0].IsNull() || clearance->Fetch()[0].Get<uint32>()!=1)
+        return false;
+    // Exactly one tracked raw SELECT between the idle observations.
+    // A concurrent tracked publication invalidates the observation.
+    bool changed=false;
+    auto gate=CharacterDatabase.TryAcquireRepairReleasePoolGate(*stamp,changed);
+    if (!gate.owns_lock() || !_sessions.empty() || !_offlineSessions.empty() || !_addSessQueue.empty())
         return false;
     _managedCharacterCoordinator=std::make_unique<Acore::CharacterWriteOrdering::ManagedCharacterCoordinator>(dispatcherEpoch);
     return true;

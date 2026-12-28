@@ -54,9 +54,9 @@ public:
 
     void UpdateSessions(uint32 const diff);
 
-    // Explicit future commissioning, on the manager's world-update thread only.
-    // The caller must establish a non-reused epoch and durable startup recovery.
-    // No normal login/config path calls this yet; no implicit reset or takeover.
+    // Explicit future cold-start commissioning, on the world-update thread.
+    // Independent recovery, commissioned producer coverage and fresh durable
+    // clearance are mandatory. No normal login/config caller or takeover.
     bool InitializeManagedCharacterCoordinator(uint64 dispatcherEpoch,bool startupRecoveryVerified);
     [[nodiscard]] Acore::CharacterWriteOrdering::ManagedCharacterCoordinator* GetManagedCharacterCoordinator();
     // World-manager path only. No schema access or config-based bypass.
