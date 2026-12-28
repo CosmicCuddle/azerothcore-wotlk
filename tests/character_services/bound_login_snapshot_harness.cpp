@@ -2823,7 +2823,34 @@ static bool SeedNativeFinalFixtures()
         if (!fence || !Predicate(A::Current(*fence))) return false;
         ManagedFullSave save{*fence,10000u+guid,750000,740000};
         bool final=guid!=1391;
-        auto tx=S::Begin(save,true,final);
+        if (guid==1390)
+        {
+            // A native save without original inventory capture cannot
+            // commit, even when the money and owner postimage matches.
+            auto omitted=S::Begin(save,true,final,true);
+            omitted->Append("UPDATE characters SET money=740000,online=0 WHERE guid=1390 AND account=94");
+            S::Finish(omitted,save,true,final);
+            if (Execute(omitted) || !Predicate(A::Current(*fence)) ||
+                !Predicate("NOT EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE save_id=11390)"))
+                return false;
+        }
+        auto tx=S::Begin(save,true,final,true);
+        std::vector<ManagedInventorySaveRow> items;
+        if (guid==1390)
+        {
+            ManagedInventorySaveRow item;
+            item.item=901390; item.owner=guid; item.slot=23; item.kind=1;
+            item.entry=6948; item.count=1; item.charges="0 0 0 0 0 ";
+            item.enchantments=""; item.text="fixture";
+            items.push_back(item);
+        }
+        if (!ManagedInventorySaveSql::AppendEvidence(tx,save.saveId,guid,items)) return false;
+        if (guid==1390)
+        {
+            tx->Append("INSERT INTO item_instance(guid,itemEntry,owner_guid,count,charges,enchantments,text)"
+                " VALUES (901390,6948,1390,1,'0 0 0 0 0 ','','fixture')");
+            tx->Append("INSERT INTO character_inventory(guid,bag,slot,item) VALUES (1390,0,23,901390)");
+        }
         tx->Append(StringFormat("UPDATE characters SET money=740000,online=0 WHERE guid={} AND account=94",guid));
         S::Finish(tx,save,true,final);
         if (!Execute(tx) || !Predicate(S::Proof(save,true,final))) return false;
@@ -2878,6 +2905,15 @@ static bool ReconcileNativeFinalFixtures()
     wrong=*original; wrong.key.token[0]='B';
     if (S::BuildStoppedFinalDisposition(wrong,11390)) return false;
 
+    // Persisted item evidence must survive the process boundary.
+    if (!Predicate(ManagedInventorySaveSql::Rows(11390,1390))) return false;
+    auto itemDrift=CharacterDatabase.BeginTransaction();
+    itemDrift->Append("UPDATE item_instance SET text='changed' WHERE guid=901390");
+    if (!Execute(itemDrift) || S::BuildStoppedFinalDisposition(*original,11390)) return false;
+    auto itemRestore=CharacterDatabase.BeginTransaction();
+    itemRestore->Append("UPDATE item_instance SET text='fixture' WHERE guid=901390 AND owner_guid=1390");
+    if (!Execute(itemRestore) || !Predicate(ManagedInventorySaveSql::Rows(11390,1390))) return false;
+
     auto stale=S::BuildStoppedFinalDisposition(*original,11390);
     if (!stale || !Predicate(stale->precondition)) return false;
     auto change=CharacterDatabase.BeginTransaction();
@@ -2915,6 +2951,9 @@ static bool ReconcileNativeFinalFixtures()
         " AND EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid=1394 AND operation_id=21394)"
         " AND EXISTS (SELECT 1 FROM naxx_challenge_payment_attempt WHERE guid=1397 AND resolution=0)"
         " AND EXISTS (SELECT 1 FROM characters WHERE guid=1390 AND account=94 AND money=740000 AND online=0)"
+        " AND EXISTS (SELECT 1 FROM item_instance WHERE guid=901390 AND owner_guid=1390 AND BINARY text='fixture')"
+        " AND EXISTS (SELECT 1 FROM character_inventory WHERE item=901390 AND guid=1390 AND bag=0 AND slot=23)"
+        " AND EXISTS (SELECT 1 FROM cosmic_character_full_save_item WHERE save_id=11390 AND item=901390)"
         " AND EXISTS (SELECT 1 FROM characters WHERE guid=1395 AND money=739999)"
         " AND EXISTS (SELECT 1 FROM characters WHERE guid=1396 AND online=1)");
 }

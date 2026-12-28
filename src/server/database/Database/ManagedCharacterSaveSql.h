@@ -270,7 +270,7 @@ namespace Acore::CharacterWriteOrdering
             tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND save_kind={} AND has_current_pet={} AND ok=0",
                 ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave || bool(s.currentPet))+" AND "+
                     ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+PetRows(s)+
-                    " AND "+ManagedInventorySaveSql::Rows(s.saveId,s.fence.key.guid)+(finalSave?" AND "+Offline(s):std::string{}),s.saveId,finalSave?2:1,s.currentPet?1:0));
+                    " AND "+ManagedInventorySaveSql::FinishRows(s.saveId,s.fence.key.guid)+(finalSave?" AND "+Offline(s):std::string{}),s.saveId,finalSave?2:1,s.currentPet?1:0));
         }
         static std::string Receipt(ManagedFullSave const& s,bool finalSave=false)
         {

@@ -98,7 +98,24 @@ namespace Acore::CharacterWriteOrdering
         // retained across restart and verified again at final retirement.
         static std::string Rows(uint64 saveId,uint32 owner)
         {
-            return CountAndOwner(saveId,owner)+StringFormat(
+            return CountAndOwner(saveId,owner)+RowImages(saveId);
+        }
+
+        // The completion UPDATE targets the parent journal. Use its
+        // current columns directly, never select the target table again.
+        static std::string FinishRows(uint64 saveId,uint32 owner)
+        {
+            if (!saveId || !owner) throw std::invalid_argument("invalid inventory receipt identity");
+            return StringFormat("guid={} AND inventory_count IS NOT NULL"
+                " AND inventory_count=(SELECT COUNT(*) FROM cosmic_character_full_save_item v WHERE v.save_id={})"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_full_save_item v WHERE v.save_id={} AND v.owner<>{})",
+                owner,saveId,saveId,owner)+RowImages(saveId);
+        }
+
+    private:
+        static std::string RowImages(uint64 saveId)
+        {
+            return StringFormat(
                 " AND NOT EXISTS (SELECT 1 FROM cosmic_character_full_save_item v WHERE v.save_id={} AND NOT ({}"
                 " AND ((v.kind=3 AND ({})) OR (v.kind IN (1,2,4)"
                 " AND EXISTS (SELECT 1 FROM character_inventory n WHERE n.item=v.item AND n.guid=v.owner AND n.bag=v.bag AND n.slot=v.slot)"
