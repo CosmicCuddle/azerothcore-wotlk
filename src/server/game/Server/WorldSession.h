@@ -49,7 +49,8 @@
 #include <utility>
 
 namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; struct ManagedRepairFixture;
-    struct FrozenRepairQuoteFixture; struct ManagedChallengeRewardMail; class RepairProducerInterruptionSignal; }
+    struct FrozenRepairQuoteFixture; struct ManagedChallengeRewardMail; class RepairProducerInterruptionSignal;
+    struct ManagedCurrentPetSaveIdentity; struct ManagedCurrentPetSaveImage; }
 
 class Creature;
 class GameObject;
@@ -1407,6 +1408,14 @@ private:
     bool CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
         uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered);
     void ClearManagedFullSavePendingQuests(Player& player);
+    // The actual native pre-save logout sequence, shared with ordinary
+    // logout. A managed final transaction may stage its original pet at
+    // the native removal point; no alternate cleanup or save fallback.
+    [[nodiscard]] bool PrepareNativePlayerLogout(bool redirecting,
+        CharacterDatabaseTransaction const& finalTransaction,
+        Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* originalPet,
+        ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage);
+    void ClearNativeLogoutBuyback(Player& player);
     bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
     bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
     void ProcessQueryCallbacksInternal(bool fromWorldManager);

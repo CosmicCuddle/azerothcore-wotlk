@@ -2930,6 +2930,12 @@ protected:
     void _SaveActions(CharacterDatabaseTransaction trans);
     // Private native current-pet route. The public managed path still
     // refuses pets when no original identity is supplied.
+    // Native logout-only preparation; ordinary RemovePet retains its
+    // established independent save. The caller must hold the final lane.
+    [[nodiscard]] bool RemovePetInternal(Pet* pet,PetSaveMode mode,bool returnreagent,
+        CharacterDatabaseTransaction const& trans,
+        Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* original,
+        ObjectGuid originalGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image);
     [[nodiscard]] FullSavePreparation PrepareFullSaveTransactionInternal(CharacterDatabaseTransaction trans,
         bool create,bool logout,QuestSaveDirtyHandling dirtyHandling,
         Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* originalPet,

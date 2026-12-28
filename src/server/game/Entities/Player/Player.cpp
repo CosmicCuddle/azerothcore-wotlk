@@ -18,6 +18,7 @@
 #include "Player.h"
 #include "PersonalXPAwardCap.h"
 #include "ManagedRepairQuotePrice.h"
+#include "ManagedCurrentPetSaveImage.h"
 #include "AccountMgr.h"
 #include "AchievementMgr.h"
 #include "AreaDefines.h"
@@ -9578,14 +9579,36 @@ Pet* Player::SummonPet(uint32 entry, float x, float y, float z, float ang, PetTy
 
 void Player::RemovePet(Pet* pet, PetSaveMode mode, bool returnreagent)
 {
+    (void)RemovePetInternal(pet,mode,returnreagent,{},nullptr,ObjectGuid::Empty,nullptr);
+}
+
+bool Player::RemovePetInternal(Pet* pet,PetSaveMode mode,bool returnreagent,
+    CharacterDatabaseTransaction const& trans,
+    Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* original,
+    ObjectGuid originalGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* image)
+{
     if (!pet)
         pet = GetPet();
+
+    auto matchesManagedPet=[&]()
+    {
+        return pet && GetPet()==pet && pet->GetGUID()==originalGuid &&
+            pet->GetOwner()==this && pet->GetOwnerGUID()==GetGUID() &&
+            !pet->m_removed && pet->GetCharmInfo() && original->Valid() &&
+            original->owner==GetGUID().GetCounter() &&
+            pet->GetCharmInfo()->GetPetNumber()==original->id &&
+            pet->GetEntry()==original->entry && uint32(pet->getPetType())==original->type;
+    };
+    bool const managed=original!=nullptr;
+    if (managed!=bool(image) || (managed && (!trans || !originalGuid ||
+        mode!=PET_SAVE_AS_CURRENT || returnreagent || !matchesManagedPet())))
+        return false;
 
     if (pet)
     {
         LOG_DEBUG("entities.pet", "RemovePet {}, {}, {}", pet->GetEntry(), mode, returnreagent);
         if (pet->m_removed)
-            return;
+            return !managed;
     }
 
     if (returnreagent && (pet || (m_temporaryUnsummonedPetNumber && (!m_session || !m_session->PlayerLogout()))) && !InBattleground())
@@ -9629,14 +9652,24 @@ void Player::RemovePet(Pet* pet, PetSaveMode mode, bool returnreagent)
             m_petStable->CurrentPet.reset();
         }
 
-        return;
+        return !managed;
     }
     else
     {
         pet->CombatStop();
 
-        // only if current pet in slot
-        pet->SavePetToDB(mode);
+        // Final managed logout stages the original current pet at the
+        // same native point, before detaching it. Never independently
+        // save or fall back when staging refuses.
+        if (managed)
+        {
+            if (!matchesManagedPet() ||
+                !pet->AppendManagedCurrentPetSave(trans,*this,*image) ||
+                !image->MatchesIdentity(*original))
+                return false;
+        }
+        else
+            pet->SavePetToDB(mode);
 
         if (m_petStable->CurrentPet && m_petStable->CurrentPet->PetNumber == pet->GetCharmInfo()->GetPetNumber())
         {
@@ -9672,6 +9705,7 @@ void Player::RemovePet(Pet* pet, PetSaveMode mode, bool returnreagent)
             ArenaSpectator::SendCommand_UInt32Value(FindMap(), GetGUID(), "PET", 0);
         }
     }
+    return !managed || GetPet()==nullptr;
 }
 
 bool Player::CanPetResurrect()

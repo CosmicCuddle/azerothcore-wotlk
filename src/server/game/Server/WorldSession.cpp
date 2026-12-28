@@ -749,6 +749,145 @@ void WorldSession::SendPlayTimeWarning(PlayTimeFlag flag, int32 playTimeRemainin
     SendPacket(playTimeWarning.Write());
 }
 
+bool WorldSession::PrepareNativePlayerLogout(bool redirecting,
+    CharacterDatabaseTransaction const& finalTransaction,
+    Acore::CharacterWriteOrdering::ManagedCurrentPetSaveIdentity const* originalPet,
+    ObjectGuid originalPetGuid,Acore::CharacterWriteOrdering::ManagedCurrentPetSaveImage* petImage)
+{
+    if (!_player || bool(originalPet)!=bool(petImage) ||
+        (originalPet && (!finalTransaction || !originalPetGuid)) ||
+        (finalTransaction && (redirecting || !PlayerLogout() ||
+            (bool(_player->GetPet())!=bool(originalPet)))))
+        return false;
+    auto* originalPlayer=_player;
+    //! Call script hook before other logout events
+    sScriptMgr->OnPlayerBeforeLogout(_player);
+
+    if (ObjectGuid lguid = _player->GetLootGUID())
+        DoLootRelease(lguid);
+
+    ///- If the player just died before logging out, make him appear as a ghost
+    //FIXME: logout must be delayed in case lost connection with client in time of combat
+    if (_player->GetDeathTimer())
+    {
+        _player->GetThreatMgr().RemoveMeFromThreatLists();
+        _player->BuildPlayerRepop();
+        _player->RepopAtGraveyard();
+    }
+    else if (_player->HasSpiritOfRedemptionAura())
+    {
+        // this will kill character by SPELL_AURA_SPIRIT_OF_REDEMPTION
+        _player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
+        _player->KillPlayer();
+        _player->BuildPlayerRepop();
+        _player->RepopAtGraveyard();
+    }
+    else if (_player->HasPendingBind())
+    {
+        _player->RepopAtGraveyard();
+        _player->SetPendingBind(0, 0);
+    }
+
+    // pussywizard: leave whole bg on logout (character stays ingame when necessary)
+    // pussywizard: GetBattleground() checked inside
+    _player->LeaveBattleground();
+
+    // pussywizard: checked first time
+    if (!_player->IsBeingTeleportedFar() && !_player->m_InstanceValid && !_player->IsGameMaster())
+        _player->RepopAtGraveyard();
+
+    sOutdoorPvPMgr->HandlePlayerLeaveZone(_player, _player->GetZoneId());
+    sWorldState->HandlePlayerLeaveZone(_player, static_cast<AreaTableIDs>(_player->GetZoneId()));
+
+    // pussywizard: remove from battleground queues on logout
+    for (int i = 0; i < PLAYER_MAX_BATTLEGROUND_QUEUES; ++i)
+        if (BattlegroundQueueTypeId bgQueueTypeId = _player->GetBattlegroundQueueTypeId(i))
+        {
+            // track if player logs out after invited to join BG
+            if (_player->IsInvitedForBattlegroundInstance())
+            {
+                if (sWorld->getBoolConfig(CONFIG_BATTLEGROUND_TRACK_DESERTERS))
+                {
+                    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_DESERTER_TRACK);
+                    stmt->SetData(0, _player->GetGUID().GetCounter());
+                    stmt->SetData(1, BG_DESERTION_TYPE_INVITE_LOGOUT);
+                    CharacterDatabase.Execute(stmt);
+                }
+
+                sScriptMgr->OnPlayerBattlegroundDesertion(_player, BG_DESERTION_TYPE_INVITE_LOGOUT);
+            }
+
+            if (bgQueueTypeId >= BATTLEGROUND_QUEUE_2v2 && bgQueueTypeId < MAX_BATTLEGROUND_QUEUE_TYPES && _player->IsInvitedForBattlegroundQueueType(bgQueueTypeId))
+                sScriptMgr->OnPlayerBattlegroundDesertion(_player, ARENA_DESERTION_TYPE_INVITE_LOGOUT);
+
+            _player->RemoveBattlegroundQueueId(bgQueueTypeId);
+            sBattlegroundMgr->GetBattlegroundQueue(bgQueueTypeId).RemovePlayer(_player->GetGUID(), true);
+        }
+
+    ///- If the player is in a guild, update the guild roster and broadcast a logout message to other guild members
+    if (Guild* guild = sGuildMgr->GetGuildById(_player->GetGuildId()))
+        guild->HandleMemberLogout(this);
+
+    ///- Remove pet
+    if (finalTransaction)
+    {
+        if (originalPet)
+        {
+            if (!_player->RemovePetInternal(nullptr,PET_SAVE_AS_CURRENT,false,finalTransaction,
+                originalPet,originalPetGuid,petImage)) return false;
+        }
+        else if (_player->GetPet()) return false; // hook created a new uncovered pet
+    }
+    else
+        _player->RemovePet(nullptr, PET_SAVE_AS_CURRENT);
+
+    // pussywizard: on logout remove auras that are removed at map change (before saving to db)
+    // there are some positive auras from boss encounters that can be kept by logging out and logging in after boss is dead, and may be used on next bosses
+    _player->RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_CHANGE_MAP);
+
+    if (!redirecting)
+    {
+        if (Group *group = _player->GetGroupInvite())
+            sWorld->getBoolConfig(CONFIG_LEAVE_GROUP_ON_LOGOUT)
+                ? _player->UninviteFromGroup()  // Can disband group.
+                : group->RemoveInvite(_player); // Just removes invite.
+
+        // remove player from the group if he is:
+        // a) in group; b) not in raid group; c) logging out normally (not being kicked or disconnected) d) LeaveGroupOnLogout is enabled
+        if (!sToCloud9Sidecar->ClusterModeEnabled() && _player->GetGroup() && !_player->GetGroup()->isRaidGroup() && !_player->GetGroup()->isLFGGroup() && m_Socket && sWorld->getBoolConfig(CONFIG_LEAVE_GROUP_ON_LOGOUT))
+            _player->RemoveFromGroup();
+        // Remove player from active loot rolls in LFG groups (player stays in group but should not block rolls)
+        else if (Group* group = _player->GetGroup())
+            if (group->isLFGGroup())
+                group->RemovePlayerFromRolls(_player->GetGUID());
+
+        // pussywizard: checked second time after being removed from a group
+        if (!_player->IsBeingTeleportedFar() && !_player->m_InstanceValid && !_player->IsGameMaster())
+            _player->RepopAtGraveyard();
+    }
+
+    // Repop at Graveyard or other player far teleport will prevent saving player because of not present map
+    // Teleport player immediately for correct player save
+    while (_player && _player->IsBeingTeleportedFar())
+        HandleMoveWorldportAck();
+
+    // Managed capture cannot continue with a replacement Player or a
+    // pet summoned by a later logout hook. Legacy callers retain behavior.
+    return !finalTransaction || (_player==originalPlayer && !_player->GetPet());
+}
+
+void WorldSession::ClearNativeLogoutBuyback(Player& player)
+{
+    uint32 eslot;
+    for (int j = BUYBACK_SLOT_START; j < BUYBACK_SLOT_END; ++j)
+    {
+        eslot = j - BUYBACK_SLOT_START;
+        player.SetGuidValue(PLAYER_FIELD_VENDORBUYBACK_SLOT_1 + (eslot * 2), ObjectGuid::Empty);
+        player.SetUInt32Value(PLAYER_FIELD_BUYBACK_PRICE_1 + eslot, 0);
+        player.SetUInt32Value(PLAYER_FIELD_BUYBACK_TIMESTAMP_1 + eslot, 0);
+    }
+}
+
 /// %Log the player out
 void WorldSession::LogoutPlayer(bool save, bool redirecting)
 {
@@ -768,119 +907,14 @@ void WorldSession::LogoutPlayer(bool save, bool redirecting)
 
     if (_player)
     {
-        //! Call script hook before other logout events
-        sScriptMgr->OnPlayerBeforeLogout(_player);
-
-        if (ObjectGuid lguid = _player->GetLootGUID())
-            DoLootRelease(lguid);
-
-        ///- If the player just died before logging out, make him appear as a ghost
-        //FIXME: logout must be delayed in case lost connection with client in time of combat
-        if (_player->GetDeathTimer())
-        {
-            _player->GetThreatMgr().RemoveMeFromThreatLists();
-            _player->BuildPlayerRepop();
-            _player->RepopAtGraveyard();
-        }
-        else if (_player->HasSpiritOfRedemptionAura())
-        {
-            // this will kill character by SPELL_AURA_SPIRIT_OF_REDEMPTION
-            _player->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
-            _player->KillPlayer();
-            _player->BuildPlayerRepop();
-            _player->RepopAtGraveyard();
-        }
-        else if (_player->HasPendingBind())
-        {
-            _player->RepopAtGraveyard();
-            _player->SetPendingBind(0, 0);
-        }
-
-        // pussywizard: leave whole bg on logout (character stays ingame when necessary)
-        // pussywizard: GetBattleground() checked inside
-        _player->LeaveBattleground();
-
-        // pussywizard: checked first time
-        if (!_player->IsBeingTeleportedFar() && !_player->m_InstanceValid && !_player->IsGameMaster())
-            _player->RepopAtGraveyard();
-
-        sOutdoorPvPMgr->HandlePlayerLeaveZone(_player, _player->GetZoneId());
-        sWorldState->HandlePlayerLeaveZone(_player, static_cast<AreaTableIDs>(_player->GetZoneId()));
-
-        // pussywizard: remove from battleground queues on logout
-        for (int i = 0; i < PLAYER_MAX_BATTLEGROUND_QUEUES; ++i)
-            if (BattlegroundQueueTypeId bgQueueTypeId = _player->GetBattlegroundQueueTypeId(i))
-            {
-                // track if player logs out after invited to join BG
-                if (_player->IsInvitedForBattlegroundInstance())
-                {
-                    if (sWorld->getBoolConfig(CONFIG_BATTLEGROUND_TRACK_DESERTERS))
-                    {
-                        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_DESERTER_TRACK);
-                        stmt->SetData(0, _player->GetGUID().GetCounter());
-                        stmt->SetData(1, BG_DESERTION_TYPE_INVITE_LOGOUT);
-                        CharacterDatabase.Execute(stmt);
-                    }
-
-                    sScriptMgr->OnPlayerBattlegroundDesertion(_player, BG_DESERTION_TYPE_INVITE_LOGOUT);
-                }
-
-                if (bgQueueTypeId >= BATTLEGROUND_QUEUE_2v2 && bgQueueTypeId < MAX_BATTLEGROUND_QUEUE_TYPES && _player->IsInvitedForBattlegroundQueueType(bgQueueTypeId))
-                    sScriptMgr->OnPlayerBattlegroundDesertion(_player, ARENA_DESERTION_TYPE_INVITE_LOGOUT);
-
-                _player->RemoveBattlegroundQueueId(bgQueueTypeId);
-                sBattlegroundMgr->GetBattlegroundQueue(bgQueueTypeId).RemovePlayer(_player->GetGUID(), true);
-            }
-
-        ///- If the player is in a guild, update the guild roster and broadcast a logout message to other guild members
-        if (Guild* guild = sGuildMgr->GetGuildById(_player->GetGuildId()))
-            guild->HandleMemberLogout(this);
-
-        ///- Remove pet
-        _player->RemovePet(nullptr, PET_SAVE_AS_CURRENT);
-
-        // pussywizard: on logout remove auras that are removed at map change (before saving to db)
-        // there are some positive auras from boss encounters that can be kept by logging out and logging in after boss is dead, and may be used on next bosses
-        _player->RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_CHANGE_MAP);
-
-        if (!redirecting)
-        {
-            if (Group *group = _player->GetGroupInvite())
-                sWorld->getBoolConfig(CONFIG_LEAVE_GROUP_ON_LOGOUT)
-                    ? _player->UninviteFromGroup()  // Can disband group.
-                    : group->RemoveInvite(_player); // Just removes invite.
-
-            // remove player from the group if he is:
-            // a) in group; b) not in raid group; c) logging out normally (not being kicked or disconnected) d) LeaveGroupOnLogout is enabled
-            if (!sToCloud9Sidecar->ClusterModeEnabled() && _player->GetGroup() && !_player->GetGroup()->isRaidGroup() && !_player->GetGroup()->isLFGGroup() && m_Socket && sWorld->getBoolConfig(CONFIG_LEAVE_GROUP_ON_LOGOUT))
-                _player->RemoveFromGroup();
-            // Remove player from active loot rolls in LFG groups (player stays in group but should not block rolls)
-            else if (Group* group = _player->GetGroup())
-                if (group->isLFGGroup())
-                    group->RemovePlayerFromRolls(_player->GetGUID());
-
-            // pussywizard: checked second time after being removed from a group
-            if (!_player->IsBeingTeleportedFar() && !_player->m_InstanceValid && !_player->IsGameMaster())
-                _player->RepopAtGraveyard();
-        }
-
-        // Repop at Graveyard or other player far teleport will prevent saving player because of not present map
-        // Teleport player immediately for correct player save
-        while (_player && _player->IsBeingTeleportedFar())
-            HandleMoveWorldportAck();
+        // Ordinary logout uses the exact same native pre-save sequence.
+        (void)PrepareNativePlayerLogout(redirecting,{},nullptr,ObjectGuid::Empty,nullptr);
 
         ///- empty buyback items and save the player in the database
         // some save parts only correctly work in case player present in map/player_lists (pets, etc)
         if (save)
         {
-            uint32 eslot;
-            for (int j = BUYBACK_SLOT_START; j < BUYBACK_SLOT_END; ++j)
-            {
-                eslot = j - BUYBACK_SLOT_START;
-                _player->SetGuidValue(PLAYER_FIELD_VENDORBUYBACK_SLOT_1 + (eslot * 2), ObjectGuid::Empty);
-                _player->SetUInt32Value(PLAYER_FIELD_BUYBACK_PRICE_1 + eslot, 0);
-                _player->SetUInt32Value(PLAYER_FIELD_BUYBACK_TIMESTAMP_1 + eslot, 0);
-            }
+            ClearNativeLogoutBuyback(*_player);
             if (_controlledRelogSave.phase==ControlledRelogPhase::Detaching && !redirecting &&
                 _controlledRelogSave.guid==_player->GetGUID().GetCounter() &&
                 _controlledRelogSave.account==GetAccountId())
