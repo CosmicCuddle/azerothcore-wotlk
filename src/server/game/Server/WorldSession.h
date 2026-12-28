@@ -1305,6 +1305,7 @@ public:                                                 // opcodes handlers
         uint32 schema=0, handler=0, xpBits=0, disableLevel=0, level=0;
         std::string rule;
         uint32 entry=0, count=0;
+        bool operator==(ManagedChallengeMailRequest const&) const=default;
     };
     enum class ManagedChallengeMailSubmission : uint8 { Refused, Pending, Held };
     struct ManagedChallengeMailSubmissionResult
@@ -1570,6 +1571,7 @@ private:
         uint64 operation=0,generation=0;
         uint32 guid=0,account=0;
         ManagedChallengeMailRequest request;
+        std::shared_ptr<Acore::CharacterWriteOrdering::DurableCharacterFence const> fence;
     };
     std::optional<RetainedChallengeRewardCreation> _heldChallengeRewardCreation;
     std::unique_ptr<Item> _heldChallengeRewardCreationItem;

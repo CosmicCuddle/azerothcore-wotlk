@@ -1746,6 +1746,7 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
     auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!owner || !_commissionedChallengeDeathCoverage || _challengeDeathRequestActive ||
+        _challengeRewardCreationActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem ||
         _pendingChallengeHardcoreDeath || !_managedSessionToken || !IsAltProgressionOwnerCallback(player) ||
         player->IsAlive() || player->GetLevel()!=event.deathLevel ||
         !event.activated || event.diedAt<event.activated || event.schema<1 || event.schema>3 ||
@@ -1892,6 +1893,7 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
     auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!owner || !_commissionedChallengeSemiCoverage || _challengeSemiRequestActive ||
+        _challengeRewardCreationActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem ||
         _pendingChallengeSemiPenalty || _pendingChallengeHardcoreDeath || _pendingChallengeRewardBatch ||
         _pendingChallengeRewardMail || _completedChallengeRewardMail ||
         !_managedSessionToken || !IsAltProgressionOwnerCallback(player) ||
@@ -2069,6 +2071,7 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
     auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!owner || !_commissionedChallengeBatchCoverage || _challengeBatchRequestActive ||
+        _challengeRewardCreationActive || _heldChallengeRewardCreation || _heldChallengeRewardCreationItem ||
         _pendingChallengeRewardBatch || _pendingChallengeHardcoreDeath ||
         _pendingChallengeRewardMail || _completedChallengeRewardMail ||
         !_managedSessionToken || !IsAltProgressionOwnerCallback(player) ||
@@ -2235,7 +2238,8 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
     // From here on retain the immutable attempt even if native creation
     // refuses or throws. The exact object is retained before Create.
     _heldChallengeRewardCreation.emplace(RetainedChallengeRewardCreation{
-        operation,generation,fence->key.guid,fence->key.account,request});
+        operation,generation,fence->key.guid,fence->key.account,request,
+        std::make_shared<W::DurableCharacterFence const>(*fence)});
     try
     {
         auto* item=Item::CreateItemInternal(request.entry,request.count,player,false,0,
@@ -2266,6 +2270,16 @@ WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedC
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     auto* originalItem=original.get();
+    if (operation && (!_challengeRewardCreationActive || !_heldChallengeRewardCreation ||
+        _heldChallengeRewardCreation->operation!=operation ||
+        _heldChallengeRewardCreation->generation!=_altOwnerAttachmentGeneration ||
+        _heldChallengeRewardCreation->request!=request ||
+        &_heldChallengeRewardCreationItem!=&original || !_heldChallengeRewardCreation->fence ||
+        !coordinator || !coordinator->MatchesAttachedFence(*_heldChallengeRewardCreation->fence) ||
+        !MatchesManagedCharacterAttachment(*coordinator,*_heldChallengeRewardCreation->fence,player)))
+        return {};
+    if (!operation && (_challengeRewardCreationActive || _heldChallengeRewardCreation ||
+        _heldChallengeRewardCreationItem)) return {};
     if (_challengeRewardRequestActive || _challengeRewardCaptureActive || _pendingChallengeRewardMail ||
         _pendingChallengeRewardItem || _completedChallengeRewardMail || !coverage || !coordinator ||
         !_managedSessionToken || !IsAltProgressionOwnerCallback(player) || !originalItem ||
