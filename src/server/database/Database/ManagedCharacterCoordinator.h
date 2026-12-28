@@ -1975,7 +1975,7 @@ namespace Acore::CharacterWriteOrdering
             struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
             try
             {
-                auto tx=ManagedFullSaveSql::Begin(save,RequiresSharedSaveChecks(*e) || e->finalFullSave,e->finalFullSave);
+                auto tx=ManagedFullSaveSql::Begin(save,RequiresSharedSaveChecks(*e) || e->finalFullSave,e->finalFullSave,RequiresNativeSharedChecks(*e));
                 auto initial=tx->GetSize();
                 if (!append(tx,save.currentPetImage) || tx->GetSize()<=initial)
                 { e->state=State::Blocked; return false; }

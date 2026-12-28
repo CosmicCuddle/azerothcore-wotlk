@@ -73,7 +73,8 @@ CREATE TABLE cosmic_character_full_save (
     -- 1 = ordinary full save, 2 = final logout, captured before serialization.
     save_kind TINYINT UNSIGNED NOT NULL DEFAULT 0,
     has_current_pet TINYINT UNSIGNED NOT NULL DEFAULT 0,
-    inventory_count INT UNSIGNED NOT NULL DEFAULT 0,
+    -- NULL = unknown/uncaptured; only explicit captured zero is empty.
+    inventory_count INT UNSIGNED NULL DEFAULT NULL,
     ok TINYINT UNSIGNED NOT NULL,
     UNIQUE KEY owner_full_save_revision (epoch,prior_revision),
     CONSTRAINT cosmic_full_save_identity FOREIGN KEY (guid,account_id,epoch)

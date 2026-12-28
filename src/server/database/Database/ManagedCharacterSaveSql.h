@@ -216,7 +216,8 @@ namespace Acore::CharacterWriteOrdering
             append("ip_alt_observed_quest",s.questObservation);
             return result;
         }
-        static CharacterDatabaseTransaction Begin(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
+        static CharacterDatabaseTransaction Begin(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false,
+            bool nativeInventory=false)
         {
             if (!Valid(s) || s.currentPetImage || s.currentPetRemovedForLogout)
                 throw std::invalid_argument("invalid managed full save");
@@ -235,10 +236,11 @@ namespace Acore::CharacterWriteOrdering
             // Must immediately follow the CAS. Journal and payload are in
             // one transaction; no success on zero affected ownership rows.
             tx->Append(StringFormat("INSERT INTO cosmic_character_full_save(save_id,guid,account_id,epoch,"
-                "prior_revision,settled_revision,claim_token,before_money,requested_money,boss_observation,quest_observation,save_kind,has_current_pet,ok)"
-                " VALUES ({},{},{},{},{},{},UNHEX('{}'),{},{},{},{},{},{},IF(ROW_COUNT()=1,0,NULL))",
+                "prior_revision,settled_revision,claim_token,before_money,requested_money,boss_observation,quest_observation,save_kind,has_current_pet,inventory_count,ok)"
+                " VALUES ({},{},{},{},{},{},UNHEX('{}'),{},{},{},{},{},{},{},IF(ROW_COUNT()=1,0,NULL))",
                 s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested,
-                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation),finalSave?2:1,s.currentPet?1:0));
+                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation),finalSave?2:1,s.currentPet?1:0,
+                nativeInventory?"NULL":"0"));
             return tx;
         }
         static std::string Offline(ManagedFullSave const& s)

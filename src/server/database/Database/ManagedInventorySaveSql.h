@@ -85,9 +85,9 @@ namespace Acore::CharacterWriteOrdering
                     v.durability,v.played,v.randomProperty,Hex(v.charges),Hex(v.enchantments),Hex(v.text)));
             tx->Append(StringFormat("UPDATE cosmic_character_full_save SET inventory_count={},ok=IF(("
                 "NOT EXISTS (SELECT 1 FROM cosmic_character_full_save_item v WHERE v.save_id={} AND NOT (v.owner={} AND {}"
-                " AND ((v.kind=1 AND ({})) OR (v.kind IN (2,3,4) AND ({}))))"
+                " AND ((v.kind=1 AND ({})) OR (v.kind IN (2,3,4) AND ({})))))"
                 " AND (SELECT COUNT(*) FROM cosmic_character_full_save_item WHERE save_id={})={}),0,NULL)"
-                " WHERE save_id={} AND guid={} AND ok=0 AND inventory_count=0",
+                " WHERE save_id={} AND guid={} AND ok=0 AND inventory_count IS NULL",
                 rows.size(),saveId,owner,ClearOtherStorage(),Absent(),Existing(),saveId,rows.size(),saveId,owner));
             return true;
         }
