@@ -85,6 +85,15 @@ namespace Acore::CharacterWriteOrdering
                     k.guid,k.guid,k.guid);
         }
 
+        static std::string NoForeignItemReferences(uint32 item)
+        {
+            return StringFormat(" AND NOT EXISTS (SELECT 1 FROM mail_items WHERE item_guid={})"
+                " AND NOT EXISTS (SELECT 1 FROM auctionhouse WHERE itemguid={})"
+                " AND NOT EXISTS (SELECT 1 FROM guild_bank_item WHERE item_guid={})"
+                " AND NOT EXISTS (SELECT 1 FROM character_inventory WHERE bag={})",
+                item,item,item,item);
+        }
+
         static std::string OriginalInventory(ManagedChallengeSemiPenalty const& p)
         {
             auto const guid=p.fence.key.guid;
@@ -97,7 +106,7 @@ namespace Acore::CharacterWriteOrdering
                 ++n;
                 guard+=StringFormat(" AND EXISTS (SELECT 1 FROM character_inventory i JOIN item_instance t ON t.guid=i.item"
                     " WHERE i.guid={} AND i.bag=0 AND i.slot={} AND i.item={} AND t.owner_guid={} AND t.itemEntry={} AND t.count={})",
-                    guid,slot,row.item,guid,row.entry,row.count);
+                    guid,slot,row.item,guid,row.entry,row.count)+NoForeignItemReferences(row.item);
             }
             return guard+StringFormat(" AND (SELECT COUNT(*) FROM character_inventory WHERE guid={} AND bag=0 AND slot<19)={}",guid,n);
         }
@@ -175,7 +184,7 @@ namespace Acore::CharacterWriteOrdering
                         " AND NOT EXISTS (SELECT 1 FROM item_refund_instance WHERE item_guid={})"
                         " AND NOT EXISTS (SELECT 1 FROM item_soulbound_trade_data WHERE itemGuid={})"
                         " AND NOT EXISTS (SELECT 1 FROM item_loot_storage WHERE containerGUID={})",
-                        row.item,row.item,row.item,row.item,row.item,row.item);
+                        row.item,row.item,row.item,row.item,row.item,row.item)+NoForeignItemReferences(row.item);
             return guard;
         }
 

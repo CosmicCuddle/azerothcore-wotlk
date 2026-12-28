@@ -3291,6 +3291,9 @@ bool Player::AppendManagedSemiPenaltyEffect(CharacterDatabaseTransaction const& 
             stmt->SetData(0,guid);
             trans->Append(stmt);
         }
+        // Clear any stale stored loot record in the same transaction,
+        // even if the original item template no longer has a loot flag.
+        sLootItemStorage->RemoveStoredLoot(item->GetGUID(),trans);
         // Native SaveToDB(ITEM_REMOVED) appends deletion and destroys
         // this object. No pointer is kept or used afterwards.
         item->SaveToDB(trans);
