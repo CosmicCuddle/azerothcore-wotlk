@@ -1406,7 +1406,7 @@ private:
     // original hook decision, complete producer coverage and stable schema.
     // Never a replacement for a legacy raw commit or mail-send API.
     bool SubmitManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
-        Item& original,bool exclusiveCoverageAndHookVerified);
+        std::unique_ptr<Item>& original,bool exclusiveCoverageAndHookVerified);
     bool BeginManagedChallengeRewardRelease(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
         Item const& original,bool exclusiveCoverageStillVerified);
     bool PublishManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,

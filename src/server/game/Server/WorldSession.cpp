@@ -1594,15 +1594,15 @@ bool WorldSession::HasManagedPersistentAdmissionOwner(Player const* player) cons
 namespace
 {
     bool MatchesOriginalChallengeRewardItem(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& p,
-        Player const& receiver,Item const& item)
+        Player const& receiver,Item const& item,bool allowOriginalQueue=false)
     {
         // Match the identical fields used by Item::BuildItemRow. The
         // existing owner column is low GUID on this non-crossrealm lane.
         if (receiver.GetGUID().GetRawValue()!=p.fence.key.guid ||
             item.GetOwnerGUID()!=receiver.GetGUID() || item.GetGUID().GetCounter()!=p.item ||
             item.GetEntry()!=p.entry || item.GetCount()!=p.count ||
-            item.GetState()!=ITEM_NEW || item.IsInWorld() || item.IsInUpdateQueue() ||
-            item.IsInBag() || item.IsInTrade() || item.IsWrapped() ||
+            item.GetState()!=ITEM_NEW || item.IsInWorld() || (!allowOriginalQueue && item.IsInUpdateQueue()) ||
+            item.IsInBag() || item.IsInTrade() || item.IsWrapped() || item.IsNotEmptyBag() ||
             item.GetGuidValue(ITEM_FIELD_CREATOR).GetCounter()!=p.creator ||
             item.GetGuidValue(ITEM_FIELD_GIFTCREATOR).GetCounter()!=p.giftCreator ||
             item.GetUInt32Value(ITEM_FIELD_DURATION)!=p.duration ||
@@ -1616,6 +1616,28 @@ namespace
         for (uint8 i=0;i<MAX_ITEM_PROTO_SPELLS;++i)
             charges<<item.GetSpellCharges(i)<<' ';
         return charges.str()==p.charges;
+    }
+
+    // Native CreateItem may queue a fresh reward while setting its
+    // random properties/enchantments. Accept only its own exact queue
+    // entry, not another Item with the same GUID or an inconsistent
+    // position. Detach only inside the already-reserved ordered lane.
+    bool ChallengeRewardQueueMatches(Player& receiver,Item const& original)
+    {
+        auto const& queue=receiver.GetItemUpdateQueue();
+        size_t matches=0;
+        for (auto const* item:queue)
+        {
+            if (!item) continue;
+            if (item==&original)
+                ++matches;
+            else if (item->GetGUID()==original.GetGUID())
+                return false;
+        }
+        if (!original.IsInUpdateQueue())
+            return matches==0;
+        auto const pos=original.GetQueuePos();
+        return matches==1 && pos<queue.size() && queue[pos]==&original;
     }
 
     bool ChallengeRewardMailboxVacant(Player& receiver,
@@ -1632,26 +1654,39 @@ namespace
 }
 
 bool WorldSession::SubmitManagedChallengeRewardMail(
-    Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,Item& original,
+    Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,std::unique_ptr<Item>& original,
     bool exclusiveCoverageAndHookVerified)
 {
     namespace W=Acore::CharacterWriteOrdering;
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
-    if (!exclusiveCoverageAndHookVerified || !coordinator ||
+    if (!exclusiveCoverageAndHookVerified || !coordinator || !original ||
         !W::ManagedChallengeRewardMailSql::Valid(plan) ||
         !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
         plan.generation!=_altOwnerAttachmentGeneration ||
-        !MatchesOriginalChallengeRewardItem(plan,*player,original) ||
-        !ChallengeRewardMailboxVacant(*player,plan,original))
+        !MatchesOriginalChallengeRewardItem(plan,*player,*original,true) ||
+        !ChallengeRewardMailboxVacant(*player,plan,*original) ||
+        player->m_itemUpdateQueueBlocked || !ChallengeRewardQueueMatches(*player,*original))
         return false;
     W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
     // No hooks run here. Their exact original outcome must be reviewed
-    // upstream before this call; caller retains the detached item.
-    MailDraft draft("Challenge milestone reward","Your earned challenge reward.");
-    draft.AddItem(&original);
+    // upstream before this call. The caller retains unique ownership
+    // even on refusal; never delete a still-queued item or fall back to
+    // ordinary SaveToDB. No queue mutation before lane reservation.
     return coordinator->SubmitChallengeRewardMail(plan,session,[&](CharacterDatabaseTransaction const& tx)
     {
+        if (!MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
+            !MatchesOriginalChallengeRewardItem(plan,*player,*original,true) ||
+            !ChallengeRewardMailboxVacant(*player,plan,*original) ||
+            player->m_itemUpdateQueueBlocked || !ChallengeRewardQueueMatches(*player,*original))
+            return false;
+        if (original->IsInUpdateQueue())
+            original->RemoveFromUpdateQueueOf(player);
+        if (!MatchesOriginalChallengeRewardItem(plan,*player,*original) ||
+            !ChallengeRewardQueueMatches(*player,*original))
+            return false;
+        MailDraft draft("Challenge milestone reward","Your earned challenge reward.");
+        draft.AddItem(original.get());
         return draft.AppendManagedChallengeRewardRows(tx,player->GetGUID(),plan.item,
             plan.entry,plan.count,plan.mail,plan.delivered,plan.expires);
     });
@@ -1667,7 +1702,8 @@ bool WorldSession::BeginManagedChallengeRewardRelease(
     if (!exclusiveCoverageStillVerified || !coordinator ||
         !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
         !MatchesOriginalChallengeRewardItem(plan,*player,original) ||
-        !ChallengeRewardMailboxVacant(*player,plan,original))
+        !ChallengeRewardMailboxVacant(*player,plan,original) ||
+        !ChallengeRewardQueueMatches(*player,original))
         return false;
     W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
     auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
@@ -1696,7 +1732,8 @@ bool WorldSession::PublishManagedChallengeRewardMail(
     if (!exclusiveCoverageStillVerified || !original ||
         plan.expires<=static_cast<uint64>(GameTime::GetGameTime().count()) ||
         !MatchesOriginalChallengeRewardItem(plan,*player,*original) ||
-        !ChallengeRewardMailboxVacant(*player,plan,*original))
+        !ChallengeRewardMailboxVacant(*player,plan,*original) ||
+        !ChallengeRewardQueueMatches(*player,*original))
     {
         coordinator->BlockChallengeRewardRelease(plan,session);
         return false;
