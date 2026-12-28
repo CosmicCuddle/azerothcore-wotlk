@@ -295,14 +295,93 @@ namespace Acore::CharacterWriteOrdering
             return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(s,sharedRepairFixture,finalSave)));
         }
 
+        // Stopped-realm recovery is deliberately restricted to explicit
+        // final, non-pet receipts. A former ordinary save, a missing
+        // receipt, or a pet image that exists only in lost memory cannot
+        // be reconstructed from the current database and called final.
+        static std::string StoppedFinalRecoveryGuard(ManagedFullSave const& s)
+        {
+            if (!CompletePayload(s,true) || s.currentPet)
+                throw std::invalid_argument("unsupported stopped final save");
+            auto const& f=s.fence;
+            auto const& k=f.key;
+            // Require all outstanding module intents to be resolved
+            // independently. No recovery authority is inferred from a
+            // missing active slot or from the offline flag alone.
+            return StringFormat(
+                "NOT EXISTS (SELECT 1 FROM cosmic_character_owner_release WHERE epoch={})"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_owner_epoch WHERE guid={} AND epoch>{})"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE epoch={} AND settled_revision>{})"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_money_save WHERE epoch={} AND settled_revision>={})"
+                " AND NOT EXISTS (SELECT 1 FROM cosmic_character_reference_change WHERE epoch={} AND settled_revision>={})"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_allocation_intent WHERE state NOT IN (1,2) OR state IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM ip_alt_settlement_intent WHERE state NOT IN (1,2) OR state IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending)"
+                " AND NOT EXISTS (SELECT 1 FROM naxx_challenge_semi_pending_item)",
+                f.epoch,k.guid,f.epoch,f.epoch,f.revision+1,f.epoch,f.revision+1,f.epoch,f.revision+1);
+        }
+
+        // Read-only inspection of an operator-specified original identity.
+        // No guessing the latest save, synthesizing an image or replaying
+        // the original mutation. Caller must independently stop all realm
+        // and external writers; this reader grants no execution authority.
+        static std::optional<ManagedFullSave> ReadStoppedFinalSave(
+            DurableCharacterFence const& original,uint64 saveId)
+        {
+            if (!ManagedCharacterSaveSql::Valid({original,saveId,0,0}) ||
+                !ManagedCharacterAdmissionSql::HasColdStartSchema())
+                return std::nullopt;
+            auto const& k=original.key;
+            auto row=CharacterDatabase.Query(
+                "SELECT before_money,requested_money,COALESCE(boss_observation,''),COALESCE(quest_observation,'')"
+                " FROM cosmic_character_full_save WHERE save_id={} AND guid={} AND account_id={}"
+                " AND epoch={} AND prior_revision={} AND settled_revision={} AND claim_token=UNHEX('{}')"
+                " AND save_kind=2 AND has_current_pet=0 AND ok=1",
+                saveId,k.guid,k.account,original.epoch,original.revision,original.revision+1,k.token);
+            if (!row || row->GetRowCount()!=1 || row->GetFieldCount()!=4) return std::nullopt;
+            auto* fields=row->Fetch();
+            for (unsigned i=0;i<4;++i) if (fields[i].IsNull()) return std::nullopt;
+            ManagedFullSave s{original,saveId,fields[0].Get<uint32>(),fields[1].Get<uint32>(),
+                fields[2].Get<std::string>(),fields[3].Get<std::string>()};
+            if (!CompletePayload(s,true)) return std::nullopt;
+            auto proof=CharacterDatabase.Query("SELECT IF(({} AND {}),1,0)",
+                Proof(s,true,true),StoppedFinalRecoveryGuard(s));
+            if (!proof || proof->GetRowCount()!=1 || proof->GetFieldCount()!=1 ||
+                proof->Fetch()[0].IsNull() || proof->Fetch()[0].Get<uint32>()!=1)
+                return std::nullopt;
+            return s;
+        }
+
+        struct StoppedFinalDisposition
+        {
+            std::string precondition;
+            CharacterDatabaseTransaction transaction;
+            std::string proof;
+        };
+
+        // Build-only, reviewable candidate. No runtime caller or executor.
+        // Exact original receipt is re-read, not supplied as arbitrary SQL.
+        // The eventual executor must enforce external stopped-realm
+        // exclusivity and one attempt with positive postcondition.
+        static std::optional<StoppedFinalDisposition> BuildStoppedFinalDisposition(
+            DurableCharacterFence const& original,uint64 saveId)
+        {
+            auto saved=ReadStoppedFinalSave(original,saveId);
+            if (!saved) return std::nullopt;
+            return StoppedFinalDisposition{
+                Proof(*saved,true,true)+" AND "+StoppedFinalRecoveryGuard(*saved),
+                BuildFinalRetirement(*saved,true),
+                FinalRetirementProof(*saved)};
+        }
+
     private:
         friend class ManagedCharacterCoordinator;
         // Caller owns the closing lease and exact original final receipt.
         // No self-select of the DELETE target, and no inference from an
         // offline flag alone. Require both module holds to remain clear.
-        static CharacterDatabaseTransaction BuildFinalRetirement(ManagedFullSave const& s)
+        static CharacterDatabaseTransaction BuildFinalRetirement(ManagedFullSave const& s,bool stoppedRecovery=false)
         {
-            if (!CompletePayload(s,true)) throw std::invalid_argument("invalid final retirement");
+            if (!CompletePayload(s,true) || (stoppedRecovery && s.currentPet)) throw std::invalid_argument("invalid final retirement");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             auto next=ManagedCharacterSaveSql::SettledFence(money);
             auto const& k=next.key;
@@ -312,7 +391,8 @@ namespace Acore::CharacterWriteOrdering
                 " AND e.guid={} AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {} AND {} AND {} AND {}",
                 k.guid,k.account,next.epoch,next.revision,next.epoch,k.guid,k.account,k.token,
                 Receipt(s,true),ManagedCharacterSaveSql::ClearSaveHolds(money,true),
-                ManagedCharacterSaveSql::ExactMoney(money,s.requested),ObservationRows(s)+PetRows(s),Offline(s)));
+                ManagedCharacterSaveSql::ExactMoney(money,s.requested),ObservationRows(s)+PetRows(s),
+                Offline(s)+(stoppedRecovery?" AND "+StoppedFinalRecoveryGuard(s):std::string{})));
             tx->Append(StringFormat("INSERT INTO cosmic_character_owner_release(epoch,guid,account_id,final_revision)"
                 " VALUES ({},{},{},IF(ROW_COUNT()=1,{},NULL))",
                 next.epoch,k.guid,k.account,next.revision));

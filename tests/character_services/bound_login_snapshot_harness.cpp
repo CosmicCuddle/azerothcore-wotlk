@@ -1248,6 +1248,11 @@ static bool CoordinatorPurchase(bool commit)
         !c.ConfirmFinalFullSaveDetached(*final,op+3000,detached,true) ||
         c.Status(guid)!=C::State::Closing || c.BeginMoneySave(key,op+5000)) return false;
     auto settled=*final; ++settled.revision;
+    // The exact saved final receipt is not an ordinary receipt, even
+    // with identical owner, balance and offline state. Recovery guard
+    // construction is tested here without applying a recovery mutation.
+    if (ManagedFullSaveSql::Receipt(saved,true)==ManagedFullSaveSql::Receipt(saved,false) ||
+        ManagedFullSaveSql::StoppedFinalRecoveryGuard(saved).empty()) return false;
     if (!c.Leases().HasCommittedFinalSave({guid,1,settled.epoch},settled.revision) ||
         c.BeginFinalFullSaveRetirement(*final,op+3000,op+4000,detached,true) ||
         c.BeginFinalFullSaveRetirement(settled,op+3001,op+4000,detached,true) ||
