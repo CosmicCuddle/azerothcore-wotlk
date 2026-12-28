@@ -1864,7 +1864,7 @@ bool WorldSession::MatchesManagedChallengeSemiPreimage(
         player->GetLevel()!=plan.request.deathLevel || player->GetMoney()!=plan.request.money ||
         player->GetTradeData() || player->m_itemUpdateQueueBlocked)
         return false;
-    if (!coverage(player,plan.request) || _commissionedChallengeSemiCoverage!=coverage ||
+    if (!coverage(player,plan.request,false) || _commissionedChallengeSemiCoverage!=coverage ||
         !MatchesManagedCharacterAttachment(*owner,plan.fence,player) ||
         _altOwnerAttachmentGeneration!=plan.generation || player->IsAlive() ||
         player->GetLevel()!=plan.request.deathLevel || player->GetMoney()!=plan.request.money ||
@@ -1938,6 +1938,111 @@ WorldSession::ManagedChallengeSemiIntentResult WorldSession::InspectManagedChall
         default:
             return Result::Held;
     }
+}
+
+bool WorldSession::MatchesManagedChallengeSemiPostimage(
+    Acore::CharacterWriteOrdering::ManagedChallengeSemiPenalty const& plan,bool checkCoverage)
+{
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto const coverage=_commissionedChallengeSemiCoverage;
+    if (!coverage || !owner || !MatchesManagedCharacterAttachment(*owner,plan.fence,player) ||
+        _altOwnerAttachmentGeneration!=plan.generation || player->IsAlive() ||
+        player->GetLevel()!=plan.request.deathLevel || player->GetMoney()!=0 ||
+        player->GetTradeData() || player->m_itemUpdateQueueBlocked)
+        return false;
+    if (checkCoverage && (!coverage(player,plan.request,true) ||
+        _commissionedChallengeSemiCoverage!=coverage ||
+        !MatchesManagedCharacterAttachment(*owner,plan.fence,player) ||
+        _altOwnerAttachmentGeneration!=plan.generation || player->IsAlive() ||
+        player->GetLevel()!=plan.request.deathLevel || player->GetMoney()!=0 ||
+        player->GetTradeData() || player->m_itemUpdateQueueBlocked)) return false;
+    for (uint8 slot=0;slot<EQUIPMENT_SLOT_END;++slot)
+        if (player->GetItemByPos(INVENTORY_SLOT_BAG_0,slot)) return false;
+    for (auto const& row:plan.request.worn)
+        if (row.item)
+        {
+            if (player->GetItemByGuid(ObjectGuid::Create<HighGuid::Item>(row.item))) return false;
+            for (auto const* item:player->m_itemUpdateQueue)
+                if (item && item->GetGUID().GetCounter()==row.item) return false;
+        }
+    return true;
+}
+
+// One fixed continuation for the original acknowledged creature-death
+// event. No raw module SQL, no public destruction callback, no retry
+// after an uncertain effect or a consumed native object.
+WorldSession::ManagedChallengeSemiPenaltyResult WorldSession::AdvanceManagedChallengeSemiPenalty(uint64 operation)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Result=ManagedChallengeSemiPenaltyResult;
+    using State=W::ManagedCharacterCoordinator::State;
+    auto const plan=_pendingChallengeSemiPenalty;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!operation || !plan || plan->operation!=operation) return Result::Unknown;
+    if (!owner || !_commissionedChallengeSemiCoverage || _challengeSemiRequestActive ||
+        !MatchesManagedCharacterAttachment(*owner,plan->fence,player) ||
+        plan->generation!=_altOwnerAttachmentGeneration) return Result::Held;
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    _challengeSemiRequestActive=true;
+    struct Reset { bool& active; ~Reset(){active=false;} } reset{_challengeSemiRequestActive};
+    auto const state=owner->Status(plan->fence.key.guid).value_or(State::Blocked);
+    switch (state)
+    {
+        case State::ChallengeSemiIntentSaving:
+        case State::ChallengeSemiIntentProof:
+        case State::ChallengeSemiEffectSaving:
+        case State::ChallengeSemiEffectProof:
+        case State::ChallengeSemiEffectReleaseProof:
+            return Result::Pending;
+        case State::ChallengeSemiIntentHeld:
+        {
+            if (!MatchesManagedChallengeSemiPreimage(*plan) || _pendingChallengeSemiPenalty!=plan ||
+                !owner->MatchesChallengeSemiIntentHeld(*plan,session))
+            { owner->BlockChallengeSemiPenalty(*plan,session); return Result::Held; }
+            // Native player mutation only inside the already continued
+            // original ticket. Complete producer coverage must stay held.
+            return owner->SubmitChallengeSemiEffect(*plan,session,
+                [this,player,plan](CharacterDatabaseTransaction const& tx)
+                {
+                    if (GetPlayer()!=player || _pendingChallengeSemiPenalty!=plan ||
+                        !MatchesManagedChallengeSemiPreimage(*plan)) return false;
+                    return player->AppendManagedSemiPenaltyEffect(tx,plan->request) &&
+                        GetPlayer()==player && _pendingChallengeSemiPenalty==plan &&
+                        MatchesManagedChallengeSemiPostimage(*plan,true);
+                })?Result::Pending:Result::Held;
+        }
+        case State::ChallengeSemiEffectHeld:
+        case State::ChallengeSemiEffectReleaseReady:
+            break;
+        default:
+            return Result::Held;
+    }
+    if (!owner->MatchesChallengeSemiEffectHeld(*plan,session,state) ||
+        !MatchesManagedChallengeSemiPostimage(*plan,true) || _pendingChallengeSemiPenalty!=plan)
+    { owner->BlockChallengeSemiPenalty(*plan,session); return Result::Held; }
+    if (state==State::ChallengeSemiEffectHeld)
+    {
+        auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+        if (!stamp) return Result::Pending;
+        return owner->BeginChallengeSemiEffectRelease(*plan,session,*stamp)?Result::Pending:Result::Held;
+    }
+    auto stamp=owner->ReadChallengeSemiEffectReleaseStamp(*plan,session);
+    if (!stamp) return Result::Held;
+    bool changed=false;
+    auto gate=CharacterDatabase.TryAcquireRepairReleasePoolGate(*stamp,changed);
+    if (!gate.owns_lock())
+    {
+        if (changed) owner->BlockChallengeSemiPenalty(*plan,session);
+        return changed?Result::Held:Result::Pending;
+    }
+    // No module coverage callback or SQL under the pool gate.
+    if (_pendingChallengeSemiPenalty!=plan || !MatchesManagedChallengeSemiPostimage(*plan,false))
+    { owner->BlockChallengeSemiPenalty(*plan,session); return Result::Held; }
+    if (!owner->CompleteChallengeSemiEffectRelease(*plan,session)) return Result::Held;
+    _pendingChallengeSemiPenalty.reset();
+    return Result::Verified;
 }
 
 bool WorldSession::MatchesManagedChallengeBatchCoverage(

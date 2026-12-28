@@ -1349,6 +1349,11 @@ public:                                                 // opcodes handlers
     [[nodiscard]] ManagedChallengeMailSubmissionResult RequestManagedChallengeSemiIntent(
         Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const& request);
     [[nodiscard]] ManagedChallengeSemiIntentResult InspectManagedChallengeSemiIntent(uint64 operation);
+    // Same original operation. Only Verified permits the caller to
+    // consume the event. Never call ordinary inventory/gold save as fallback.
+#define COSMIC_MANAGED_CHALLENGE_SEMI_EFFECT_API_VERSION 1
+    enum class ManagedChallengeSemiPenaltyResult : uint8 { Unknown, Pending, Held, Verified };
+    [[nodiscard]] ManagedChallengeSemiPenaltyResult AdvanceManagedChallengeSemiPenalty(uint64 operation);
     // Experimental managed admission, not called by normal login yet.
     bool BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
@@ -1530,8 +1535,11 @@ private:
         Acore::CharacterWriteOrdering::ChallengeRewardRequest const&,bool reconciled) noexcept;
     ChallengeBatchCoverageCheck _commissionedChallengeBatchCoverage=nullptr;
     bool _challengeBatchRequestActive=false;
+    // effectApplied=false verifies original event and producers;
+    // true verifies actual local postimage/reconciliation and the same
+    // coverage. No database I/O or native mutation inside this check.
     using ChallengeSemiCoverageCheck=bool (*)(Player const*,
-        Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const&) noexcept;
+        Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const&,bool effectApplied) noexcept;
     // Separate native event and complete producer coverage, not enabled
     // by any of the existing reward callbacks or a module-supplied flag.
     ChallengeSemiCoverageCheck _commissionedChallengeSemiCoverage=nullptr;
@@ -1539,6 +1547,8 @@ private:
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeSemiPenalty const> _pendingChallengeSemiPenalty;
     bool MatchesManagedChallengeSemiPreimage(
         Acore::CharacterWriteOrdering::ManagedChallengeSemiPenalty const& plan);
+    bool MatchesManagedChallengeSemiPostimage(
+        Acore::CharacterWriteOrdering::ManagedChallengeSemiPenalty const& plan,bool checkCoverage);
     std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeRewardBatch const> _pendingChallengeRewardBatch;
     bool MatchesManagedChallengeBatchCoverage(
         Acore::CharacterWriteOrdering::ManagedChallengeRewardBatch const& plan,bool reconciled);

@@ -80,6 +80,7 @@
 //  there is probably some underlying problem with imports which should properly addressed
 //  see: https://github.com/azerothcore/azerothcore-wotlk/issues/9766
 #include "GridNotifiersImpl.h"
+#include <algorithm>
 
 /*********************************************************/
 /***                    STORAGE SYSTEM                 ***/
