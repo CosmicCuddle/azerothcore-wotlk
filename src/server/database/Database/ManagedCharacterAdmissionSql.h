@@ -116,12 +116,12 @@ namespace Acore::CharacterWriteOrdering
                 " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_owner_release' AND BINARY COLUMN_NAME IN ('epoch','guid','account_id','final_revision'))"
                 " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_money_save' AND BINARY COLUMN_NAME='save_id')"
                 " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_money_save_check' AND BINARY COLUMN_NAME IN ('save_id','ok'))"
-                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_full_save' AND BINARY COLUMN_NAME='ok')"
+                " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_full_save' AND BINARY COLUMN_NAME IN ('ok','save_kind','has_current_pet'))"
                 " OR (BINARY TABLE_NAME=BINARY 'cosmic_character_reference_change' AND BINARY COLUMN_NAME='ok')"
                 " OR (BINARY TABLE_NAME=BINARY 'ip_alt_active_operation' AND BINARY COLUMN_NAME='buyer_guid')"
                 " OR (BINARY TABLE_NAME=BINARY 'ip_alt_allocation_intent' AND BINARY COLUMN_NAME='state')"
                 " OR (BINARY TABLE_NAME=BINARY 'ip_alt_settlement_intent' AND BINARY COLUMN_NAME='state')"
-                " OR (BINARY TABLE_NAME=BINARY 'naxx_challenge_payment_attempt' AND BINARY COLUMN_NAME IN ('resolution','open_guid'))))=23,1,0)");
+                " OR (BINARY TABLE_NAME=BINARY 'naxx_challenge_payment_attempt' AND BINARY COLUMN_NAME IN ('resolution','open_guid'))))=25,1,0)");
             return row && row->GetRowCount()==1 && row->GetFieldCount()==1 &&
                 !row->Fetch()[0].IsNull() && row->Fetch()[0].Get<uint32>()==1;
         }

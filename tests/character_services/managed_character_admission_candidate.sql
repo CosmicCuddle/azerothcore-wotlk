@@ -69,11 +69,16 @@ CREATE TABLE cosmic_character_full_save (
     requested_money INT UNSIGNED NOT NULL,
     boss_observation VARBINARY(220) NULL,
     quest_observation VARBINARY(220) NULL,
+    -- 0 = unclassified historical evidence, never eligible for final recovery.
+    -- 1 = ordinary full save, 2 = final logout, captured before serialization.
+    save_kind TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    has_current_pet TINYINT UNSIGNED NOT NULL DEFAULT 0,
     ok TINYINT UNSIGNED NOT NULL,
     UNIQUE KEY owner_full_save_revision (epoch,prior_revision),
     CONSTRAINT cosmic_full_save_identity FOREIGN KEY (guid,account_id,epoch)
         REFERENCES cosmic_character_owner_epoch(guid,account_id,epoch),
-    CHECK (save_id>0 AND prior_revision>0 AND settled_revision=prior_revision+1 AND ok IN (0,1))
+    CHECK (save_id>0 AND prior_revision>0 AND settled_revision=prior_revision+1 AND ok IN (0,1)
+        AND save_kind IN (0,1,2) AND has_current_pet IN (0,1))
 ) ENGINE=InnoDB;
 
 -- Disposable-only journal for free automatic/unlink changes. No gold,

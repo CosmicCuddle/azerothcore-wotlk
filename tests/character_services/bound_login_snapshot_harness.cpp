@@ -1239,6 +1239,7 @@ static bool CoordinatorPurchase(bool commit)
             return true;
         }) || !wait(C::State::FullSaveReady) ||
         !Predicate(ManagedFullSaveSql::Proof(saved,false,true)) ||
+        Predicate(ManagedFullSaveSql::Receipt(saved,false)) ||
         c.ConfirmFullSave(*final,op+3000,result.money,true)) return false;
     auto detached=attached; ++detached.generation;
     if (c.ConfirmFinalFullSaveDetached(*final,op+3000,attached,true) ||

@@ -215,7 +215,7 @@ namespace Acore::CharacterWriteOrdering
             append("ip_alt_observed_quest",s.questObservation);
             return result;
         }
-        static CharacterDatabaseTransaction Begin(ManagedFullSave const& s,bool sharedRepairFixture=false)
+        static CharacterDatabaseTransaction Begin(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
         {
             if (!Valid(s) || s.currentPetImage || s.currentPetRemovedForLogout)
                 throw std::invalid_argument("invalid managed full save");
@@ -234,10 +234,10 @@ namespace Acore::CharacterWriteOrdering
             // Must immediately follow the CAS. Journal and payload are in
             // one transaction; no success on zero affected ownership rows.
             tx->Append(StringFormat("INSERT INTO cosmic_character_full_save(save_id,guid,account_id,epoch,"
-                "prior_revision,settled_revision,claim_token,before_money,requested_money,boss_observation,quest_observation,ok)"
-                " VALUES ({},{},{},{},{},{},UNHEX('{}'),{},{},{},{},IF(ROW_COUNT()=1,0,NULL))",
+                "prior_revision,settled_revision,claim_token,before_money,requested_money,boss_observation,quest_observation,save_kind,has_current_pet,ok)"
+                " VALUES ({},{},{},{},{},{},UNHEX('{}'),{},{},{},{},{},{},IF(ROW_COUNT()=1,0,NULL))",
                 s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested,
-                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation)));
+                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation),finalSave?2:1,s.currentPet?1:0));
             return tx;
         }
         static std::string Offline(ManagedFullSave const& s)
@@ -264,28 +264,29 @@ namespace Acore::CharacterWriteOrdering
             append("ip_alt_observed_boss",s.bossObservation);
             append("ip_alt_observed_quest",s.questObservation);
             // NULL forces rollback if owner, purchase slot, gold or supplied evidence differs.
-            tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND ok=0",
+            tx->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),1,NULL) WHERE save_id={} AND save_kind={} AND has_current_pet={} AND ok=0",
                 ManagedCharacterAdmissionSql::Current(next)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave || bool(s.currentPet))+" AND "+
                     ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+PetRows(s)+
-                    (finalSave?" AND "+Offline(s):std::string{}),s.saveId));
+                    (finalSave?" AND "+Offline(s):std::string{}),s.saveId,finalSave?2:1,s.currentPet?1:0));
         }
-        static std::string Receipt(ManagedFullSave const& s)
+        static std::string Receipt(ManagedFullSave const& s,bool finalSave=false)
         {
-            if (!CompletePayload(s,s.currentPetRemovedForLogout))
+            if (!CompletePayload(s,finalSave))
                 throw std::invalid_argument("invalid full save receipt");
             auto const& f=s.fence;
             auto const& k=f.key;
             return StringFormat("EXISTS (SELECT 1 FROM cosmic_character_full_save WHERE save_id={} AND guid={} AND account_id={}"
                 " AND epoch={} AND prior_revision={} AND settled_revision={} AND claim_token=UNHEX('{}')"
-                " AND before_money={} AND requested_money={} AND boss_observation <=> {} AND quest_observation <=> {} AND ok=1)",
+                " AND before_money={} AND requested_money={} AND boss_observation <=> {} AND quest_observation <=> {}"
+                " AND save_kind={} AND has_current_pet={} AND ok=1)",
                 s.saveId,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,s.before,s.requested,
-                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation));
+                ObservationLiteral(s.bossObservation),ObservationLiteral(s.questObservation),finalSave?2:1,s.currentPet?1:0);
         }
         static std::string Proof(ManagedFullSave const& s,bool sharedRepairFixture=false,bool finalSave=false)
         {
             if (!CompletePayload(s,finalSave)) throw std::invalid_argument("invalid full save proof");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
-            return Receipt(s)+" AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
+            return Receipt(s,finalSave)+" AND "+ManagedCharacterAdmissionSql::Current(ManagedCharacterSaveSql::SettledFence(money))+
                 " AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,sharedRepairFixture || finalSave || bool(s.currentPet))+" AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+
                 " AND "+ObservationRows(s)+PetRows(s)+(finalSave?" AND "+Offline(s):std::string{});
         }
@@ -310,7 +311,7 @@ namespace Acore::CharacterWriteOrdering
                 " AND epoch={} AND revision={} AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={}"
                 " AND e.guid={} AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {} AND {} AND {} AND {}",
                 k.guid,k.account,next.epoch,next.revision,next.epoch,k.guid,k.account,k.token,
-                Receipt(s),ManagedCharacterSaveSql::ClearSaveHolds(money,true),
+                Receipt(s,true),ManagedCharacterSaveSql::ClearSaveHolds(money,true),
                 ManagedCharacterSaveSql::ExactMoney(money,s.requested),ObservationRows(s)+PetRows(s),Offline(s)));
             tx->Append(StringFormat("INSERT INTO cosmic_character_owner_release(epoch,guid,account_id,final_revision)"
                 " VALUES ({},{},{},IF(ROW_COUNT()=1,{},NULL))",
@@ -324,7 +325,7 @@ namespace Acore::CharacterWriteOrdering
             if (!CompletePayload(s,true)) throw std::invalid_argument("invalid final retirement proof");
             ManagedMoneySave money{s.fence,s.saveId,s.before,s.requested};
             return ManagedCharacterAdmissionSql::Retired(ManagedCharacterSaveSql::SettledFence(money))+
-                " AND "+Receipt(s)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,true)+
+                " AND "+Receipt(s,true)+" AND "+ManagedCharacterSaveSql::ClearSaveHolds(money,true)+
                 " AND "+ManagedCharacterSaveSql::ExactMoney(money,s.requested)+" AND "+ObservationRows(s)+PetRows(s)+" AND "+Offline(s);
         }
     };
