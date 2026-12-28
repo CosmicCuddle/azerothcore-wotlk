@@ -1600,6 +1600,9 @@ void WorldSession::SetPlayer(Player* player)
         // against a replacement Player or infer completion from detachment.
         _pendingChallengeRewardCoverage=nullptr;
         _commissionedChallengeRewardCoverage=nullptr;
+        _commissionedChallengeDeathCoverage=nullptr;
+        // Retain original death plan on detachment; never replay it for
+        // a replacement attachment or infer no effect from a disconnect.
         _completedChallengeRewardMail.reset(); // never deliver a result to a replacement attachment
         // The coordinator retains the durable operation for recovery.
         // Never treat a detached session as successful delivery.
@@ -1710,6 +1713,141 @@ namespace
                 if (attachment.item_guid==p.item) return false;
         return true;
     }
+}
+
+bool WorldSession::MatchesManagedChallengeDeathCoverage(
+    Acore::CharacterWriteOrdering::ManagedChallengeHardcoreDeath const& plan,bool reconciled)
+{
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    auto const coverage=_commissionedChallengeDeathCoverage;
+    if (!coverage || !owner || !MatchesManagedCharacterAttachment(*owner,plan.fence,player) ||
+        _altOwnerAttachmentGeneration!=plan.generation || player->IsAlive() ||
+        player->GetLevel()!=plan.deathLevel) return false;
+    ManagedChallengeHardcoreDeathRequest event{plan.activated,plan.diedAt,plan.schema,plan.handler,
+        plan.xpBits,plan.disableLevel,plan.itemRewardAmount,plan.deathLevel};
+    if (!coverage(player,event,reconciled) || _commissionedChallengeDeathCoverage!=coverage ||
+        !MatchesManagedCharacterAttachment(*owner,plan.fence,player) ||
+        _altOwnerAttachmentGeneration!=plan.generation || player->IsAlive() ||
+        player->GetLevel()!=plan.deathLevel) return false;
+    // Stable legacy slots: Hardcore remains enabled, death marker is set.
+    // The commissioned module additionally verifies the full original run.
+    return !reconciled || (player->PeekPlayerSetting("mod-challenge-modes",0).value==1 &&
+        player->PeekPlayerSetting("mod-challenge-modes",8).value==1);
+}
+
+WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedChallengeHardcoreDeath(
+    ManagedChallengeHardcoreDeathRequest const& event)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Submission=ManagedChallengeMailSubmission;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!owner || !_commissionedChallengeDeathCoverage || _challengeDeathRequestActive ||
+        _pendingChallengeHardcoreDeath || !_managedSessionToken || !IsAltProgressionOwnerCallback(player) ||
+        player->IsAlive() || player->GetLevel()!=event.deathLevel ||
+        !event.activated || event.diedAt<event.activated || event.schema<1 || event.schema>3 ||
+        event.handler!=1 || !event.deathLevel || event.deathLevel>255)
+        return {};
+    auto const now=GameTime::GetGameTime().count();
+    if (now<=0 || event.diedAt>static_cast<uint64>(now)) return {};
+    _challengeDeathRequestActive=true;
+    struct Reset { bool& active; ~Reset(){active=false;} } reset{_challengeDeathRequestActive};
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto fence=owner->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),session);
+    if (!fence) return {};
+    W::ManagedChallengeHardcoreDeath plan{*fence,0,session.generation,event.activated,event.diedAt,
+        event.schema,event.handler,event.xpBits,event.disableLevel,event.itemRewardAmount,event.deathLevel};
+    if (!MatchesManagedChallengeDeathCoverage(plan,false) || !owner->MatchesAttachedFence(*fence)) return {};
+    auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+    if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull())
+        return {};
+    plan.operation=ids->Fetch()[0].Get<uint64>();
+    if (!W::ManagedChallengeHardcoreDeathSql::Valid(plan) ||
+        !MatchesManagedChallengeDeathCoverage(plan,false) || !owner->MatchesAttachedFence(*fence)) return {};
+    // Retain exact event even on conservative submission refusal. Never
+    // tell the caller to replay or fall back to the legacy death writer.
+    _pendingChallengeHardcoreDeath=std::make_shared<W::ManagedChallengeHardcoreDeath const>(plan);
+    return {owner->SubmitChallengeHardcoreDeath(plan,session)?Submission::Pending:Submission::Held,plan.operation};
+}
+
+WorldSession::ManagedChallengeDeathResult WorldSession::InspectManagedChallengeHardcoreDeath(uint64 operation)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Result=ManagedChallengeDeathResult;
+    using State=W::ManagedCharacterCoordinator::State;
+    auto const plan=_pendingChallengeHardcoreDeath;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    if (!operation || !plan || plan->operation!=operation) return Result::Unknown;
+    if (!owner || !MatchesManagedCharacterAttachment(*owner,plan->fence,GetPlayer()) ||
+        plan->generation!=_altOwnerAttachmentGeneration || !_commissionedChallengeDeathCoverage)
+        return Result::Held;
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    auto state=owner->Status(plan->fence.key.guid).value_or(State::Blocked);
+    switch (state)
+    {
+        case State::ChallengeHardcoreDeathSaving:
+        case State::ChallengeHardcoreDeathProof:
+        case State::ChallengeHardcoreDeathReleaseProof:
+            return Result::Pending;
+        case State::ChallengeHardcoreDeathHeld:
+        case State::ChallengeHardcoreDeathReleaseReady:
+            return owner->MatchesChallengeHardcoreDeathHeld(*plan,session,state)?
+                Result::NeedsReconciliation:Result::Held;
+        default:
+            return Result::Held;
+    }
+}
+
+WorldSession::ManagedChallengeDeathResult WorldSession::ConfirmManagedChallengeHardcoreDeath(uint64 operation)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Result=ManagedChallengeDeathResult;
+    using State=W::ManagedCharacterCoordinator::State;
+    if (_challengeDeathRequestActive) return Result::Held;
+    auto const status=InspectManagedChallengeHardcoreDeath(operation);
+    if (status!=Result::NeedsReconciliation) return status;
+    auto const plan=_pendingChallengeHardcoreDeath;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    _challengeDeathRequestActive=true;
+    struct Reset { bool& active; ~Reset(){active=false;} } reset{_challengeDeathRequestActive};
+    // Coverage verifies module cache and event before taking the pool
+    // gate. Never call module hooks or SQL with that gate locked.
+    if (!MatchesManagedChallengeDeathCoverage(*plan,true) || _pendingChallengeHardcoreDeath!=plan)
+    {
+        owner->BlockChallengeHardcoreDeath(*plan,session);
+        return Result::Held;
+    }
+    auto state=owner->Status(plan->fence.key.guid);
+    if (state==State::ChallengeHardcoreDeathHeld)
+    {
+        auto stamp=CharacterDatabase.TryObserveRepairReleasePoolIdle();
+        if (!stamp) return Result::Pending;
+        return owner->BeginChallengeHardcoreDeathRelease(*plan,session,*stamp)?
+            Result::Pending:Result::Held;
+    }
+    auto stamp=owner->ReadChallengeHardcoreDeathReleaseStamp(*plan,session);
+    if (!stamp) return Result::Held;
+    bool changed=false;
+    auto gate=CharacterDatabase.TryAcquireRepairReleasePoolGate(*stamp,changed);
+    if (!gate.owns_lock())
+    {
+        if (changed) owner->BlockChallengeHardcoreDeath(*plan,session);
+        return changed?Result::Held:Result::Pending;
+    }
+    if (_pendingChallengeHardcoreDeath!=plan || !MatchesManagedCharacterAttachment(*owner,plan->fence,player) ||
+        player->IsAlive() || player->GetLevel()!=plan->deathLevel ||
+        player->PeekPlayerSetting("mod-challenge-modes",0).value!=1 ||
+        player->PeekPlayerSetting("mod-challenge-modes",8).value!=1)
+    {
+        owner->BlockChallengeHardcoreDeath(*plan,session);
+        return Result::Held;
+    }
+    if (!owner->CompleteChallengeHardcoreDeathRelease(*plan,session)) return Result::Held;
+    _pendingChallengeHardcoreDeath.reset();
+    return Result::Verified;
 }
 
 WorldSession::ManagedChallengeMailSubmissionResult WorldSession::RequestManagedChallengeRewardMail(

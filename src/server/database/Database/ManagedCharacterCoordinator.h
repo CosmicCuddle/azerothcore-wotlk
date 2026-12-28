@@ -1923,10 +1923,16 @@ namespace Acore::CharacterWriteOrdering
             if (!e || !RequiresNativeSharedChecks(*e) || !ManagedChallengeHardcoreDeathSql::Valid(plan) ||
                 plan.generation!=session.generation || !MatchesSessionAttachment(plan.fence,session) ||
                 !MatchesAttachedFence(plan.fence)) return false;
-            auto held=BeginMoneySave(plan.fence.key,plan.operation,true);
+            auto held=BeginMoneySave(plan.fence.key,plan.operation);
             if (!held) return false;
-            if (!e->savePermit || !SameFence(*held,plan.fence))
-            { e->state=State::Blocked; return false; }
+            if (!e->savePermit || !SameFence(*held,plan.fence) ||
+                !MatchesMoneySavePreparation(plan.fence,plan.operation))
+            {
+                if (e->savePermit) _dispatcher.AbandonPreparation(*e->savePermit);
+                e->savePermit.reset();
+                e->state=State::Blocked;
+                return false;
+            }
             auto permit=*e->savePermit;
             e->savePermit.reset();
             e->challengeHardcoreDeath=std::move(plan);

@@ -49,7 +49,8 @@
 #include <utility>
 
 namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableClaimKey; struct DurableCharacterFence; struct ManagedReferenceChange; struct ManagedRepairFixture;
-    struct FrozenRepairQuoteFixture; struct ManagedChallengeRewardMail; class RepairProducerInterruptionSignal;
+    struct FrozenRepairQuoteFixture; struct ManagedChallengeRewardMail; struct ManagedChallengeHardcoreDeath;
+    class RepairProducerInterruptionSignal;
     struct ManagedCurrentPetSaveIdentity; struct ManagedCurrentPetSaveImage; }
 
 class Creature;
@@ -1312,6 +1313,22 @@ public:                                                 // opcodes handlers
     };
     [[nodiscard]] ManagedChallengeMailSubmissionResult RequestManagedChallengeRewardMail(
         ManagedChallengeMailRequest request,std::unique_ptr<Item>& original);
+
+    // Immutable original OnPlayerJustDied event, delivered by a reviewed
+    // owner continuation. Never reconstruct from a later login or level.
+#define COSMIC_MANAGED_CHALLENGE_HARDCORE_DEATH_API_VERSION 1
+    struct ManagedChallengeHardcoreDeathRequest
+    {
+        uint64 activated=0,diedAt=0;
+        uint32 schema=0,handler=0,xpBits=0,disableLevel=0,itemRewardAmount=0,deathLevel=0;
+    };
+    enum class ManagedChallengeDeathResult : uint8 { Unknown, Pending, Held, NeedsReconciliation, Verified };
+    [[nodiscard]] ManagedChallengeMailSubmissionResult RequestManagedChallengeHardcoreDeath(
+        ManagedChallengeHardcoreDeathRequest const& event);
+    [[nodiscard]] ManagedChallengeDeathResult InspectManagedChallengeHardcoreDeath(uint64 operation);
+    // After module verifies its entire original run/postimage and
+    // reconciles its local cache/mirror. Pending is not success.
+    [[nodiscard]] ManagedChallengeDeathResult ConfirmManagedChallengeHardcoreDeath(uint64 operation);
     // Experimental managed admission, not called by normal login yet.
     bool BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
@@ -1481,6 +1498,15 @@ private:
     // producer and hook coverage. No module setter or reference-coverage
     // inheritance. Uncommissioned sessions always refuse.
     ChallengeRewardCoverageCheck _commissionedChallengeRewardCoverage=nullptr;
+    // Separate commissioning: exact original death-event evidence and
+    // complete relevant writer coverage, plus actual cache recovery when
+    // reconciled=true. No public setter or inherited mail authority.
+    using ChallengeDeathCoverageCheck=bool (*)(Player const*,ManagedChallengeHardcoreDeathRequest const&,bool reconciled) noexcept;
+    ChallengeDeathCoverageCheck _commissionedChallengeDeathCoverage=nullptr;
+    bool _challengeDeathRequestActive=false;
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeHardcoreDeath const> _pendingChallengeHardcoreDeath;
+    bool MatchesManagedChallengeDeathCoverage(
+        Acore::CharacterWriteOrdering::ManagedChallengeHardcoreDeath const& plan,bool reconciled);
     bool _challengeRewardRequestActive=false;
     bool SubmitManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
         std::unique_ptr<Item>& original,ChallengeRewardCoverageCheck coverage);
