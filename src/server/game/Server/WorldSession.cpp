@@ -1688,6 +1688,7 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
     // No queue mutation before lane reservation.
     bool const submitted=coordinator->SubmitChallengeRewardMail(*retained,session,[&](CharacterDatabaseTransaction const& tx)
     {
+        auto const& captured=*retained;
         // The coordinator deliberately refuses reentrant lookups while
         // staging. Its retained lane/fence is checked before _pumping;
         // recheck only local owner context here, never reenter FindKey.
@@ -1695,18 +1696,18 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
             !IsAltProgressionOwnerCallback(player) ||
             !_managedSessionToken || _managedSessionToken!=session.token ||
             _altOwnerAttachmentGeneration!=session.generation ||
-            !MatchesOriginalChallengeRewardItem(plan,*player,*original,true) ||
-            !ChallengeRewardMailboxVacant(*player,plan,*original) ||
+            !MatchesOriginalChallengeRewardItem(captured,*player,*original,true) ||
+            !ChallengeRewardMailboxVacant(*player,captured,*original) ||
             player->m_itemUpdateQueueBlocked || !ChallengeRewardQueueMatches(*player,*original))
             return false;
         if (original->IsInUpdateQueue())
             original->RemoveFromUpdateQueueOf(player);
-        if (!MatchesOriginalChallengeRewardItem(plan,*player,*original) ||
+        if (!MatchesOriginalChallengeRewardItem(captured,*player,*original) ||
             !ChallengeRewardQueueMatches(*player,*original))
             return false;
         MailDraft draft("Challenge milestone reward","Your earned challenge reward.");
         draft.AddItem(original.get());
-        if (!draft.CheckManagedChallengeRewardHook(player,*original,plan.delivered,plan.expires))
+        if (!draft.CheckManagedChallengeRewardHook(player,*original,captured.delivered,captured.expires))
             return false;
         // Hooks may change the item, attachment or local queue. Verify
         // the original immutable plan again before appending any mail
@@ -1715,12 +1716,15 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
             !IsAltProgressionOwnerCallback(player) ||
             _managedSessionToken!=session.token ||
             _altOwnerAttachmentGeneration!=session.generation ||
-            !MatchesOriginalChallengeRewardItem(plan,*player,*original) ||
-            !ChallengeRewardMailboxVacant(*player,plan,*original) ||
+            !MatchesOriginalChallengeRewardItem(captured,*player,*original) ||
+            !ChallengeRewardMailboxVacant(*player,captured,*original) ||
             !ChallengeRewardQueueMatches(*player,*original))
             return false;
-        return draft.AppendManagedChallengeRewardRows(tx,player->GetGUID(),plan.item,
-            plan.entry,plan.count,plan.mail,plan.delivered,plan.expires);
+        if (!coverage(player) || !IsAltProgressionOwnerCallback(player) ||
+            _managedSessionToken!=session.token || _altOwnerAttachmentGeneration!=session.generation)
+            return false;
+        return draft.AppendManagedChallengeRewardRows(tx,player->GetGUID(),captured.item,
+            captured.entry,captured.count,captured.mail,captured.delivered,captured.expires);
     });
     if (!submitted)
         return false;
