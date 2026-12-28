@@ -154,7 +154,7 @@ private:
     uint32 ResolveExpirationDelay(MailSender const& sender, uint32 custom_expiration) const;
     // Existing native hook, invoked once under the reserved managed lane.
     // Only the unchanged fixed reward is supported by this candidate.
-    bool CheckManagedChallengeRewardHook(Player* receiver, time_t deliverTime, time_t expireTime);
+    bool CheckManagedChallengeRewardHook(Player* receiver, Item const& original, time_t deliverTime, time_t expireTime);
     bool AppendManagedChallengeRewardRows(CharacterDatabaseTransaction const& trans, ObjectGuid receiver,
         ObjectGuid::LowType itemGuid, uint32 entry, uint32 count, uint32 mailId,
         time_t deliverTime, time_t expireTime) const;

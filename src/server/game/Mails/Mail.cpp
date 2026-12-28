@@ -267,9 +267,13 @@ uint32 MailDraft::ResolveExpirationDelay(MailSender const& sender, uint32 custom
     return expire_delay;
 }
 
-bool MailDraft::CheckManagedChallengeRewardHook(Player* receiver, time_t deliverTime, time_t expireTime)
+bool MailDraft::CheckManagedChallengeRewardHook(Player* receiver, Item const& original, time_t deliverTime, time_t expireTime)
 {
-    if (!receiver || deliverTime<=0 || expireTime<=deliverTime)
+    auto sameAttachment=[&]()
+    {
+        return m_items.size()==1 && m_items.begin()->second==&original;
+    };
+    if (!receiver || deliverTime<=0 || expireTime<=deliverTime || !sameAttachment())
         return false;
     MailReceiver const target(receiver);
     MailSender const sender(uint32(34337));
@@ -280,7 +284,7 @@ bool MailDraft::CheckManagedChallengeRewardHook(Player* receiver, time_t deliver
     // Do not execute the legacy deletion path or commit the claim
     // without its original mail. Modified delivery policies require
     // a reviewed typed plan; never silently discard a hook's change.
-    if (!sendMail || deleteItems || checked!=MAIL_CHECK_MASK_COPIED || delay || customExpiration)
+    if (!sendMail || deleteItems || checked!=MAIL_CHECK_MASK_COPIED || delay || customExpiration || !sameAttachment())
         return false;
     auto const now=GameTime::GetGameTime().count();
     auto const lifetime=ResolveExpirationDelay(sender,0);

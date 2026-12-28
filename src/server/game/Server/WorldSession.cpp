@@ -1694,7 +1694,7 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
             return false;
         MailDraft draft("Challenge milestone reward","Your earned challenge reward.");
         draft.AddItem(original.get());
-        if (!draft.CheckManagedChallengeRewardHook(player,plan.delivered,plan.expires))
+        if (!draft.CheckManagedChallengeRewardHook(player,*original,plan.delivered,plan.expires))
             return false;
         // Hooks may change the item, attachment or local queue. Verify
         // the original immutable plan again before appending any mail
