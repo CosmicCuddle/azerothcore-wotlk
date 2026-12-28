@@ -1104,7 +1104,7 @@ class Player : public Unit, public GridObject<Player>
 {
     // First member: keep ownership through the destructor's save hooks
     // and other member destruction, not merely while a session is attached.
-    std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _characterWriteLease;
+    std::shared_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _characterWriteLease;
     friend class WorldSession;
     friend class Item;
     Acore::CharacterWriteOrdering::RepairProducerActivityObservation _repairProducerActivity;

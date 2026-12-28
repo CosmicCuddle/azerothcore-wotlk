@@ -2095,7 +2095,8 @@ bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering:
         !exclusiveDrainVerified || !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false) ||
         !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration) ||
         GetPlayer() || PlayerLoading() || IsHeadless() || IsKicked() || IsSocketClosed() ||
-        !holder || key.account!=GetAccountId() || holder->GetAccountId()!=key.account ||
+        !holder || holder->_requiresWriteLease || holder->_writeLease ||
+        key.account!=GetAccountId() || holder->GetAccountId()!=key.account ||
         !holder->GetGuid().IsPlayer() || holder->GetGuid()!=ObjectGuid::Create<HighGuid::Player>(key.guid) ||
         !CharacterDatabase.HasSingleAsyncConnection() || sToCloud9Sidecar->ClusterModeEnabled() ||
         sToCloud9Sidecar->IsCrossrealm() || GetSecurity()!=SEC_PLAYER ||
@@ -2106,9 +2107,19 @@ bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering:
         ObjectAccessor::FindConnectedPlayer(holder->GetGuid()))
         return false;
     if (!_managedSessionToken) _managedSessionToken=std::make_shared<W::ManagedSessionToken const>();
+    // Acquire once through the existing process-local load boundary.
+    // A retained purchase or other owner refuses admission; do not
+    // acquire a successor or release a purchase as a side effect.
+    auto originalLoad=std::shared_ptr<W::CharacterLoadLease>(W::CharacterLoadLease::Acquire(key.guid));
+    if (!originalLoad) return false;
     if (!_loginSubmissionOwner.Begin(holder->_submission,W::LoginReadMode::ExperimentalSnapshot)) return false;
-    if (!coordinator.BeginNativeSharedAdmission(key,operation,holder,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
+    holder->_writeLease=originalLoad;
+    holder->_requiresWriteLease=true;
+    if (!coordinator.BeginNativeSharedAdmission(key,operation,holder,true,
+        W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration},originalLoad))
     {
+        holder->_requiresWriteLease=false;
+        holder->_writeLease.reset();
         _loginSubmissionOwner.Cancel();
         return false;
     }
@@ -2154,7 +2165,8 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
     auto snapshot=coordinator.TakeReadySnapshot(key,original);
     if (!snapshot) return false; // not ready, wrong identity or already consumed
     auto holder=std::dynamic_pointer_cast<LoginQueryHolder>(snapshot);
-    if (!holder || holder->GetAccountId()!=key.account || holder->GetGuid()!=guid)
+    if (!holder || holder->GetAccountId()!=key.account || holder->GetGuid()!=guid ||
+        !holder->_requiresWriteLease || !coordinator.MatchesNativeLoadLease(key,holder->_writeLease))
         return refuseBeforeHydration();
     // The normal handler consumes the exact previously bound holder. Its
     // initialization side effects MUST be covered before calling this.
@@ -2176,7 +2188,8 @@ bool WorldSession::CompleteManagedCharacterAdmission(Acore::CharacterWriteOrderi
     }
     auto* player=GetPlayer();
     if (!player || player->GetSession()!=this || player->GetGUID()!=guid ||
-        PlayerLoading() || IsKicked() || IsSocketClosed() || !player->HasPaidExpansionSnapshotLoad())
+        PlayerLoading() || IsKicked() || IsSocketClosed() || !player->HasPaidExpansionSnapshotLoad() ||
+        !coordinator.MatchesNativeLoadLease(key,player->_characterWriteLease))
         return refuseAfterHydration();
     if (!coordinator.ConfirmAttachment(key,true,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
         return refuseAfterHydration();
@@ -2200,6 +2213,7 @@ bool WorldSession::MatchesManagedCharacterAttachment(Acore::CharacterWriteOrderi
 {
     return sWorldSessionMgr->GetManagedCharacterCoordinator()==&coordinator &&
         _managedSessionToken && IsAltProgressionOwnerCallback(player) &&
+        player && coordinator.MatchesNativeLoadLease(fence.key,player->_characterWriteLease) &&
         coordinator.MatchesSessionAttachment(fence,{_managedSessionToken,_altOwnerAttachmentGeneration});
 }
 
@@ -3373,7 +3387,8 @@ bool WorldSession::SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering:
         player->IsBeingTeleportedNear() || !coordinator->MatchesAttachedFence(fence))
         return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
-    if (!coordinator->MatchesSessionAttachment(fence,attachment)) return false;
+    if (!coordinator->MatchesSessionAttachment(fence,attachment) ||
+        !coordinator->MatchesNativeLoadLease(fence.key,player->_characterWriteLease)) return false;
 
     std::optional<W::ManagedCurrentPetSaveIdentity> originalPet;
     ObjectGuid originalGuid=ObjectGuid::Empty;

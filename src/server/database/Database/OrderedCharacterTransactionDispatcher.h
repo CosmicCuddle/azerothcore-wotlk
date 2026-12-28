@@ -937,6 +937,9 @@ namespace Acore::CharacterWriteOrdering
                 }
                 if (claim.refused)
                 {
+                    // The original claim refusal never submitted SQL.
+                    // Discard its refusal future as in the legacy route.
+                    entry->future={};
                     HoldForRecovery(permit.ticket,*entry,Observation::NeverSubmitted);
                     return false;
                 }

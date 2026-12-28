@@ -19,6 +19,7 @@
 #include "RepairNoDebitTerminalFixtureSql.h"
 #include "BoundLoginSnapshot.h"
 #include "ManagedSessionAttachment.h"
+#include "CharacterLoadLease.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 
 class WorldSession;
@@ -267,7 +268,8 @@ namespace Acore::CharacterWriteOrdering
                     { return m.before.guid==f.key.guid || m.after.guid==f.key.guid; }))
                     return false;
                 auto* entry=FindKey(f.key);
-                if (!entry || f.revision==std::numeric_limits<uint64>::max()) return false;
+                if (!entry || f.revision==std::numeric_limits<uint64>::max() ||
+                    (RequiresNativeSharedChecks(*entry) && owners.size()!=1)) return false;
                 keys.push_back(f.key.guid);
                 leases.emplace_back(Identity(f),f.revision);
                 entries.push_back(entry);
@@ -325,7 +327,7 @@ namespace Acore::CharacterWriteOrdering
             {
                 auto tx=RepairProducerUpdateFixtureSql::Build(*e->producerUpdate);
                 e->savePermit.reset();
-                if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                if (SubmitOrdered(*e,permit,std::move(tx)))
                 { e->state=State::RepairProducerSaving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(permit); e->savePermit.reset(); }
@@ -397,7 +399,11 @@ namespace Acore::CharacterWriteOrdering
         std::optional<DurableCharacterFence> BeginPurchase(DurableClaimKey const& key,uint64 operation)
         {
             auto* e=FindKey(key);
-            if (!e || e->state!=State::Attached || !e->fence || !operation) return std::nullopt;
+            // The existing generic SQL-builder fixture is not authority
+            // to publish arbitrary module SQL under a native load token.
+            // A reviewed typed native purchase must converge separately.
+            if (!e || RequiresNativeSharedChecks(*e) || e->state!=State::Attached || !e->fence || !operation)
+                return std::nullopt;
             auto id=Identity(*e->fence);
             if (!_leases.MayAdmitOrdinaryWork(id,e->fence->revision)) return std::nullopt;
             auto permit=_dispatcher.TryReservePurchasePreparation({key.guid},operation);
@@ -492,7 +498,7 @@ namespace Acore::CharacterWriteOrdering
             e->save=std::move(save);
             auto permit=*e->savePermit;
             e->savePermit.reset();
-            if (!_dispatcher.SubmitPrepared(permit,std::move(tx)))
+            if (!SubmitOrdered(*e,permit,std::move(tx)))
             { e->state=State::Blocked; return false; }
             e->state=State::Saving;
             return true;
@@ -554,7 +560,7 @@ namespace Acore::CharacterWriteOrdering
                     ManagedRepairFixtureSql::Build(plan);
                 e->repairFixture=std::move(plan);
                 e->savePermit.reset();
-                if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                if (SubmitOrdered(*e,permit,std::move(tx)))
                 { e->state=e->durableRepairIntent?State::RepairIntentReserving:State::RepairFixtureSaving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(permit); e->savePermit.reset(); }
@@ -590,7 +596,7 @@ namespace Acore::CharacterWriteOrdering
                 auto tx=GeneratedRepairReservationFixtureSql::Build(plan);
                 e->repairFixture=std::move(plan);
                 e->savePermit.reset();
-                if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                if (SubmitOrdered(*e,permit,std::move(tx)))
                 { e->state=State::GeneratedRepairReserving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(permit); e->savePermit.reset(); }
@@ -747,7 +753,7 @@ namespace Acore::CharacterWriteOrdering
                 e->repairFixture=plan;
                 e->frozenRepairQuote=std::move(quote);
                 e->savePermit.reset();
-                if (_dispatcher.SubmitPreparedFrozenRepair(permit,std::move(tx),*e->repairInterruption,
+                if (SubmitOrderedFrozenRepair(*e,permit,std::move(tx),*e->repairInterruption,
                         session.generation,expectedIdlePublication))
                 { e->state=State::FrozenRepairReserving; return true; }
             }
@@ -811,7 +817,7 @@ namespace Acore::CharacterWriteOrdering
             try
             {
                 auto tx=FrozenRepairQuoteFixtureSql::BuildEffect(*e->frozenRepairQuote,attempt);
-                if (_dispatcher.SubmitPreparedFrozenRepair(*permit,std::move(tx),*e->repairInterruption,
+                if (SubmitOrderedFrozenRepair(*e,*permit,std::move(tx),*e->repairInterruption,
                         session.generation,expectedIdlePublication))
                 { e->state=State::FrozenRepairEffectSaving; return true; }
             }
@@ -854,7 +860,7 @@ namespace Acore::CharacterWriteOrdering
             try
             {
                 auto tx=RepairNoDebitFenceFixtureSql::Build(*e->frozenRepairQuote,attempt,operation);
-                if (_dispatcher.SubmitPrepared(*permit,std::move(tx),expectedIdlePublication))
+                if (SubmitOrdered(*e,*permit,std::move(tx),expectedIdlePublication))
                 { e->state=State::RepairNoDebitFenceSaving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(*permit); }
@@ -993,7 +999,7 @@ namespace Acore::CharacterWriteOrdering
             try
             {
                 auto tx=RepairNoDebitTerminalFixtureSql::Build(quote,attempt,operation,resolvedAt);
-                if (_dispatcher.SubmitPrepared(*permit,std::move(tx),expectedIdlePublication))
+                if (SubmitOrdered(*e,*permit,std::move(tx),expectedIdlePublication))
                 { e->state=State::RepairNoDebitTerminalSaving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(*permit); }
@@ -1194,7 +1200,7 @@ namespace Acore::CharacterWriteOrdering
                 e->saveDelivery.reset();
                 e->purchaseProofResult.reset();
                 e->state=State::Blocked;
-                if (!_dispatcher.SubmitPrepared(*permit,std::move(tx),expectedIdlePublication)) return false;
+                if (!SubmitOrdered(*e,*permit,std::move(tx),expectedIdlePublication)) return false;
                 e->state=State::RepairEvidenceSaving;
                 return true;
             }
@@ -1336,7 +1342,7 @@ namespace Acore::CharacterWriteOrdering
                 e->purchaseProofResult.reset();
                 e->repairResolvedAt=resolvedAt;
                 e->state=State::Blocked;
-                if (!_dispatcher.SubmitPrepared(*permit,std::move(tx),expectedIdlePublication)) return false;
+                if (!SubmitOrdered(*e,*permit,std::move(tx),expectedIdlePublication)) return false;
                 e->state=State::RepairTerminalSaving;
                 return true;
             }
@@ -1382,7 +1388,7 @@ namespace Acore::CharacterWriteOrdering
             try
             {
                 auto tx=ManagedRepairFixtureSql::Build(*e->repairFixture,true);
-                if (_dispatcher.SubmitPrepared(*permit,std::move(tx)))
+                if (SubmitOrdered(*e,*permit,std::move(tx)))
                 { e->state=State::RepairFixtureSaving; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(*permit); }
@@ -1511,7 +1517,7 @@ namespace Acore::CharacterWriteOrdering
             auto permit=*e->savePermit;
             e->savePermit.reset();
             e->reference=std::move(plan);
-            if (!_dispatcher.SubmitPrepared(permit,std::move(tx)))
+            if (!SubmitOrdered(*e,permit,std::move(tx)))
             { e->state=State::Blocked; return false; }
             e->state=State::ReferenceSaving;
             return true;
@@ -1618,7 +1624,7 @@ namespace Acore::CharacterWriteOrdering
             auto permit=_dispatcher.TryReservePreparation({settled.key.guid},operation);
             if (!permit) return false;
             e->ticket=permit->ticket;
-            if (!_dispatcher.SubmitPrepared(*permit,std::move(tx)))
+            if (!SubmitOrdered(*e,*permit,std::move(tx)))
             { e->state=State::Blocked; return false; }
             e->state=State::Retiring;
             return true;
@@ -1637,7 +1643,7 @@ namespace Acore::CharacterWriteOrdering
             e->ticket=permit->ticket;
             if (!_leases.BeginClose(Identity(*e->fence)))
             { _dispatcher.AbandonPreparation(*permit); e->state=State::Blocked; return false; }
-            if (!_dispatcher.SubmitPrepared(*permit,std::move(tx)))
+            if (!SubmitOrdered(*e,*permit,std::move(tx)))
             { e->state=State::Blocked; return false; }
             e->state=State::Retiring;
             return true;
@@ -1661,16 +1667,28 @@ namespace Acore::CharacterWriteOrdering
         // state, before claiming and again after the bound snapshot.
         // Only the original native session may enter this route.
         bool BeginNativeSharedAdmission(DurableClaimKey key,uint64 operation,Holder holder,
-            bool exclusiveDrainVerified,ManagedSessionAttachment const& session)
+            bool exclusiveDrainVerified,ManagedSessionAttachment const& session,
+            std::shared_ptr<CharacterLoadLease> originalLoad)
         {
             return BeginAdmissionInternal(std::move(key),operation,std::move(holder),exclusiveDrainVerified,
-                session,false,true);
+                session,false,true,std::move(originalLoad));
+        }
+
+        bool MatchesNativeLoadLease(DurableClaimKey const& key,std::shared_ptr<CharacterLoadLease> const& original)
+        {
+            auto* e=FindKey(key);
+            return e && RequiresNativeSharedChecks(*e) && original &&
+                e->nativeLoadLease==original && original->Token().guid==key.guid &&
+                original->Token().epoch;
         }
 
         bool BeginAdmissionInternal(DurableClaimKey key,uint64 operation,Holder holder,bool exclusiveDrainVerified,
-            std::optional<ManagedSessionAttachment> session,bool sharedAdmissionFixture,bool nativeShared)
+            std::optional<ManagedSessionAttachment> session,bool sharedAdmissionFixture,bool nativeShared,
+            std::shared_ptr<CharacterLoadLease> originalLoad={})
         {
-            if ((nativeShared && (!session || sharedAdmissionFixture)) ||
+            if (nativeShared!=bool(originalLoad) ||
+                (nativeShared && (!session || sharedAdmissionFixture || originalLoad->Token().guid!=key.guid ||
+                    !originalLoad->Token().epoch)) ||
                 !OnOwner() || _pumping || !exclusiveDrainVerified || !holder ||
                 !ManagedCharacterAdmissionSql::Valid(key) || !operation ||
                 _entries.size()>=_limit || _entries.count(key.guid) ||
@@ -1694,6 +1712,7 @@ namespace Acore::CharacterWriteOrdering
             e.session=std::move(session);
             e.sharedAdmissionFixture=sharedAdmissionFixture;
             e.sharedAdmissionChecks=sharedChecks;
+            e.nativeLoadLease=std::move(originalLoad);
             auto permit=_dispatcher.TryReserveAdmissionPreparation(guid,operation);
             if (!permit) { _entries.erase(it); return false; }
             e.ticket=permit->ticket;
@@ -1715,7 +1734,7 @@ namespace Acore::CharacterWriteOrdering
             e.state=State::Claim;
             // Retain the entry on submission failure; caller must not
             // interpret false as permission to fall back to legacy login.
-            if (!_dispatcher.SubmitPrepared(*permit,std::move(tx))) e.state=State::Blocked;
+            if (!SubmitOrdered(e,*permit,std::move(tx))) e.state=State::Blocked;
             return true;
         }
 
@@ -1847,7 +1866,7 @@ namespace Acore::CharacterWriteOrdering
                 e->fullSave=std::move(save);
                 auto permit=*e->savePermit;
                 e->savePermit.reset();
-                if (!_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                if (!SubmitOrdered(*e,permit,std::move(tx)))
                 { e->state=State::Blocked; return false; }
                 e->state=State::FullSaving;
                 return true;
@@ -1927,7 +1946,7 @@ namespace Acore::CharacterWriteOrdering
                 if (!stageOriginalMail(tx) || tx->GetSize()!=initial+3)
                 { _dispatcher.AbandonPreparation(permit); e->state=State::Blocked; return false; }
                 ManagedChallengeRewardMailSql::Finish(tx,*e->challengeRewardMail);
-                if (!_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                if (!SubmitOrdered(*e,permit,std::move(tx)))
                 { e->state=State::Blocked; return false; }
                 e->state=State::ChallengeRewardMailSaving;
                 return true;
@@ -2020,6 +2039,10 @@ namespace Acore::CharacterWriteOrdering
             // service execution/release authorised by this mode.
             bool sharedAdmissionFixture=false;
             bool sharedAdmissionChecks=false; // fixture OR actual native shared claim
+            // Retain the exact process-local load lease through durable
+            // retirement, even after the original Player is destroyed.
+            // No separate acquisition or successor token for a save.
+            std::shared_ptr<CharacterLoadLease> nativeLoadLease;
             std::optional<PreparationPermit> admissionPermit;
             std::shared_ptr<std::optional<bool>> sharedClaimReadbackDone;
             std::optional<PreparationPermit> purchasePermit;
@@ -2063,6 +2086,35 @@ namespace Acore::CharacterWriteOrdering
         static bool RequiresSharedSaveChecks(Entry const& e)
         {
             return e.sharedSaveFixture || RequiresNativeSharedChecks(e);
+        }
+
+        bool SubmitOrdered(Entry const& e,PreparationPermit const& permit,CharacterDatabaseTransaction tx,
+            std::optional<uint64> idle=std::nullopt)
+        {
+            if (!RequiresNativeSharedChecks(e))
+                return _dispatcher.SubmitPrepared(permit,std::move(tx),idle);
+            if (!e.nativeLoadLease || e.nativeLoadLease->Token().guid!=e.key.guid ||
+                !e.nativeLoadLease->Token().epoch || e.ticket!=permit.ticket)
+            {
+                _dispatcher.AbandonPreparation(permit);
+                return false;
+            }
+            return _dispatcher.SubmitPreparedInternal(permit,std::move(tx),idle,e.nativeLoadLease->Token());
+        }
+
+        bool SubmitOrderedFrozenRepair(Entry const& e,PreparationPermit const& permit,CharacterDatabaseTransaction tx,
+            RepairPublicationInterruption& interruption,uint64 generation,std::optional<uint64> idle)
+        {
+            if (!RequiresNativeSharedChecks(e))
+                return _dispatcher.SubmitPreparedFrozenRepair(permit,std::move(tx),interruption,generation,idle);
+            if (!e.nativeLoadLease || e.nativeLoadLease->Token().guid!=e.key.guid ||
+                !e.nativeLoadLease->Token().epoch || e.ticket!=permit.ticket)
+            {
+                _dispatcher.AbandonPreparation(permit);
+                return false;
+            }
+            return _dispatcher.SubmitPreparedFrozenRepair(permit,std::move(tx),interruption,generation,idle,
+                e.nativeLoadLease->Token());
         }
 
         static SessionIdentity Identity(DurableCharacterFence const& f) { return {f.key.guid,f.key.account,f.epoch}; }
@@ -2142,7 +2194,7 @@ namespace Acore::CharacterWriteOrdering
             {
                 auto tx=build();
                 e.purchasePermit.reset();
-                if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                if (SubmitOrdered(e,permit,std::move(tx)))
                 { e.state=State::PurchaseWaiting; return true; }
             }
             catch (...) { _dispatcher.AbandonPreparation(permit); e.purchasePermit.reset(); }
@@ -2251,7 +2303,7 @@ namespace Acore::CharacterWriteOrdering
                     try
                     {
                         auto tx=A::BuildClaim(e.key,true);
-                        if (_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                        if (SubmitOrdered(e,permit,std::move(tx)))
                         { e.state=State::Claim; return; }
                     }
                     catch (...) { _dispatcher.AbandonPreparation(permit); }

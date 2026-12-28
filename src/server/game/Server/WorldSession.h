@@ -324,7 +324,9 @@ private:
     Acore::CharacterWriteOrdering::LoginSubmission _submission;
     // The callback consumes this only after the exact submission binds.
     // A cancelled/dropped holder keeps ownership until worker destruction.
-    mutable std::unique_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _writeLease;
+    // Legacy delivery still moves its only reference. Native managed
+    // admission retains the same lease in its durable coordinator.
+    mutable std::shared_ptr<Acore::CharacterWriteOrdering::CharacterLoadLease> _writeLease;
     bool _requiresWriteLease=false;
     uint32 _accountId;
     ObjectGuid _guid;

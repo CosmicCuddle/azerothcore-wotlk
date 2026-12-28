@@ -1039,8 +1039,9 @@ void WorldSession::HandlePlayerLoginFromDBInternal(LoginQueryHolder const& holde
         return;
     }
     Player* pCurrChar = new Player(this);
-    // Transfer only from this consumed, verified holder. Failed loading
-    // deletes the Player, and the lease retires with its lifetime.
+    // Transfer only from this consumed, verified holder. Ordinary
+    // loading retires its sole reference with the Player. Managed native
+    // admission also retains the same lease through verified retirement.
     pCurrChar->_characterWriteLease=std::move(holder._writeLease);
     // for send server info and strings (config)
     ChatHandler chH = ChatHandler(pCurrChar->GetSession());
