@@ -7300,7 +7300,7 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         return FullSavePreparation::UncoveredPetSaveRefused;
     auto matchesOriginalPet=[&]()
     {
-        auto const* pet=GetPet();
+        auto* pet=GetPet(); // GetCharmInfo() has no const overload in this Core.
         if (!originalPet) return pet==nullptr;
         return pet && pet->GetGUID()==originalPetGuid && pet->GetOwner()==this &&
             pet->GetOwnerGUID()==GetGUID() && pet->GetEntry()==originalPet->entry &&
