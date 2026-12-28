@@ -855,6 +855,16 @@ void WorldSession::HandlePlayerLoginOpcode(WorldPacket& recvData)
     if (!holder->Initialize())
         return;
 
+    // Once the native coordinator is commissioned, normal login uses
+    // its exact staged holder. Missing coverage refuses, never silently
+    // submits the old unrestricted login query.
+    if (sWorldSessionMgr->GetManagedCharacterCoordinator())
+    {
+        if (!StageManagedNativeAdmission(holder))
+            SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+        return;
+    }
+
     m_playerLoading = true;
     auto* callback = TryQueueCharacterLoginQuery(holder);
     if (!callback)

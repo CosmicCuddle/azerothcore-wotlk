@@ -193,7 +193,8 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
         // A retained native final-save operation cannot fall into the
         // ordinary disconnect/replacement/delete path. Only the exact
         // verified retirement may release this retention.
-        if (pSession->RetainManagedFinalLogoutForManager())
+        if (pSession->RetainManagedFinalLogoutForManager() ||
+            pSession->RetainManagedNativeLifecycleForManager())
             continue;
         WorldSessionFilter updater(pSession);
 
@@ -232,6 +233,9 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
 
         if (!pSession->UpdateFromWorldManager(diff, updater))
         {
+            // A socket may close in this update, including during native
+            // hydration. Never delete the original retained owner.
+            if (pSession->RetainManagedNativeLifecycleForManager()) continue;
             Seconds const now = GameTime::GetGameTime();
 
             if (pSession->IsAffectedByCAIS())
@@ -257,7 +261,8 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
         next = itr;
         ++next;
         WorldSession* pSession = itr->second;
-        if (pSession->RetainManagedFinalLogoutForManager())
+        if (pSession->RetainManagedFinalLogoutForManager() ||
+            pSession->RetainManagedNativeLifecycleForManager(true))
             continue;
         // A session with a logout already running leaves when that countdown ends, so closing the client early
         // with EXIT NOW doesn't shorten it. A client crash (or sudden ALT+F4) waits out the full interval so a
@@ -400,7 +405,8 @@ void WorldSessionMgr::AddSession_(WorldSession* session)
 
     // Do not replace a connected controlled-relog session while its
     // final save is pending. This save-only lane does not charge gold.
-    if (auto* existing=FindSession(session->GetAccountId()); existing && existing->HasControlledRelogSavePending())
+    if (auto* existing=FindSession(session->GetAccountId()); existing &&
+        (existing->HasControlledRelogSavePending() || existing->HasManagedNativeLifecycle()))
     {
         session->KickPlayer("Controlled character relog save pending");
         delete session;

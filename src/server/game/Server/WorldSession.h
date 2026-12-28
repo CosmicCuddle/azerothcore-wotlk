@@ -1508,6 +1508,17 @@ private:
     bool RetireManagedNativeFinalLogout(uint64 retirementId,bool allLaterWritersDrained);
     bool CompleteManagedNativeFinalRetirement();
     bool RetainManagedFinalLogoutForManager();
+    enum class ManagedNativeAdmissionPhase : uint8 { None, Staged, Claiming, Attached, Held };
+    ManagedNativeAdmissionPhase _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::None;
+    std::shared_ptr<LoginQueryHolder> _managedNativeAdmissionHolder;
+    std::shared_ptr<Acore::CharacterWriteOrdering::DurableClaimKey const> _managedNativeAdmissionKey;
+    std::atomic<bool> _managedNativeLifecycleRetained{false};
+    bool _managedNativeLogoutRequested=false;
+    bool HasManagedNativeLifecycle() const { return _managedNativeLifecycleRetained.load(); }
+    bool StageManagedNativeAdmission(std::shared_ptr<LoginQueryHolder> holder);
+    void PollManagedNativeAdmission();
+    bool RetainManagedNativeLifecycleForManager(bool offline=false);
+    void RequestManagedNativeLogout();
     bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
     bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
     void ProcessQueryCallbacksInternal(bool fromWorldManager);

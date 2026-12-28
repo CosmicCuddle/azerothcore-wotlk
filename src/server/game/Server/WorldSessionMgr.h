@@ -105,6 +105,13 @@ public:
     void DoForAllOnlinePlayers(std::function<void(Player*)> exec);
 
 private:
+    friend class WorldSession;
+    // Independent commissioning must establish these exact native
+    // producer boundaries. Merely creating a coordinator or selecting
+    // ExperimentalLoginSnapshot never supplies this authority.
+    enum class NativeAdmissionCoveragePhase : uint8 { Drain, Hydrate, Reference };
+    using NativeAdmissionCoverageCheck=bool (*)(WorldSession const&,uint32,NativeAdmissionCoveragePhase) noexcept;
+    NativeAdmissionCoverageCheck _nativeAdmissionCoverage=nullptr;
     std::unique_ptr<Acore::CharacterWriteOrdering::ManagedCharacterCoordinator> _managedCharacterCoordinator;
     LockedQueue<WorldSession*> _addSessQueue;
     void AddSession_(WorldSession* session);

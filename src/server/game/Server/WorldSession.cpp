@@ -660,7 +660,8 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
 
         if (ShouldLogOut(currentTime) && !m_playerLoading)
         {
-            LogoutPlayer(true);
+            if (HasManagedNativeLifecycle()) RequestManagedNativeLogout();
+            else LogoutPlayer(true);
         }
 
         if (m_Socket && !m_Socket->IsOpen())
@@ -676,8 +677,8 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
             // The socket may have closed during this very update. Retain
             // the manager-owned session and its admission guard until the
             // final save completes; the next tick takes the cancellation path.
-            if (fromWorldManager && !GetPlayer() &&
-                _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave)
+            if (fromWorldManager && (HasManagedNativeLifecycle() ||
+                (!GetPlayer() && _controlledRelogSave.phase==ControlledRelogPhase::WaitingSave)))
                 return true;
             return false;                                       //Will remove this session from the world session map
         }
@@ -688,7 +689,7 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
 
 bool WorldSession::HandleSocketClosed()
 {
-    if (m_Socket && !m_Socket->IsOpen() && !IsKicked() && GetPlayer() && !PlayerLogout() && GetPlayer()->m_taxi.empty() && GetPlayer()->IsInWorld() && !World::IsStopped())
+    if (!HasManagedNativeLifecycle() && m_Socket && !m_Socket->IsOpen() && !IsKicked() && GetPlayer() && !PlayerLogout() && GetPlayer()->m_taxi.empty() && GetPlayer()->IsInWorld() && !World::IsStopped())
     {
         m_Socket = nullptr;
 #if defined(COSMIC_F14_SESSION_DISCONNECT_EXPERIMENT) && COSMIC_F14_SESSION_DISCONNECT_EXPERIMENT >= 1
@@ -2663,6 +2664,143 @@ bool WorldSession::HasManagedRepairProfileOwner(Player const* player) const
             {_managedSessionToken,_altOwnerAttachmentGeneration});
 }
 
+// Native login is staged by the actual authenticated opcode. It is
+// consumed only in the subsequent world-manager-owned empty-session
+// callback, never from a map/packet callback or through legacy fallback.
+bool WorldSession::StageManagedNativeAdmission(std::shared_ptr<LoginQueryHolder> holder)
+{
+    auto* manager=sWorldSessionMgr;
+    if (!manager->GetManagedCharacterCoordinator() || !manager->_nativeAdmissionCoverage ||
+        HasManagedNativeLifecycle() || GetPlayer() || PlayerLoading() || !holder ||
+        holder->GetAccountId()!=GetAccountId() || !holder->GetGuid().IsPlayer() ||
+        IsKicked() || IsSocketClosed() || ProtectedWriteOwnershipEnabled() ||
+        !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false))
+        return false;
+    _managedNativeAdmissionHolder=std::move(holder);
+    _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::Staged;
+    _managedNativeLifecycleRetained.store(true);
+    m_playerLoading=true;
+    return true;
+}
+
+void WorldSession::PollManagedNativeAdmission()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using Coverage=WorldSessionMgr::NativeAdmissionCoveragePhase;
+    using State=W::ManagedCharacterCoordinator::State;
+    auto* manager=sWorldSessionMgr;
+    auto* owner=manager->GetManagedCharacterCoordinator();
+    if (!HasManagedNativeLifecycle() ||
+        (_managedNativeAdmissionPhase!=ManagedNativeAdmissionPhase::Staged &&
+         _managedNativeAdmissionPhase!=ManagedNativeAdmissionPhase::Claiming) ||
+        !W::OwnerCallbackContext::MatchesEmptySession(this,_altOwnerAttachmentGeneration)) return;
+    auto rejectUnsubmitted=[this]()
+    {
+        _managedNativeAdmissionHolder.reset();
+        _managedNativeAdmissionKey.reset();
+        _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::None;
+        _managedNativeLifecycleRetained.store(false);
+        m_playerLoading=false;
+        SendCharLoginFailed(LoginFailureReason::DuplicateCharacter);
+    };
+    auto retain=[this,owner]()
+    {
+        if (owner && _managedNativeAdmissionKey && _managedSessionToken)
+            (void)owner->BlockNativeAdmission(*_managedNativeAdmissionKey,
+                {_managedSessionToken,_altOwnerAttachmentGeneration});
+        _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::Held;
+        _managedNativeAdmissionHolder.reset();
+        _loginSubmissionOwner.Cancel();
+        m_playerLoading=false;
+        KickPlayer("Managed native login retained for recovery");
+    };
+    auto coverage=manager->_nativeAdmissionCoverage;
+    if (_managedNativeAdmissionPhase==ManagedNativeAdmissionPhase::Staged)
+    {
+        auto holder=_managedNativeAdmissionHolder;
+        if (!owner || !coverage || !holder || GetPlayer() || !PlayerLoading() ||
+            IsSocketClosed() || IsKicked() || holder->GetAccountId()!=GetAccountId())
+        { rejectUnsubmitted(); return; }
+        auto guid=holder->GetGuid().GetCounter();
+        if (!coverage(*this,guid,Coverage::Drain) || manager->_nativeAdmissionCoverage!=coverage ||
+            owner->BlocksLegacyAdmission(GetAccountId(),guid))
+        { rejectUnsubmitted(); return; }
+        // Identity is a server-issued candidate. The unique durable
+        // claim/epoch and ordered transaction remain the authority.
+        auto ids=CharacterDatabase.Query("SELECT UPPER(REPLACE(UUID(),'-','')),UUID_SHORT()");
+        if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=2 ||
+            ids->Fetch()[0].IsNull() || ids->Fetch()[1].IsNull())
+        { rejectUnsubmitted(); return; }
+        W::DurableClaimKey key{guid,GetAccountId(),ids->Fetch()[0].Get<std::string>()};
+        auto operation=ids->Fetch()[1].Get<uint64>();
+        if (!W::ManagedCharacterAdmissionSql::Valid(key) || !operation ||
+            !coverage(*this,guid,Coverage::Drain) || manager->_nativeAdmissionCoverage!=coverage)
+        { rejectUnsubmitted(); return; }
+        _managedNativeAdmissionKey=std::make_shared<W::DurableClaimKey const>(key);
+        _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::Claiming;
+        m_playerLoading=false; // existing native Begin owns this transition
+        try
+        {
+            if (!BeginManagedCharacterAdmission(*owner,key,operation,holder,true))
+            {
+                if (owner->BlocksLegacyAdmission(GetAccountId(),guid)) retain();
+                else rejectUnsubmitted();
+                return;
+            }
+        }
+        catch (...) { retain(); throw; }
+        _managedNativeAdmissionHolder.reset(); // coordinator retains original holder
+        return;
+    }
+    auto key=_managedNativeAdmissionKey;
+    if (!key || !owner || !coverage || IsKicked() || IsSocketClosed() || GetPlayer() ||
+        !PlayerLoading() || !sConfigMgr->GetOption<bool>("CosmicAltProgression.ExperimentalLoginSnapshot",false))
+    { retain(); return; }
+    auto state=owner->Status(key->guid);
+    if (!state || *state==State::Blocked) { retain(); return; }
+    if (*state!=State::Ready) return;
+    if (!coverage(*this,key->guid,Coverage::Hydrate) || manager->_nativeAdmissionCoverage!=coverage)
+    { retain(); return; }
+    bool reference=coverage(*this,key->guid,Coverage::Reference);
+    if (manager->_nativeAdmissionCoverage!=coverage) { retain(); return; }
+    try
+    {
+        if (!CompleteManagedCharacterAdmission(*owner,*key,true,reference))
+        { retain(); return; }
+    }
+    catch (...) { retain(); throw; }
+    _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::Attached;
+}
+
+void WorldSession::RequestManagedNativeLogout()
+{
+    if (!HasManagedNativeLifecycle() || _managedNativeLogoutRequested) return;
+    _managedNativeLogoutRequested=true;
+    ClearControlledRelogOffer();
+    // This request does not establish the map/serializer/late writer
+    // hold. Until the native final driver is commissioned, preserve the
+    // original owner instead of initiating an ordinary logout.
+    if (auto* player=GetPlayer(); player && !IsSocketClosed())
+        player->SendSystemMessage("Managed character logout requires protected save completion.");
+}
+
+bool WorldSession::RetainManagedNativeLifecycleForManager(bool offline)
+{
+    if (!HasManagedNativeLifecycle()) return false;
+    if (!offline && !IsSocketClosed() && !IsKicked() &&
+        _managedNativeAdmissionPhase!=ManagedNativeAdmissionPhase::Held) return false;
+    if (_managedNativeAdmissionPhase==ManagedNativeAdmissionPhase::Staged ||
+        _managedNativeAdmissionPhase==ManagedNativeAdmissionPhase::Claiming)
+    {
+        Acore::CharacterWriteOrdering::OwnerCallbackContext::Scope scope(this,nullptr,_altOwnerAttachmentGeneration);
+        PollManagedNativeAdmission();
+    }
+    if (!HasManagedNativeLifecycle()) return false;
+    if (_managedNativeAdmissionPhase==ManagedNativeAdmissionPhase::Attached)
+        RequestManagedNativeLogout();
+    return true;
+}
+
 bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
     Acore::CharacterWriteOrdering::DurableClaimKey const& key,uint64 operation,std::shared_ptr<LoginQueryHolder> holder,
     bool exclusiveDrainVerified)
@@ -4135,6 +4273,11 @@ bool WorldSession::CompleteManagedNativeFinalRetirement()
     if (!coordinator->ForgetNativeFinalRetirement(settled,request.saveId,detached))
         return false;
     request={};
+    _managedNativeAdmissionKey.reset();
+    _managedNativeAdmissionHolder.reset();
+    _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::None;
+    _managedNativeLogoutRequested=false;
+    _managedNativeLifecycleRetained.store(false);
     SendPacket(WorldPackets::Character::LogoutComplete().Write());
     LOG_DEBUG("network","SESSION: Sent verified managed logout complete");
     return true;
@@ -4946,6 +5089,7 @@ void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
     _queryHolderProcessor.ProcessReadyCallbacks();
     if (fromWorldManager)
     {
+        PollManagedNativeAdmission();
         PollManagedChallengeRewardMail();
         PollManagedReferenceChoice();
         PollExclusiveReferenceChoice();
