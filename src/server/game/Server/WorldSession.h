@@ -1401,13 +1401,20 @@ private:
         bool exclusiveWriterDrainAndQuoteVerified);
     bool DecideManagedRepairIntentFixture(Acore::CharacterWriteOrdering::ManagedRepairFixture const& plan,
         bool exclusiveWritersAndQuoteStillVerified);
-    // Dormant private reward-mail owner adapter. The caller must retain
-    // the original unpublished Item in unique ownership, and prove the
-    // complete producer coverage (including the existing native mail hook)
-    // and stable schema. Do not invoke the mail hook before this adapter.
-    // Never a replacement for a legacy raw commit or mail-send API.
+    // Private owner adapter. A commissioned native caller must establish
+    // complete producer coverage and stable schema, including item and mail
+    // hooks. The verifier must be local, side-effect-free, noncapturing and
+    // noexcept; it is a repeated observation, not commissioning authority.
+    // A successful submission transfers the detached item to this session.
+    // On refusal the caller still owns the original; no legacy fallback.
+    using ChallengeRewardCoverageCheck = bool (*)(Player const*) noexcept;
     bool SubmitManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
-        std::unique_ptr<Item>& original,bool exclusiveCoverageVerified);
+        std::unique_ptr<Item>& original,ChallengeRewardCoverageCheck coverage);
+    void PollManagedChallengeRewardMail();
+    std::shared_ptr<Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const> _pendingChallengeRewardMail;
+    std::unique_ptr<Item> _pendingChallengeRewardItem;
+    ChallengeRewardCoverageCheck _pendingChallengeRewardCoverage=nullptr;
+    bool _challengeRewardCaptureActive=false;
     bool BeginManagedChallengeRewardRelease(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,
         Item const& original,bool exclusiveCoverageStillVerified);
     bool PublishManagedChallengeRewardMail(Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,

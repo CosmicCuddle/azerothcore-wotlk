@@ -1542,6 +1542,10 @@ void WorldSession::SetPlayer(Player* player)
             CancelControlledRelogSave();
         _managedReferenceWriterCoverage.store(false);
         _managedReferenceBlockedReported=false;
+        // Keep any submitted reward's original plan and detached object
+        // for this session's remaining lifetime. Never resume publication
+        // against a replacement Player or infer completion from detachment.
+        _pendingChallengeRewardCoverage=nullptr;
         // The coordinator retains the durable operation for recovery.
         // Never treat a detached session as successful delivery.
         _submittedManagedReferenceChange.reset();
@@ -1655,12 +1659,13 @@ namespace
 
 bool WorldSession::SubmitManagedChallengeRewardMail(
     Acore::CharacterWriteOrdering::ManagedChallengeRewardMail const& plan,std::unique_ptr<Item>& original,
-    bool exclusiveCoverageVerified)
+    ChallengeRewardCoverageCheck coverage)
 {
     namespace W=Acore::CharacterWriteOrdering;
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
-    if (!exclusiveCoverageVerified || !coordinator || !original ||
+    if (_challengeRewardCaptureActive || _pendingChallengeRewardMail || _pendingChallengeRewardItem ||
+        !coverage || !coordinator || !original ||
         !W::ManagedChallengeRewardMailSql::Valid(plan) ||
         !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player) ||
         plan.generation!=_altOwnerAttachmentGeneration ||
@@ -1669,12 +1674,19 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
         player->m_itemUpdateQueueBlocked || !ChallengeRewardQueueMatches(*player,*original))
         return false;
     W::ManagedSessionAttachment const session{_managedSessionToken,_altOwnerAttachmentGeneration};
+    _challengeRewardCaptureActive=true;
+    struct ResetCapture { bool& active; ~ResetCapture(){active=false;} } reset{_challengeRewardCaptureActive};
+    if (!coverage(player) || !MatchesManagedCharacterAttachment(*coordinator,plan.fence,player))
+        return false;
+    // Allocate the immutable retained plan BEFORE any transaction is
+    // published, so successful submission cannot lose it on allocation.
+    auto retained=std::make_shared<W::ManagedChallengeRewardMail const>(plan);
     // The existing mail hook runs once inside reserved preparation.
     // Its producer coverage must be reviewed independently before entry.
-    // The caller retains unique ownership
-    // even on refusal; never delete a still-queued item or fall back to
-    // ordinary SaveToDB. No queue mutation before lane reservation.
-    return coordinator->SubmitChallengeRewardMail(plan,session,[&](CharacterDatabaseTransaction const& tx)
+    // The caller retains unique ownership on refusal; never delete
+    // a still-queued item or fall back to ordinary SaveToDB.
+    // No queue mutation before lane reservation.
+    bool const submitted=coordinator->SubmitChallengeRewardMail(*retained,session,[&](CharacterDatabaseTransaction const& tx)
     {
         // The coordinator deliberately refuses reentrant lookups while
         // staging. Its retained lane/fence is checked before _pumping;
@@ -1710,6 +1722,53 @@ bool WorldSession::SubmitManagedChallengeRewardMail(
         return draft.AppendManagedChallengeRewardRows(tx,player->GetGUID(),plan.item,
             plan.entry,plan.count,plan.mail,plan.delivered,plan.expires);
     });
+    if (!submitted)
+        return false;
+    _pendingChallengeRewardMail=std::move(retained);
+    _pendingChallengeRewardItem=std::move(original);
+    _pendingChallengeRewardCoverage=coverage;
+    return true;
+}
+
+void WorldSession::PollManagedChallengeRewardMail()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using State=W::ManagedCharacterCoordinator::State;
+    auto const plan=_pendingChallengeRewardMail;
+    auto const coverage=_pendingChallengeRewardCoverage;
+    auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!plan || !_pendingChallengeRewardItem || !coverage || !owner ||
+        !MatchesManagedCharacterAttachment(*owner,plan->fence,player) ||
+        plan->generation!=_altOwnerAttachmentGeneration)
+        return;
+    auto const state=owner->Status(plan->fence.key.guid);
+    if (state!=State::ChallengeRewardMailHeld && state!=State::ChallengeRewardMailReleaseReady)
+        return;
+
+    // Only the exact original session can continue. Recheck coverage
+    // before requesting the fresh proof and before local publication,
+    // never while holding the pool's publication mutex.
+    if (!coverage(player) || _pendingChallengeRewardCoverage!=coverage ||
+        _pendingChallengeRewardMail!=plan ||
+        !MatchesManagedCharacterAttachment(*owner,plan->fence,player) ||
+        plan->generation!=_altOwnerAttachmentGeneration)
+    {
+        _pendingChallengeRewardCoverage=nullptr;
+        return; // original durable lane remains held for recovery
+    }
+    if (state==State::ChallengeRewardMailHeld)
+    {
+        BeginManagedChallengeRewardRelease(*plan,*_pendingChallengeRewardItem,true);
+        return;
+    }
+    if (PublishManagedChallengeRewardMail(*plan,_pendingChallengeRewardItem,true))
+    {
+        _pendingChallengeRewardMail.reset();
+        _pendingChallengeRewardCoverage=nullptr;
+    }
+    else if (!_pendingChallengeRewardItem)
+        _pendingChallengeRewardCoverage=nullptr; // insertion occurred; do not replay
 }
 
 bool WorldSession::BeginManagedChallengeRewardRelease(
@@ -3670,6 +3729,7 @@ void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
     _queryHolderProcessor.ProcessReadyCallbacks();
     if (fromWorldManager)
     {
+        PollManagedChallengeRewardMail();
         PollManagedReferenceChoice();
         PollExclusiveReferenceChoice();
         PollControlledRelogOffer();
