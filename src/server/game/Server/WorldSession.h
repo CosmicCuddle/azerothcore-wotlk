@@ -1499,7 +1499,7 @@ private:
     {
         ManagedFinalLogoutPhase phase=ManagedFinalLogoutPhase::None;
         std::shared_ptr<Acore::CharacterWriteOrdering::DurableCharacterFence const> fence;
-        uint64 saveId=0,generation=0;
+        uint64 saveId=0,generation=0,retirementId=0;
         std::optional<TransactionFuture> offline;
         bool removedFromMap=false;
     };
@@ -1513,7 +1513,8 @@ private:
     std::shared_ptr<LoginQueryHolder> _managedNativeAdmissionHolder;
     std::shared_ptr<Acore::CharacterWriteOrdering::DurableClaimKey const> _managedNativeAdmissionKey;
     std::atomic<bool> _managedNativeLifecycleRetained{false};
-    bool _managedNativeLogoutRequested=false;
+    std::atomic<bool> _managedNativeLogoutRequested{false};
+    void PollManagedNativeFinalLogout();
     bool HasManagedNativeLifecycle() const { return _managedNativeLifecycleRetained.load(); }
     bool StageManagedNativeAdmission(std::shared_ptr<LoginQueryHolder> holder);
     void PollManagedNativeAdmission();

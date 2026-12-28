@@ -28,7 +28,7 @@
 #include <memory>
 #include <unordered_map>
 
-namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; }
+namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; struct DurableCharacterFence; }
 
 class Player;
 class WorldPacket;
@@ -112,6 +112,12 @@ private:
     enum class NativeAdmissionCoveragePhase : uint8 { Drain, Hydrate, Reference };
     using NativeAdmissionCoverageCheck=bool (*)(WorldSession const&,uint32,NativeAdmissionCoveragePhase) noexcept;
     NativeAdmissionCoverageCheck _nativeAdmissionCoverage=nullptr;
+    enum class NativeFinalCoveragePhase : uint8 { Prepare, Detach, Drain };
+    using NativeFinalCoverageCheck=bool (*)(WorldSession const&,Acore::CharacterWriteOrdering::DurableCharacterFence const&,
+        NativeFinalCoveragePhase) noexcept;
+    // The verifier must establish the real persistent owner/producer hold
+    // at each phase, including final native hooks and later offline writes.
+    NativeFinalCoverageCheck _nativeFinalCoverage=nullptr;
     std::unique_ptr<Acore::CharacterWriteOrdering::ManagedCharacterCoordinator> _managedCharacterCoordinator;
     LockedQueue<WorldSession*> _addSessQueue;
     void AddSession_(WorldSession* session);

@@ -2774,8 +2774,7 @@ void WorldSession::PollManagedNativeAdmission()
 
 void WorldSession::RequestManagedNativeLogout()
 {
-    if (!HasManagedNativeLifecycle() || _managedNativeLogoutRequested) return;
-    _managedNativeLogoutRequested=true;
+    if (!HasManagedNativeLifecycle() || _managedNativeLogoutRequested.exchange(true)) return;
     ClearControlledRelogOffer();
     // This request does not establish the map/serializer/late writer
     // hold. Until the native final driver is commissioned, preserve the
@@ -4240,14 +4239,115 @@ bool WorldSession::RetireManagedNativeFinalLogout(uint64 retirementId,bool allLa
     return true;
 }
 
-// Called by the real manager in both connected and offline loops, before
-// ordinary socket handling or session deletion. This does NOT establish
-// a world/map producer hold or initiate detach/retire. Those stages still
-// require separate commissioning and verified native coverage.
+// Drive the actual final-save state machine from the real manager
+// before ordinary socket handling or deletion. No phase manufactures
+// the independently commissioned producer hold; no legacy fallback.
+void WorldSession::PollManagedNativeFinalLogout()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    using State=W::ManagedCharacterCoordinator::State;
+    using Coverage=WorldSessionMgr::NativeFinalCoveragePhase;
+    auto* manager=sWorldSessionMgr;
+    auto* owner=manager->GetManagedCharacterCoordinator();
+    auto const coverage=manager->_nativeFinalCoverage;
+    auto& request=_managedFinalLogout;
+    auto* player=GetPlayer();
+    auto key=_managedNativeAdmissionKey;
+    if (!owner || !coverage || !key || !HasManagedNativeLifecycle() ||
+        _managedNativeAdmissionPhase!=ManagedNativeAdmissionPhase::Attached ||
+        !_managedNativeLogoutRequested.load()) return;
+    W::OwnerCallbackContext::Scope scope(this,player,_altOwnerAttachmentGeneration);
+    if (request.phase==ManagedFinalLogoutPhase::None)
+    {
+        // Outstanding operation must settle or enter explicit recovery
+        // first; ordinary final save cannot discharge another receipt.
+        if (!player || !_managedSessionToken || HasManagedIpPurchasePending() ||
+            HasControlledRelogSavePending() || _pendingChallengeHardcoreDeath ||
+            _pendingChallengeSemiPenalty || _pendingChallengeRewardBatch ||
+            _pendingChallengeRewardMail || _pendingChallengeRewardItem ||
+            _heldChallengeRewardCreation || _heldChallengeRewardCreationItem ||
+            _completedChallengeRewardMail || _submittedManagedReferenceChange ||
+            _preparedManagedReferenceChange || PlayerLoading() ||
+            player->IsBeingTeleportedNear() || player->IsBeingTeleportedFar()) return;
+        auto fence=owner->ReadAttachedFence(key->guid,key->account,
+            {_managedSessionToken,_altOwnerAttachmentGeneration});
+        if (!fence || !owner->MatchesNativeLoadLease(fence->key,player->_characterWriteLease) ||
+            !coverage(*this,*fence,Coverage::Prepare) || manager->_nativeFinalCoverage!=coverage)
+            return;
+        auto money=CharacterDatabase.Query(
+            "SELECT money FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL AND {}",
+            key->guid,key->account,W::ManagedCharacterAdmissionSql::Current(*fence));
+        auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+        if (!money || money->GetRowCount()!=1 || money->GetFieldCount()!=1 || money->Fetch()[0].IsNull() ||
+            !ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull())
+            return;
+        auto saveId=ids->Fetch()[0].Get<uint64>();
+        if (!saveId || GetPlayer()!=player || !owner->MatchesAttachedFence(*fence) ||
+            !coverage(*this,*fence,Coverage::Prepare) || manager->_nativeFinalCoverage!=coverage)
+            return;
+        // Original save attempt is single-use. Even refusal or exception
+        // after local logout preparation retains the same owner.
+        auto frozen=std::make_shared<W::DurableCharacterFence const>(*fence);
+        m_playerLogout=true;
+        m_playerSave=true;
+        try
+        {
+            if (SubmitManagedNativeFinalLogout(*fence,saveId,money->Fetch()[0].Get<uint32>(),true))
+                return;
+        }
+        catch (...)
+        {
+            request.fence=std::move(frozen);
+            request.saveId=saveId;
+            request.generation=_altOwnerAttachmentGeneration;
+            request.phase=ManagedFinalLogoutPhase::Blocked;
+            throw;
+        }
+        request.fence=std::move(frozen);
+        request.saveId=saveId;
+        request.generation=_altOwnerAttachmentGeneration;
+        request.phase=ManagedFinalLogoutPhase::Blocked;
+        return;
+    }
+    if (!request.fence) return;
+    if (request.phase==ManagedFinalLogoutPhase::WaitingProof)
+    {
+        auto state=owner->Status(request.fence->key.guid);
+        if (!state || *state==State::Blocked)
+        { request.phase=ManagedFinalLogoutPhase::Blocked; return; }
+        if (*state!=State::FullSaveReady) return;
+        if (!coverage(*this,*request.fence,Coverage::Detach) || manager->_nativeFinalCoverage!=coverage)
+            return;
+        if (!DetachManagedNativeFinalLogout(true))
+            request.phase=ManagedFinalLogoutPhase::Blocked;
+        return;
+    }
+    if (request.phase==ManagedFinalLogoutPhase::WaitingDrain)
+    {
+        if (player || !request.offline || !request.offline->valid())
+        { request.phase=ManagedFinalLogoutPhase::Blocked; return; }
+        if (request.offline->wait_for(std::chrono::seconds(0))!=std::future_status::ready ||
+            !coverage(*this,*request.fence,Coverage::Drain) || manager->_nativeFinalCoverage!=coverage)
+            return;
+        if (!request.retirementId)
+        {
+            auto ids=CharacterDatabase.Query("SELECT UUID_SHORT()");
+            if (!ids || ids->GetRowCount()!=1 || ids->GetFieldCount()!=1 || ids->Fetch()[0].IsNull()) return;
+            request.retirementId=ids->Fetch()[0].Get<uint64>();
+        }
+        if (!request.retirementId || !coverage(*this,*request.fence,Coverage::Drain) ||
+            manager->_nativeFinalCoverage!=coverage) return;
+        if (!RetireManagedNativeFinalLogout(request.retirementId,true))
+            request.phase=ManagedFinalLogoutPhase::Blocked;
+    }
+}
+
 bool WorldSession::RetainManagedFinalLogoutForManager()
 {
     namespace W=Acore::CharacterWriteOrdering;
-    if (_managedFinalLogout.phase==ManagedFinalLogoutPhase::None) return false;
+    if (_managedNativeLogoutRequested.load() && _managedFinalLogout.phase!=ManagedFinalLogoutPhase::Retiring &&
+        _managedFinalLogout.phase!=ManagedFinalLogoutPhase::Blocked)
+        PollManagedNativeFinalLogout();
     if (_managedFinalLogout.phase==ManagedFinalLogoutPhase::Retiring && !GetPlayer())
     {
         W::OwnerCallbackContext::Scope scope(this,nullptr,_altOwnerAttachmentGeneration);
@@ -4333,7 +4433,7 @@ uint32 WorldSession::StageControlledRelogOffer(ObjectGuid npc,uint8 service,Cont
     auto* player=GetPlayer();
     if (!player || !review || !player->IsInWorld() || IsSocketClosed() || IsKicked() ||
         IsHeadless() || PlayerLoading() || IsLoggingOut() || HasControlledRelogSavePending() ||
-        HasManagedIpPurchasePending() ||
+        HasManagedIpPurchasePending() || _managedNativeLogoutRequested.load() ||
         !sConfigMgr->GetOption<bool>("CharacterServices.Enable",false) ||
         !sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false))
         return 0;
@@ -4460,7 +4560,7 @@ WorldSession::ReadConfirmedManagedIpFence(Player* player,uint8 service)
     auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
     if (!owner || !ManagedIpOfferModeRequested() || !_commissionedIpPurchaseCoverage ||
         !_controlledConfirmation || _controlledQuoteAllocationAttempted ||
-        HasManagedIpPurchasePending() || HasControlledRelogSavePending() ||
+        HasManagedIpPurchasePending() || HasControlledRelogSavePending() || _managedNativeLogoutRequested.load() ||
         !_managedSessionToken || !MatchesManagedIpConfirmation(player,service)) return {};
     auto fence=owner->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),
         {_managedSessionToken,_altOwnerAttachmentGeneration});
