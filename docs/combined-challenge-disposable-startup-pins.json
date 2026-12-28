@@ -94,7 +94,7 @@
       "ChallengeModes.DevelopmentShrineCheckpointSHA256": ""
     }
   },
-  "challenge": "8aed38d858879f41c86f7fb7ecb10ae84fc9ddb5",
+  "challenge": "10b7a494ce01d7306339f4c051fc221809d8584f",
   "bridge": "9f0e8ba767c65f7959a615f70e61ec0980266780",
   "dxp": "06d5d370aa7d8d8644ed241f03a986e28195c2f4",
   "ixp": "503471f766bc4f21dca0aa05e6a9d3d40718a780",
@@ -107,8 +107,8 @@
   },
   "patches": {
     "development/stage-02/multibot-bridge-maintenance.patch": "78f4bcaf0ccf3cea1d21b2abb1586c694dfdf9fe",
-    "development/stage-03/playerbots-pricing-refusal-e36a75f.patch": "26cf5dd2d3f5be054cc157257e51709194c327f1",
-    "development/stage-03/multibot-bridge-pricing-refusal-9f0e8ba.patch": "a107805ef8406879410354827d35cfe23e4de026",
+    "development/stage-03/playerbots-pricing-refusal-e36a75f.patch": "46f08ce108db97448c40b6f1bf2cde62a01e9f90",
+    "development/stage-03/multibot-bridge-pricing-refusal-9f0e8ba.patch": "0471f139329c669d94e4b0297a0acbc38a7277dd",
     "development/stage-02/individual-xp-string-locale.patch": "b2051797ea548f126aaf4d0102730340ea32f470"
   }
 }

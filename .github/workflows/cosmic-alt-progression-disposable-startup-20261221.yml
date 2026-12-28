@@ -20,7 +20,7 @@ jobs:
       PIN_IP: 1a88f7f0d7b3dc471ca7165137b0b7ad6063a043
       PIN_CS: e152c2b02b0b4edb15943215d74aa870deee6ecc
       PIN_PB: e36a75f8540e44829db61771cc0b79eddfd7002b
-      PIN_CHALLENGE: 8aed38d858879f41c86f7fb7ecb10ae84fc9ddb5
+      PIN_CHALLENGE: 10b7a494ce01d7306339f4c051fc221809d8584f
       PIN_BRIDGE: 9f0e8ba767c65f7959a615f70e61ec0980266780
       PIN_DXP: 06d5d370aa7d8d8644ed241f03a986e28195c2f4
       PIN_IXP: 503471f766bc4f21dca0aa05e6a9d3d40718a780
@@ -76,7 +76,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: CosmicCuddle/mod-challenge-modes
-          ref: 8aed38d858879f41c86f7fb7ecb10ae84fc9ddb5
+          ref: 10b7a494ce01d7306339f4c051fc221809d8584f
           path: challenge
           persist-credentials: false
       - name: Checkout exact mod-multibot-bridge
@@ -157,11 +157,11 @@ jobs:
           git -C "core/modules/mod-multibot-bridge" apply --check "$patch"
           git -C "core/modules/mod-multibot-bridge" apply "$patch"
           patch="$GITHUB_WORKSPACE/challenge/development/stage-03/playerbots-pricing-refusal-e36a75f.patch"
-          test "$(git -C challenge hash-object "$patch")" = 26cf5dd2d3f5be054cc157257e51709194c327f1
+          test "$(git -C challenge hash-object "$patch")" = 46f08ce108db97448c40b6f1bf2cde62a01e9f90
           git -C "core/modules/mod-playerbots" apply --check "$patch"
           git -C "core/modules/mod-playerbots" apply "$patch"
           patch="$GITHUB_WORKSPACE/challenge/development/stage-03/multibot-bridge-pricing-refusal-9f0e8ba.patch"
-          test "$(git -C challenge hash-object "$patch")" = a107805ef8406879410354827d35cfe23e4de026
+          test "$(git -C challenge hash-object "$patch")" = 0471f139329c669d94e4b0297a0acbc38a7277dd
           git -C "core/modules/mod-multibot-bridge" apply --check "$patch"
           git -C "core/modules/mod-multibot-bridge" apply "$patch"
           patch="$GITHUB_WORKSPACE/challenge/development/stage-02/individual-xp-string-locale.patch"
