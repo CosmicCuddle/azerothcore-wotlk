@@ -8,6 +8,7 @@
 #include "RepairProducerAttribution.h"
 #include "RepairProducerUpdateFixtureSql.h"
 #include "ManagedCharacterSaveSql.h"
+#include "ManagedChallengeRewardMailSql.h"
 #include "ManagedRepairFixtureSql.h"
 #include "SharedServiceAdmissionFixtureSql.h"
 #include "GeneratedRepairReservationFixtureSql.h"
@@ -20,6 +21,8 @@
 #include "ManagedSessionAttachment.h"
 #include "OrderedCharacterTransactionDispatcher.h"
 
+class WorldSession;
+
 namespace Acore::CharacterWriteOrdering
 {
     class ManagedCharacterCoordinator
@@ -28,7 +31,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld, RepairNoDebitReleaseProof, RepairNoDebitReleaseReady };
+            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld, RepairNoDebitReleaseProof, RepairNoDebitReleaseReady, ChallengeRewardMailSaving, ChallengeRewardMailProof, ChallengeRewardMailHeld };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -1705,6 +1708,60 @@ namespace Acore::CharacterWriteOrdering
         bool Drained() const { return OnOwner() && !_pumping && _entries.empty() && _leases.Drained() && _dispatcher.Drained(); }
 
     private:
+        friend class ::WorldSession;
+        friend struct ManagedChallengeRewardMailFixtureAccess;
+
+        // Only exact native owner adapter or guarded fixture. No public raw
+        // transaction submission. The native caller must verify stable
+        // schema, original complete run, hook outcome and producer drain.
+        // No active caller or commissioning attestation is introduced.
+        bool SubmitChallengeRewardMail(ManagedChallengeRewardMail plan,
+            ManagedSessionAttachment const& session,
+            std::function<bool(CharacterDatabaseTransaction const&)> const& stageOriginalMail)
+        {
+            if (!ManagedChallengeRewardMailSql::Valid(plan) || plan.generation!=session.generation ||
+                !stageOriginalMail || !MatchesSessionAttachment(plan.fence,session) || !MatchesAttachedFence(plan.fence))
+                return false;
+            auto fence=BeginMoneySave(plan.fence.key,plan.operation,true);
+            if (!fence) return false;
+            auto* e=FindKey(plan.fence.key);
+            auto permit=*e->savePermit;
+            e->savePermit.reset();
+            e->challengeRewardMail=std::move(plan);
+            _pumping=true;
+            struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
+            try
+            {
+                auto tx=ManagedChallengeRewardMailSql::Begin(*e->challengeRewardMail);
+                auto initial=tx->GetSize();
+                // Exactly one item, one mail and one link; the SQL
+                // postimage checks all three and the original claim.
+                if (!stageOriginalMail(tx) || tx->GetSize()!=initial+3)
+                { _dispatcher.AbandonPreparation(permit); e->state=State::Blocked; return false; }
+                ManagedChallengeRewardMailSql::Finish(tx,*e->challengeRewardMail);
+                if (!_dispatcher.SubmitPrepared(permit,std::move(tx)))
+                { e->state=State::Blocked; return false; }
+                e->state=State::ChallengeRewardMailSaving;
+                return true;
+            }
+            catch (...) { _dispatcher.AbandonPreparation(permit); e->state=State::Blocked; return false; }
+        }
+
+        // Positive ack plus exact original proof only. Not delivery
+        // authorization: retain the lease until actual mailbox recovery.
+        bool MatchesChallengeRewardMailHeld(ManagedChallengeRewardMail const& plan,
+            ManagedSessionAttachment const& session)
+        {
+            auto* e=FindKey(plan.fence.key);
+            return e && e->state==State::ChallengeRewardMailHeld && e->challengeRewardMail && e->saveDelivery &&
+                plan.generation==session.generation && MatchesSessionAttachment(plan.fence,session) &&
+                ManagedChallengeRewardMailSql::Same(*e->challengeRewardMail,plan) &&
+                _leases.HasOrdinarySaveHold(Identity(plan.fence),plan.fence.revision,plan.operation) &&
+                e->saveDelivery->request.operationId==plan.operation &&
+                e->saveDelivery->request.observation==Observation::Acknowledged &&
+                e->saveDelivery->outcome==ReconciledOutcome::VerifiedCommit;
+        }
+
         struct Entry
         {
             DurableClaimKey key{};
@@ -1733,6 +1790,7 @@ namespace Acore::CharacterWriteOrdering
             std::optional<ManagedMoneySave> save;
             std::optional<ManagedFullSave> fullSave;
             std::optional<ManagedReferenceChange> reference;
+            std::optional<ManagedChallengeRewardMail> challengeRewardMail;
             std::optional<ManagedRepairFixture> repairFixture;
             std::optional<RepairProducerUpdateFixture> producerUpdate;
             bool durableRepairIntent=false;
@@ -2254,6 +2312,19 @@ namespace Acore::CharacterWriteOrdering
                 case State::RepairProducerReleaseProof:
                     if (!PollProof(e)) return;
                     e.state=State::RepairProducerReleaseReady;
+                    return;
+                case State::ChallengeRewardMailSaving:
+                    if (!request || !e.challengeRewardMail) return;
+                    if (request->observation!=Observation::Acknowledged || request->operationId!=e.challengeRewardMail->operation)
+                    { e.state=State::Blocked; return; }
+                    StartProof(e,ManagedChallengeRewardMailSql::ReadProof(*e.challengeRewardMail),State::ChallengeRewardMailProof);
+                    return;
+                case State::ChallengeRewardMailProof:
+                    if (!request || !PollProof(e)) return;
+                    if (!_dispatcher.AcceptVerifiedOutcome(*request,ReconciledOutcome::VerifiedCommit))
+                    { e.state=State::Blocked; return; }
+                    e.saveDelivery=_dispatcher.TakeDelivery(e.ticket);
+                    e.state=e.saveDelivery?State::ChallengeRewardMailHeld:State::Blocked;
                     return;
                 case State::ReferenceSaving:
                     if (!request || !e.reference) return;
