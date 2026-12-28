@@ -1566,6 +1566,7 @@ private:
     void (*_managedIpPurchasePoll)(WorldSession&)=nullptr;
     void PollManagedIpPurchase();
     void AdvanceManagedIpPurchase();
+    bool MatchesManagedIpConfirmation(Player* player,uint8 service);
     std::shared_ptr<Acore::CharacterWriteOrdering::DurableCharacterFence const> ReadConfirmedManagedIpFence(Player* player,uint8 service);
     std::optional<ControlledQuoteIdentity> AllocateManagedIpQuoteIdentity(Player* player,uint8 service,
         Acore::CharacterWriteOrdering::DurableCharacterFence const& fence);

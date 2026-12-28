@@ -4298,6 +4298,18 @@ bool WorldSession::ManagedIpOfferModeRequested()
         sConfigMgr->GetOption<bool>("CharacterServices.AltProgression.Enable",false);
 }
 
+bool WorldSession::MatchesManagedIpConfirmation(Player* player,uint8 service)
+{
+    if (!_controlledConfirmation || !IsAltProgressionOwnerCallback(player) ||
+        _controlledConfirmation->service!=service) return false;
+    auto const confirmation=*_controlledConfirmation;
+    if (!confirmation.MatchesBeforeDetach(_altOwnerAttachmentGeneration,
+        player->GetGUID().GetCounter(),GetAccountId(),confirmation.npc,std::chrono::steady_clock::now()))
+        return false;
+    auto* npc=player->GetNPCIfCanInteractWith(ObjectGuid(confirmation.npc),UNIT_NPC_FLAG_GOSSIP);
+    return npc && npc->GetEntry()==390011;
+}
+
 std::shared_ptr<Acore::CharacterWriteOrdering::DurableCharacterFence const>
 WorldSession::ReadConfirmedManagedIpFence(Player* player,uint8 service)
 {
@@ -4306,11 +4318,7 @@ WorldSession::ReadConfirmedManagedIpFence(Player* player,uint8 service)
     if (!owner || !ManagedIpOfferModeRequested() || !_commissionedIpPurchaseCoverage ||
         !_controlledConfirmation || _controlledQuoteAllocationAttempted ||
         HasManagedIpPurchasePending() || HasControlledRelogSavePending() ||
-        !IsAltProgressionOwnerCallback(player) || !_managedSessionToken ||
-        _controlledConfirmation->service!=service ||
-        _controlledConfirmation->generation!=_altOwnerAttachmentGeneration ||
-        _controlledConfirmation->guid!=player->GetGUID().GetCounter() ||
-        _controlledConfirmation->account!=GetAccountId()) return {};
+        !_managedSessionToken || !MatchesManagedIpConfirmation(player,service)) return {};
     auto fence=owner->ReadAttachedFence(player->GetGUID().GetCounter(),GetAccountId(),
         {_managedSessionToken,_altOwnerAttachmentGeneration});
     if (!fence || !MatchesManagedCharacterAttachment(*owner,*fence,player)) return {};
@@ -4327,6 +4335,7 @@ std::optional<WorldSession::ControlledQuoteIdentity> WorldSession::AllocateManag
     auto id=AllocateControlledQuoteIdentity(player,service);
     auto* owner=sWorldSessionMgr->GetManagedCharacterCoordinator();
     if (!id || !owner || id->operationId==fence.epoch ||
+        !MatchesManagedIpConfirmation(player,service) ||
         !MatchesManagedCharacterAttachment(*owner,fence,player) || !owner->MatchesAttachedFence(fence))
         return std::nullopt;
     // A native quote uses the actual durable owner epoch. The original
