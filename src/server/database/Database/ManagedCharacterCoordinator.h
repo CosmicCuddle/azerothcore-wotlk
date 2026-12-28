@@ -35,7 +35,7 @@ namespace Acore::CharacterWriteOrdering
         enum class State { Claim, ClaimProof, Snapshot, SnapshotProof, Ready, Attached,
             SavePreparing, Saving, SaveProof, SaveReady, FullSavePreparing, FullSaving, FullSaveProof, FullSaveReady,
             ReferenceSaving, ReferenceProof, ReferenceReady, RepairFixturePreparing, RepairFixtureSaving, RepairFixtureProof, RepairFixtureHeld, RepairFixtureReconciling, RepairFixtureReconciledHeld, PurchasePreparing, PurchaseWaiting, PurchaseProof,
-            PurchaseReserved, PurchaseReconcile, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld, RepairNoDebitReleaseProof, RepairNoDebitReleaseReady, ChallengeRewardMailSaving, ChallengeRewardMailProof, ChallengeRewardMailHeld, ChallengeRewardMailReleaseProof, ChallengeRewardMailReleaseReady, ChallengeHardcoreDeathSaving, ChallengeHardcoreDeathProof, ChallengeHardcoreDeathHeld, ChallengeHardcoreDeathReleaseProof, ChallengeHardcoreDeathReleaseReady, ChallengeRewardBatchSaving, ChallengeRewardBatchProof, ChallengeRewardBatchHeld, ChallengeRewardBatchReleaseProof, ChallengeRewardBatchReleaseReady, ChallengeSemiIntentSaving, ChallengeSemiIntentProof, ChallengeSemiIntentHeld, ChallengeSemiEffectPreparing, ChallengeSemiEffectSaving, ChallengeSemiEffectProof, ChallengeSemiEffectHeld, ChallengeSemiEffectReleaseProof, ChallengeSemiEffectReleaseReady };
+            PurchaseReserved, PurchaseReconcile, PurchaseNativeSettledHeld, PurchaseNativeReleaseProof, PurchaseNativeReleaseReady, PurchaseSettled, Closing, Retiring, RetirementProof, Blocked, Retired, SharedAdmissionPreflight, RepairIntentReserving, RepairIntentReservationProof, RepairIntentReserved, RepairIntentEffectProof, GeneratedRepairPreparing, GeneratedRepairReserving, GeneratedRepairProof, GeneratedRepairReservedHeld, FrozenRepairPreparing, FrozenRepairReserving, FrozenRepairProof, FrozenRepairReservedHeld, FrozenRepairEffectSaving, FrozenRepairEffectProof, FrozenRepairEffectHeld, FrozenRepairReconciling, FrozenRepairReconciledHeld, RepairEvidenceSaving, RepairEvidenceProof, RepairEvidenceHeld, RepairTerminalSaving, RepairTerminalProof, RepairTerminalHeld, RepairProducerPreparing, RepairProducerSaving, RepairProducerProof, RepairProducerHeld, RepairProducerReleaseProof, RepairProducerReleaseReady, RepairTerminalReleaseProof, RepairTerminalReleaseReady, FrozenRepairUnpublishedProof, FrozenRepairUnpublishedReady, RepairNoDebitFenceSaving, RepairNoDebitFenceProof, RepairNoDebitFenceHeld, RepairNoDebitReconciliationProof, RepairNoDebitReconciliationReady, RepairNoDebitReconciledHeld, RepairNoDebitTerminalSaving, RepairNoDebitTerminalProof, RepairNoDebitTerminalHeld, RepairNoDebitReleaseProof, RepairNoDebitReleaseReady, ChallengeRewardMailSaving, ChallengeRewardMailProof, ChallengeRewardMailHeld, ChallengeRewardMailReleaseProof, ChallengeRewardMailReleaseReady, ChallengeHardcoreDeathSaving, ChallengeHardcoreDeathProof, ChallengeHardcoreDeathHeld, ChallengeHardcoreDeathReleaseProof, ChallengeHardcoreDeathReleaseReady, ChallengeRewardBatchSaving, ChallengeRewardBatchProof, ChallengeRewardBatchHeld, ChallengeRewardBatchReleaseProof, ChallengeRewardBatchReleaseReady, ChallengeSemiIntentSaving, ChallengeSemiIntentProof, ChallengeSemiIntentHeld, ChallengeSemiEffectPreparing, ChallengeSemiEffectSaving, ChallengeSemiEffectProof, ChallengeSemiEffectHeld, ChallengeSemiEffectReleaseProof, ChallengeSemiEffectReleaseReady };
         using Holder=std::shared_ptr<CharacterDatabaseQueryHolder>;
         // Module-supplied immutable SQL plan. Builders are SQL-only, must
         // capture values (never Player/session pointers), and must use the
@@ -400,12 +400,18 @@ namespace Acore::CharacterWriteOrdering
         }
 
         std::optional<DurableCharacterFence> BeginPurchase(DurableClaimKey const& key,uint64 operation)
+        { return BeginPurchaseInternal(key,operation,false); }
+
+        bool SubmitPurchase(PurchaseSql sql)
+        { return SubmitPurchaseInternal(std::move(sql),false); }
+
+    private:
+        // Only the fixed typed WorldSession/IP expansion adapter can
+        // request native scope. Generic fixture callers cannot borrow it.
+        std::optional<DurableCharacterFence> BeginPurchaseInternal(DurableClaimKey const& key,uint64 operation,bool native)
         {
             auto* e=FindKey(key);
-            // The existing generic SQL-builder fixture is not authority
-            // to publish arbitrary module SQL under a native load token.
-            // A reviewed typed native purchase must converge separately.
-            if (!e || RequiresNativeSharedChecks(*e) || e->state!=State::Attached || !e->fence || !operation)
+            if (!e || RequiresNativeSharedChecks(*e)!=native || e->state!=State::Attached || !e->fence || !operation)
                 return std::nullopt;
             auto id=Identity(*e->fence);
             if (!_leases.MayAdmitOrdinaryWork(id,e->fence->revision)) return std::nullopt;
@@ -419,10 +425,10 @@ namespace Acore::CharacterWriteOrdering
             return e->fence;
         }
 
-        bool SubmitPurchase(PurchaseSql sql)
+        bool SubmitPurchaseInternal(PurchaseSql sql,bool native)
         {
             auto* e=FindKey(sql.fence.key);
-            if (!e || e->state!=State::PurchasePreparing || !e->fence || !e->purchasePermit ||
+            if (!e || RequiresNativeSharedChecks(*e)!=native || e->state!=State::PurchasePreparing || !e->fence || !e->purchasePermit ||
                 !SameFence(*e->fence,sql.fence) || sql.operation!=e->purchasePermit->operationId ||
                 !sql.reserve || !sql.apply || !sql.reject || !sql.settle || sql.reserved.empty() ||
                 sql.committed.empty() || sql.noEffectCandidate.empty() || sql.rejected.empty() ||
@@ -431,13 +437,18 @@ namespace Acore::CharacterWriteOrdering
             return SubmitPurchasePhase(*e,e->purchase->reserve);
         }
 
+    public:
         // Owner must revalidate eligibility, exact live preimage and writer
         // coverage at this boundary. False deliberately abandons the effect
         // permit; it still requires a durable no-effect rejection fence.
         bool DecideReservedPurchase(DurableClaimKey const& key,uint64 operation,bool authorizeEffect)
+        { return DecideReservedPurchaseInternal(key,operation,authorizeEffect,false); }
+
+    private:
+        bool DecideReservedPurchaseInternal(DurableClaimKey const& key,uint64 operation,bool authorizeEffect,bool native)
         {
             auto* e=FindKey(key);
-            if (!e || e->state!=State::PurchaseReserved || !e->purchase || !e->purchasePermit ||
+            if (!e || RequiresNativeSharedChecks(*e)!=native || e->state!=State::PurchaseReserved || !e->purchase || !e->purchasePermit ||
                 e->purchase->operation!=operation) return false;
             if (authorizeEffect) return SubmitPurchasePhase(*e,e->purchase->apply);
             auto permit=*e->purchasePermit;
@@ -447,6 +458,7 @@ namespace Acore::CharacterWriteOrdering
             return true;
         }
 
+    public:
         std::optional<MutationOutcome> PurchaseReconciliationOutcome(DurableClaimKey const& key,uint64 operation)
         {
             auto* e=FindKey(key);
@@ -460,9 +472,14 @@ namespace Acore::CharacterWriteOrdering
         // itself. Returning true without that completion is insufficient.
         bool ReconcilePurchase(DurableClaimKey const& key,uint64 operation,
             std::function<bool(SessionLeases&,MutationOutcome)> reconcile)
+        { return ReconcilePurchaseInternal(key,operation,std::move(reconcile),false); }
+
+    private:
+        bool ReconcilePurchaseInternal(DurableClaimKey const& key,uint64 operation,
+            std::function<bool(SessionLeases&,MutationOutcome)> reconcile,bool native)
         {
             auto* e=FindKey(key);
-            if (!e || e->state!=State::PurchaseReconcile || !e->purchase || !e->purchasePermit ||
+            if (!e || RequiresNativeSharedChecks(*e)!=native || e->state!=State::PurchaseReconcile || !e->purchase || !e->purchasePermit ||
                 !e->purchaseOutcome || !reconcile || e->purchase->operation!=operation) return false;
             // Prevent reentrant coordinator operations during owner callback.
             _pumping=true;
@@ -478,12 +495,17 @@ namespace Acore::CharacterWriteOrdering
             catch (...) { e->state=State::Blocked; return false; }
         }
 
+    public:
         // Report a result only after durable settlement and local revision
         // advancement. Taking it once returns the coordinator to Attached.
         std::optional<MutationOutcome> TakePurchaseResult(DurableClaimKey const& key,uint64 operation)
+        { return TakePurchaseResultInternal(key,operation,false); }
+
+    private:
+        std::optional<MutationOutcome> TakePurchaseResultInternal(DurableClaimKey const& key,uint64 operation,bool native)
         {
             auto* e=FindKey(key);
-            if (!e || e->state!=State::PurchaseSettled || !e->purchase ||
+            if (!e || RequiresNativeSharedChecks(*e)!=native || e->state!=State::PurchaseSettled || !e->purchase ||
                 e->purchase->operation!=operation || !e->purchaseOutcome) return std::nullopt;
             auto outcome=e->purchaseOutcome;
             e->purchase.reset(); e->purchaseOutcome.reset();
@@ -491,6 +513,74 @@ namespace Acore::CharacterWriteOrdering
             return outcome;
         }
 
+        bool MatchesNativePurchaseHeld(DurableCharacterFence const& fence,ManagedSessionAttachment const& session,
+            uint64 operation,State expected)
+        {
+            auto* e=FindKey(fence.key);
+            return e && RequiresNativeSharedChecks(*e) && e->state==expected && e->purchase &&
+                e->purchaseOutcome && e->saveDelivery && MatchesSessionAttachment(fence,session) &&
+                SameFence(e->purchase->fence,fence) && e->purchase->operation==operation &&
+                e->saveDelivery->request.operationId==operation &&
+                e->saveDelivery->request.purchasePhase==PurchasePhase::Settlement &&
+                e->saveDelivery->request.observation==Observation::Acknowledged &&
+                e->saveDelivery->outcome==(*e->purchaseOutcome==MutationOutcome::VerifiedCommit?
+                    ReconciledOutcome::VerifiedCommit:ReconciledOutcome::VerifiedNoEffect);
+        }
+
+        bool BeginNativePurchaseRelease(DurableCharacterFence const& fence,ManagedSessionAttachment const& session,
+            uint64 operation,uint64 stamp)
+        {
+            if (!stamp || stamp>=std::numeric_limits<uint64>::max()-1 ||
+                !MatchesNativePurchaseHeld(fence,session,operation,State::PurchaseNativeSettledHeld)) return false;
+            auto* e=FindKey(fence.key);
+            try
+            {
+                e->nativePurchaseReleaseStamp=stamp;
+                auto const& predicate=*e->purchaseOutcome==MutationOutcome::VerifiedCommit?
+                    e->purchase->settledCommit:e->purchase->settledNoEffect;
+                StartProof(*e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",predicate)),
+                    State::PurchaseNativeReleaseProof);
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
+        std::optional<uint64> ReadNativePurchaseReleaseStamp(DurableCharacterFence const& fence,
+            ManagedSessionAttachment const& session,uint64 operation)
+        {
+            if (!MatchesNativePurchaseHeld(fence,session,operation,State::PurchaseNativeReleaseReady)) return std::nullopt;
+            return FindKey(fence.key)->nativePurchaseReleaseStamp;
+        }
+
+        void BlockNativePurchase(DurableCharacterFence const& fence,ManagedSessionAttachment const& session,uint64 operation)
+        {
+            auto* e=FindKey(fence.key);
+            if (e && RequiresNativeSharedChecks(*e) && e->purchase && e->purchase->operation==operation &&
+                SameFence(e->purchase->fence,fence) && MatchesSessionAttachment(fence,session))
+                e->state=State::Blocked;
+        }
+
+        // Exact typed native owner verifies local postimage before this
+        // call under the original publication gate. No callback here.
+        std::optional<MutationOutcome> CompleteNativePurchaseRelease(DurableCharacterFence const& fence,
+            ManagedSessionAttachment const& session,uint64 operation)
+        {
+            if (!MatchesNativePurchaseHeld(fence,session,operation,State::PurchaseNativeReleaseReady)) return std::nullopt;
+            auto* e=FindKey(fence.key);
+            if (!e->proofResult || !e->proofResult->value_or(false) || !e->nativePurchaseReleaseStamp)
+            { e->state=State::Blocked; return std::nullopt; }
+            auto outcome=*e->purchaseOutcome;
+            auto next=fence; next.revision+=outcome==MutationOutcome::VerifiedCommit?3:2;
+            if (!_leases.ResolvePurchase({Identity(fence),fence.revision,operation,next.revision,outcome,true,true,true}) ||
+                !_dispatcher.CompleteDelivery(*e->saveDelivery,true))
+            { e->state=State::Blocked; return std::nullopt; }
+            e->fence=std::move(next);
+            e->saveDelivery.reset(); e->proofResult.reset(); e->nativePurchaseReleaseStamp.reset();
+            e->state=State::PurchaseSettled;
+            return TakePurchaseResultInternal(fence.key,operation,true);
+        }
+
+    public:
         bool SubmitMoneySave(ManagedMoneySave save)
         {
             auto* e=FindKey(save.fence.key);
@@ -2396,6 +2486,7 @@ namespace Acore::CharacterWriteOrdering
             std::optional<PreparationPermit> purchasePermit;
             std::optional<PurchaseSql> purchase;
             std::optional<MutationOutcome> purchaseOutcome;
+            std::optional<uint64> nativePurchaseReleaseStamp;
             PurchasePhaseProof purchaseProof=PurchasePhaseProof::ReservationVerified;
             std::shared_ptr<std::optional<bool>> purchaseProofResult;
             std::optional<PreparationPermit> savePermit;
@@ -2578,6 +2669,18 @@ namespace Acore::CharacterWriteOrdering
             using O=MutationOutcome;
             if (e.state==State::PurchaseWaiting)
             {
+                if (RequiresNativeSharedChecks(e))
+                {
+                    if (req.operationId!=p.operation)
+                    { e.state=State::Blocked; return; }
+                    // Explicitly abandoned effect may enter the positive
+                    // no-effect/rejection path. Never infer no debit from
+                    // a missing/negative acknowledgement after submission.
+                    if (req.purchasePhase==PurchasePhase::Effect && req.observation==Observation::NeverSubmitted)
+                    { StartPurchaseProof(e,req,K::EffectNoEffectCandidate,p.noEffectCandidate); return; }
+                    if (req.observation!=Observation::Acknowledged)
+                    { e.state=State::Blocked; return; }
+                }
                 switch (req.purchasePhase)
                 {
                     case PurchasePhase::Reservation: StartPurchaseProof(e,req,K::ReservationVerified,p.reserved); return;
@@ -2611,6 +2714,13 @@ namespace Acore::CharacterWriteOrdering
                 if (e.purchaseOutcome!=outcome || !_dispatcher.AcceptVerifiedOutcome(req,verified))
                 { e.state=State::Blocked; return; }
                 auto delivery=_dispatcher.TakeDelivery(req.ticket);
+                if (RequiresNativeSharedChecks(e))
+                {
+                    if (!delivery) { e.state=State::Blocked; return; }
+                    e.saveDelivery=std::move(delivery);
+                    e.state=State::PurchaseNativeSettledHeld;
+                    return;
+                }
                 auto next=p.fence; next.revision+=outcome==O::VerifiedCommit?3:2;
                 if (!delivery || !_leases.ResolvePurchase({Identity(p.fence),p.fence.revision,p.operation,next.revision,
                     outcome,true,true,true}) || !_dispatcher.CompleteDelivery(*delivery,true))
@@ -2725,6 +2835,10 @@ namespace Acore::CharacterWriteOrdering
                 case State::PurchaseWaiting:
                 case State::PurchaseProof:
                     if (request && e.purchase) AdvancePurchase(e,*request);
+                    return;
+                case State::PurchaseNativeReleaseProof:
+                    if (!PollProof(e)) return;
+                    e.state=State::PurchaseNativeReleaseReady;
                     return;
                 case State::Saving:
                     if (!request || !e.save) return;

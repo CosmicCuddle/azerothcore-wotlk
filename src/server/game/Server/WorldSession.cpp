@@ -1603,6 +1603,7 @@ void WorldSession::SetPlayer(Player* player)
         _commissionedChallengeDeathCoverage=nullptr;
         _commissionedChallengeBatchCoverage=nullptr;
         _commissionedChallengeSemiCoverage=nullptr;
+        _commissionedIpPurchaseCoverage=nullptr; // original retained plan cannot move to another attachment
         // Retain original death, penalty and reward plans on detachment; never replay it for
         // a replacement attachment or infer no effect from a disconnect.
         _completedChallengeRewardMail.reset(); // never deliver a result to a replacement attachment

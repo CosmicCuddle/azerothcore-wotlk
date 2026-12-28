@@ -54,6 +54,9 @@ namespace Acore::CharacterWriteOrdering { class ManagedCharacterCoordinator; str
     class RepairProducerInterruptionSignal;
     struct ManagedCurrentPetSaveIdentity; struct ManagedCurrentPetSaveImage; }
 
+namespace IndividualProgressionManagedPurchase { struct Plan; }
+namespace IndividualProgressionAltPurchase { struct PreparedExpansion; struct Quote; }
+
 class Creature;
 class GameObject;
 class InstanceSave;
@@ -1371,6 +1374,17 @@ public:                                                 // opcodes handlers
         bool exclusiveReferenceWritersVerified=false);
     [[nodiscard]] bool MatchesManagedCharacterAttachment(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
         Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,Player const* player) const;
+    // Fixed expansion-only native adapter is implemented alongside IP's
+    // authoritative typed policy. No generic SQL callback crosses this
+    // public interface. Missing commissioning always refuses.
+#define COSMIC_MANAGED_IP_EXPANSION_PURCHASE_API_VERSION 1
+    enum class ManagedIpPurchasePhase : uint8 { Reserve, Decide, Reconcile, Release };
+    [[nodiscard]] bool BeginManagedIpExpansionPurchase(IndividualProgressionManagedPurchase::Plan const& plan);
+    [[nodiscard]] bool DecideManagedIpExpansionPurchase(IndividualProgressionManagedPurchase::Plan const& plan,
+        IndividualProgressionAltPurchase::Quote const& fresh);
+    [[nodiscard]] bool ReconcileManagedIpExpansionPurchase(IndividualProgressionManagedPurchase::Plan const& plan);
+    enum class ManagedIpPurchaseResult : uint8 { Pending, Held, VerifiedCommit, VerifiedNoEffect };
+    [[nodiscard]] ManagedIpPurchaseResult FinishManagedIpExpansionPurchase(IndividualProgressionManagedPurchase::Plan const& plan);
     // Money-only, not a general/transaction-composed or final save. Future
     // runtime caller must establish writer exclusion and money quiescence.
     bool SubmitManagedMoneySave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
@@ -1536,6 +1550,13 @@ private:
     // reconciled=true. No public setter or inherited mail authority.
     using ChallengeDeathCoverageCheck=bool (*)(Player const*,ManagedChallengeHardcoreDeathRequest const&,bool reconciled) noexcept;
     ChallengeDeathCoverageCheck _commissionedChallengeDeathCoverage=nullptr;
+    // Independent authoritative quote, original event, money hooks and
+    // all relevant producer coverage. Local-only, no SQL or mutation.
+    using IpPurchaseCoverageCheck=bool (*)(Player const*,IndividualProgressionManagedPurchase::Plan const&,
+        ManagedIpPurchasePhase) noexcept;
+    IpPurchaseCoverageCheck _commissionedIpPurchaseCoverage=nullptr;
+    bool _managedIpPurchaseActive=false;
+    std::shared_ptr<IndividualProgressionManagedPurchase::Plan const> _pendingManagedIpPurchase;
     // Independently reviewed native grant/restriction/cache coverage.
     // The callback must inspect only local retained evidence (no SQL,
     // publication or hook side effects), especially after the fresh proof.
