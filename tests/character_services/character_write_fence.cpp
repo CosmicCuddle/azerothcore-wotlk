@@ -496,8 +496,17 @@ namespace
         assert(!r.EndNativeOwnership({G,a.token.epoch+1}));
         assert(r.EndNativeOwnership(a.token));
         assert(!r.EndNativeOwnership(a.token));
-        assert(r.CheckPublication({Keyed(G)}, {a.token}).allowed);
-        assert(r.ReleaseLoad(a.token)==ReleaseResult::Released);
+        assert(!r.OwnsLoad(a.token));
+        auto next=r.AdmitLoad(G);
+        assert(next.Allowed() && next.token.epoch!=a.token.epoch);
+        assert(r.CheckPublication({Keyed(G)}, {next.token}).allowed);
+        assert(r.ReleaseLoad(next.token)==ReleaseResult::Released);
+
+        Registry retired;
+        auto old=retired.AdmitLoad(G);
+        assert(old.Allowed() && retired.BeginNativeOwnership(old.token));
+        assert(retired.EndNativeOwnership(old.token));
+        assert(!retired.CheckPublication({{ElementKind::Keyed,G,old.token}}, {old.token}).allowed);
 
         for (int kind=0;kind<4;++kind)
         {

@@ -1874,7 +1874,7 @@ namespace Acore::CharacterWriteOrdering
                 !ManagedFullSaveSql::CompletePayload(*e->fullSave,true))
                 return false;
             if (!RequiresNativeSharedChecks(*e) || !e->nativeLoadLease ||
-                !CharacterDatabase.EndNativeCharacterOwnership(e->nativeLoadLease->Token()))
+                !e->nativeLoadLease->RetireNativeOwnership())
                 return false;
             return _entries.erase(settled.key.guid)==1;
         }

@@ -503,7 +503,8 @@ namespace Acore::CharacterWriteOrdering::Fence
         }
 
         // Only exact verified native retirement may remove the overlay.
-        // Ordinary ReleaseLoad cannot discard an unresolved owner.
+        // Retire the old epoch in the same locked operation: there must
+        // never be a window in which legacy publication can use it.
         bool EndNativeOwnership(Token token)
         {
             std::lock_guard<std::mutex> lock(_mutex);
@@ -511,9 +512,10 @@ namespace Acore::CharacterWriteOrdering::Fence
             if (!token.guid || !token.epoch || it==_entries.end()) return false;
             auto& e=it->second;
             if (e.lifecycle!=Lifecycle::Attached || e.epoch!=token.epoch ||
-                !e.nativeExclusive || e.quarantine!=QuarantineReason::None || e.uncertain)
+                !e.nativeExclusive || e.quarantine!=QuarantineReason::None || e.uncertain || !Advance(e))
                 return false;
             e.nativeExclusive=false;
+            e.lifecycle=Lifecycle::Detached;
             return true;
         }
 

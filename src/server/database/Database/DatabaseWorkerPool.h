@@ -53,7 +53,7 @@ class SQLOperation;
 class WorldSession;
 class SQLQueryHolderTask;
 struct MySQLConnectionInfo;
-namespace Acore::CharacterWriteOrdering { template<class Pool> class TransactionDispatcher; class ManagedNeutralRepairRead; class ManagedCharacterCoordinator; }
+namespace Acore::CharacterWriteOrdering { template<class Pool> class TransactionDispatcher; class ManagedNeutralRepairRead; class ManagedCharacterCoordinator; class CharacterLoadLease; }
 namespace IndividualProgressionNokhorRouteRead { struct Preimage; }
 namespace Acore::AltProgressionTrustedSave { struct DurableSettlementIntentPlan; struct QuestAllocationIdentity; struct NokhorRetryCursor; struct OccurrenceStart; struct RecipientStart; struct RecipientCredit; struct NativeSourceMarkerSave; struct RegisteredOccurrenceCompletion; struct NormalOccurrenceAbort; struct CompletedNoncreditDisposition; }
 
@@ -449,6 +449,7 @@ private:
     // the returned lock is owned. Never waits for a worker or connection.
     friend class WorldSession;
     friend class Acore::CharacterWriteOrdering::ManagedCharacterCoordinator;
+    friend class Acore::CharacterWriteOrdering::CharacterLoadLease;
     [[nodiscard]] bool BeginNativeCharacterOwnership(CharacterWriteToken token);
     [[nodiscard]] bool EndNativeCharacterOwnership(CharacterWriteToken token);
     friend struct RepairReleasePoolFixtureAccess; // disposable connector harness only

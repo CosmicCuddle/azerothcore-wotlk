@@ -51,6 +51,16 @@ namespace Acore::CharacterWriteOrdering
         [[nodiscard]] Fence::Token Token() const { return _token; }
 
     private:
+        friend class ManagedCharacterCoordinator;
+        // Called only after exact durable final retirement. Pool retires
+        // the epoch and overlay atomically; destructor must not release
+        // the now-retired token a second time.
+        bool RetireNativeOwnership()
+        {
+            if (!CharacterDatabase.EndNativeCharacterOwnership(_token)) return false;
+            _token={};
+            return true;
+        }
         CharacterLoadLease()=default;
         Fence::Token _token{};
     };
