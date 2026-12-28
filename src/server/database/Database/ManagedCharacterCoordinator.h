@@ -1712,6 +1712,41 @@ namespace Acore::CharacterWriteOrdering
             });
         }
 
+        // Complete only the original, positively verified delivery.
+        // Reconcile under the held lane; callbacks are synchronous, never
+        // retained. No generic confirmation may release a pet payload.
+        bool ConfirmFullSaveWithCurrentPet(DurableCharacterFence const& fence,uint64 saveId,
+            ManagedSessionAttachment const& session,uint32 currentMoney,
+            std::function<bool(uint64,ManagedCurrentPetSaveImage const&)> reconcile)
+        {
+            auto* e=FindKey(fence.key);
+            if (!e || e->sharedSaveFixture || e->finalFullSave || e->state!=State::FullSaveReady ||
+                !e->fullSave || !e->saveDelivery || !e->fence || !SameFence(*e->fence,fence) ||
+                !e->session || !e->session->Same(session) || !SameFence(e->fullSave->fence,fence) ||
+                e->fullSave->saveId!=saveId || e->fullSave->requested!=currentMoney ||
+                !e->fullSave->currentPet || !e->fullSave->currentPetImage ||
+                !ManagedFullSaveSql::CompletePayload(*e->fullSave,false) ||
+                !_leases.HasOrdinarySaveHold(Identity(fence),fence.revision,saveId) || !reconcile)
+                return false;
+            _pumping=true;
+            struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
+            try
+            {
+                if (!reconcile(e->fullSave->currentPetNativeGuid,*e->fullSave->currentPetImage))
+                { e->state=State::Blocked; return false; }
+                auto next=fence; ++next.revision;
+                if (!_leases.ResolveSave({Identity(fence),fence.revision,saveId,next.revision,
+                    MutationOutcome::VerifiedCommit,true,true,true}) ||
+                    !_dispatcher.CompleteDelivery(*e->saveDelivery,true))
+                { e->state=State::Blocked; return false; }
+                e->fence=std::move(next);
+                e->fullSave.reset(); e->saveDelivery.reset();
+                e->state=State::Attached;
+                return true;
+            }
+            catch (...) { e->state=State::Blocked; return false; }
+        }
+
         bool SubmitFullSaveInternal(ManagedFullSave save,
             std::function<bool(CharacterDatabaseTransaction const&,std::optional<ManagedCurrentPetSaveImage>&)> append)
         {

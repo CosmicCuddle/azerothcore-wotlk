@@ -142,6 +142,8 @@ namespace Acore::CharacterWriteOrdering
         // postimage is filled by that same serializer, not by a later read.
         std::optional<ManagedCurrentPetSaveIdentity> currentPet{};
         std::optional<ManagedCurrentPetSaveImage> currentPetImage{};
+        // Native attachment identity; not a persistent pet number.
+        uint64 currentPetNativeGuid=0;
     };
 
     class ManagedFullSaveSql
@@ -171,6 +173,7 @@ namespace Acore::CharacterWriteOrdering
             return ManagedCharacterSaveSql::Valid({s.fence,s.saveId,s.before,s.requested}) &&
                 ValidObservation(s.bossObservation,s.fence.key.account) &&
                 ValidObservation(s.questObservation,s.fence.key.account) &&
+                bool(s.currentPet)==bool(s.currentPetNativeGuid) &&
                 (!s.currentPet || (s.currentPet->Valid() && s.currentPet->owner==s.fence.key.guid)) &&
                 (!s.currentPetImage || (s.currentPet && s.currentPetImage->Valid() &&
                     s.currentPetImage->MatchesIdentity(*s.currentPet)));

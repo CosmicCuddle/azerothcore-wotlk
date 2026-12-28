@@ -3238,6 +3238,7 @@ bool WorldSession::SubmitManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrde
     if (!reserved) return false;
     W::ManagedFullSave captured{*reserved,saveId,expectedPersistedMoney,player->GetMoney()};
     captured.currentPet=original;
+    captured.currentPetNativeGuid=originalGuid.GetRawValue();
     (void)player->CaptureAltProgressionObservations(captured.bossObservation,captured.questObservation);
     return coordinator->SubmitFullSaveWithCurrentPet(std::move(captured),
         [this,player,original,originalGuid](CharacterDatabaseTransaction const& tx,W::ManagedCurrentPetSaveImage& image)
@@ -3247,6 +3248,56 @@ bool WorldSession::SubmitManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrde
             Player::QuestSaveDirtyHandling::RetainPending,&original,originalGuid,&image);
         return GetPlayer()==player && result==Player::FullSavePreparation::CharacterTransactionPrepared;
     });
+}
+
+// The independently held owner must reconcile against the actual
+// retained save image, not a fresh guess from advancing pet timers.
+// Dirty pet spell/cooldown state remains conservative: future saves rewrite
+// the full spellbook and cooldown table. Do not erase unsaved changes.
+bool WorldSession::CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered)
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
+    auto* player=GetPlayer();
+    if (!allOwnerStateAndIndependentWritersRecovered || !coordinator ||
+        !MatchesManagedCharacterAttachment(*coordinator,fence,player)) return false;
+    W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
+    if (!coordinator->ConfirmFullSaveWithCurrentPet(fence,saveId,attachment,player->GetMoney(),
+        [this,player](uint64 originalGuid,W::ManagedCurrentPetSaveImage const& image)
+    {
+        if (GetPlayer()!=player || image.owner!=player->GetGUID().GetCounter()) return false;
+        auto* pet=player->GetPet();
+        auto* stable=player->GetPetStable();
+        if (!pet || pet->GetGUID().GetRawValue()!=originalGuid || pet->GetOwner()!=player ||
+            pet->GetOwnerGUID()!=player->GetGUID() || !pet->GetCharmInfo() ||
+            !pet->isControlled() || pet->isBeingLoaded() || pet->m_removed || pet->isTemporarySummoned() ||
+            !stable || !stable->CurrentPet || stable->CurrentPet->PetNumber!=image.id ||
+            (player->GetTemporaryUnsummonedPetNumber() &&
+             player->GetTemporaryUnsummonedPetNumber()!=image.id) ||
+            (image.type==uint32(HUNTER_PET) && !stable->UnslottedPets.empty())) return false;
+        for (auto const& slot:stable->StabledPets)
+            if (slot && slot->PetNumber==image.id) return false;
+        for (auto const& slot:stable->UnslottedPets)
+            if (slot.PetNumber==image.id) return false;
+
+        PetStable::PetInfo current;
+        pet->FillPetInfo(&current);
+        if (current.PetNumber!=image.id || current.CreatureId!=image.entry ||
+            current.DisplayId!=image.model || current.Level!=image.level || current.Experience!=image.experience ||
+            uint32(current.ReactState)!=image.react || current.Name!=image.name ||
+            current.WasRenamed!=bool(image.renamed) || current.Health!=image.health ||
+            current.Mana!=image.mana || current.Happiness!=image.happiness ||
+            current.ActionBar!=image.actionBar || current.CreatedBySpellId!=image.createdBySpell ||
+            uint32(current.Type)!=image.type) return false;
+        // Publish the original committed timestamp, never the observation time.
+        current.LastSaveTime=image.savedAt;
+        stable->CurrentPet.value()=std::move(current);
+        return true;
+    })) return false;
+
+    ClearManagedFullSavePendingQuests(*player);
+    return true;
 }
 
 bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
@@ -3263,21 +3314,25 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
     if (!coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true))
         return false;
 
-    // Match the legacy serializer's consumption rules. Weekly/monthly
-    // serializers skip an empty set, so do not clear their pending flag
-    // in that case. Other full-save serializers still need separate
-    // recovery coverage; this is not a general rollback mechanism.
-    player->m_QuestStatusSave.clear();
-    player->m_RewardedQuestsSave.clear();
-    player->m_DailyQuestChanged = false;
-    player->m_SeasonalQuestChanged = false;
-    if (!player->m_weeklyquests.empty())
-        player->m_WeeklyQuestChanged = false;
-    if (!player->m_monthlyquests.empty())
-        player->m_MonthlyQuestChanged = false;
-    player->m_additionalSaveTimer = 0;
-    player->m_additionalSaveMask = 0;
+    ClearManagedFullSavePendingQuests(*player);
     return true;
+}
+
+void WorldSession::ClearManagedFullSavePendingQuests(Player& player)
+{
+    // Match the legacy serializer's consumption rules. Weekly/monthly
+    // serializers skip an empty set. Other serializers and producers
+    // still require independently verified recovery coverage.
+    player.m_QuestStatusSave.clear();
+    player.m_RewardedQuestsSave.clear();
+    player.m_DailyQuestChanged = false;
+    player.m_SeasonalQuestChanged = false;
+    if (!player.m_weeklyquests.empty())
+        player.m_WeeklyQuestChanged = false;
+    if (!player.m_monthlyquests.empty())
+        player.m_MonthlyQuestChanged = false;
+    player.m_additionalSaveTimer = 0;
+    player.m_additionalSaveMask = 0;
 }
 
 void WorldSession::ClearControlledRelogOffer()

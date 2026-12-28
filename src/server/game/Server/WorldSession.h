@@ -1404,6 +1404,9 @@ private:
     // character and current-pet writer coverage before routing here.
     bool SubmitManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
         uint64 saveId,uint32 expectedPersistedMoney,bool allWritersAndOwnerStateHeld);
+    bool CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered);
+    void ClearManagedFullSavePendingQuests(Player& player);
     bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
     bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
     void ProcessQueryCallbacksInternal(bool fromWorldManager);
