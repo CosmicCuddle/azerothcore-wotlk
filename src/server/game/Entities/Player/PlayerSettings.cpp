@@ -383,6 +383,19 @@ bool Player::CaptureAltProgressionObservations(std::string& boss,std::string& qu
     return true;
 }
 
+PlayerSetting Player::PeekPlayerSetting(std::string const& source, uint32 index) const
+{
+    // Preserve the reserved-source and malformed paid-row protections.
+    // Zero here means no readable cached setting, not durable entitlement proof.
+    if (PlayerSettingsStore::IsAltObservationSource(source) ||
+        (m_preserveMalformedPaidSettingsRow && source == "ip_paid_expansion"))
+        return PlayerSetting(0);
+    auto const it = m_charSettingsMap.find(source);
+    if (it == m_charSettingsMap.end() || static_cast<size_t>(index) >= it->second.size())
+        return PlayerSetting(0);
+    return it->second[index];
+}
+
 PlayerSetting Player::GetPlayerSetting(std::string const& source, uint32 index)
 {
     if (PlayerSettingsStore::IsAltObservationSource(source))
