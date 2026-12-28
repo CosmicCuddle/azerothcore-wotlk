@@ -2107,7 +2107,7 @@ bool WorldSession::BeginManagedCharacterAdmission(Acore::CharacterWriteOrdering:
         return false;
     if (!_managedSessionToken) _managedSessionToken=std::make_shared<W::ManagedSessionToken const>();
     if (!_loginSubmissionOwner.Begin(holder->_submission,W::LoginReadMode::ExperimentalSnapshot)) return false;
-    if (!coordinator.BeginAdmission(key,operation,holder,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
+    if (!coordinator.BeginNativeSharedAdmission(key,operation,holder,true,W::ManagedSessionAttachment{_managedSessionToken,_altOwnerAttachmentGeneration}))
     {
         _loginSubmissionOwner.Cancel();
         return false;

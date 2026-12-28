@@ -58,50 +58,8 @@ namespace Acore::CharacterWriteOrdering
         bool BeginAdmission(DurableClaimKey key,uint64 operation,Holder holder,bool exclusiveDrainVerified,
             std::optional<ManagedSessionAttachment> session=std::nullopt,bool sharedAdmissionFixture=false)
         {
-            if (!OnOwner() || _pumping || !exclusiveDrainVerified || !holder ||
-                !ManagedCharacterAdmissionSql::Valid(key) || !operation ||
-                _entries.size()>=_limit || _entries.count(key.guid) ||
-                holder->GetBufferStatus()!=QueryHolderBufferStatus::NotChecked ||
-                (session && (!session->Valid() || session->generation>=std::numeric_limits<uint64>::max()-1))) return false;
-            // Native authenticated sessions cannot hold two characters for
-            // one account. The ordinary manager already rejects duplicate
-            // account login; preserve that boundary inside native admission.
-            // Shared/unbound disposable fixtures are not native sessions.
-            if (session && !sharedAdmissionFixture && BlocksLegacyAdmission(key.account,key.guid))
-                return false;
-            CharacterDatabaseTransaction tx;
-            if (!sharedAdmissionFixture) tx=ManagedCharacterAdmissionSql::BuildClaim(key);
-            auto guid=key.guid;
-            auto [it,inserted]=_entries.try_emplace(guid);
-            if (!inserted) return false;
-            auto& e=it->second;
-            e.key=std::move(key);
-            e.holder=std::move(holder);
-            e.session=std::move(session);
-            e.sharedAdmissionFixture=sharedAdmissionFixture;
-            auto permit=_dispatcher.TryReserveAdmissionPreparation(guid,operation);
-            if (!permit) { _entries.erase(it); return false; }
-            e.ticket=permit->ticket;
-            if (sharedAdmissionFixture)
-            {
-                e.admissionPermit=*permit;
-                try
-                {
-                    StartProof(e,ManagedCharacterAdmissionSql::ReadSharedSchemaProof(),State::SharedAdmissionPreflight);
-                }
-                catch (...)
-                {
-                    _dispatcher.AbandonPreparation(*permit);
-                    e.admissionPermit.reset();
-                    e.state=State::Blocked;
-                }
-                return true;
-            }
-            e.state=State::Claim;
-            // Retain the entry on submission failure; caller must not
-            // interpret false as permission to fall back to legacy login.
-            if (!_dispatcher.SubmitPrepared(*permit,std::move(tx))) e.state=State::Blocked;
-            return true;
+            return BeginAdmissionInternal(std::move(key),operation,std::move(holder),exclusiveDrainVerified,
+                std::move(session),sharedAdmissionFixture,false);
         }
 
         // Nonblocking world-owner pump. No sleep, synchronous database
@@ -1696,6 +1654,69 @@ namespace Acore::CharacterWriteOrdering
         friend class ::WorldSession;
         friend struct ManagedChallengeRewardMailFixtureAccess;
 
+        // Native attached owner is NOT a shared admission fixture. It
+        // nevertheless must check BOTH module holds and deleted-character
+        // state, before claiming and again after the bound snapshot.
+        // Only the original native session may enter this route.
+        bool BeginNativeSharedAdmission(DurableClaimKey key,uint64 operation,Holder holder,
+            bool exclusiveDrainVerified,ManagedSessionAttachment const& session)
+        {
+            return BeginAdmissionInternal(std::move(key),operation,std::move(holder),exclusiveDrainVerified,
+                session,false,true);
+        }
+
+        bool BeginAdmissionInternal(DurableClaimKey key,uint64 operation,Holder holder,bool exclusiveDrainVerified,
+            std::optional<ManagedSessionAttachment> session,bool sharedAdmissionFixture,bool nativeShared)
+        {
+            if ((nativeShared && (!session || sharedAdmissionFixture)) ||
+                !OnOwner() || _pumping || !exclusiveDrainVerified || !holder ||
+                !ManagedCharacterAdmissionSql::Valid(key) || !operation ||
+                _entries.size()>=_limit || _entries.count(key.guid) ||
+                holder->GetBufferStatus()!=QueryHolderBufferStatus::NotChecked ||
+                (session && (!session->Valid() || session->generation>=std::numeric_limits<uint64>::max()-1))) return false;
+            // Native authenticated sessions cannot hold two characters for
+            // one account. The ordinary manager already rejects duplicate
+            // account login; preserve that boundary inside native admission.
+            // Shared/unbound disposable fixtures are not native sessions.
+            if (session && !sharedAdmissionFixture && BlocksLegacyAdmission(key.account,key.guid))
+                return false;
+            CharacterDatabaseTransaction tx;
+            bool const sharedChecks=sharedAdmissionFixture || nativeShared;
+            if (!sharedChecks) tx=ManagedCharacterAdmissionSql::BuildClaim(key);
+            auto guid=key.guid;
+            auto [it,inserted]=_entries.try_emplace(guid);
+            if (!inserted) return false;
+            auto& e=it->second;
+            e.key=std::move(key);
+            e.holder=std::move(holder);
+            e.session=std::move(session);
+            e.sharedAdmissionFixture=sharedAdmissionFixture;
+            e.sharedAdmissionChecks=sharedChecks;
+            auto permit=_dispatcher.TryReserveAdmissionPreparation(guid,operation);
+            if (!permit) { _entries.erase(it); return false; }
+            e.ticket=permit->ticket;
+            if (sharedChecks)
+            {
+                e.admissionPermit=*permit;
+                try
+                {
+                    StartProof(e,ManagedCharacterAdmissionSql::ReadSharedSchemaProof(),State::SharedAdmissionPreflight);
+                }
+                catch (...)
+                {
+                    _dispatcher.AbandonPreparation(*permit);
+                    e.admissionPermit.reset();
+                    e.state=State::Blocked;
+                }
+                return true;
+            }
+            e.state=State::Claim;
+            // Retain the entry on submission failure; caller must not
+            // interpret false as permission to fall back to legacy login.
+            if (!_dispatcher.SubmitPrepared(*permit,std::move(tx))) e.state=State::Blocked;
+            return true;
+        }
+
         // Exact native final-save delivery before any destructive local
         // detach. The manager must separately establish producer coverage.
         bool MatchesNativeFinalSaveReady(DurableCharacterFence const& fence,uint64 saveId,
@@ -1842,6 +1863,17 @@ namespace Acore::CharacterWriteOrdering
                 return false;
             switch (e->state)
             {
+                case State::SharedAdmissionPreflight:
+                    // A metadata read has no mutation authority. Abandon
+                    // the original unsubmitted reservation, retain the
+                    // entry for explicit recovery, never retry the claim.
+                    if (e->admissionPermit)
+                    {
+                        _dispatcher.AbandonPreparation(*e->admissionPermit);
+                        e->admissionPermit.reset();
+                    }
+                    e->state=State::Blocked;
+                    return true;
                 case State::Claim:
                 case State::ClaimProof:
                 case State::Snapshot:
@@ -1985,6 +2017,7 @@ namespace Acore::CharacterWriteOrdering
             // Test-only claim/readback/snapshot boundary. No attachment or
             // service execution/release authorised by this mode.
             bool sharedAdmissionFixture=false;
+            bool sharedAdmissionChecks=false; // fixture OR actual native shared claim
             std::optional<PreparationPermit> admissionPermit;
             std::shared_ptr<std::optional<bool>> sharedClaimReadbackDone;
             std::optional<PreparationPermit> purchasePermit;
@@ -2214,13 +2247,13 @@ namespace Acore::CharacterWriteOrdering
                 case State::Claim:
                 {
                     if (!request) return;
-                    if (e.sharedAdmissionFixture && request->observation!=Observation::Acknowledged)
+                    if (e.sharedAdmissionChecks && request->observation!=Observation::Acknowledged)
                     { e.state=State::Blocked; return; }
                     e.claimResult=std::make_shared<std::optional<DurableCharacterFence>>();
                     auto result=e.claimResult;
                     auto done=std::make_shared<std::optional<bool>>();
-                    if (e.sharedAdmissionFixture) e.sharedClaimReadbackDone=done;
-                    if (!_dispatcher.StartPurchaseReadback(*request,PurchasePhaseProof::AdmissionClaimVerified,[key=e.key,result,shared=e.sharedAdmissionFixture,done]
+                    if (e.sharedAdmissionChecks) e.sharedClaimReadbackDone=done;
+                    if (!_dispatcher.StartPurchaseReadback(*request,PurchasePhaseProof::AdmissionClaimVerified,[key=e.key,result,shared=e.sharedAdmissionChecks,done]
                     {
                         auto cb=std::make_shared<QueryCallback>(A::ReadClaim(key,shared));
                         cb->WithCallback([key,result,done](QueryResult row)
@@ -2235,7 +2268,7 @@ namespace Acore::CharacterWriteOrdering
                     // Dispatcher retains the lane even when readback is
                     // negative. Do not leave the coordinator waiting for
                     // a verification which is known to have failed.
-                    if (e.sharedAdmissionFixture && e.sharedClaimReadbackDone &&
+                    if (e.sharedAdmissionChecks && e.sharedClaimReadbackDone &&
                         e.sharedClaimReadbackDone->has_value() && !e.sharedClaimReadbackDone->value())
                     { e.state=State::Blocked; return; }
                     if (!request || !_dispatcher.HasVerifiedPurchaseReadback(*request,PurchasePhaseProof::AdmissionClaimVerified)) return;
@@ -2257,7 +2290,7 @@ namespace Acore::CharacterWriteOrdering
                     if (request->observation!=Observation::SnapshotFutureReady || !e.holder->HasCompletedReadOnlySnapshot())
                     { e.state=State::Blocked; return; }
                     StartProof(e,CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}) AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={}){},1,0)",
-                        A::Current(*e.fence),e.key.guid,e.sharedAdmissionFixture?
+                        A::Current(*e.fence),e.key.guid,e.sharedAdmissionChecks?
                         " AND "+A::ClearSharedChallengeHold(e.key.guid)+" AND "+StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL)",e.key.guid,e.key.account):
                         std::string{})),State::SnapshotProof);
                     return;
