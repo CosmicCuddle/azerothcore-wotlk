@@ -1382,6 +1382,10 @@ public:                                                 // opcodes handlers
     // Display eligibility only; does not establish ownership or coverage.
     static bool ManagedIpOfferModeRequested();
     bool HasManagedIpPurchasePending() const { return _managedIpPurchasePendingFlag.load(); }
+    // Ordinary Player save callers may observe ownership and publish intent only.
+    // Preparation, submission, reconciliation and retirement remain private.
+    bool HasManagedNativeLifecycle() const { return _managedNativeLifecycleRetained.load(); }
+    void RequestManagedNativeAutosave() { _managedNativeAutosaveRequested.store(true); }
     enum class ManagedIpPurchasePhase : uint8 { Reserve, Decide, Reconcile, Release };
     [[nodiscard]] bool BeginManagedIpExpansionPurchase(IndividualProgressionManagedPurchase::Plan const& plan);
     [[nodiscard]] bool DecideManagedIpExpansionPurchase(IndividualProgressionManagedPurchase::Plan const& plan,
@@ -1526,10 +1530,8 @@ private:
         bool currentPet=false;
     };
     ManagedNativeAutosave _managedNativeAutosave;
-    void RequestManagedNativeAutosave() { _managedNativeAutosaveRequested.store(true); }
     bool PollManagedNativeAutosave(bool offline=false);
     void PollManagedNativeFinalLogout();
-    bool HasManagedNativeLifecycle() const { return _managedNativeLifecycleRetained.load(); }
     bool StageManagedNativeAdmission(std::shared_ptr<LoginQueryHolder> holder);
     void PollManagedNativeAdmission();
     bool RetainManagedNativeLifecycleForManager(bool offline=false);
