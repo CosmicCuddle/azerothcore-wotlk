@@ -3364,6 +3364,7 @@ bool WorldSession::SubmitManagedNativeFinalLogout(Acore::CharacterWriteOrdering:
     auto* player=GetPlayer();
     if (!allProducersHeld || !coordinator || !saveId || !player ||
         _managedFinalLogout.phase!=ManagedFinalLogoutPhase::None ||
+        _altOwnerAttachmentGeneration>=std::numeric_limits<uint64>::max()-1 ||
         !PlayerLogout() || !m_playerSave || PlayerLoading() || IsHeadless() ||
         HasControlledRelogSavePending() || !_managedSessionToken ||
         !W::OwnerCallbackContext::Matches(this,player,_altOwnerAttachmentGeneration) ||
@@ -3506,6 +3507,22 @@ bool WorldSession::RetireManagedNativeFinalLogout(uint64 retirementId,bool allLa
         return false;
     request.phase=ManagedFinalLogoutPhase::Retiring;
     return true;
+}
+
+// Called by the real manager in both connected and offline loops, before
+// ordinary socket handling or session deletion. This does NOT establish
+// a world/map producer hold or initiate detach/retire. Those stages still
+// require separate commissioning and verified native coverage.
+bool WorldSession::RetainManagedFinalLogoutForManager()
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    if (_managedFinalLogout.phase==ManagedFinalLogoutPhase::None) return false;
+    if (_managedFinalLogout.phase==ManagedFinalLogoutPhase::Retiring && !GetPlayer())
+    {
+        W::OwnerCallbackContext::Scope scope(this,nullptr,_altOwnerAttachmentGeneration);
+        (void)CompleteManagedNativeFinalRetirement();
+    }
+    return _managedFinalLogout.phase!=ManagedFinalLogoutPhase::None;
 }
 
 bool WorldSession::CompleteManagedNativeFinalRetirement()

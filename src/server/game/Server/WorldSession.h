@@ -1424,7 +1424,7 @@ private:
     // Native post-save cleanup shared by legacy and verified final logout.
     void FinishNativePlayerLogout(bool redirecting,std::optional<TransactionFuture>* managedOffline,
         bool* managedRemovedFromMap);
-    enum class ManagedFinalLogoutPhase : uint8 { None,Preparing,WaitingProof,Detaching,WaitingDrain,Retiring,Blocked };
+    enum class ManagedFinalLogoutPhase : uint8 { None,WaitingProof,Detaching,WaitingDrain,Retiring,Blocked };
     struct ManagedFinalLogout
     {
         ManagedFinalLogoutPhase phase=ManagedFinalLogoutPhase::None;
@@ -1437,6 +1437,7 @@ private:
     bool DetachManagedNativeFinalLogout(bool finalStateAndProducersHeld);
     bool RetireManagedNativeFinalLogout(uint64 retirementId,bool allLaterWritersDrained);
     bool CompleteManagedNativeFinalRetirement();
+    bool RetainManagedFinalLogoutForManager();
     bool UpdateFromWorldManager(uint32 diff, PacketFilter& updater);
     bool UpdateInternal(uint32 diff, PacketFilter& updater, bool fromWorldManager);
     void ProcessQueryCallbacksInternal(bool fromWorldManager);

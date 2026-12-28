@@ -190,6 +190,11 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
 
         ///- and remove not active sessions from the list
         WorldSession* pSession = itr->second;
+        // A retained native final-save operation cannot fall into the
+        // ordinary disconnect/replacement/delete path. Only the exact
+        // verified retirement may release this retention.
+        if (pSession->RetainManagedFinalLogoutForManager())
+            continue;
         WorldSessionFilter updater(pSession);
 
         // pussywizard:
@@ -252,6 +257,8 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
         next = itr;
         ++next;
         WorldSession* pSession = itr->second;
+        if (pSession->RetainManagedFinalLogoutForManager())
+            continue;
         // A session with a logout already running leaves when that countdown ends, so closing the client early
         // with EXIT NOW doesn't shorten it. A client crash (or sudden ALT+F4) waits out the full interval so a
         // dropped connection can be reclaimed.
