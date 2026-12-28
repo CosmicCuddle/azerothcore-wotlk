@@ -488,7 +488,7 @@ namespace Acore::CharacterWriteOrdering
             if (!e || e->state!=State::SavePreparing || !e->fence || !e->savePermit ||
                 save.saveId!=e->savePermit->operationId || !SameFence(*e->fence,save.fence) ||
                 !ManagedCharacterSaveSql::Valid(save)) return false;
-            auto tx=ManagedCharacterSaveSql::Build(save,MutationOutcome::VerifiedCommit,e->sharedSaveFixture);
+            auto tx=ManagedCharacterSaveSql::Build(save,MutationOutcome::VerifiedCommit,RequiresSharedSaveChecks(*e));
             e->save=std::move(save);
             auto permit=*e->savePermit;
             e->savePermit.reset();
@@ -1502,7 +1502,9 @@ namespace Acore::CharacterWriteOrdering
         bool SubmitReferenceChange(ManagedReferenceChange plan)
         {
             if (!ManagedReferenceChangeSql::Valid(plan) || !MatchesAttachedFence(plan.fence)) return false;
-            auto tx=ManagedReferenceChangeSql::Build(plan);
+            auto* original=FindKey(plan.fence.key);
+            if (!original) return false;
+            auto tx=ManagedReferenceChangeSql::Build(plan,RequiresNativeSharedChecks(*original));
             auto fence=BeginMoneySave(plan.fence.key,plan.operation);
             if (!fence) return false;
             auto* e=FindKey(plan.fence.key);
@@ -1834,14 +1836,14 @@ namespace Acore::CharacterWriteOrdering
             struct Reset { bool& flag; ~Reset(){flag=false;} } reset{_pumping};
             try
             {
-                auto tx=ManagedFullSaveSql::Begin(save,e->sharedSaveFixture || e->finalFullSave);
+                auto tx=ManagedFullSaveSql::Begin(save,RequiresSharedSaveChecks(*e) || e->finalFullSave);
                 auto initial=tx->GetSize();
                 if (!append(tx,save.currentPetImage) || tx->GetSize()<=initial)
                 { e->state=State::Blocked; return false; }
                 save.currentPetRemovedForLogout=finalPetCapture;
                 if (!ManagedFullSaveSql::CompletePayload(save,e->finalFullSave))
                 { e->state=State::Blocked; return false; }
-                ManagedFullSaveSql::Finish(tx,save,e->sharedSaveFixture || e->finalFullSave,e->finalFullSave);
+                ManagedFullSaveSql::Finish(tx,save,RequiresSharedSaveChecks(*e) || e->finalFullSave,e->finalFullSave);
                 e->fullSave=std::move(save);
                 auto permit=*e->savePermit;
                 e->savePermit.reset();
@@ -2050,6 +2052,18 @@ namespace Acore::CharacterWriteOrdering
             std::shared_ptr<std::optional<bool>> proofResult;
             std::shared_ptr<std::optional<DurableCharacterFence>> claimResult;
         };
+
+        // Admission establishes this immutable scope; a save caller
+        // cannot opt out of either module's open-operation checks.
+        // Fixture status continues to control delivery independently.
+        static bool RequiresNativeSharedChecks(Entry const& e)
+        {
+            return e.sharedAdmissionChecks && !e.sharedAdmissionFixture;
+        }
+        static bool RequiresSharedSaveChecks(Entry const& e)
+        {
+            return e.sharedSaveFixture || RequiresNativeSharedChecks(e);
+        }
 
         static SessionIdentity Identity(DurableCharacterFence const& f) { return {f.key.guid,f.key.account,f.epoch}; }
         static bool SameKey(DurableClaimKey const& a,DurableClaimKey const& b)
@@ -2307,10 +2321,11 @@ namespace Acore::CharacterWriteOrdering
                     if (request && e.purchase) AdvancePurchase(e,*request);
                     return;
                 case State::Saving:
-                    if (!request) return;
-                    if (e.sharedSaveFixture && request->observation!=Observation::Acknowledged)
+                    if (!request || !e.save) return;
+                    if (RequiresSharedSaveChecks(e) &&
+                        (request->observation!=Observation::Acknowledged || request->operationId!=e.save->saveId))
                     { e.state=State::Blocked; return; }
-                    StartProof(e,S::ReadProof(*e.save,MutationOutcome::VerifiedCommit,e.sharedSaveFixture),State::SaveProof);
+                    StartProof(e,S::ReadProof(*e.save,MutationOutcome::VerifiedCommit,RequiresSharedSaveChecks(e)),State::SaveProof);
                     return;
                 case State::SaveProof:
                     if (!request || !PollProof(e)) return;
@@ -2526,10 +2541,10 @@ namespace Acore::CharacterWriteOrdering
                     return;
                 case State::FullSaving:
                     if (!request || !e.fullSave) return;
-                    if ((e.sharedSaveFixture || e.finalFullSave || e.fullSave->currentPet) &&
-                        request->observation!=Observation::Acknowledged)
+                    if ((RequiresSharedSaveChecks(e) || e.finalFullSave || e.fullSave->currentPet) &&
+                        (request->observation!=Observation::Acknowledged || request->operationId!=e.fullSave->saveId))
                     { e.state=State::Blocked; return; }
-                    StartProof(e,ManagedFullSaveSql::ReadProof(*e.fullSave,e.sharedSaveFixture,e.finalFullSave),State::FullSaveProof);
+                    StartProof(e,ManagedFullSaveSql::ReadProof(*e.fullSave,RequiresSharedSaveChecks(e),e.finalFullSave),State::FullSaveProof);
                     return;
                 case State::FullSaveProof:
                     if (!request || !PollProof(e)) return;
@@ -2575,7 +2590,10 @@ namespace Acore::CharacterWriteOrdering
                     return;
                 case State::ReferenceSaving:
                     if (!request || !e.reference) return;
-                    StartProof(e,ManagedReferenceChangeSql::ReadProof(*e.reference),State::ReferenceProof);
+                    if (RequiresNativeSharedChecks(e) &&
+                        (request->observation!=Observation::Acknowledged || request->operationId!=e.reference->operation))
+                    { e.state=State::Blocked; return; }
+                    StartProof(e,ManagedReferenceChangeSql::ReadProof(*e.reference,RequiresNativeSharedChecks(e)),State::ReferenceProof);
                     return;
                 case State::ReferenceProof:
                     if (!request || !PollProof(e)) return;

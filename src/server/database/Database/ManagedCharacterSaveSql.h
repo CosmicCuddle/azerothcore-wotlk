@@ -386,13 +386,16 @@ namespace Acore::CharacterWriteOrdering
             return StringFormat("EXISTS (SELECT 1 FROM ip_alt_reference WHERE buyer_guid={} AND mode={} AND revision={} AND {})",
                 guid,static_cast<unsigned>(mode),revision,reference);
         }
-        static std::string ActiveBuyer(ManagedReferenceChange const& p)
+        static std::string ActiveBuyer(ManagedReferenceChange const& p,bool sharedOwner=false)
         {
-            return StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL)"
+            auto guard=StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL)"
                 " AND NOT EXISTS (SELECT 1 FROM ip_alt_active_operation WHERE buyer_guid={})",
                 p.fence.key.guid,p.fence.key.account,p.fence.key.guid);
+            if (sharedOwner)
+                guard+=" AND "+ManagedCharacterAdmissionSql::ClearSharedChallengeHold(p.fence.key.guid);
+            return guard;
         }
-        static CharacterDatabaseTransaction Build(ManagedReferenceChange const& p)
+        static CharacterDatabaseTransaction Build(ManagedReferenceChange const& p,bool sharedOwner=false)
         {
             if (!Valid(p)) throw std::invalid_argument("invalid free reference change");
             auto const& f=p.fence;
@@ -402,7 +405,7 @@ namespace Acore::CharacterWriteOrdering
                 " WHERE guid={} AND account_id={} AND epoch={} AND revision={}"
                 " AND EXISTS (SELECT 1 FROM cosmic_character_owner_epoch e WHERE e.epoch={} AND e.guid={}"
                 " AND e.account_id={} AND e.claim_token=UNHEX('{}')) AND {} AND {}",
-                k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,ActiveBuyer(p),ExactPreference(p,false)));
+                k.guid,k.account,f.epoch,f.revision,f.epoch,k.guid,k.account,k.token,ActiveBuyer(p,sharedOwner),ExactPreference(p,false)));
             tx->Append(StringFormat("INSERT INTO cosmic_character_reference_change(operation_id,guid,account_id,epoch,"
                 "prior_revision,settled_revision,claim_token,prior_preference_revision,prior_mode,prior_reference,requested_mode,ok)"
                 " VALUES ({},{},{},{},{},{},UNHEX('{}'),{},{},{},{},IF(ROW_COUNT()=1,0,NULL))",
@@ -416,10 +419,10 @@ namespace Acore::CharacterWriteOrdering
                     " WHERE buyer_guid={} AND revision={}",static_cast<unsigned>(p.requestedMode),k.guid,p.priorPreferenceRevision));
             auto next=f; ++next.revision;
             tx->Append(StringFormat("UPDATE cosmic_character_reference_change SET ok=IF(({}),1,NULL) WHERE operation_id={} AND ok=0",
-                ManagedCharacterAdmissionSql::Current(next)+" AND "+ActiveBuyer(p)+" AND "+ExactPreference(p,true),p.operation));
+                ManagedCharacterAdmissionSql::Current(next)+" AND "+ActiveBuyer(p,sharedOwner)+" AND "+ExactPreference(p,true),p.operation));
             return tx;
         }
-        static std::string Proof(ManagedReferenceChange const& p)
+        static std::string Proof(ManagedReferenceChange const& p,bool sharedOwner=false)
         {
             if (!Valid(p)) throw std::invalid_argument("invalid reference proof");
             auto const& f=p.fence; auto const& k=f.key;
@@ -429,11 +432,11 @@ namespace Acore::CharacterWriteOrdering
                 " AND prior_preference_revision={} AND prior_mode={} AND prior_reference={} AND requested_mode={} AND ok=1)",
                 p.operation,k.guid,k.account,f.epoch,f.revision,f.revision+1,k.token,p.priorPreferenceRevision,
                 static_cast<unsigned>(p.priorMode),p.priorReference,static_cast<unsigned>(p.requestedMode))+
-                " AND "+ManagedCharacterAdmissionSql::Current(next)+" AND "+ActiveBuyer(p)+" AND "+ExactPreference(p,true);
+                " AND "+ManagedCharacterAdmissionSql::Current(next)+" AND "+ActiveBuyer(p,sharedOwner)+" AND "+ExactPreference(p,true);
         }
-        static QueryCallback ReadProof(ManagedReferenceChange const& p)
+        static QueryCallback ReadProof(ManagedReferenceChange const& p,bool sharedOwner=false)
         {
-            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(p)));
+            return CharacterDatabase.AsyncQuery(StringFormat("SELECT IF(({}),1,0)",Proof(p,sharedOwner)));
         }
     };
 }
