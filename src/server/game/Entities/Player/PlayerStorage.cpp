@@ -7439,6 +7439,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         return FullSavePreparation::ManagedInventorySaveRefused;
     if (managedCapture && _managedQuestSave)
         return FullSavePreparation::ManagedQuestSaveRefused;
+    if (managedCapture && _managedTrainingSave)
+        return FullSavePreparation::ManagedTrainingSaveRefused;
 
     _SaveCharacter(create, trans);
 
@@ -7466,12 +7468,18 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         AppendSeasonalQuestStatus(trans, questDirtyHandling);
         AppendMonthlyQuestStatus(trans, questDirtyHandling);
     }
-    _SaveTalents(trans);
-    _SaveSpells(trans);
+    if (managedCapture)
+    {
+        _managedTrainingSave=CaptureManagedTrainingSave();
+        if (!_managedTrainingSave)
+            return FullSavePreparation::ManagedTrainingSaveRefused;
+    }
+    AppendTrainingTalents(trans,!managedCapture);
+    AppendTrainingSpells(trans,!managedCapture);
     _SaveSpellCooldowns(trans, logout);
-    _SaveActions(trans);
+    AppendTrainingActions(trans,!managedCapture);
     _SaveAuras(trans, logout);
-    _SaveSkills(trans);
+    AppendTrainingSkills(trans,!managedCapture);
     if (managedCapture)
     {
         if (!m_achievementMgr->PrepareManagedSave(trans))
@@ -7486,9 +7494,9 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     }
     else
         m_reputationMgr->SaveToDB(trans);
-    _SaveEquipmentSets(trans);
+    AppendTrainingEquipment(trans,!managedCapture);
     GetSession()->SaveTutorialsData(trans);                 // changed only while character in game
-    _SaveGlyphs(trans);
+    AppendTrainingGlyphs(trans,!managedCapture);
     _SaveInstanceTimeRestrictions(trans);
     _SavePlayerSettings(trans,create);
 
@@ -7507,6 +7515,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         return FullSavePreparation::ManagedReputationSaveRefused;
     if (managedCapture && !MatchesManagedQuestSave())
         return FullSavePreparation::ManagedQuestSaveRefused;
+    if (managedCapture && !MatchesManagedTrainingSave())
+        return FullSavePreparation::ManagedTrainingSaveRefused;
 
     // Check again after hooks and all other preparation, including
     // disappearance or replacement of the original current pet.
@@ -7528,6 +7538,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
                 return FullSavePreparation::ManagedReputationSaveRefused;
             if (!MatchesManagedQuestSave())
                 return FullSavePreparation::ManagedQuestSaveRefused;
+            if (!MatchesManagedTrainingSave())
+                return FullSavePreparation::ManagedTrainingSaveRefused;
             return FullSavePreparation::CharacterTransactionPrepared;
         }
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);
@@ -7627,6 +7639,11 @@ void Player::SaveGoldToDB(CharacterDatabaseTransaction trans)
 
 void Player::_SaveActions(CharacterDatabaseTransaction trans)
 {
+    AppendTrainingActions(trans,true);
+}
+
+void Player::AppendTrainingActions(CharacterDatabaseTransaction trans,bool consume)
+{
     CharacterDatabasePreparedStatement* stmt = nullptr;
 
     for (ActionButtonList::iterator itr = m_actionButtons.begin(); itr != m_actionButtons.end();)
@@ -7642,7 +7659,7 @@ void Player::_SaveActions(CharacterDatabaseTransaction trans)
                 stmt->SetData(4, uint8(itr->second.GetType()));
                 trans->Append(stmt);
 
-                itr->second.uState = ACTIONBUTTON_UNCHANGED;
+                if (consume) itr->second.uState = ACTIONBUTTON_UNCHANGED;
                 ++itr;
                 break;
             case ACTIONBUTTON_CHANGED:
@@ -7654,7 +7671,7 @@ void Player::_SaveActions(CharacterDatabaseTransaction trans)
                 stmt->SetData(4, m_activeSpec);
                 trans->Append(stmt);
 
-                itr->second.uState = ACTIONBUTTON_UNCHANGED;
+                if (consume) itr->second.uState = ACTIONBUTTON_UNCHANGED;
                 ++itr;
                 break;
             case ACTIONBUTTON_DELETED:
@@ -7664,15 +7681,15 @@ void Player::_SaveActions(CharacterDatabaseTransaction trans)
                 stmt->SetData(2, m_activeSpec);
                 trans->Append(stmt);
 
-                m_actionButtons.erase(itr++);
+                if (consume) m_actionButtons.erase(itr++);
+                else ++itr;
                 break;
             default:
                 ++itr;
                 break;
         }
     }
-}
-
+}}
 void Player::_SaveAuras(CharacterDatabaseTransaction trans, bool logout)
 {
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_AURA);
@@ -8621,7 +8638,105 @@ void Player::AppendMonthlyQuestStatus(CharacterDatabaseTransaction trans, QuestS
         m_MonthlyQuestChanged = false;
 }
 
+std::optional<Player::ManagedTrainingSaveImage> Player::CaptureManagedTrainingSave() const
+{
+    if (m_specsCount>MAX_TALENT_SPECS || m_activeSpec>=MAX_TALENT_SPECS)
+        return std::nullopt;
+    ManagedTrainingSaveImage saved;
+    saved.activeSpec=m_activeSpec;
+    saved.specCount=m_specsCount;
+    saved.glyphDirty=m_NeedToSaveGlyphs;
+    for (auto const& [id,spell]:m_spells)
+    {
+        if (!spell) return std::nullopt;
+        saved.spells.emplace(id,std::array<uint32,3>{uint32(spell->State),uint32(spell->Active),uint32(spell->specMask)});
+    }
+    for (auto const& [id,talent]:m_talents)
+    {
+        if (!talent) return std::nullopt;
+        saved.talents.emplace(id,std::array<uint32,4>{uint32(talent->State),uint32(talent->specMask),talent->talentID,uint32(talent->inSpellBook)});
+    }
+    for (auto const& [id,skill]:mSkillStatus)
+    {
+        if (skill.uState!=SKILL_DELETED && skill.pos>=PLAYER_MAX_SKILLS) return std::nullopt;
+        saved.skills.emplace(id,std::array<uint32,3>{uint32(skill.pos),uint32(skill.uState),
+            skill.uState==SKILL_DELETED?0:GetUInt32Value(PLAYER_SKILL_VALUE_INDEX(skill.pos))});
+    }
+    for (auto const& [id,action]:m_actionButtons)
+        saved.actions.emplace(id,std::array<uint32,2>{action.packedData,uint32(action.uState)});
+    saved.equipment=m_EquipmentSets;
+    for (uint8 spec=0;spec<MAX_TALENT_SPECS;++spec)
+        for (uint8 slot=0;slot<MAX_GLYPH_SLOT_INDEX;++slot)
+            saved.glyphs[spec*MAX_GLYPH_SLOT_INDEX+slot]=m_Glyphs[spec][slot];
+    return saved;
+}
+
+bool Player::MatchesManagedTrainingSave() const
+{
+    if (!_managedTrainingSave) return false;
+    auto current=CaptureManagedTrainingSave();
+    if (!current) return false;
+    auto const& original=*_managedTrainingSave;
+    if (current->spells!=original.spells || current->talents!=original.talents ||
+        current->skills!=original.skills || current->actions!=original.actions ||
+        current->glyphs!=original.glyphs || current->glyphDirty!=original.glyphDirty ||
+        current->activeSpec!=original.activeSpec || current->specCount!=original.specCount ||
+        current->equipment.size()!=original.equipment.size()) return false;
+    for (auto const& [id,saved]:original.equipment)
+    {
+        auto it=current->equipment.find(id);
+        if (it==current->equipment.end()) return false;
+        auto const& live=it->second;
+        if (live.Guid!=saved.Guid || live.Name!=saved.Name || live.IconName!=saved.IconName ||
+            live.IgnoreMask!=saved.IgnoreMask || live.state!=saved.state) return false;
+        for (uint8 slot=0;slot<EQUIPMENT_SLOT_END;++slot)
+            if (live.Items[slot]!=saved.Items[slot]) return false;
+    }
+    return true;
+}
+
+// Same consumption semantics as the six native legacy serializers,
+// but only after exact original owner verification and positive proof.
+void Player::AcknowledgeManagedTrainingSave()
+{
+    auto spells=[](auto& rows)
+    {
+        for (auto it=rows.begin();it!=rows.end();)
+        {
+            if (it->second->State==PLAYERSPELL_REMOVED)
+            {
+                delete it->second;
+                it=rows.erase(it);
+            }
+            else
+            {
+                if (it->second->State!=PLAYERSPELL_TEMPORARY)
+                    it->second->State=PLAYERSPELL_UNCHANGED;
+                ++it;
+            }
+        }
+    };
+    spells(m_spells);
+    spells(m_talents);
+    for (auto it=mSkillStatus.begin();it!=mSkillStatus.end();)
+        if (it->second.uState==SKILL_DELETED) it=mSkillStatus.erase(it);
+        else { it->second.uState=SKILL_UNCHANGED; ++it; }
+    for (auto it=m_actionButtons.begin();it!=m_actionButtons.end();)
+        if (it->second.uState==ACTIONBUTTON_DELETED) it=m_actionButtons.erase(it);
+        else { it->second.uState=ACTIONBUTTON_UNCHANGED; ++it; }
+    for (auto it=m_EquipmentSets.begin();it!=m_EquipmentSets.end();)
+        if (it->second.state==EQUIPMENT_SET_DELETED) it=m_EquipmentSets.erase(it);
+        else { it->second.state=EQUIPMENT_SET_UNCHANGED; ++it; }
+    SetNeedToSaveGlyphs(false);
+    _managedTrainingSave.reset();
+}
+
 void Player::_SaveSkills(CharacterDatabaseTransaction trans)
+{
+    AppendTrainingSkills(trans,true);
+}
+
+void Player::AppendTrainingSkills(CharacterDatabaseTransaction trans,bool consume)
 {
     CharacterDatabasePreparedStatement* stmt = nullptr;
     // we don't need transactions here.
@@ -8640,7 +8755,8 @@ void Player::_SaveSkills(CharacterDatabaseTransaction trans)
             stmt->SetData(1, itr->first);
             trans->Append(stmt);
 
-            mSkillStatus.erase(itr++);
+            if (consume) mSkillStatus.erase(itr++);
+            else ++itr;
             continue;
         }
 
@@ -8671,13 +8787,17 @@ void Player::_SaveSkills(CharacterDatabaseTransaction trans)
             default:
                 break;
         }
-        itr->second.uState = SKILL_UNCHANGED;
+        if (consume) itr->second.uState = SKILL_UNCHANGED;
 
         ++itr;
     }
+}}
+void Player::_SaveSpells(CharacterDatabaseTransaction trans)
+{
+    AppendTrainingSpells(trans,true);
 }
 
-void Player::_SaveSpells(CharacterDatabaseTransaction trans)
+void Player::AppendTrainingSpells(CharacterDatabaseTransaction trans,bool consume)
 {
     CharacterDatabasePreparedStatement* stmt = nullptr;
 
@@ -8709,7 +8829,9 @@ void Player::_SaveSpells(CharacterDatabaseTransaction trans)
             trans->Append(stmt);
         }
 
-        if (itr->second->State == PLAYERSPELL_REMOVED)
+        if (!consume)
+            ++itr;
+        else if (itr->second->State == PLAYERSPELL_REMOVED)
         {
             delete itr->second;
             m_spells.erase(itr++);
@@ -8720,8 +8842,7 @@ void Player::_SaveSpells(CharacterDatabaseTransaction trans)
             ++itr;
         }
     }
-}
-
+}}
 // save player stats -- only for external usage
 // real stats will be recalculated on player login
 void Player::_SaveStats(CharacterDatabaseTransaction trans)

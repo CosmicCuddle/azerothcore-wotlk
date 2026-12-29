@@ -1656,7 +1656,7 @@ public:
     // Preparation only: consumes dirty state, calls existing save hooks and
     // may submit independent pet work. None of these outcomes proves a commit.
     enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave,
-        UncoveredPetSaveRefused, ManagedAchievementSaveRefused, ManagedInventorySaveRefused, ManagedReputationSaveRefused, ManagedQuestSaveRefused };
+        UncoveredPetSaveRefused, ManagedAchievementSaveRefused, ManagedInventorySaveRefused, ManagedReputationSaveRefused, ManagedQuestSaveRefused, ManagedTrainingSaveRefused };
     enum class QuestSaveDirtyHandling { LegacyConsume, RetainPending };
     // RetainPending preserves quest dirty state and refuses independent
     // current-pet save submission. Other serializers and hooks still
@@ -3001,6 +3001,28 @@ protected:
     void _SaveEntryPoint(CharacterDatabaseTransaction trans);
     void _SaveGlyphs(CharacterDatabaseTransaction trans);
     void _SaveTalents(CharacterDatabaseTransaction trans);
+    // Original values only, no spell/talent object pointers retained.
+    struct ManagedTrainingSaveImage
+    {
+        std::map<uint32,std::array<uint32,3>> spells;
+        std::map<uint32,std::array<uint32,4>> talents;
+        std::map<uint32,std::array<uint32,3>> skills;
+        std::map<uint8,std::array<uint32,2>> actions;
+        EquipmentSets equipment;
+        std::array<uint32,MAX_TALENT_SPECS*MAX_GLYPH_SLOT_INDEX> glyphs{};
+        uint8 activeSpec=0,specCount=0;
+        bool glyphDirty=false;
+    };
+    std::optional<ManagedTrainingSaveImage> _managedTrainingSave;
+    std::optional<ManagedTrainingSaveImage> CaptureManagedTrainingSave() const;
+    bool MatchesManagedTrainingSave() const;
+    void AcknowledgeManagedTrainingSave();
+    void AppendTrainingSpells(CharacterDatabaseTransaction trans,bool consume);
+    void AppendTrainingTalents(CharacterDatabaseTransaction trans,bool consume);
+    void AppendTrainingSkills(CharacterDatabaseTransaction trans,bool consume);
+    void AppendTrainingActions(CharacterDatabaseTransaction trans,bool consume);
+    void AppendTrainingEquipment(CharacterDatabaseTransaction trans,bool consume);
+    void AppendTrainingGlyphs(CharacterDatabaseTransaction trans,bool consume);
     void _SaveStats(CharacterDatabaseTransaction trans);
     void _SaveCharacter(bool create, CharacterDatabaseTransaction trans);
     void _SaveInstanceTimeRestrictions(CharacterDatabaseTransaction trans);

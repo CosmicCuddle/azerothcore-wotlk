@@ -15395,6 +15395,11 @@ void Player::SetEquipmentSet(uint32 index, EquipmentSet eqset)
 
 void Player::_SaveEquipmentSets(CharacterDatabaseTransaction trans)
 {
+    AppendTrainingEquipment(trans,true);
+}
+
+void Player::AppendTrainingEquipment(CharacterDatabaseTransaction trans,bool consume)
+{
     for (EquipmentSets::iterator itr = m_EquipmentSets.begin(); itr != m_EquipmentSets.end();)
     {
         uint32 index = itr->first;
@@ -15417,7 +15422,7 @@ void Player::_SaveEquipmentSets(CharacterDatabaseTransaction trans)
                 stmt->SetData(j++, eqset.Guid);
                 stmt->SetData(j, index);
                 trans->Append(stmt);
-                eqset.state = EQUIPMENT_SET_UNCHANGED;
+                if (consume) eqset.state = EQUIPMENT_SET_UNCHANGED;
                 ++itr;
                 break;
             case EQUIPMENT_SET_NEW:
@@ -15431,19 +15436,19 @@ void Player::_SaveEquipmentSets(CharacterDatabaseTransaction trans)
                 for (uint8 i = 0; i < EQUIPMENT_SLOT_END; ++i)
                     stmt->SetData(j++, eqset.Items[i].GetCounter());
                 trans->Append(stmt);
-                eqset.state = EQUIPMENT_SET_UNCHANGED;
+                if (consume) eqset.state = EQUIPMENT_SET_UNCHANGED;
                 ++itr;
                 break;
             case EQUIPMENT_SET_DELETED:
                 stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_EQUIP_SET);
                 stmt->SetData(0, eqset.Guid);
                 trans->Append(stmt);
-                m_EquipmentSets.erase(itr++);
+                if (consume) m_EquipmentSets.erase(itr++);
+                else ++itr;
                 break;
         }
     }
-}
-
+}}
 void Player::_SaveEntryPoint(CharacterDatabaseTransaction trans)
 {
     // xinef: dont save joinpos with invalid mapid
@@ -15835,6 +15840,11 @@ void Player::_LoadGlyphs(PreparedQueryResult result)
 
 void Player::_SaveGlyphs(CharacterDatabaseTransaction trans)
 {
+    AppendTrainingGlyphs(trans,true);
+}
+
+void Player::AppendTrainingGlyphs(CharacterDatabaseTransaction trans,bool consume)
+{
     if (!NeedToSaveGlyphs())
         return;
 
@@ -15856,9 +15866,8 @@ void Player::_SaveGlyphs(CharacterDatabaseTransaction trans)
         trans->Append(stmt);
     }
 
-    SetNeedToSaveGlyphs(false);
-}
-
+    if (consume) SetNeedToSaveGlyphs(false);
+}}
 void Player::_LoadTalents(PreparedQueryResult result)
 {
     // SetQuery(PLAYER_LOGIN_QUERY_LOADTALENTS, "SELECT spell, specMask FROM character_talent WHERE guid = '{}'", m_guid.GetCounter());
@@ -15878,6 +15887,11 @@ void Player::_LoadTalents(PreparedQueryResult result)
 }
 
 void Player::_SaveTalents(CharacterDatabaseTransaction trans)
+{
+    AppendTrainingTalents(trans,true);
+}
+
+void Player::AppendTrainingTalents(CharacterDatabaseTransaction trans,bool consume)
 {
     CharacterDatabasePreparedStatement* stmt = nullptr;
 
@@ -15909,7 +15923,9 @@ void Player::_SaveTalents(CharacterDatabaseTransaction trans)
             trans->Append(stmt);
         }
 
-        if (itr->second->State == PLAYERSPELL_REMOVED)
+        if (!consume)
+            ++itr;
+        else if (itr->second->State == PLAYERSPELL_REMOVED)
         {
             delete itr->second;
             m_talents.erase(itr++);
@@ -15920,8 +15936,7 @@ void Player::_SaveTalents(CharacterDatabaseTransaction trans)
             ++itr;
         }
     }
-}
-
+}}
 void Player::ActivateSpec(uint8 spec)
 {
     // xinef: some basic checks
