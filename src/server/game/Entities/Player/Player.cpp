@@ -15448,7 +15448,8 @@ void Player::AppendTrainingEquipment(CharacterDatabaseTransaction trans,bool con
                 break;
         }
     }
-}}
+}
+
 void Player::_SaveEntryPoint(CharacterDatabaseTransaction trans)
 {
     // xinef: dont save joinpos with invalid mapid
@@ -15867,7 +15868,8 @@ void Player::AppendTrainingGlyphs(CharacterDatabaseTransaction trans,bool consum
     }
 
     if (consume) SetNeedToSaveGlyphs(false);
-}}
+}
+
 void Player::_LoadTalents(PreparedQueryResult result)
 {
     // SetQuery(PLAYER_LOGIN_QUERY_LOADTALENTS, "SELECT spell, specMask FROM character_talent WHERE guid = '{}'", m_guid.GetCounter());
@@ -15936,7 +15938,8 @@ void Player::AppendTrainingTalents(CharacterDatabaseTransaction trans,bool consu
             ++itr;
         }
     }
-}}
+}
+
 void Player::ActivateSpec(uint8 spec)
 {
     // xinef: some basic checks

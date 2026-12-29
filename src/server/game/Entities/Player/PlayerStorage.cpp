@@ -7689,7 +7689,8 @@ void Player::AppendTrainingActions(CharacterDatabaseTransaction trans,bool consu
                 break;
         }
     }
-}}
+}
+
 void Player::_SaveAuras(CharacterDatabaseTransaction trans, bool logout)
 {
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_AURA);
@@ -8723,10 +8724,20 @@ void Player::AcknowledgeManagedTrainingSave()
         else { it->second.uState=SKILL_UNCHANGED; ++it; }
     for (auto it=m_actionButtons.begin();it!=m_actionButtons.end();)
         if (it->second.uState==ACTIONBUTTON_DELETED) it=m_actionButtons.erase(it);
-        else { it->second.uState=ACTIONBUTTON_UNCHANGED; ++it; }
+        else
+        {
+            if (it->second.uState==ACTIONBUTTON_NEW || it->second.uState==ACTIONBUTTON_CHANGED)
+                it->second.uState=ACTIONBUTTON_UNCHANGED;
+            ++it;
+        }
     for (auto it=m_EquipmentSets.begin();it!=m_EquipmentSets.end();)
         if (it->second.state==EQUIPMENT_SET_DELETED) it=m_EquipmentSets.erase(it);
-        else { it->second.state=EQUIPMENT_SET_UNCHANGED; ++it; }
+        else
+        {
+            if (it->second.state==EQUIPMENT_SET_NEW || it->second.state==EQUIPMENT_SET_CHANGED)
+                it->second.state=EQUIPMENT_SET_UNCHANGED;
+            ++it;
+        }
     SetNeedToSaveGlyphs(false);
     _managedTrainingSave.reset();
 }
@@ -8791,7 +8802,8 @@ void Player::AppendTrainingSkills(CharacterDatabaseTransaction trans,bool consum
 
         ++itr;
     }
-}}
+}
+
 void Player::_SaveSpells(CharacterDatabaseTransaction trans)
 {
     AppendTrainingSpells(trans,true);
@@ -8842,7 +8854,8 @@ void Player::AppendTrainingSpells(CharacterDatabaseTransaction trans,bool consum
             ++itr;
         }
     }
-}}
+}
+
 // save player stats -- only for external usage
 // real stats will be recalculated on player login
 void Player::_SaveStats(CharacterDatabaseTransaction trans)
