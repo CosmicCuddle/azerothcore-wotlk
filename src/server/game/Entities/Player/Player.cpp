@@ -3895,6 +3895,11 @@ void Player::_LoadSpellCooldowns(PreparedQueryResult result)
 
 void Player::_SaveSpellCooldowns(CharacterDatabaseTransaction trans, bool logout)
 {
+    AppendSpellCooldowns(trans,logout,true);
+}
+
+void Player::AppendSpellCooldowns(CharacterDatabaseTransaction trans,bool logout,bool consume)
+{
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_SPELL_COOLDOWN);
     stmt->SetData(0, GetGUID().GetRawValue());
     trans->Append(stmt);
@@ -3914,7 +3919,15 @@ void Player::_SaveSpellCooldowns(CharacterDatabaseTransaction trans, bool logout
         }
 
         if (itr->second.end <= curMSTime + 1000)
-            m_spellCooldowns.erase(itr++);
+        {
+            if (consume)
+                m_spellCooldowns.erase(itr++);
+            else
+            {
+                _managedTimedSave->expired.push_back(itr->first);
+                ++itr;
+            }
+        }
         else if (itr->second.end <= infTime && (logout || itr->second.end > (curMSTime + 5 * MINUTE * IN_MILLISECONDS)))             // not save locked cooldowns, it will be reset or set at reload
         {
             uint64 cooldown = uint64(((itr->second.end - curMSTime) / IN_MILLISECONDS) + curTime);

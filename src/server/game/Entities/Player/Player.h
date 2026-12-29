@@ -1656,7 +1656,7 @@ public:
     // Preparation only: consumes dirty state, calls existing save hooks and
     // may submit independent pet work. None of these outcomes proves a commit.
     enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave,
-        UncoveredPetSaveRefused, ManagedAchievementSaveRefused, ManagedInventorySaveRefused, ManagedReputationSaveRefused, ManagedQuestSaveRefused, ManagedTrainingSaveRefused };
+        UncoveredPetSaveRefused, ManagedAchievementSaveRefused, ManagedInventorySaveRefused, ManagedReputationSaveRefused, ManagedQuestSaveRefused, ManagedTrainingSaveRefused, ManagedTimedSaveRefused, ManagedSettingsSaveRefused };
     enum class QuestSaveDirtyHandling { LegacyConsume, RetainPending };
     // RetainPending preserves quest dirty state and refuses independent
     // current-pet save submission. Other serializers and hooks still
@@ -3023,6 +3023,39 @@ protected:
     void AppendTrainingActions(CharacterDatabaseTransaction trans,bool consume);
     void AppendTrainingEquipment(CharacterDatabaseTransaction trans,bool consume);
     void AppendTrainingGlyphs(CharacterDatabaseTransaction trans,bool consume);
+    struct ManagedAuraRow
+    {
+        uint64 caster=0,castItem=0;
+        uint32 spell=0,mask=0,recalculate=0,stack=0;
+        std::array<int32,MAX_SPELL_EFFECTS> amount{},base{};
+        int32 maximum=0,remaining=0,charges=0;
+        bool operator==(ManagedAuraRow const&) const=default;
+    };
+    struct ManagedTimedSaveImage
+    {
+        SpellCooldowns cooldowns;
+        std::vector<uint32> expired;
+        std::vector<ManagedAuraRow> auras;
+        bool logout=false;
+    };
+    std::optional<ManagedTimedSaveImage> _managedTimedSave;
+    std::vector<ManagedAuraRow> CaptureManagedAuraRows(bool logout) const;
+    bool PrepareManagedTimedSave(bool logout);
+    bool MatchesManagedTimedSave() const;
+    void AcknowledgeManagedTimedSave();
+    void AppendSpellCooldowns(CharacterDatabaseTransaction trans,bool logout,bool consume);
+    struct ManagedSettingsSaveImage
+    {
+        std::map<std::string,std::string> rows;
+        std::vector<std::array<uint64,5>> fresh;
+        bool enabled=false,preservePaid=false,preserveObservation=false,snapshot=false;
+        bool operator==(ManagedSettingsSaveImage const&) const=default;
+    };
+    std::optional<ManagedSettingsSaveImage> _managedSettingsSave;
+    ManagedSettingsSaveImage CaptureManagedSettingsSave() const;
+    bool PrepareManagedSettingsSave(CharacterDatabaseTransaction const& trans);
+    bool MatchesManagedSettingsSave() const;
+    void AcknowledgeManagedSettingsSave();
     void _SaveStats(CharacterDatabaseTransaction trans);
     void _SaveCharacter(bool create, CharacterDatabaseTransaction trans);
     void _SaveInstanceTimeRestrictions(CharacterDatabaseTransaction trans);

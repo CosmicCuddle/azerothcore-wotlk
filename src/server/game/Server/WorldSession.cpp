@@ -4161,7 +4161,8 @@ bool WorldSession::CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOr
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
         !player->GetReputationMgr().MatchesManagedSave() || !player->MatchesManagedQuestSave() ||
-        !player->MatchesManagedTrainingSave()) return false;
+        !player->MatchesManagedTrainingSave() || !player->MatchesManagedTimedSave() ||
+        !player->MatchesManagedSettingsSave()) return false;
     if (!coordinator->ConfirmFullSaveWithCurrentPet(fence,saveId,attachment,player->GetMoney(),
         [this,player](uint64 originalGuid,W::ManagedCurrentPetSaveImage const& image)
     {
@@ -4298,13 +4299,16 @@ bool WorldSession::DetachManagedNativeFinalLogout(bool finalStateAndProducersHel
     W::ManagedSessionAttachment const original{_managedSessionToken,request.generation};
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
         !player->GetReputationMgr().MatchesManagedSave() || !player->MatchesManagedQuestSave() ||
-        !player->MatchesManagedTrainingSave() ||
+        !player->MatchesManagedTrainingSave() || !player->MatchesManagedTimedSave() ||
+        !player->MatchesManagedSettingsSave() ||
         !coordinator->MatchesNativeFinalSaveReady(*request.fence,request.saveId,original,player->GetMoney()))
         return false;
     player->GetAchievementMgr()->AcknowledgeManagedSave();
     player->AcknowledgeManagedInventorySave();
     player->GetReputationMgr().AcknowledgeManagedSave();
     player->AcknowledgeManagedTrainingSave();
+    player->AcknowledgeManagedTimedSave();
+    player->AcknowledgeManagedSettingsSave();
     request.phase=ManagedFinalLogoutPhase::Detaching;
     try
     {
@@ -4715,7 +4719,8 @@ bool WorldSession::CompleteManagedFullSaveRetained(Acore::CharacterWriteOrdering
     // A failed or uncertain save never consumes the retained quest state.
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
         !player->GetReputationMgr().MatchesManagedSave() || !player->MatchesManagedQuestSave() ||
-        !player->MatchesManagedTrainingSave() ||
+        !player->MatchesManagedTrainingSave() || !player->MatchesManagedTimedSave() ||
+        !player->MatchesManagedSettingsSave() ||
         !coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true))
         return false;
 
@@ -4730,6 +4735,8 @@ void WorldSession::ClearManagedFullSavePendingQuests(Player& player)
     player.GetReputationMgr().AcknowledgeManagedSave();
     player.AcknowledgeManagedQuestSave();
     player.AcknowledgeManagedTrainingSave();
+    player.AcknowledgeManagedTimedSave();
+    player.AcknowledgeManagedSettingsSave();
 }
 
 void WorldSession::ClearControlledRelogOffer()

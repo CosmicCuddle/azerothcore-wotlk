@@ -417,6 +417,42 @@ PlayerSetting Player::GetPlayerSetting(std::string const& source, uint32 index)
     return it->second[index];
 }
 
+Player::ManagedSettingsSaveImage Player::CaptureManagedSettingsSave() const
+{
+    ManagedSettingsSaveImage image;
+    image.enabled=sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED);
+    image.preservePaid=m_preserveMalformedPaidSettingsRow;
+    image.preserveObservation=m_preserveMalformedAltObservation;
+    image.snapshot=HasPaidExpansionSnapshotLoad();
+    for (auto const& [source,settings]:m_charSettingsMap)
+        image.rows.emplace(source,PlayerSettingsStore::SerializeSettingsData(settings));
+    for (auto const& event:m_freshAltObservations)
+        image.fresh.push_back({event.account,event.stage,event.kind,event.id,event.observedAt});
+    return image;
+}
+
+bool Player::PrepareManagedSettingsSave(CharacterDatabaseTransaction const& trans)
+{
+    if (!trans || _managedSettingsSave) return false;
+    _managedSettingsSave=CaptureManagedSettingsSave();
+    // Keep reserved-source and malformed receipt handling in the
+    // original serializer; do not manufacture entitlement rows.
+    _SavePlayerSettings(trans,false);
+    return MatchesManagedSettingsSave();
+}
+
+bool Player::MatchesManagedSettingsSave() const
+{
+    return _managedSettingsSave && CaptureManagedSettingsSave()==*_managedSettingsSave;
+}
+
+void Player::AcknowledgeManagedSettingsSave()
+{
+    // Fresh diagnostic observations remain bounded and retained, just
+    // as in the legacy serializer. This is not earned credit authority.
+    _managedSettingsSave.reset();
+}
+
 void Player::_SavePlayerSettings(CharacterDatabaseTransaction trans,bool create)
 {
     if (!sWorld->getBoolConfig(CONFIG_PLAYER_SETTINGS_ENABLED))

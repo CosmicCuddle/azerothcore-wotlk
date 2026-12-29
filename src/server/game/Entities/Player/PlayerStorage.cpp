@@ -7441,6 +7441,10 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         return FullSavePreparation::ManagedQuestSaveRefused;
     if (managedCapture && _managedTrainingSave)
         return FullSavePreparation::ManagedTrainingSaveRefused;
+    if (managedCapture && _managedTimedSave)
+        return FullSavePreparation::ManagedTimedSaveRefused;
+    if (managedCapture && _managedSettingsSave)
+        return FullSavePreparation::ManagedSettingsSaveRefused;
 
     _SaveCharacter(create, trans);
 
@@ -7476,7 +7480,9 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     }
     AppendTrainingTalents(trans,!managedCapture);
     AppendTrainingSpells(trans,!managedCapture);
-    _SaveSpellCooldowns(trans, logout);
+    if (managedCapture && !PrepareManagedTimedSave(logout))
+        return FullSavePreparation::ManagedTimedSaveRefused;
+    AppendSpellCooldowns(trans,logout,!managedCapture);
     AppendTrainingActions(trans,!managedCapture);
     _SaveAuras(trans, logout);
     AppendTrainingSkills(trans,!managedCapture);
@@ -7498,7 +7504,13 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     GetSession()->SaveTutorialsData(trans);                 // changed only while character in game
     AppendTrainingGlyphs(trans,!managedCapture);
     _SaveInstanceTimeRestrictions(trans);
-    _SavePlayerSettings(trans,create);
+    if (managedCapture)
+    {
+        if (!PrepareManagedSettingsSave(trans))
+            return FullSavePreparation::ManagedSettingsSaveRefused;
+    }
+    else
+        _SavePlayerSettings(trans,create);
 
     // check if stats should only be saved on logout
     // save stats can be out of transaction
@@ -7517,6 +7529,10 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         return FullSavePreparation::ManagedQuestSaveRefused;
     if (managedCapture && !MatchesManagedTrainingSave())
         return FullSavePreparation::ManagedTrainingSaveRefused;
+    if (managedCapture && !MatchesManagedTimedSave())
+        return FullSavePreparation::ManagedTimedSaveRefused;
+    if (managedCapture && !MatchesManagedSettingsSave())
+        return FullSavePreparation::ManagedSettingsSaveRefused;
 
     // Check again after hooks and all other preparation, including
     // disappearance or replacement of the original current pet.
@@ -7540,6 +7556,10 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
                 return FullSavePreparation::ManagedQuestSaveRefused;
             if (!MatchesManagedTrainingSave())
                 return FullSavePreparation::ManagedTrainingSaveRefused;
+            if (!MatchesManagedTimedSave())
+                return FullSavePreparation::ManagedTimedSaveRefused;
+            if (!MatchesManagedSettingsSave())
+                return FullSavePreparation::ManagedSettingsSaveRefused;
             return FullSavePreparation::CharacterTransactionPrepared;
         }
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);
@@ -7689,6 +7709,73 @@ void Player::AppendTrainingActions(CharacterDatabaseTransaction trans,bool consu
                 break;
         }
     }
+}
+
+// Capture the exact eligible native aura rows, including duration and
+// amounts. No object pointers are retained across acknowledgement.
+std::vector<Player::ManagedAuraRow> Player::CaptureManagedAuraRows(bool logout) const
+{
+    std::vector<ManagedAuraRow> rows;
+    for (auto const& entry:m_ownedAuras)
+    {
+        auto* aura=entry.second;
+        if (!aura->CanBeSaved() || (!logout && aura->GetDuration()<60*IN_MILLISECONDS))
+            continue;
+        ManagedAuraRow row;
+        row.caster=aura->GetCasterGUID().GetRawValue();
+        row.castItem=aura->GetCastItemGUID().GetRawValue();
+        row.spell=aura->GetId();
+        row.stack=aura->GetStackAmount();
+        row.maximum=aura->GetMaxDuration();
+        row.remaining=aura->GetDuration();
+        row.charges=aura->GetCharges();
+        for (uint8 i=0;i<MAX_SPELL_EFFECTS;++i)
+            if (auto const* effect=aura->GetEffect(i))
+            {
+                row.base[i]=effect->GetBaseAmount();
+                row.amount[i]=effect->GetAmount();
+                row.mask|=1u<<i;
+                if (effect->CanBeRecalculated()) row.recalculate|=1u<<i;
+            }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+bool Player::PrepareManagedTimedSave(bool logout)
+{
+    if (_managedTimedSave) return false;
+    _managedTimedSave.emplace();
+    _managedTimedSave->cooldowns=m_spellCooldowns;
+    _managedTimedSave->auras=CaptureManagedAuraRows(logout);
+    _managedTimedSave->logout=logout;
+    return true;
+}
+
+bool Player::MatchesManagedTimedSave() const
+{
+    if (!_managedTimedSave || _managedTimedSave->cooldowns.size()!=m_spellCooldowns.size())
+        return false;
+    for (auto const& [id,saved]:_managedTimedSave->cooldowns)
+    {
+        auto it=m_spellCooldowns.find(id);
+        if (it==m_spellCooldowns.end()) return false;
+        auto const& live=it->second;
+        if (live.end!=saved.end || live.category!=saved.category || live.itemid!=saved.itemid ||
+            live.maxduration!=saved.maxduration || live.needSendToClient!=saved.needSendToClient ||
+            live.sendToSpectator!=saved.sendToSpectator)
+            return false;
+    }
+    return CaptureManagedAuraRows(_managedTimedSave->logout)==_managedTimedSave->auras;
+}
+
+void Player::AcknowledgeManagedTimedSave()
+{
+    // Remove only cooldowns omitted by the original serializer, not
+    // entries newly expired while awaiting the original proof.
+    for (uint32 id:_managedTimedSave->expired)
+        m_spellCooldowns.erase(id);
+    _managedTimedSave.reset();
 }
 
 void Player::_SaveAuras(CharacterDatabaseTransaction trans, bool logout)
