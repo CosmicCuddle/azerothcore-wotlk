@@ -437,6 +437,15 @@ void WorldSession::ObserveManagedFullSaveGameplayHold()
     if (_managedSaveIngressRejected.load() && !_managedSaveIngressReported)
     {
         _managedSaveIngressReported=true;
+        // The stream is incomplete and cannot be resumed, even if the
+        // save subsequently verifies. The sticky ingress veto prevents
+        // any new enqueue. The manager runs after map updates have joined.
+        {
+            std::lock_guard<std::mutex> lock(_managedSaveIngressMutex);
+            WorldPacket* abandoned=nullptr;
+            while (_recvQueue.next(abandoned))
+                delete abandoned;
+        }
         LOG_ERROR("server","Managed save packet backlog rejected for account {}; retaining original transaction outcome",GetAccountId());
         KickPlayer(std::string("Managed save packet backlog exceeded"));
     }
@@ -487,7 +496,7 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
     // Map sessions can still update even when the world manager retains
     // this session. Leave queued packets and generic callbacks untouched.
     // Only the dedicated manager save/retirement driver may continue.
-    if (HasManagedFullSaveGameplayHold() || (_managedSaveIngressRejected.load() && !IsSocketClosed())) return true;
+    if (HasManagedFullSaveGameplayHold()) return true;
     // A detached controlled-relog buyer with a closed socket has no Player
     // to move to the offline-session pool. Keep this session in the manager
     // until its exact final-save future terminates. Do not run other packet
