@@ -68,6 +68,7 @@
 #include "SpellAuras.h"
 #include "SpellMgr.h"
 #include "StringConvert.h"
+#include "StringFormat.h"
 #include "Tokenize.h"
 #include "Transport.h"
 #include "Unit.h"
@@ -8187,15 +8188,15 @@ bool Player::PrepareManagedMailSave(CharacterDatabaseTransaction const& trans,ui
     for (auto const& row:_managedMailSave->rows)
     {
         if (row.state==MAIL_STATE_UNCHANGED) continue;
-        std::string guard=StringFormat(
+        std::string guard=Acore::StringFormat(
             "EXISTS (SELECT 1 FROM mail WHERE id={} AND receiver={} AND money={} AND cod={} AND has_items={})"
             " AND (SELECT COUNT(*) FROM mail_items WHERE mail_id={})={}",
             row.id,row.receiver,row.money,row.cod,row.items.empty()?0:1,row.id,row.items.size());
         for (auto const& [item,entry]:row.items)
-            guard+=StringFormat(" AND EXISTS (SELECT 1 FROM mail_items mi JOIN item_instance i ON i.guid=mi.item_guid"
+            guard+=Acore::StringFormat(" AND EXISTS (SELECT 1 FROM mail_items mi JOIN item_instance i ON i.guid=mi.item_guid"
                 " WHERE mi.mail_id={} AND mi.receiver={} AND mi.item_guid={} AND i.itemEntry={})",
                 row.id,row.receiver,item,entry);
-        trans->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),0,NULL)"
+        trans->Append(Acore::StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),0,NULL)"
             " WHERE save_id={} AND guid={} AND ok=0",guard,saveId,GetGUID().GetCounter()));
     }
     if (_managedMailSave->dirty) AppendMailSave(trans,false);
