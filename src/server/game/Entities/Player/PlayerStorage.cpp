@@ -7445,10 +7445,17 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         return FullSavePreparation::ManagedTimedSaveRefused;
     if (managedCapture && _managedSettingsSave)
         return FullSavePreparation::ManagedSettingsSaveRefused;
+    if (managedCapture && (_managedMailSave || !CaptureManagedMailSave()))
+        return FullSavePreparation::ManagedMailSaveRefused;
 
     _SaveCharacter(create, trans);
 
-    if (m_mailsUpdated)                                     //save mails only when needed
+    if (managedCapture)
+    {
+        if (!PrepareManagedMailSave(trans,managedSaveId))
+            return FullSavePreparation::ManagedMailSaveRefused;
+    }
+    else if (m_mailsUpdated)                                     //save mails only when needed
         _SaveMail(trans);
 
     _SaveEntryPoint(trans);
@@ -7501,7 +7508,13 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     else
         m_reputationMgr->SaveToDB(trans);
     AppendTrainingEquipment(trans,!managedCapture);
-    GetSession()->SaveTutorialsData(trans);                 // changed only while character in game
+    if (managedCapture)
+    {
+        if (!GetSession()->PrepareManagedTutorialSave(trans))
+            return FullSavePreparation::ManagedTutorialSaveRefused;
+    }
+    else
+        GetSession()->SaveTutorialsData(trans);                 // changed only while character in game
     AppendTrainingGlyphs(trans,!managedCapture);
     _SaveInstanceTimeRestrictions(trans);
     if (managedCapture)
@@ -7533,6 +7546,10 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         return FullSavePreparation::ManagedTimedSaveRefused;
     if (managedCapture && !MatchesManagedSettingsSave())
         return FullSavePreparation::ManagedSettingsSaveRefused;
+    if (managedCapture && !MatchesManagedMailSave())
+        return FullSavePreparation::ManagedMailSaveRefused;
+    if (managedCapture && !GetSession()->MatchesManagedTutorialSave())
+        return FullSavePreparation::ManagedTutorialSaveRefused;
 
     // Check again after hooks and all other preparation, including
     // disappearance or replacement of the original current pet.
@@ -7560,6 +7577,10 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
                 return FullSavePreparation::ManagedTimedSaveRefused;
             if (!MatchesManagedSettingsSave())
                 return FullSavePreparation::ManagedSettingsSaveRefused;
+            if (!MatchesManagedMailSave())
+                return FullSavePreparation::ManagedMailSaveRefused;
+            if (!GetSession()->MatchesManagedTutorialSave())
+                return FullSavePreparation::ManagedTutorialSaveRefused;
             return FullSavePreparation::CharacterTransactionPrepared;
         }
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);
@@ -8110,7 +8131,117 @@ void Player::_SaveInventory(CharacterDatabaseTransaction trans)
     m_itemUpdateQueue.clear();
 }
 
+// Ordinary mailbox metadata only. Transfers and asset-bearing
+// deletions require their own coupled item/money operation.
+std::optional<Player::ManagedMailSaveImage> Player::CaptureManagedMailSave() const
+{
+    ManagedMailSaveImage image;
+    image.dirty=m_mailsUpdated;
+    std::set<uint32> ids;
+    for (auto const* mail:m_mail)
+    {
+        if (!mail || !mail->messageID || !ids.insert(mail->messageID).second ||
+            mail->receiver!=GetGUID().GetCounter() ||
+            (mail->state!=MAIL_STATE_UNCHANGED && mail->state!=MAIL_STATE_CHANGED && mail->state!=MAIL_STATE_DELETED) ||
+            (mail->state!=MAIL_STATE_UNCHANGED && !m_mailsUpdated) ||
+            !mail->removedItems.empty() ||
+            (mail->state==MAIL_STATE_DELETED && (mail->HasItems() || mail->money || mail->COD)))
+            return std::nullopt;
+        ManagedMailRow row;
+        row.id=mail->messageID;
+        row.type=mail->messageType;
+        row.stationery=mail->stationery;
+        row.templateId=mail->mailTemplateId;
+        row.sender=mail->sender;
+        row.receiver=mail->receiver;
+        row.money=mail->money;
+        row.cod=mail->COD;
+        row.checked=mail->checked;
+        row.state=mail->state;
+        row.expire=mail->expire_time;
+        row.deliver=mail->deliver_time;
+        row.subject=mail->subject;
+        row.body=mail->body;
+        row.removed=mail->removedItems;
+        std::set<uint32> itemIds;
+        for (auto const& item:mail->items)
+        {
+            if (!item.item_guid || !itemIds.insert(item.item_guid).second) return std::nullopt;
+            row.items.emplace_back(item.item_guid,item.item_template);
+        }
+        image.rows.push_back(std::move(row));
+    }
+    return image;
+}
+
+bool Player::PrepareManagedMailSave(CharacterDatabaseTransaction const& trans,uint64 saveId)
+{
+    if (!trans || !saveId || _managedMailSave) return false;
+    auto image=CaptureManagedMailSave();
+    if (!image) return false;
+    _managedMailSave=std::move(*image);
+    // Before native metadata DML, verify the original receiver, assets
+    // and every attachment link. Never use a metadata save as a new
+    // money withdrawal, COD payment, item transfer or return operation.
+    // Original producer exclusion is still required for these predicates.
+    for (auto const& row:_managedMailSave->rows)
+    {
+        if (row.state==MAIL_STATE_UNCHANGED) continue;
+        std::string guard=StringFormat(
+            "EXISTS (SELECT 1 FROM mail WHERE id={} AND receiver={} AND money={} AND cod={} AND has_items={})"
+            " AND (SELECT COUNT(*) FROM mail_items WHERE mail_id={})={}",
+            row.id,row.receiver,row.money,row.cod,row.items.empty()?0:1,row.id,row.items.size());
+        for (auto const& [item,entry]:row.items)
+            guard+=StringFormat(" AND EXISTS (SELECT 1 FROM mail_items mi JOIN item_instance i ON i.guid=mi.item_guid"
+                " WHERE mi.mail_id={} AND mi.receiver={} AND mi.item_guid={} AND i.itemEntry={})",
+                row.id,row.receiver,item,entry);
+        trans->Append(StringFormat("UPDATE cosmic_character_full_save SET ok=IF(({}),0,NULL)"
+            " WHERE save_id={} AND guid={} AND ok=0",guard,saveId,GetGUID().GetCounter()));
+    }
+    if (_managedMailSave->dirty) AppendMailSave(trans,false);
+    return MatchesManagedMailSave();
+}
+
+bool Player::MatchesManagedMailSave() const
+{
+    auto current=CaptureManagedMailSave();
+    return _managedMailSave && current && *current==*_managedMailSave;
+}
+
+void Player::AcknowledgeManagedMailSave()
+{
+    if (_managedMailSave->dirty && !m_mail.empty())
+    {
+        for (auto it=m_mail.begin();it!=m_mail.end();)
+        {
+            Mail* mail=*it;
+            if (mail->state==MAIL_STATE_DELETED)
+            {
+                // Only previously verified empty, asset-free mail.
+                it=m_mail.erase(it);
+                delete mail;
+            }
+            else
+            {
+                if (mail->state==MAIL_STATE_CHANGED)
+                {
+                    mail->removedItems.clear();
+                    mail->state=MAIL_STATE_UNCHANGED;
+                }
+                ++it;
+            }
+        }
+        m_mailsUpdated=false;
+    }
+    _managedMailSave.reset();
+}
+
 void Player::_SaveMail(CharacterDatabaseTransaction trans)
+{
+    AppendMailSave(trans,true);
+}
+
+void Player::AppendMailSave(CharacterDatabaseTransaction trans,bool consume)
 {
     _repairProducerActivity.Record();
     if (!GetMailSize() || !m_mailsUpdated)
@@ -8144,9 +8275,9 @@ void Player::_SaveMail(CharacterDatabaseTransaction trans)
                     stmt->SetData(0, *itr2);
                     trans->Append(stmt);
                 }
-                m->removedItems.clear();
+                if (consume) m->removedItems.clear();
             }
-            m->state = MAIL_STATE_UNCHANGED;
+            if (consume) m->state = MAIL_STATE_UNCHANGED;
         }
         else if (m->state == MAIL_STATE_DELETED)
         {
@@ -8168,6 +8299,8 @@ void Player::_SaveMail(CharacterDatabaseTransaction trans)
             trans->Append(stmt);
         }
     }
+
+    if (!consume) return;
 
     //deallocate deleted mails...
     for (PlayerMails::iterator itr = m_mail.begin(); itr != m_mail.end();)

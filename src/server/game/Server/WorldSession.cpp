@@ -1354,6 +1354,39 @@ void WorldSession::SendTutorialsData()
 
 void WorldSession::SaveTutorialsData(CharacterDatabaseTransaction trans)
 {
+    AppendTutorialSave(trans,true);
+}
+
+bool WorldSession::PrepareManagedTutorialSave(CharacterDatabaseTransaction const& trans)
+{
+    if (!trans || _managedTutorialSave) return false;
+    ManagedTutorialSaveImage image;
+    image.account=GetAccountId();
+    image.dirty=m_TutorialsChanged;
+    for (uint8 i=0;i<MAX_ACCOUNT_TUTORIAL_VALUES;++i)
+        image.values[i]=m_Tutorials[i];
+    _managedTutorialSave=std::move(image);
+    AppendTutorialSave(trans,false);
+    return MatchesManagedTutorialSave();
+}
+
+bool WorldSession::MatchesManagedTutorialSave() const
+{
+    if (!_managedTutorialSave || _managedTutorialSave->account!=GetAccountId() ||
+        _managedTutorialSave->dirty!=m_TutorialsChanged) return false;
+    for (uint8 i=0;i<MAX_ACCOUNT_TUTORIAL_VALUES;++i)
+        if (_managedTutorialSave->values[i]!=m_Tutorials[i]) return false;
+    return true;
+}
+
+void WorldSession::AcknowledgeManagedTutorialSave()
+{
+    if (_managedTutorialSave->dirty) m_TutorialsChanged=false;
+    _managedTutorialSave.reset();
+}
+
+void WorldSession::AppendTutorialSave(CharacterDatabaseTransaction trans,bool consume)
+{
     if (!m_TutorialsChanged)
         return;
 
@@ -1368,7 +1401,7 @@ void WorldSession::SaveTutorialsData(CharacterDatabaseTransaction trans)
     stmt->SetData(MAX_ACCOUNT_TUTORIAL_VALUES, GetAccountId());
     trans->Append(stmt);
 
-    m_TutorialsChanged = false;
+    if (consume) m_TutorialsChanged = false;
 }
 
 void WorldSession::ReadMovementInfo(WorldPacket& data, MovementInfo* mi)
@@ -4162,7 +4195,8 @@ bool WorldSession::CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOr
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
         !player->GetReputationMgr().MatchesManagedSave() || !player->MatchesManagedQuestSave() ||
         !player->MatchesManagedTrainingSave() || !player->MatchesManagedTimedSave() ||
-        !player->MatchesManagedSettingsSave()) return false;
+        !player->MatchesManagedSettingsSave() || !player->MatchesManagedMailSave() ||
+        !MatchesManagedTutorialSave()) return false;
     if (!coordinator->ConfirmFullSaveWithCurrentPet(fence,saveId,attachment,player->GetMoney(),
         [this,player](uint64 originalGuid,W::ManagedCurrentPetSaveImage const& image)
     {
@@ -4300,7 +4334,8 @@ bool WorldSession::DetachManagedNativeFinalLogout(bool finalStateAndProducersHel
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
         !player->GetReputationMgr().MatchesManagedSave() || !player->MatchesManagedQuestSave() ||
         !player->MatchesManagedTrainingSave() || !player->MatchesManagedTimedSave() ||
-        !player->MatchesManagedSettingsSave() ||
+        !player->MatchesManagedSettingsSave() || !player->MatchesManagedMailSave() ||
+        !MatchesManagedTutorialSave() ||
         !coordinator->MatchesNativeFinalSaveReady(*request.fence,request.saveId,original,player->GetMoney()))
         return false;
     player->GetAchievementMgr()->AcknowledgeManagedSave();
@@ -4309,6 +4344,8 @@ bool WorldSession::DetachManagedNativeFinalLogout(bool finalStateAndProducersHel
     player->AcknowledgeManagedTrainingSave();
     player->AcknowledgeManagedTimedSave();
     player->AcknowledgeManagedSettingsSave();
+    player->AcknowledgeManagedMailSave();
+    AcknowledgeManagedTutorialSave();
     request.phase=ManagedFinalLogoutPhase::Detaching;
     try
     {
@@ -4720,7 +4757,8 @@ bool WorldSession::CompleteManagedFullSaveRetained(Acore::CharacterWriteOrdering
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
         !player->GetReputationMgr().MatchesManagedSave() || !player->MatchesManagedQuestSave() ||
         !player->MatchesManagedTrainingSave() || !player->MatchesManagedTimedSave() ||
-        !player->MatchesManagedSettingsSave() ||
+        !player->MatchesManagedSettingsSave() || !player->MatchesManagedMailSave() ||
+        !MatchesManagedTutorialSave() ||
         !coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true))
         return false;
 
@@ -4737,6 +4775,8 @@ void WorldSession::ClearManagedFullSavePendingQuests(Player& player)
     player.AcknowledgeManagedTrainingSave();
     player.AcknowledgeManagedTimedSave();
     player.AcknowledgeManagedSettingsSave();
+    player.AcknowledgeManagedMailSave();
+    AcknowledgeManagedTutorialSave();
 }
 
 void WorldSession::ClearControlledRelogOffer()

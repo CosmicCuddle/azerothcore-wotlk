@@ -46,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <array>
 #include <chrono>
 #include <utility>
 
@@ -1482,6 +1483,18 @@ public:                                                 // opcodes handlers
 
 private:
     friend class WorldSessionMgr;
+    friend class Player;
+    struct ManagedTutorialSaveImage
+    {
+        uint32 account=0;
+        std::array<uint32,MAX_ACCOUNT_TUTORIAL_VALUES> values{};
+        bool dirty=false;
+    };
+    std::optional<ManagedTutorialSaveImage> _managedTutorialSave;
+    bool PrepareManagedTutorialSave(CharacterDatabaseTransaction const& trans);
+    bool MatchesManagedTutorialSave() const;
+    void AcknowledgeManagedTutorialSave();
+    void AppendTutorialSave(CharacterDatabaseTransaction trans,bool consume);
     // Not commissioned: the manager must independently verify both
     // character and current-pet writer coverage before routing here.
     bool SubmitManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,

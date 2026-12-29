@@ -1656,7 +1656,7 @@ public:
     // Preparation only: consumes dirty state, calls existing save hooks and
     // may submit independent pet work. None of these outcomes proves a commit.
     enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave,
-        UncoveredPetSaveRefused, ManagedAchievementSaveRefused, ManagedInventorySaveRefused, ManagedReputationSaveRefused, ManagedQuestSaveRefused, ManagedTrainingSaveRefused, ManagedTimedSaveRefused, ManagedSettingsSaveRefused };
+        UncoveredPetSaveRefused, ManagedAchievementSaveRefused, ManagedInventorySaveRefused, ManagedReputationSaveRefused, ManagedQuestSaveRefused, ManagedTrainingSaveRefused, ManagedTimedSaveRefused, ManagedSettingsSaveRefused, ManagedMailSaveRefused, ManagedTutorialSaveRefused };
     enum class QuestSaveDirtyHandling { LegacyConsume, RetainPending };
     // RetainPending preserves quest dirty state and refuses independent
     // current-pet save submission. Other serializers and hooks still
@@ -2964,6 +2964,27 @@ protected:
     bool AppendManagedSemiPenaltyEffect(CharacterDatabaseTransaction const& trans,
         Acore::CharacterWriteOrdering::ChallengeSemiPenaltyRequest const& request);
     void _SaveMail(CharacterDatabaseTransaction trans);
+    struct ManagedMailRow
+    {
+        uint32 id=0,type=0,stationery=0,templateId=0,sender=0,receiver=0,money=0,cod=0,checked=0,state=0;
+        time_t expire=0,deliver=0;
+        std::string subject,body;
+        std::vector<std::pair<uint32,uint32>> items;
+        std::vector<uint32> removed;
+        bool operator==(ManagedMailRow const&) const=default;
+    };
+    struct ManagedMailSaveImage
+    {
+        std::vector<ManagedMailRow> rows;
+        bool dirty=false;
+        bool operator==(ManagedMailSaveImage const&) const=default;
+    };
+    std::optional<ManagedMailSaveImage> _managedMailSave;
+    std::optional<ManagedMailSaveImage> CaptureManagedMailSave() const;
+    bool PrepareManagedMailSave(CharacterDatabaseTransaction const& trans,uint64 saveId);
+    bool MatchesManagedMailSave() const;
+    void AcknowledgeManagedMailSave();
+    void AppendMailSave(CharacterDatabaseTransaction trans,bool consume);
     void _SaveQuestStatus(CharacterDatabaseTransaction trans);
     void _SaveDailyQuestStatus(CharacterDatabaseTransaction trans);
     void _SaveWeeklyQuestStatus(CharacterDatabaseTransaction trans);
