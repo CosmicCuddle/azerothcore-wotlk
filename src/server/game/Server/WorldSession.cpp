@@ -392,7 +392,7 @@ bool WorldSession::TryQueuePacket(WorldPacket* new_packet)
     std::unique_ptr<WorldPacket> packet(new_packet);
     if (!packet) return false;
     std::lock_guard<std::mutex> lock(_managedSaveIngressMutex);
-    if (_managedSaveIngressRejected.load()) return false;
+    if (_managedSaveIngressClosed || _managedSaveIngressRejected.load()) return false;
     if (HasManagedFullSaveGameplayHold())
     {
         // Limit queued packet COUNT during the protected interval.
@@ -430,6 +430,18 @@ void WorldSession::ReleaseManagedFullSaveGameplayHold()
     // A rejection racing with successful proof must still close the
     // connection before ordinary packet processing can resume.
     ObserveManagedFullSaveGameplayHold();
+}
+
+// Manager only, after map updates have joined. A disconnected original
+// command stream is not valid input to a later character attachment.
+// Distinct from a backlog overflow: do not manufacture that diagnosis.
+void WorldSession::AbandonDisconnectedManagedSaveIngress()
+{
+    std::lock_guard<std::mutex> lock(_managedSaveIngressMutex);
+    _managedSaveIngressClosed=true;
+    WorldPacket* abandoned=nullptr;
+    while (_recvQueue.next(abandoned))
+        delete abandoned;
 }
 
 void WorldSession::ObserveManagedFullSaveGameplayHold()
@@ -4460,6 +4472,7 @@ bool WorldSession::PollManagedNativeAutosave(bool offline)
         ObserveManagedFullSaveGameplayHold();
         if (disconnected || IsSocketClosed() || IsKicked())
         {
+            AbandonDisconnectedManagedSaveIngress();
             RequestManagedNativeLogout();
             return false;
         }
@@ -4658,18 +4671,32 @@ bool WorldSession::CompleteManagedNativeFinalRetirement()
     _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::None;
     _managedNativeLogoutRequested=false;
     _managedNativeAutosaveRequested.store(false);
+    if (IsSocketClosed() || IsKicked())
+        AbandonDisconnectedManagedSaveIngress();
     ReleaseManagedFullSaveGameplayHold();
     _managedNativeLifecycleRetained.store(false);
-    SendPacket(WorldPackets::Character::LogoutComplete().Write());
-    LOG_DEBUG("network","SESSION: Sent verified managed logout complete");
+    if (!IsSocketClosed() && !IsKicked())
+    {
+        SendPacket(WorldPackets::Character::LogoutComplete().Write());
+        LOG_DEBUG("network","SESSION: Sent verified managed logout complete");
+    }
     return true;
 }
 
 bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
     uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered)
 {
-    // Existing public signature never grants disconnected authority.
-    return CompleteManagedFullSaveRetained(fence,saveId,allOwnerStateAndIndependentWritersRecovered,false);
+    // Existing public signature never grants disconnected authority or
+    // substitutes its caller's boolean for commissioned live coverage.
+    auto* manager=sWorldSessionMgr;
+    auto* owner=manager->GetManagedCharacterCoordinator();
+    auto coverage=manager->_nativeAutosaveCoverage;
+    if (!allOwnerStateAndIndependentWritersRecovered || !owner || !coverage ||
+        !MatchesManagedAutosaveReconciliation(*owner,fence,saveId,GetPlayer(),false) ||
+        !coverage(*this,fence,WorldSessionMgr::NativeAutosaveCoveragePhase::Reconcile) ||
+        manager->_nativeAutosaveCoverage!=coverage)
+        return false;
+    return CompleteManagedFullSaveRetained(fence,saveId,true,false);
 }
 
 bool WorldSession::CompleteManagedFullSaveRetained(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,

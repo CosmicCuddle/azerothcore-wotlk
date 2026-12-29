@@ -1540,12 +1540,14 @@ private:
     // or any database code under this mutex.
     std::mutex _managedSaveIngressMutex;
     std::atomic<bool> _managedSaveIngressRejected{false};
+    bool _managedSaveIngressClosed=false; // guarded by _managedSaveIngressMutex
     std::chrono::steady_clock::time_point _managedSaveHoldStarted{};
     bool _managedSaveStallReported=false;
     bool _managedSaveIngressReported=false;
     void BeginManagedFullSaveGameplayHold();
     void ReleaseManagedFullSaveGameplayHold();
     void ObserveManagedFullSaveGameplayHold();
+    void AbandonDisconnectedManagedSaveIngress();
     enum class ManagedNativeAutosavePhase : uint8 { None, WaitingProof, Blocked };
     struct ManagedNativeAutosave
     {
