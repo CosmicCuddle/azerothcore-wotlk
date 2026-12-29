@@ -246,6 +246,18 @@ void WorldSession::HandleAcceptTradeOpcode(WorldPacket& /*recvPacket*/)
     if (!his_trade)
         return;
 
+    // Do not alter acceptance, items or money while either original
+    // character is retained for full-save proof. This is an entrypoint
+    // veto, not a replacement for multi-owner transaction coordination.
+    if (HasManagedFullSaveGameplayHold() ||
+        trader->GetSession()->HasManagedFullSaveGameplayHold())
+    {
+        TradeStatusInfo busy;
+        busy.Status=TRADE_STATUS_BUSY;
+        SendTradeStatus(busy);
+        return;
+    }
+
     Item* myItems[TRADE_SLOT_TRADED_COUNT]  = { };
     Item* hisItems[TRADE_SLOT_TRADED_COUNT] = { };
 
@@ -745,6 +757,12 @@ void WorldSession::HandleInitiateTradeOpcode(WorldPacket& recvPacket)
         return;
 
     TradeStatusInfo info;
+    if (HasManagedFullSaveGameplayHold())
+    {
+        info.Status=TRADE_STATUS_BUSY;
+        SendTradeStatus(info);
+        return;
+    }
     if (!GetPlayer()->IsAlive())
     {
         info.Status = TRADE_STATUS_YOU_DEAD;
@@ -800,7 +818,8 @@ void WorldSession::HandleInitiateTradeOpcode(WorldPacket& recvPacket)
         return;
     }
 
-    if (pOther == GetPlayer() || pOther->m_trade)
+    if (pOther == GetPlayer() || pOther->m_trade ||
+        pOther->GetSession()->HasManagedFullSaveGameplayHold())
     {
         info.Status = TRADE_STATUS_BUSY;
         SendTradeStatus(info);

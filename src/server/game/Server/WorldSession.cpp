@@ -5809,6 +5809,13 @@ void WorldSession::SetPacketLogging(bool state)
 
 std::unique_ptr<WorldPacket> WorldSession::NextQueuedPacket()
 {
+    // Direct packet consumers must respect the same ingress/hold
+    // boundary. No packet is removed from a retained or abandoned stream.
+    std::lock_guard<std::mutex> lock(_managedSaveIngressMutex);
+    if (HasManagedFullSaveGameplayHold() || _managedSaveIngressClosed ||
+        _managedSaveIngressRejected.load())
+        return nullptr;
+
     WorldPacket* packet = nullptr;
     if (!_recvQueue.next(packet))
         return nullptr;

@@ -117,6 +117,11 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
         return;
 
     Player* player = _player;
+    if (HasManagedFullSaveGameplayHold())
+    {
+        player->SendMailResult(0, MAIL_SEND, MAIL_ERR_INTERNAL_ERROR);
+        return;
+    }
 
     if (sWorld->getBoolConfig(CONFIG_TRIAL_RESTRICTION_MAIL) && IsTrialAccount())
     {
@@ -178,6 +183,11 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
     }
 
     Player* receive = ObjectAccessor::FindConnectedPlayer(receiverGuid);
+    if (receive && receive->GetSession()->HasManagedFullSaveGameplayHold())
+    {
+        player->SendMailResult(0, MAIL_SEND, MAIL_ERR_INTERNAL_ERROR);
+        return;
+    }
 
     uint32 rc_teamId = TEAM_NEUTRAL;
     uint16 mails_count = 0;                                  //do not allow to send to one player more than 100 mails
@@ -287,6 +297,18 @@ void WorldSession::HandleSendMail(WorldPacket& recvData)
     }
 
     if (!items_count && !sScriptMgr->OnPlayerCanSendMail(player, receiverGuid, mailbox, subject, body, money, COD, nullptr))
+    {
+        player->SendMailResult(0, MAIL_SEND, MAIL_ERR_INTERNAL_ERROR);
+        return;
+    }
+
+    // Re-observe the original recipient after script checks, before
+    // the first success packet or any money/inventory mutation. This
+    // does not establish cross-map lifetime or DB writer exclusion.
+    auto* currentReceiver=ObjectAccessor::FindConnectedPlayer(receiverGuid);
+    if (HasManagedFullSaveGameplayHold() ||
+        currentReceiver!=receive ||
+        (currentReceiver && currentReceiver->GetSession()->HasManagedFullSaveGameplayHold()))
     {
         player->SendMailResult(0, MAIL_SEND, MAIL_ERR_INTERNAL_ERROR);
         return;
