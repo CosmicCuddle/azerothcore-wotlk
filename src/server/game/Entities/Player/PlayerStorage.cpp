@@ -7745,10 +7745,10 @@ std::vector<Player::ManagedAuraRow> Player::CaptureManagedAuraRows(bool logout) 
 bool Player::PrepareManagedTimedSave(bool logout)
 {
     if (_managedTimedSave) return false;
-    _managedTimedSave.emplace();
-    _managedTimedSave->cooldowns=m_spellCooldowns;
-    _managedTimedSave->auras=CaptureManagedAuraRows(logout);
-    _managedTimedSave->logout=logout;
+    // Construct the complete aggregate explicitly; no default
+    // construction through optional's constrained emplace overload.
+    _managedTimedSave=ManagedTimedSaveImage{
+        m_spellCooldowns,{},CaptureManagedAuraRows(logout),logout};
     return true;
 }
 
