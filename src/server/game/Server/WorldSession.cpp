@@ -421,6 +421,10 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
 {
     // Mask any enclosing callback context during nested session updates.
     Acore::CharacterWriteOrdering::OwnerCallbackContext::Scope suppress(nullptr,nullptr,0);
+    // Map sessions can still update even when the world manager retains
+    // this session. Leave queued packets and generic callbacks untouched.
+    // Only the dedicated manager save/retirement driver may continue.
+    if (HasManagedFullSaveGameplayHold()) return true;
     // A detached controlled-relog buyer with a closed socket has no Player
     // to move to the offline-session pool. Keep this session in the manager
     // until its exact final-save future terminates. Do not run other packet
@@ -4322,6 +4326,7 @@ bool WorldSession::PollManagedNativeAutosave(bool offline)
             return true;
         }
         request={};
+        _managedFullSaveGameplayHold.store(false);
         // Never clear a newer intent here; a request published while the
         // original attempt was pending remains for the next safe save.
         return false;
@@ -4362,6 +4367,7 @@ bool WorldSession::PollManagedNativeAutosave(bool offline)
     request.generation=_altOwnerAttachmentGeneration;
     request.currentPet=player->GetPet()!=nullptr;
     request.phase=ManagedNativeAutosavePhase::Blocked; // conservative on any refusal/exception
+    _managedFullSaveGameplayHold.store(true);
     try
     {
         auto persisted=money->Fetch()[0].Get<uint32>();
@@ -4424,6 +4430,7 @@ void WorldSession::PollManagedNativeFinalLogout()
         // Original save attempt is single-use. Even refusal or exception
         // after local logout preparation retains the same owner.
         auto frozen=std::make_shared<W::DurableCharacterFence const>(*fence);
+        _managedFullSaveGameplayHold.store(true);
         m_playerLogout=true;
         m_playerSave=true;
         try
@@ -4514,6 +4521,7 @@ bool WorldSession::CompleteManagedNativeFinalRetirement()
     _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::None;
     _managedNativeLogoutRequested=false;
     _managedNativeAutosaveRequested.store(false);
+    _managedFullSaveGameplayHold.store(false);
     _managedNativeLifecycleRetained.store(false);
     SendPacket(WorldPackets::Character::LogoutComplete().Write());
     LOG_DEBUG("network","SESSION: Sent verified managed logout complete");
@@ -5321,6 +5329,9 @@ void WorldSession::ProcessQueryCallbacks()
 
 void WorldSession::ProcessQueryCallbacksInternal(bool fromWorldManager)
 {
+    // Direct callers must not bypass the retained full-save hold.
+    // Managed save proofs use the coordinator, not these callback queues.
+    if (HasManagedFullSaveGameplayHold()) return;
     // Direct module and map callbacks retain their existing behavior but
     // cannot inherit the world manager's context even if nested.
     Acore::CharacterWriteOrdering::OwnerCallbackContext::Scope scope(

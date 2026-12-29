@@ -1385,6 +1385,10 @@ public:                                                 // opcodes handlers
     // Ordinary Player save callers may observe ownership and publish intent only.
     // Preparation, submission, reconciliation and retirement remain private.
     bool HasManagedNativeLifecycle() const { return _managedNativeLifecycleRetained.load(); }
+    // Narrow local update barrier, published by the original manager
+    // before save preparation and retained until verified completion.
+    // It is NOT proof of complete gameplay/producer exclusion.
+    [[nodiscard]] bool HasManagedFullSaveGameplayHold() const { return _managedFullSaveGameplayHold.load(); }
     void RequestManagedNativeAutosave() { _managedNativeAutosaveRequested.store(true); }
     enum class ManagedIpPurchasePhase : uint8 { Reserve, Decide, Reconcile, Release };
     [[nodiscard]] bool BeginManagedIpExpansionPurchase(IndividualProgressionManagedPurchase::Plan const& plan);
@@ -1521,6 +1525,7 @@ private:
     // Map/packet callers publish intent only; the world manager owns the
     // original immutable attempt and all SQL/serializer transitions.
     std::atomic<bool> _managedNativeAutosaveRequested{false};
+    std::atomic<bool> _managedFullSaveGameplayHold{false};
     enum class ManagedNativeAutosavePhase : uint8 { None, WaitingProof, Blocked };
     struct ManagedNativeAutosave
     {

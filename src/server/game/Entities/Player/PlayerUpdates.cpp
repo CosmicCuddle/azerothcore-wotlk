@@ -57,6 +57,11 @@ void Player::Update(uint32 p_time)
     if (!IsInWorld())
         return;
 
+    // This covers the ordinary Player tick on either map update cadence,
+    // not other units, spells, timers or scripts targeting this Player.
+    if (GetSession() && GetSession()->HasManagedFullSaveGameplayHold())
+        return;
+
     sScriptMgr->OnPlayerBeforeUpdate(this, p_time);
 
     // undelivered mail
