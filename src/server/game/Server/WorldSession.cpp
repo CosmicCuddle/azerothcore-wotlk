@@ -22,6 +22,7 @@
 #include "TC9Sidecar.h"
 #include "WorldSession.h"
 #include "AchievementMgr.h"
+#include "ReputationMgr.h"
 #include "WorldSessionMgr.h"
 #include "CharacterOwnerCallbackContext.h"
 #include "ManagedCharacterCoordinator.h"
@@ -4070,7 +4071,8 @@ bool WorldSession::CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOr
     if (!allOwnerStateAndIndependentWritersRecovered || !coordinator ||
         !MatchesManagedCharacterAttachment(*coordinator,fence,player)) return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
-    if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave()) return false;
+    if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
+        !player->GetReputationMgr().MatchesManagedSave()) return false;
     if (!coordinator->ConfirmFullSaveWithCurrentPet(fence,saveId,attachment,player->GetMoney(),
         [this,player](uint64 originalGuid,W::ManagedCurrentPetSaveImage const& image)
     {
@@ -4206,10 +4208,12 @@ bool WorldSession::DetachManagedNativeFinalLogout(bool finalStateAndProducersHel
         return false;
     W::ManagedSessionAttachment const original{_managedSessionToken,request.generation};
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
+        !player->GetReputationMgr().MatchesManagedSave() ||
         !coordinator->MatchesNativeFinalSaveReady(*request.fence,request.saveId,original,player->GetMoney()))
         return false;
     player->GetAchievementMgr()->AcknowledgeManagedSave();
     player->AcknowledgeManagedInventorySave();
+    player->GetReputationMgr().AcknowledgeManagedSave();
     request.phase=ManagedFinalLogoutPhase::Detaching;
     try
     {
@@ -4528,6 +4532,7 @@ bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::Durabl
     // the exact save identity, attached fence, durable proof and balance.
     // A failed or uncertain save never consumes the retained quest state.
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
+        !player->GetReputationMgr().MatchesManagedSave() ||
         !coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true))
         return false;
 
@@ -4539,6 +4544,7 @@ void WorldSession::ClearManagedFullSavePendingQuests(Player& player)
 {
     player.GetAchievementMgr()->AcknowledgeManagedSave();
     player.AcknowledgeManagedInventorySave();
+    player.GetReputationMgr().AcknowledgeManagedSave();
     // Match the legacy serializer's consumption rules. Weekly/monthly
     // serializers skip an empty set. Other serializers and producers
     // still require independently verified recovery coverage.

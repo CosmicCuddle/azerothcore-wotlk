@@ -7472,7 +7472,13 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     }
     else
         m_achievementMgr->SaveToDB(trans);
-    m_reputationMgr->SaveToDB(trans);
+    if (managedCapture)
+    {
+        if (!m_reputationMgr->PrepareManagedSave(trans))
+            return FullSavePreparation::ManagedReputationSaveRefused;
+    }
+    else
+        m_reputationMgr->SaveToDB(trans);
     _SaveEquipmentSets(trans);
     GetSession()->SaveTutorialsData(trans);                 // changed only while character in game
     _SaveGlyphs(trans);
@@ -7490,6 +7496,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         return FullSavePreparation::ManagedAchievementSaveRefused;
     if (managedCapture && !MatchesManagedInventorySave())
         return FullSavePreparation::ManagedInventorySaveRefused;
+    if (managedCapture && !m_reputationMgr->MatchesManagedSave())
+        return FullSavePreparation::ManagedReputationSaveRefused;
 
     // Check again after hooks and all other preparation, including
     // disappearance or replacement of the original current pet.
@@ -7507,6 +7515,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
                 return FullSavePreparation::UncoveredPetSaveRefused;
             if (!MatchesManagedInventorySave())
                 return FullSavePreparation::ManagedInventorySaveRefused;
+            if (!m_reputationMgr->MatchesManagedSave())
+                return FullSavePreparation::ManagedReputationSaveRefused;
             return FullSavePreparation::CharacterTransactionPrepared;
         }
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);

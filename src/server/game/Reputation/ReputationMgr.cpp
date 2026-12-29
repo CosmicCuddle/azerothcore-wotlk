@@ -679,7 +679,47 @@ void ReputationMgr::LoadFromDB(PreparedQueryResult result)
 
 void ReputationMgr::SaveToDB(CharacterDatabaseTransaction trans)
 {
-    for (FactionStateList::iterator itr = _factions.begin(); itr != _factions.end(); ++itr)
+    AppendSave(trans,false);
+}
+
+bool ReputationMgr::PrepareManagedSave(CharacterDatabaseTransaction trans)
+{
+    if (!trans || _managedSave) return false;
+    _managedSave.emplace(_factions);
+    AppendSave(trans,true);
+    return MatchesManagedSave();
+}
+
+bool ReputationMgr::MatchesManagedSave() const
+{
+    if (!_managedSave || _managedSave->size()!=_factions.size()) return false;
+    for (auto const& [index,saved]:*_managedSave)
+    {
+        auto it=_factions.find(index);
+        if (it==_factions.end()) return false;
+        auto const& live=it->second;
+        // needSend belongs to packet publication, not the database image.
+        if (live.ID!=saved.ID || live.ReputationListID!=saved.ReputationListID ||
+            live.Standing!=saved.Standing || live.Flags!=saved.Flags ||
+            live.needSave!=saved.needSave || live.roundedUp!=saved.roundedUp)
+            return false;
+    }
+    return true;
+}
+
+// Original owner has checked the retained image and received positive
+// full-save acknowledgement. No new SQL, reward hooks or packet changes.
+void ReputationMgr::AcknowledgeManagedSave()
+{
+    for (auto& [index,state]:_factions)
+        state.needSave=false;
+    _managedSave.reset();
+}
+
+void ReputationMgr::AppendSave(CharacterDatabaseTransaction trans,bool managed)
+{
+    auto& factions=managed?*_managedSave:_factions;
+    for (FactionStateList::iterator itr = factions.begin(); itr != factions.end(); ++itr)
     {
         if (itr->second.needSave)
         {
@@ -695,7 +735,7 @@ void ReputationMgr::SaveToDB(CharacterDatabaseTransaction trans)
             stmt->SetData(3, uint16(itr->second.Flags));
             trans->Append(stmt);
 
-            itr->second.needSave = false;
+            if (!managed) itr->second.needSave = false;
         }
     }
 }

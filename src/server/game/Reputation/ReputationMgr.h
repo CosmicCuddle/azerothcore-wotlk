@@ -23,6 +23,7 @@
 #include "Language.h"
 #include "SharedDefines.h"
 #include <map>
+#include <optional>
 
 constexpr std::array<uint32, MAX_REPUTATION_RANK> ReputationRankStrIndex =
 {
@@ -171,6 +172,14 @@ private:                                                // internal helper funct
     void SendVisible(FactionState const* faction) const;
     void UpdateRankCounters(ReputationRank old_rank, ReputationRank new_rank);
 private:
+    friend class Player;
+    friend class WorldSession;
+    std::optional<FactionStateList> _managedSave;
+    void AppendSave(CharacterDatabaseTransaction trans,bool managed);
+    bool PrepareManagedSave(CharacterDatabaseTransaction trans);
+    bool MatchesManagedSave() const;
+    void AcknowledgeManagedSave();
+
     Player* _player;
     FactionStateList _factions;
     ForcedReactions _forcedReactions;
