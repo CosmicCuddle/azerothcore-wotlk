@@ -218,6 +218,7 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
         // A retained native final-save operation cannot fall into the
         // ordinary disconnect/replacement/delete path. Only the exact
         // verified retirement may release this retention.
+        pSession->ObserveManagedFullSaveGameplayHold();
         if (pSession->PollManagedNativeAutosave() ||
             pSession->RetainManagedFinalLogoutForManager() ||
             pSession->RetainManagedNativeLifecycleForManager())
@@ -287,6 +288,7 @@ void WorldSessionMgr::UpdateSessions(uint32 const diff)
         next = itr;
         ++next;
         WorldSession* pSession = itr->second;
+        pSession->ObserveManagedFullSaveGameplayHold();
         if (pSession->PollManagedNativeAutosave(true) ||
             pSession->RetainManagedFinalLogoutForManager() ||
             pSession->RetainManagedNativeLifecycleForManager(true))
@@ -361,6 +363,7 @@ bool WorldSessionMgr::DrainManagedShutdown()
                 if (!session || !session->HasManagedNativeLifecycle()) continue;
                 // Cancel only unsubmitted admission through its existing
                 // disconnected-owner check. Retained claims remain held.
+                session->ObserveManagedFullSaveGameplayHold();
                 if (session->PollManagedNativeAutosave(true)) continue;
                 if (session->RetainManagedFinalLogoutForManager()) continue;
                 (void)session->RetainManagedNativeLifecycleForManager(true);

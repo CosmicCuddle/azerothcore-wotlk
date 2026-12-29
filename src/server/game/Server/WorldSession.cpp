@@ -384,7 +384,70 @@ void WorldSession::SendPacket(WorldPacket const* packet)
 /// Add an incoming packet to the queue
 void WorldSession::QueuePacket(WorldPacket* new_packet)
 {
-    _recvQueue.add(new_packet);
+    (void)TryQueuePacket(new_packet);
+}
+
+bool WorldSession::TryQueuePacket(WorldPacket* new_packet)
+{
+    std::unique_ptr<WorldPacket> packet(new_packet);
+    if (!packet) return false;
+    std::lock_guard<std::mutex> lock(_managedSaveIngressMutex);
+    if (_managedSaveIngressRejected.load()) return false;
+    if (HasManagedFullSaveGameplayHold())
+    {
+        // Limit queued packet COUNT during the protected interval.
+        // A pre-existing oversized queue is not discarded or processed.
+        // A rejected packet invalidates this connection's command stream.
+        constexpr std::size_t maxHeldPackets=256;
+        if (!_recvQueue.try_add_bounded(packet.get(),maxHeldPackets))
+        {
+            _managedSaveIngressRejected.store(true);
+            return false;
+        }
+    }
+    else
+        _recvQueue.add(packet.get());
+    (void)packet.release();
+    return true;
+}
+
+// Only the original manager invokes the three hold methods. Network
+// threads publish rejection, but cannot mutate the retained character.
+void WorldSession::BeginManagedFullSaveGameplayHold()
+{
+    std::lock_guard<std::mutex> lock(_managedSaveIngressMutex);
+    _managedSaveHoldStarted=std::chrono::steady_clock::now();
+    _managedSaveStallReported=false;
+    _managedFullSaveGameplayHold.store(true);
+}
+
+void WorldSession::ReleaseManagedFullSaveGameplayHold()
+{
+    {
+        std::lock_guard<std::mutex> lock(_managedSaveIngressMutex);
+        _managedFullSaveGameplayHold.store(false);
+    }
+    // A rejection racing with successful proof must still close the
+    // connection before ordinary packet processing can resume.
+    ObserveManagedFullSaveGameplayHold();
+}
+
+void WorldSession::ObserveManagedFullSaveGameplayHold()
+{
+    if (_managedSaveIngressRejected.load() && !_managedSaveIngressReported)
+    {
+        _managedSaveIngressReported=true;
+        LOG_ERROR("server","Managed save packet backlog rejected for account {}; retaining original transaction outcome",GetAccountId());
+        KickPlayer(std::string("Managed save packet backlog exceeded"));
+    }
+    // Elapsed time is not evidence of commit or rollback. A warning
+    // never clears the hold, resubmits the write or initiates a debit.
+    if (HasManagedFullSaveGameplayHold() && !_managedSaveStallReported &&
+        std::chrono::steady_clock::now()-_managedSaveHoldStarted>=std::chrono::seconds(30))
+    {
+        _managedSaveStallReported=true;
+        LOG_WARN("server","Managed full save still retained after 30 seconds for account {}",GetAccountId());
+    }
 }
 
 /// Logging helper for unexpected opcodes
@@ -424,7 +487,7 @@ bool WorldSession::UpdateInternal(uint32 diff, PacketFilter& updater, bool fromW
     // Map sessions can still update even when the world manager retains
     // this session. Leave queued packets and generic callbacks untouched.
     // Only the dedicated manager save/retirement driver may continue.
-    if (HasManagedFullSaveGameplayHold()) return true;
+    if (HasManagedFullSaveGameplayHold() || (_managedSaveIngressRejected.load() && !IsSocketClosed())) return true;
     // A detached controlled-relog buyer with a closed socket has no Player
     // to move to the offline-session pool. Keep this session in the manager
     // until its exact final-save future terminates. Do not run other packet
@@ -4326,7 +4389,7 @@ bool WorldSession::PollManagedNativeAutosave(bool offline)
             return true;
         }
         request={};
-        _managedFullSaveGameplayHold.store(false);
+        ReleaseManagedFullSaveGameplayHold();
         // Never clear a newer intent here; a request published while the
         // original attempt was pending remains for the next safe save.
         return false;
@@ -4367,7 +4430,7 @@ bool WorldSession::PollManagedNativeAutosave(bool offline)
     request.generation=_altOwnerAttachmentGeneration;
     request.currentPet=player->GetPet()!=nullptr;
     request.phase=ManagedNativeAutosavePhase::Blocked; // conservative on any refusal/exception
-    _managedFullSaveGameplayHold.store(true);
+    BeginManagedFullSaveGameplayHold();
     try
     {
         auto persisted=money->Fetch()[0].Get<uint32>();
@@ -4430,7 +4493,7 @@ void WorldSession::PollManagedNativeFinalLogout()
         // Original save attempt is single-use. Even refusal or exception
         // after local logout preparation retains the same owner.
         auto frozen=std::make_shared<W::DurableCharacterFence const>(*fence);
-        _managedFullSaveGameplayHold.store(true);
+        BeginManagedFullSaveGameplayHold();
         m_playerLogout=true;
         m_playerSave=true;
         try
@@ -4521,7 +4584,7 @@ bool WorldSession::CompleteManagedNativeFinalRetirement()
     _managedNativeAdmissionPhase=ManagedNativeAdmissionPhase::None;
     _managedNativeLogoutRequested=false;
     _managedNativeAutosaveRequested.store(false);
-    _managedFullSaveGameplayHold.store(false);
+    ReleaseManagedFullSaveGameplayHold();
     _managedNativeLifecycleRetained.store(false);
     SendPacket(WorldPackets::Character::LogoutComplete().Write());
     LOG_DEBUG("network","SESSION: Sent verified managed logout complete");

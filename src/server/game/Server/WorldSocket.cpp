@@ -490,7 +490,8 @@ WorldSocket::ReadDataHandlerResult WorldSocket::ReadDataHandler()
     }
 
     // Copy the packet to the heap before enqueuing
-    _worldSession->QueuePacket(packetToQueue);
+    if (!_worldSession->TryQueuePacket(packetToQueue))
+        return ReadDataHandlerResult::Error; // owns/rejects packet; socket read path closes
 
     return ReadDataHandlerResult::Ok;
 }

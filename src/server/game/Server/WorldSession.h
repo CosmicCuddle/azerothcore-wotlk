@@ -44,6 +44,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <chrono>
 #include <utility>
@@ -606,6 +607,8 @@ public:
     bool DisallowHyperlinksAndMaybeKick(std::string_view str);
 
     void QueuePacket(WorldPacket* new_packet);
+    // Takes ownership on both success and rejection.
+    bool TryQueuePacket(WorldPacket* new_packet);
     bool Update(uint32 diff, PacketFilter& updater);
 
     /// Handle the authentication waiting queue (to be completed)
@@ -1526,6 +1529,16 @@ private:
     // original immutable attempt and all SQL/serializer transitions.
     std::atomic<bool> _managedNativeAutosaveRequested{false};
     std::atomic<bool> _managedFullSaveGameplayHold{false};
+    // Serialize ingress with the hold boundary; do not call the socket
+    // or any database code under this mutex.
+    std::mutex _managedSaveIngressMutex;
+    std::atomic<bool> _managedSaveIngressRejected{false};
+    std::chrono::steady_clock::time_point _managedSaveHoldStarted{};
+    bool _managedSaveStallReported=false;
+    bool _managedSaveIngressReported=false;
+    void BeginManagedFullSaveGameplayHold();
+    void ReleaseManagedFullSaveGameplayHold();
+    void ObserveManagedFullSaveGameplayHold();
     enum class ManagedNativeAutosavePhase : uint8 { None, WaitingProof, Blocked };
     struct ManagedNativeAutosave
     {

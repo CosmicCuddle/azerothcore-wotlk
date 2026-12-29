@@ -19,6 +19,7 @@
 #define LOCKEDQUEUE_H
 
 #include <atomic>
+#include <cstddef>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -53,6 +54,17 @@ public:
     {
         std::lock_guard<std::mutex> lock(_lock);
         _queue.push_back(std::move(item));
+    }
+
+    // Check and append under the same queue lock. A rejected item
+    // remains the caller's responsibility; never evict an existing item.
+    bool try_add_bounded(T const& item, std::size_t limit)
+    {
+        std::lock_guard<std::mutex> lock(_lock);
+        if (_queue.size() >= limit)
+            return false;
+        _queue.push_back(item);
+        return true;
     }
 
     /**
