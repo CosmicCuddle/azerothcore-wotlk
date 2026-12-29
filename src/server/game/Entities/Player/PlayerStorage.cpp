@@ -7437,6 +7437,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     // character serializers consume dirty state.
     if (managedCapture && (_managedInventorySave || !CaptureManagedInventorySave()))
         return FullSavePreparation::ManagedInventorySaveRefused;
+    if (managedCapture && _managedQuestSave)
+        return FullSavePreparation::ManagedQuestSaveRefused;
 
     _SaveCharacter(create, trans);
 
@@ -7451,14 +7453,19 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
     }
     else
         _SaveInventory(trans);
-    if (questDirtyHandling == QuestSaveDirtyHandling::LegacyConsume)
-        _SaveQuestStatus(trans);
+    if (managedCapture)
+    {
+        if (!PrepareManagedQuestSave(trans))
+            return FullSavePreparation::ManagedQuestSaveRefused;
+    }
     else
-        AppendQuestStatus(trans, questDirtyHandling);
-    AppendDailyQuestStatus(trans, questDirtyHandling);
-    AppendWeeklyQuestStatus(trans, questDirtyHandling);
-    AppendSeasonalQuestStatus(trans, questDirtyHandling);
-    AppendMonthlyQuestStatus(trans, questDirtyHandling);
+    {
+        _SaveQuestStatus(trans);
+        AppendDailyQuestStatus(trans, questDirtyHandling);
+        AppendWeeklyQuestStatus(trans, questDirtyHandling);
+        AppendSeasonalQuestStatus(trans, questDirtyHandling);
+        AppendMonthlyQuestStatus(trans, questDirtyHandling);
+    }
     _SaveTalents(trans);
     _SaveSpells(trans);
     _SaveSpellCooldowns(trans, logout);
@@ -7498,6 +7505,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
         return FullSavePreparation::ManagedInventorySaveRefused;
     if (managedCapture && !m_reputationMgr->MatchesManagedSave())
         return FullSavePreparation::ManagedReputationSaveRefused;
+    if (managedCapture && !MatchesManagedQuestSave())
+        return FullSavePreparation::ManagedQuestSaveRefused;
 
     // Check again after hooks and all other preparation, including
     // disappearance or replacement of the original current pet.
@@ -7517,6 +7526,8 @@ Player::FullSavePreparation Player::PrepareFullSaveTransactionInternal(Character
                 return FullSavePreparation::ManagedInventorySaveRefused;
             if (!m_reputationMgr->MatchesManagedSave())
                 return FullSavePreparation::ManagedReputationSaveRefused;
+            if (!MatchesManagedQuestSave())
+                return FullSavePreparation::ManagedQuestSaveRefused;
             return FullSavePreparation::CharacterTransactionPrepared;
         }
         pet->SavePetToDB(PET_SAVE_AS_CURRENT);
@@ -8079,6 +8090,88 @@ void Player::_SaveQuestStatus(CharacterDatabaseTransaction trans)
     AppendQuestStatus(trans, QuestSaveDirtyHandling::LegacyConsume);
     if (!isTransaction)
         CharacterDatabase.CommitTransaction(trans);
+}
+
+bool Player::PrepareManagedQuestSave(CharacterDatabaseTransaction const& trans)
+{
+    if (!trans || _managedQuestSave) return false;
+    ManagedQuestSaveImage saved;
+    saved.status=m_QuestStatus;
+    saved.pendingStatus=m_QuestStatusSave;
+    saved.pendingReward=m_RewardedQuestsSave;
+    saved.rewarded=m_RewardedQuests;
+    saved.weekly=m_weeklyquests;
+    saved.monthly=m_monthlyquests;
+    saved.timed=m_timedquests;
+    saved.seasonal=m_seasonalquests;
+    saved.dungeonFinder=m_DFQuests;
+    saved.daily.reserve(PLAYER_MAX_DAILY_QUESTS);
+    for (uint32 i=0;i<PLAYER_MAX_DAILY_QUESTS;++i)
+        saved.daily.push_back(GetUInt32Value(PLAYER_FIELD_DAILY_QUESTS_1+i));
+    saved.lastDaily=m_lastDailyQuestTime;
+    saved.additionalTimer=m_additionalSaveTimer;
+    saved.additionalMask=m_additionalSaveMask;
+    saved.dailyChanged=m_DailyQuestChanged;
+    saved.weeklyChanged=m_WeeklyQuestChanged;
+    saved.monthlyChanged=m_MonthlyQuestChanged;
+    saved.seasonalChanged=m_SeasonalQuestChanged;
+    saved.keepAbandoned=!(sWorld->GetCleaningFlags() & CharacterDatabaseCleaner::CLEANING_FLAG_QUESTSTATUS);
+    _managedQuestSave=std::move(saved);
+    // Same native serializers; no independent commit or dirty consumption.
+    AppendQuestStatus(trans,QuestSaveDirtyHandling::RetainPending);
+    AppendDailyQuestStatus(trans,QuestSaveDirtyHandling::RetainPending);
+    AppendWeeklyQuestStatus(trans,QuestSaveDirtyHandling::RetainPending);
+    AppendSeasonalQuestStatus(trans,QuestSaveDirtyHandling::RetainPending);
+    AppendMonthlyQuestStatus(trans,QuestSaveDirtyHandling::RetainPending);
+    return MatchesManagedQuestSave();
+}
+
+bool Player::MatchesManagedQuestSave() const
+{
+    if (!_managedQuestSave) return false;
+    auto const& saved=*_managedQuestSave;
+    if (saved.status.size()!=m_QuestStatus.size() ||
+        saved.pendingStatus!=m_QuestStatusSave || saved.pendingReward!=m_RewardedQuestsSave ||
+        saved.rewarded!=m_RewardedQuests || saved.weekly!=m_weeklyquests ||
+        saved.monthly!=m_monthlyquests || saved.timed!=m_timedquests ||
+        saved.seasonal!=m_seasonalquests || saved.dungeonFinder!=m_DFQuests ||
+        saved.daily.size()!=PLAYER_MAX_DAILY_QUESTS || saved.lastDaily!=m_lastDailyQuestTime ||
+        saved.additionalTimer!=m_additionalSaveTimer || saved.additionalMask!=m_additionalSaveMask ||
+        saved.dailyChanged!=m_DailyQuestChanged || saved.weeklyChanged!=m_WeeklyQuestChanged ||
+        saved.monthlyChanged!=m_MonthlyQuestChanged || saved.seasonalChanged!=m_SeasonalQuestChanged ||
+        saved.keepAbandoned!=!(sWorld->GetCleaningFlags() & CharacterDatabaseCleaner::CLEANING_FLAG_QUESTSTATUS))
+        return false;
+    for (uint32 i=0;i<PLAYER_MAX_DAILY_QUESTS;++i)
+        if (saved.daily[i]!=GetUInt32Value(PLAYER_FIELD_DAILY_QUESTS_1+i)) return false;
+    for (auto const& [id,original]:saved.status)
+    {
+        auto it=m_QuestStatus.find(id);
+        if (it==m_QuestStatus.end()) return false;
+        auto const& live=it->second;
+        if (live.Status!=original.Status || live.Timer!=original.Timer ||
+            live.Explored!=original.Explored || live.PlayerCount!=original.PlayerCount)
+            return false;
+        for (uint8 i=0;i<QUEST_OBJECTIVES_COUNT;++i)
+            if (live.CreatureOrGOCount[i]!=original.CreatureOrGOCount[i]) return false;
+        for (uint8 i=0;i<QUEST_ITEM_OBJECTIVES_COUNT;++i)
+            if (live.ItemCount[i]!=original.ItemCount[i]) return false;
+    }
+    return true;
+}
+
+// Called only after the original managed autosave's positive proof and
+// exact local image checks. Keep legacy empty weekly/monthly behavior.
+void Player::AcknowledgeManagedQuestSave()
+{
+    m_QuestStatusSave.clear();
+    m_RewardedQuestsSave.clear();
+    m_DailyQuestChanged=false;
+    m_SeasonalQuestChanged=false;
+    if (!m_weeklyquests.empty()) m_WeeklyQuestChanged=false;
+    if (!m_monthlyquests.empty()) m_MonthlyQuestChanged=false;
+    m_additionalSaveTimer=0;
+    m_additionalSaveMask=0;
+    _managedQuestSave.reset();
 }
 
 void Player::AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling)

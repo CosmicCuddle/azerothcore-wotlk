@@ -4160,7 +4160,7 @@ bool WorldSession::CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOr
         !MatchesManagedAutosaveReconciliation(*coordinator,fence,saveId,player,disconnected)) return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
-        !player->GetReputationMgr().MatchesManagedSave()) return false;
+        !player->GetReputationMgr().MatchesManagedSave() || !player->MatchesManagedQuestSave()) return false;
     if (!coordinator->ConfirmFullSaveWithCurrentPet(fence,saveId,attachment,player->GetMoney(),
         [this,player](uint64 originalGuid,W::ManagedCurrentPetSaveImage const& image)
     {
@@ -4296,7 +4296,7 @@ bool WorldSession::DetachManagedNativeFinalLogout(bool finalStateAndProducersHel
         return false;
     W::ManagedSessionAttachment const original{_managedSessionToken,request.generation};
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
-        !player->GetReputationMgr().MatchesManagedSave() ||
+        !player->GetReputationMgr().MatchesManagedSave() || !player->MatchesManagedQuestSave() ||
         !coordinator->MatchesNativeFinalSaveReady(*request.fence,request.saveId,original,player->GetMoney()))
         return false;
     player->GetAchievementMgr()->AcknowledgeManagedSave();
@@ -4711,7 +4711,7 @@ bool WorldSession::CompleteManagedFullSaveRetained(Acore::CharacterWriteOrdering
     // the exact save identity, attached fence, durable proof and balance.
     // A failed or uncertain save never consumes the retained quest state.
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
-        !player->GetReputationMgr().MatchesManagedSave() ||
+        !player->GetReputationMgr().MatchesManagedSave() || !player->MatchesManagedQuestSave() ||
         !coordinator->ConfirmFullSave(fence,saveId,player->GetMoney(),true))
         return false;
 
@@ -4724,19 +4724,7 @@ void WorldSession::ClearManagedFullSavePendingQuests(Player& player)
     player.GetAchievementMgr()->AcknowledgeManagedSave();
     player.AcknowledgeManagedInventorySave();
     player.GetReputationMgr().AcknowledgeManagedSave();
-    // Match the legacy serializer's consumption rules. Weekly/monthly
-    // serializers skip an empty set. Other serializers and producers
-    // still require independently verified recovery coverage.
-    player.m_QuestStatusSave.clear();
-    player.m_RewardedQuestsSave.clear();
-    player.m_DailyQuestChanged = false;
-    player.m_SeasonalQuestChanged = false;
-    if (!player.m_weeklyquests.empty())
-        player.m_WeeklyQuestChanged = false;
-    if (!player.m_monthlyquests.empty())
-        player.m_MonthlyQuestChanged = false;
-    player.m_additionalSaveTimer = 0;
-    player.m_additionalSaveMask = 0;
+    player.AcknowledgeManagedQuestSave();
 }
 
 void WorldSession::ClearControlledRelogOffer()

@@ -1656,7 +1656,7 @@ public:
     // Preparation only: consumes dirty state, calls existing save hooks and
     // may submit independent pet work. None of these outcomes proves a commit.
     enum class FullSavePreparation { DeferredTeleport, CharacterTransactionPrepared, CharacterTransactionPreparedWithIndependentPetSave,
-        UncoveredPetSaveRefused, ManagedAchievementSaveRefused, ManagedInventorySaveRefused, ManagedReputationSaveRefused };
+        UncoveredPetSaveRefused, ManagedAchievementSaveRefused, ManagedInventorySaveRefused, ManagedReputationSaveRefused, ManagedQuestSaveRefused };
     enum class QuestSaveDirtyHandling { LegacyConsume, RetainPending };
     // RetainPending preserves quest dirty state and refuses independent
     // current-pet save submission. Other serializers and hooks still
@@ -2971,6 +2971,26 @@ protected:
     void _SaveSeasonalQuestStatus(CharacterDatabaseTransaction trans);
     // Append only; never submit an independent transaction or clear pending
     // quest state when RetainPending is requested.
+    // Value-only original quest image. Compare fields rather than the
+    // object representation (QuestStatusData contains padding).
+    struct ManagedQuestSaveImage
+    {
+        QuestStatusMap status;
+        QuestStatusSaveMap pendingStatus,pendingReward;
+        RewardedQuestSet rewarded;
+        QuestSet weekly,monthly,timed;
+        SeasonalEventQuestMap seasonal;
+        DFQuestsDoneList dungeonFinder;
+        std::vector<uint32> daily;
+        time_t lastDaily=0;
+        uint16 additionalTimer=0;
+        uint8 additionalMask=0;
+        bool dailyChanged=false,weeklyChanged=false,monthlyChanged=false,seasonalChanged=false,keepAbandoned=false;
+    };
+    std::optional<ManagedQuestSaveImage> _managedQuestSave;
+    bool PrepareManagedQuestSave(CharacterDatabaseTransaction const& trans);
+    bool MatchesManagedQuestSave() const;
+    void AcknowledgeManagedQuestSave();
     void AppendQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
     void AppendDailyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
     void AppendWeeklyQuestStatus(CharacterDatabaseTransaction trans, QuestSaveDirtyHandling dirtyHandling);
