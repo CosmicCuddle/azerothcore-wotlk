@@ -1487,7 +1487,14 @@ private:
     bool SubmitManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
         uint64 saveId,uint32 expectedPersistedMoney,bool allWritersAndOwnerStateHeld);
     bool CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
-        uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered);
+        uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered,bool disconnected);
+    bool CompleteManagedFullSaveRetained(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+        uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered,bool disconnected);
+    // Reconciliation only: never authorizes a purchase, reward, new
+    // autosave, claim or replacement session after disconnection.
+    bool MatchesManagedAutosaveReconciliation(Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+        Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,uint64 saveId,
+        Player const* player,bool disconnected) const;
     void ClearManagedFullSavePendingQuests(Player& player);
     // The actual native pre-save logout sequence, shared with ordinary
     // logout. A managed final transaction may stage its original pet at

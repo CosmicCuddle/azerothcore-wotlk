@@ -4139,13 +4139,13 @@ bool WorldSession::SubmitManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrde
 // Dirty pet spell/cooldown state remains conservative: future saves rewrite
 // the full spellbook and cooldown table. Do not erase unsaved changes.
 bool WorldSession::CompleteManagedFullSaveWithCurrentPet(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
-    uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered)
+    uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered,bool disconnected)
 {
     namespace W=Acore::CharacterWriteOrdering;
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!allOwnerStateAndIndependentWritersRecovered || !coordinator ||
-        !MatchesManagedCharacterAttachment(*coordinator,fence,player)) return false;
+        !MatchesManagedAutosaveReconciliation(*coordinator,fence,saveId,player,disconnected)) return false;
     W::ManagedSessionAttachment const attachment{_managedSessionToken,_altOwnerAttachmentGeneration};
     if (!player->GetAchievementMgr()->MatchesManagedSave() || !player->MatchesManagedInventorySave() ||
         !player->GetReputationMgr().MatchesManagedSave()) return false;
@@ -4348,6 +4348,48 @@ bool WorldSession::RetireManagedNativeFinalLogout(uint64 retirementId,bool allLa
     return true;
 }
 
+// Exact original pending autosave only. The live owner predicate
+// remains unchanged for all admission, purchase and reward paths.
+// The disconnected branch is deliberately stricter about the retained
+// manager entry, original attachment, local hold and operation identity.
+bool WorldSession::MatchesManagedAutosaveReconciliation(
+    Acore::CharacterWriteOrdering::ManagedCharacterCoordinator& coordinator,
+    Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,uint64 saveId,
+    Player const* player,bool disconnected) const
+{
+    namespace W=Acore::CharacterWriteOrdering;
+    auto const& request=_managedNativeAutosave;
+    auto* manager=sWorldSessionMgr;
+    auto const& key=_managedNativeAdmissionKey;
+    if (!HasManagedNativeLifecycle() || !HasManagedFullSaveGameplayHold() ||
+        _managedNativeAdmissionPhase!=ManagedNativeAdmissionPhase::Attached ||
+        request.phase!=ManagedNativeAutosavePhase::WaitingProof || !request.fence ||
+        !key || !saveId || request.saveId!=saveId || request.generation!=_altOwnerAttachmentGeneration ||
+        _altOwnerAttachmentGeneration==std::numeric_limits<uint64>::max() ||
+        request.fence->epoch!=fence.epoch || request.fence->revision!=fence.revision ||
+        request.fence->key.guid!=fence.key.guid || request.fence->key.account!=fence.key.account ||
+        request.fence->key.token!=fence.key.token ||
+        key->guid!=fence.key.guid || key->account!=fence.key.account || key->token!=fence.key.token ||
+        !player || GetPlayer()!=player || !_managedSessionToken ||
+        manager->GetManagedCharacterCoordinator()!=&coordinator ||
+        GetAccountId()!=fence.key.account || player->GetSession()!=this ||
+        player->GetGUID()!=ObjectGuid::Create<HighGuid::Player>(fence.key.guid) ||
+        !player->IsInWorld() || !player->FindMap() || PlayerLoading() || PlayerLogout() ||
+        IsHeadless() || player->IsBeingTeleportedNear() || player->IsBeingTeleportedFar() ||
+        !W::OwnerCallbackContext::Matches(this,player,_altOwnerAttachmentGeneration))
+        return false;
+    auto* connected=manager->FindSession(GetAccountId());
+    auto* offline=manager->FindOfflineSession(GetAccountId());
+    if (!((connected==this && !offline) || (!connected && offline==this)) ||
+        ObjectAccessor::FindConnectedPlayer(player->GetGUID())!=player)
+        return false;
+    if (!disconnected)
+        return connected==this && MatchesManagedCharacterAttachment(coordinator,fence,player);
+    return IsSocketClosed() &&
+        coordinator.MatchesNativeLoadLease(fence.key,player->_characterWriteLease) &&
+        coordinator.MatchesSessionAttachment(fence,{_managedSessionToken,_altOwnerAttachmentGeneration});
+}
+
 // Drive the actual final-save state machine from the real manager
 // before ordinary socket handling or deletion. No phase manufactures
 // the independently commissioned producer hold; no legacy fallback.
@@ -4380,14 +4422,28 @@ bool WorldSession::PollManagedNativeAutosave(bool offline)
         if (!state || *state==State::Blocked)
         { request.phase=ManagedNativeAutosavePhase::Blocked; return true; }
         if (*state!=State::FullSaveReady) return true;
-        if (!MatchesManagedCharacterAttachment(*owner,*request.fence,player) ||
-            !coverage(*this,*request.fence,Coverage::Reconcile) || manager->_nativeAutosaveCoverage!=coverage)
+        bool const disconnected=IsSocketClosed();
+        if (offline && !disconnected)
         { request.phase=ManagedNativeAutosavePhase::Blocked; return true; }
+        if (!MatchesManagedAutosaveReconciliation(*owner,*request.fence,request.saveId,player,disconnected))
+        {
+            // A socket closing during a live check is not new authority
+            // or a failed save; re-observe only the same pending proof.
+            if (!disconnected && IsSocketClosed()) return true;
+            request.phase=ManagedNativeAutosavePhase::Blocked; return true;
+        }
+        auto const phase=disconnected?Coverage::ReconcileDisconnected:Coverage::Reconcile;
+        if (!coverage(*this,*request.fence,phase) || manager->_nativeAutosaveCoverage!=coverage)
+        {
+            if (!disconnected && IsSocketClosed()) return true;
+            request.phase=ManagedNativeAutosavePhase::Blocked; return true;
+        }
+        if (!disconnected && IsSocketClosed()) return true;
         try
         {
             bool complete=request.currentPet?
-                CompleteManagedFullSaveWithCurrentPet(*request.fence,request.saveId,true):
-                CompleteManagedFullSave(*request.fence,request.saveId,true);
+                CompleteManagedFullSaveWithCurrentPet(*request.fence,request.saveId,true,disconnected):
+                CompleteManagedFullSaveRetained(*request.fence,request.saveId,true,disconnected);
             if (!complete)
             { request.phase=ManagedNativeAutosavePhase::Blocked; return true; }
         }
@@ -4398,6 +4454,15 @@ bool WorldSession::PollManagedNativeAutosave(bool offline)
             return true;
         }
         request={};
+        // Never resume a disconnected owner's gameplay after the
+        // original save acknowledges. Keep the hold into final logout;
+        // its separate preparation/detach/drain coverage still applies.
+        ObserveManagedFullSaveGameplayHold();
+        if (disconnected || IsSocketClosed() || IsKicked())
+        {
+            RequestManagedNativeLogout();
+            return false;
+        }
         ReleaseManagedFullSaveGameplayHold();
         // Never clear a newer intent here; a request published while the
         // original attempt was pending remains for the next safe save.
@@ -4603,10 +4668,17 @@ bool WorldSession::CompleteManagedNativeFinalRetirement()
 bool WorldSession::CompleteManagedFullSave(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
     uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered)
 {
+    // Existing public signature never grants disconnected authority.
+    return CompleteManagedFullSaveRetained(fence,saveId,allOwnerStateAndIndependentWritersRecovered,false);
+}
+
+bool WorldSession::CompleteManagedFullSaveRetained(Acore::CharacterWriteOrdering::DurableCharacterFence const& fence,
+    uint64 saveId,bool allOwnerStateAndIndependentWritersRecovered,bool disconnected)
+{
     auto* coordinator=sWorldSessionMgr->GetManagedCharacterCoordinator();
     auto* player=GetPlayer();
     if (!allOwnerStateAndIndependentWritersRecovered || !coordinator ||
-        !MatchesManagedCharacterAttachment(*coordinator,fence,player)) return false;
+        !MatchesManagedAutosaveReconciliation(*coordinator,fence,saveId,player,disconnected)) return false;
     // The real external hold must cover ALL live-state changes from
     // preparation through this acknowledgement. The coordinator checks
     // the exact save identity, attached fence, durable proof and balance.

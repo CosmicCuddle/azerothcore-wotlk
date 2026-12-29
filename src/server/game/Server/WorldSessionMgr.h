@@ -121,11 +121,14 @@ private:
     // The verifier must establish the real persistent owner/producer hold
     // at each phase, including final native hooks and later offline writes.
     NativeFinalCoverageCheck _nativeFinalCoverage=nullptr;
-    enum class NativeAutosaveCoveragePhase : uint8 { Prepare, Reconcile };
+    enum class NativeAutosaveCoveragePhase : uint8 { Prepare, Reconcile, ReconcileDisconnected };
     using NativeAutosaveCoverageCheck=bool (*)(WorldSession const&,Acore::CharacterWriteOrdering::DurableCharacterFence const&,
         NativeAutosaveCoveragePhase) noexcept;
     // Must establish and retain the actual map/producer hold and
     // serializer recovery coverage across the entire original attempt.
+    // ReconcileDisconnected requires independent coverage of socket
+    // closure, retained Player lifetime and disconnect-side writers;
+    // live Reconcile permission is not interchangeable with it.
     NativeAutosaveCoverageCheck _nativeAutosaveCoverage=nullptr;
     std::unique_ptr<Acore::CharacterWriteOrdering::ManagedCharacterCoordinator> _managedCharacterCoordinator;
     LockedQueue<WorldSession*> _addSessQueue;
