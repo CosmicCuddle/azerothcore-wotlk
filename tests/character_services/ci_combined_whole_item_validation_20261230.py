@@ -316,7 +316,20 @@ for mode in ("mixed-items","two-items"):
     rejected(g,"effect"); state([1000,400],0,2,before)
     sql("UPDATE characters SET online=1 WHERE guid=42",chars)
     rejected(g,"noeffect"); item_state(False); state([1000,400],0,2,before)
-    proof(g,"live_pending"); tx(g,"effect"); proof(g,"effect_proof")
+    proof(g,"live_pending")
+    # Fault injection only in the disposable fixture: abort after the
+    # first actual item instance update and its affected-row guard. The
+    # original builder SQL is otherwise unchanged. Connection failure
+    # must roll back every earlier revision, gold and inventory change.
+    first_item=next(i for i,q in enumerate(g["effect"]) if q.startswith("UPDATE item_instance i SET"))
+    assert "ROW_COUNT()=1" in g["effect"][first_item+1]
+    interrupted=dict(g)
+    interrupted["fault_after_item"]=g["effect"][:first_item+2]+[
+        "UPDATE cosmic_character_mixed_money SET phase=NULL WHERE operation_id=101"]
+    rejected(interrupted,"fault_after_item")
+    state([1000,400],0,2,before); item_state(False); item_evidence(); proof(g,"live_pending")
+    print("PASS native "+mode+" injected mid-effect rollback",flush=True)
+    tx(g,"effect"); proof(g,"effect_proof")
     state(balances,1,2,after); item_state(True); item_evidence()
     # A lost or changed postimage cannot release either participant.
     sql("UPDATE item_instance SET durability=14 WHERE guid=600",chars)
