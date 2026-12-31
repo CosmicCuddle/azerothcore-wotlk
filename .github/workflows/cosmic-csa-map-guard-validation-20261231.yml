@@ -1,0 +1,677 @@
+# CosmicCuddle - consolidated refund and token purchase receipt validation; separate hosted approval required.
+name: Cosmic CSA and Challenge Modes - map guard and retained producer validation
+on:
+  push:
+    branches:
+      - test/alt-progression-disposable-mysql-20261216
+    paths:
+      - .github/workflows/cosmic-csa-map-guard-validation-20261231.yml
+permissions:
+  contents: read
+jobs:
+  isolated-worldserver:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PIN_CORE: c6ebf34470d7e7831270c42b6e40691878a18c7f
+      PIN_IP: 3e7888b019e36ed85da120333ec3d5d736865a25
+      PIN_CS: 48b956e44bb37d914e9b67b95f5684cd7c60c912
+      PIN_PB: e36a75f8540e44829db61771cc0b79eddfd7002b
+      PIN_CHALLENGE: 1a617dc0debab7b9616da7f7637a9ea35a17591e
+      PIN_BRIDGE: 9f0e8ba767c65f7959a615f70e61ec0980266780
+      PIN_DXP: 06d5d370aa7d8d8644ed241f03a986e28195c2f4
+      PIN_IXP: 503471f766bc4f21dca0aa05e6a9d3d40718a780
+      PIN_AB: 73d4ad3c379fbfc35c63b5b9b44fba1f7d9e213d
+    steps:
+      - name: Verify hosted-only scope before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/alt-progression-disposable-mysql-20261216
+      - name: Checkout startup control files
+        uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+      - name: Checkout exact Core
+        uses: actions/checkout@v4
+        with:
+          ref: c6ebf34470d7e7831270c42b6e40691878a18c7f
+          path: core
+          persist-credentials: false
+      - name: Checkout exact Individual Progression
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 3e7888b019e36ed85da120333ec3d5d736865a25
+          path: ip
+          persist-credentials: false
+      - name: Checkout exact Character Services
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: 48b956e44bb37d914e9b67b95f5684cd7c60c912
+          path: cs
+          persist-credentials: false
+      - name: Checkout exact Playerbots
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: e36a75f8540e44829db61771cc0b79eddfd7002b
+          path: pb
+          persist-credentials: false
+      - name: Checkout exact mod-challenge-modes
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-challenge-modes
+          ref: 1a617dc0debab7b9616da7f7637a9ea35a17591e
+          path: challenge
+          persist-credentials: false
+      - name: Checkout exact mod-multibot-bridge
+        uses: actions/checkout@v4
+        with:
+          repository: Wishmaster117/mod-multibot-bridge
+          ref: 9f0e8ba767c65f7959a615f70e61ec0980266780
+          path: bridge
+          persist-credentials: false
+      - name: Checkout exact mod-dynamic-xp
+        uses: actions/checkout@v4
+        with:
+          repository: azerothcore/mod-dynamic-xp
+          ref: 06d5d370aa7d8d8644ed241f03a986e28195c2f4
+          path: dxp
+          persist-credentials: false
+      - name: Checkout exact mod-individual-xp
+        uses: actions/checkout@v4
+        with:
+          repository: azerothcore/mod-individual-xp
+          ref: 503471f766bc4f21dca0aa05e6a9d3d40718a780
+          path: ixp
+          persist-credentials: false
+      - name: Checkout exact mod-autobalance
+        uses: actions/checkout@v4
+        with:
+          repository: azerothcore/mod-autobalance
+          ref: 73d4ad3c379fbfc35c63b5b9b44fba1f7d9e213d
+          path: ab
+          persist-credentials: false
+      - name: Verify immutable source revisions and dependencies
+        id: verified
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = "$PIN_CORE"
+          test "$(git -C ip rev-parse HEAD)" = "$PIN_IP"
+          test "$(git -C cs rev-parse HEAD)" = "$PIN_CS"
+          test "$(git -C pb rev-parse HEAD)" = "$PIN_PB"
+          test "$(git -C challenge rev-parse HEAD)" = "$PIN_CHALLENGE"
+          test "$(git -C bridge rev-parse HEAD)" = "$PIN_BRIDGE"
+          test "$(git -C dxp rev-parse HEAD)" = "$PIN_DXP"
+          test "$(git -C ixp rev-parse HEAD)" = "$PIN_IXP"
+          test "$(git -C ab rev-parse HEAD)" = "$PIN_AB"
+          for repo in core ip cs pb challenge bridge dxp ixp ab; do
+            test -z "$(git -C "$repo" status --porcelain)"
+          done
+          test "$(git -C ip hash-object src/IndividualProgressionEarnedAuthority.h)" = 7e3e1ccebd1560460b260cdecb33f980adfe2993
+          test "$(git -C ip hash-object src/IndividualProgressionForwardBaseline.h)" = 234b2575a0e289fd23bca186377da7d89fde35b3
+          test "$(git -C ip hash-object src/IndividualProgressionForwardEvidence.h)" = cb850630a11606b6cf748b292e4633926684808d
+          test "$(git -C ip hash-object src/IndividualProgressionForwardReadSql.h)" = 57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9
+          codec=core/src/server/game/Entities/Player/AltProgressionCodec
+          cmp "$codec/IndividualProgressionForwardBaseline.h" ip/src/IndividualProgressionForwardBaseline.h
+          cmp "$codec/IndividualProgressionReceiptPolicy.h" ip/src/IndividualProgressionReceiptPolicy.h
+          # Verify the only two changed IP files and that runtime remains disabled.
+          test "$(git -C ip hash-object src/IndividualProgressionManagedPurchaseSql.h)" = 2132007482f61166ed7fdd58c1fce52805fc0530
+          test "$(git -C ip hash-object src/IndividualProgressionExpansion.cpp)" = 5c193c0736e5d24ce15c325dd5050fdbd3beffc4
+          grep -Fq 'bool ForwardRuntimeActivationApproved() noexcept { return false; }' ip/src/IndividualProgressionExpansion.cpp
+          grep -Fq 'WholeItemTradeCommissioned=false' core/src/server/game/Server/WorldSessionMgr.h
+          grep -Fq '_nativeAdmissionCoverage=nullptr' core/src/server/game/Server/WorldSessionMgr.h
+          grep -Fq '_nativeFinalCoverage=nullptr' core/src/server/game/Server/WorldSessionMgr.h
+          grep -Fq '_nativeAutosaveCoverage=nullptr' core/src/server/game/Server/WorldSessionMgr.h
+          python3 - <<'PY'
+          import json, pathlib, subprocess, os
+          pins=json.loads(pathlib.Path("control/docs/map-guard-validation-20261231-pins.json").read_text())
+          for key in ("core","ip","cs","challenge"):
+              assert pins[key]==os.environ["PIN_"+key.upper()]
+          assert len(pins["changed_core_files"])==9
+          for path,expected in pins["changed_core_files"].items():
+              actual=subprocess.check_output(["git","-C","core","hash-object",path],text=True).strip()
+              assert actual==expected,(path,expected,actual)
+              print("PASS candidate blob "+path,flush=True)
+          for row in pins["fixture_files"]:
+              actual=subprocess.check_output(["git","-C",row["repo"],"hash-object",row["path"]],text=True).strip()
+              assert actual==row["sha"],row
+              print("PASS fixture blob "+row["path"],flush=True)
+          PY
+          echo "PASS exact changed Core/IP sources and disabled activation"
+          # Retain installed SDK versions; never upgrade MySQL server.
+          packages=(cmake ninja-build make gcc g++ clang-18 lld-18 binutils file libboost-all-dev libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev)
+          missing=()
+          for package in "${packages[@]}"; do
+            if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo timeout 120 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update
+            sudo apt-get -s --no-install-recommends --no-upgrade install "${missing[@]}" | tee "$RUNNER_TEMP/native-dependency-plan.txt"
+            if grep -Eq '^Inst (mysql-server|mysql-client|libmysqlclient|libssl|openssl)([^ ]*) \[' "$RUNNER_TEMP/native-dependency-plan.txt"; then
+              echo 'Refusing unrelated installed database/TLS package upgrades in isolated build job' >&2
+              exit 1
+            fi
+            # Bounded download allowance for slow hosted Ubuntu mirrors.
+            # Preserve exact package selection, signed repositories and upgrade veto.
+            sudo timeout 900 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 install -y --no-install-recommends --no-upgrade "${missing[@]}"
+          fi
+          clang++-18 --version
+          free -h
+          df -h "$RUNNER_TEMP"
+      - name: Execute complete retained source contract
+        id: regressions
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          python3 core/tests/character_services/check_retained_producer_entrypoints.py
+      - name: Configure identical combined module compile environment
+        id: combined_configure
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          for pair in ip:mod-individual-progression cs:mod-character-services pb:mod-playerbots challenge:mod-challenge-modes bridge:mod-multibot-bridge dxp:mod-dynamic-xp ixp:mod-individual-xp ab:mod-autobalance; do
+            src="${pair%%:*}"
+            dst="$GITHUB_WORKSPACE/core/modules/${pair#*:}"
+            test ! -e "$dst"
+            cp -a "$GITHUB_WORKSPACE/$src" "$dst"
+            test "$(git -C "$dst" rev-parse HEAD)" = "$(git -C "$GITHUB_WORKSPACE/$src" rev-parse HEAD)"
+          done
+          # Reviewed compatibility patches only; no source branch writes.
+          # Prior core observer patches already integrated; never reapply.
+          patch="$GITHUB_WORKSPACE/challenge/development/stage-02/multibot-bridge-maintenance.patch"
+          test "$(git -C challenge hash-object "$patch")" = 78f4bcaf0ccf3cea1d21b2abb1586c694dfdf9fe
+          git -C "core/modules/mod-multibot-bridge" apply --check "$patch"
+          git -C "core/modules/mod-multibot-bridge" apply "$patch"
+          patch="$GITHUB_WORKSPACE/challenge/development/stage-03/playerbots-pricing-refusal-e36a75f.patch"
+          test "$(git -C challenge hash-object "$patch")" = 46f08ce108db97448c40b6f1bf2cde62a01e9f90
+          git -C "core/modules/mod-playerbots" apply --check "$patch"
+          git -C "core/modules/mod-playerbots" apply "$patch"
+          patch="$GITHUB_WORKSPACE/challenge/development/stage-03/multibot-bridge-pricing-refusal-9f0e8ba.patch"
+          test "$(git -C challenge hash-object "$patch")" = 0471f139329c669d94e4b0297a0acbc38a7277dd
+          git -C "core/modules/mod-multibot-bridge" apply --check "$patch"
+          git -C "core/modules/mod-multibot-bridge" apply "$patch"
+          patch="$GITHUB_WORKSPACE/challenge/development/stage-02/individual-xp-string-locale.patch"
+          test "$(git -C challenge hash-object "$patch")" = b2051797ea548f126aaf4d0102730340ea32f470
+          git -C "core/modules/mod-individual-xp" apply --check "$patch"
+          git -C "core/modules/mod-individual-xp" apply "$patch"
+          build="$RUNNER_TEMP/csa-isolated-worldserver-link"
+          test ! -e "$build"
+          test ! -e "$RUNNER_TEMP/csa-never-install"
+          # All experimental compile macros must be consistent in every C++ translation unit:
+          # Player layout is conditional. Runtime activation remains false.
+          # O1 and lld reduce hosted-runner resource pressure; not production tuning.
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$build" -G Ninja \
+            -DAPPS_BUILD=world-only -DSCRIPTS=static -DMODULES=static -DTOOLS_BUILD=db-only \
+            -DBUILD_TESTING=OFF -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
+            -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs" \
+            -DNOPCH=ON -DUSE_COREPCH=OFF -DUSE_SCRIPTPCH=OFF \
+            -DUSE_REAL_LIBSIDECAR=OFF -DCMAKE_BUILD_TYPE=Release \
+            '-DCMAKE_CXX_FLAGS=-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1 -DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1 -DNAXX_CHALLENGE_REQUIRE_PLAYERBOTS=1 -DNAXX_CHALLENGE_RECOVERY_PREVIEW=1 -DNAXX_CHALLENGE_LEVEL_OBSERVATION=1' \
+            '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' \
+            '-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=/usr/bin/ld.lld-18' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/csa-never-install" \
+            -DCONF_DIR="$RUNNER_TEMP/csa-disposable-realm/etc"
+          python3 - <<'PY'
+          import json, os, pathlib, shlex
+          root = pathlib.Path(os.environ["GITHUB_WORKSPACE"], "core").resolve()
+          build = pathlib.Path(os.environ["RUNNER_TEMP"], "csa-isolated-worldserver-link").resolve()
+          entries = json.loads((build/"compile_commands.json").read_text())
+          files = set()
+          for entry in entries:
+              f = pathlib.Path(entry["file"]).resolve()
+              if f.suffix not in (".cpp", ".cc", ".cxx", ".C", ".c++"):
+                  continue
+              args = entry.get("arguments") or shlex.split(entry["command"])
+              assert "-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1" in args, str(f)
+              assert "-DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1" in args, str(f)
+              assert "-DNAXX_CHALLENGE_REQUIRE_PLAYERBOTS=1" in args, str(f)
+              assert "-DNAXX_CHALLENGE_RECOVERY_PREVIEW=1" in args, str(f)
+              assert "-DNAXX_CHALLENGE_LEVEL_OBSERVATION=1" in args, str(f)
+              assert pathlib.Path(entry["directory"]).resolve().is_relative_to(build)
+              files.add(f)
+          for rel in (
+              "src/server/game/Entities/Player/PlayerStorage.cpp",
+              "src/server/game/Handlers/QuestHandler.cpp",
+              "src/server/game/Entities/Player/KillRewarder.cpp",
+              "src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_cthun.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
+              "modules/mod-character-services/src/CharacterServices.cpp",
+              "modules/mod-playerbots/src/Bot/PlayerbotMgr.cpp",
+              "modules/mod-playerbots/src/Ai/Base/Actions/HireAction.cpp",
+              "modules/mod-challenge-modes/src/ChallengeModes.cpp",
+              "modules/mod-multibot-bridge/src/MultiBotBridge.cpp",
+              "modules/mod-dynamic-xp/src/dynamicxp.cpp",
+              "modules/mod-individual-xp/src/individual_xp.cpp",
+              "modules/mod-autobalance/src/ABAllMapScript.cpp",
+          ):
+              assert (root/rel).resolve() in files, rel
+          print(f"PASS consistent experimental compile definitions across {len(files)} C++ sources and exact matched module entrypoints")
+          PY
+      - name: Compile-check changed native code and both module consumers
+        id: syntax
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          python3 - <<'PY'
+          import json, os, pathlib, shlex, subprocess
+          build=pathlib.Path(os.environ["RUNNER_TEMP"])/"csa-isolated-worldserver-link"
+          entries=json.loads((build/"compile_commands.json").read_text())
+          failures=[]
+          for name in ("DatabaseWorkerPool.cpp","MySQLConnection.cpp","Transaction.cpp","CharacterDatabase.cpp","Pet.cpp","Player.cpp","PlayerUpdates.cpp","PlayerStorage.cpp","ItemRecovery.cpp","ItemHandler.cpp","MailHandler.cpp","WorldSession.cpp","WorldSessionMgr.cpp","IndividualProgressionExpansion.cpp","CharacterServices.cpp","ChallengeModes.cpp","repair_native_mysql_harness.cpp","bound_login_snapshot_harness.cpp"):
+              matches=[e for e in entries if pathlib.Path(e["file"]).name==name and ("worldserver" in e["file"] if name=="Main.cpp" else True)]
+              assert len(matches)==1,(name,[e["file"] for e in matches])
+              e=matches[0]; args=e.get("arguments") or shlex.split(e["command"])
+              # Syntax check the exact configured command; do not write
+              # object/dependency outputs or bypass the normal Ninja build.
+              out=[]; it=iter(args)
+              for arg in it:
+                  if arg in ("-o","-MF","-MT","-MQ"): next(it); continue
+                  if arg in ("-c","-MD","-MMD","-MP"): continue
+                  out.append(arg)
+              try:
+                  subprocess.run(out+["-fsyntax-only"],cwd=e["directory"],check=True,timeout=600)
+                  print("PASS focused exact translation unit "+name,flush=True)
+              except (subprocess.CalledProcessError,subprocess.TimeoutExpired) as exc:
+                  failures.append(name)
+                  print("FAIL focused exact translation unit "+name+": "+str(exc),flush=True)
+          assert not failures,failures
+          PY
+          test ! -e "$RUNNER_TEMP/csa-never-install"
+          test ! -e "$RUNNER_TEMP/csa-disposable-realm"
+      - name: Build only the two isolated database harnesses
+        id: harness_build
+        if: ${{ !cancelled() && steps.combined_configure.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          build="$RUNNER_TEMP/csa-isolated-worldserver-link"
+          cmake --build "$build" --target alt_repair_native_mysql_harness alt_bound_login_snapshot_harness -j4
+          test -x "$build/alt-progression-tests/alt_repair_native_mysql_harness"
+          test -x "$build/alt-progression-tests/alt_bound_login_snapshot_harness"
+      - name: Regression - refund and token purchase plus retained ordinary transactions
+        id: ordinary_recovery
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.harness_build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          # Ubuntu-hosted runner is disposable; never connect to an external DB.
+          # Use its packaged MySQL, avoiding Docker Hub authentication entirely.
+          sudo systemctl start mysql
+          ROOT=(sudo mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          if ! "${ROOT[@]}" -N -e 'SELECT 1' >/dev/null 2>&1; then
+            # Standard GitHub Ubuntu runner's synthetic local root password.
+            ROOT=(env MYSQL_PWD=root mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          fi
+          mysql_root() { "${ROOT[@]}" "$@"; }
+          mysql_root -e 'SELECT VERSION(), @@sql_mode, @@port, @@bind_address'
+          test "$(mysql_root -N -e 'SELECT VERSION()' | cut -d. -f1-2)" = 8.0
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          port="$(mysql_root -N -e 'SELECT @@port')"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          # The exact existing harness requires this fixed local schema.
+          # Start with an absent schema and role, then reset only the schema
+          # created by this very step after each successful fixture.
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='cosmic_repair_native_proof'")" = 0
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM mysql.user WHERE User='repairnative'")" = 0
+          mysql_root <<'SQL'
+          SET GLOBAL sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION';
+          CREATE USER 'repairnative'@'127.0.0.1' IDENTIFIED BY 'repairnative';
+          CREATE USER 'repairnative'@'localhost' IDENTIFIED BY 'repairnative';
+          SQL
+          own_schema=0
+          fresh_fixture() {
+            test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+            test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+            if test "$own_schema" = 1; then
+              test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='cosmic_repair_native_proof'")" = 1
+              mysql_root -e 'DROP DATABASE cosmic_repair_native_proof'
+              own_schema=0
+            fi
+            test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='cosmic_repair_native_proof'")" = 0
+            mysql_root <<'SQL'
+          CREATE DATABASE cosmic_repair_native_proof CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON cosmic_repair_native_proof.* TO 'repairnative'@'127.0.0.1';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON cosmic_repair_native_proof.* TO 'repairnative'@'localhost';
+          SQL
+            own_schema=1
+          # The base schema may contain DROP TABLE; require empty new schema.
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='cosmic_repair_native_proof'")" = 0
+          MYSQL_PWD=repairnative mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -urepairnative cosmic_repair_native_proof -e 'SELECT CURRENT_USER(), DATABASE(), VERSION()'
+          for f in "$GITHUB_WORKSPACE"/core/data/sql/base/db_characters/*.sql; do
+            mysql_root cosmic_repair_native_proof < "$f"
+          done
+          # Base updates.sql records 2026_06_01_00 as its final applied update.
+          # Apply the seven subsequent pinned Core character migrations in
+          # release order, BEFORE adding any synthetic characters/fixtures.
+          # This is a fresh runner-only schema, not the server updater.
+          test "$(mysql_root cosmic_repair_native_proof -N -e 'SELECT MAX(name) FROM updates')" = 2026_06_01_00.sql
+          for migration in 2026_06_24_00.sql 2026_07_18_00.sql 2026_07_21_00.sql 2026_07_22_00.sql 2026_08_15_00.sql 2026_10_31_00.sql 2026_11_03_00.sql; do
+            f="$GITHUB_WORKSPACE/core/data/sql/updates/db_characters/$migration"
+            test -f "$f"
+            echo "APPLY pinned character migration $migration"
+            mysql_root cosmic_repair_native_proof < "$f"
+          done
+          test "$(mysql_root cosmic_repair_native_proof -N -e "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='recovery_item' AND column_name IN ('ItemGuid','Source','Money','RandomPropertyId','Enchantments','CreatorGuid','Bound')")" = 7
+          test "$(mysql_root cosmic_repair_native_proof -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='recovery_item_loot' AND engine='InnoDB'")" = 1
+          test "$(git -C ip hash-object tests/db_harness/alt_purchase_schema_candidate.sql)" = db378f0f2481ba34eb42f66343d191ae1229f9ba
+          mysql_root cosmic_repair_native_proof < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_purchase_schema_candidate.sql"
+          test "$(git -C ip hash-object tests/db_harness/alt_session_lease_schema.sql)" = eabab0d4c59e52878f65b6c6cbe3159113122a67
+          mysql_root cosmic_repair_native_proof < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_session_lease_schema.sql"
+          test "$(git -C core hash-object tests/character_services/managed_character_admission_candidate.sql)" = 6fae07a4356ed6e654816495bd8e3fc030931be5
+          mysql_root cosmic_repair_native_proof < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
+          test "$(git -C core hash-object tests/character_services/alt_allocation_intent_candidate.sql)" = 7d303ce6b1826dab2f7751ca6735321a88f81df6
+          mysql_root cosmic_repair_native_proof < "$GITHUB_WORKSPACE/core/tests/character_services/alt_allocation_intent_candidate.sql"
+          test "$(git -C core hash-object tests/character_services/alt_settlement_intent_candidate.sql)" = 54f4c8d54ae3bd834c5f39733cc3c3c3dff8e2c0
+          mysql_root cosmic_repair_native_proof < "$GITHUB_WORKSPACE/core/tests/character_services/alt_settlement_intent_candidate.sql"
+          test "$(git -C challenge hash-object development/stage-02/character_schema.sql)" = 428295ee20b40fac6c8c443b9c99b079e8acee2a
+          mysql_root cosmic_repair_native_proof < "$GITHUB_WORKSPACE/challenge/development/stage-02/character_schema.sql"
+          test "$(git -C challenge hash-object development/stage-03/character_pricing_schema.sql)" = 7f1056d03460ed351da318e9a2030052b9ce6ae2
+          mysql_root cosmic_repair_native_proof < "$GITHUB_WORKSPACE/challenge/development/stage-03/character_pricing_schema.sql"
+          test "$(mysql_root cosmic_repair_native_proof -N -B -e "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='characters' AND column_name='name'")" = 12
+          # Pinned catalogue prepares two TRUNCATE statements. Existing
+          # reviewed fixture grants only these two specific tables.
+          for table in guild_member_withdraw gm_ticket; do
+            mysql_root -e "GRANT DROP ON cosmic_repair_native_proof.$table TO 'repairnative'@'127.0.0.1','repairnative'@'localhost'"
+            MYSQL_PWD=repairnative mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -urepairnative cosmic_repair_native_proof -e "PREPARE probe FROM 'TRUNCATE TABLE $table'; DEALLOCATE PREPARE probe;"
+          done
+          }
+          BIN="$RUNNER_TEMP/csa-isolated-worldserver-link/alt-progression-tests/alt_repair_native_mysql_harness"
+          CONN="127.0.0.1;$port;repairnative;repairnative;cosmic_repair_native_proof"
+          snapshot() { mysql_root cosmic_repair_native_proof -N -B -e "$1"; }
+          fresh_fixture
+          mysql_root cosmic_repair_native_proof <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (73,38,'RefundCash',1,1,0,60,1000,'',0,1),
+                 (74,39,'RefundNoDel',1,1,0,60,1000,'',0,1),
+                 (75,40,'RefundGold',1,1,0,60,1000,'',0,1),
+                 (76,41,'RefundHonor',1,1,0,60,1000,'',0,1),
+                 (77,42,'RefundArena',1,1,0,60,1000,'',0,1);
+          SQL
+          timeout 180 "$BIN" "$CONN" --currency-refund-save
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE ok=1')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid=73 AND money=1150 AND totalHonorPoints=130 AND arenaPoints=25')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid BETWEEN 74 AND 77 AND money=1000 AND totalHonorPoints=100 AND arenaPoints=20')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM item_refund_instance WHERE item_guid BETWEEN 992074 AND 992077 AND paidMoney=150 AND paidExtendedCost=8')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE guid=992073')" = 0
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save_item WHERE refund_mode=3 AND refund_money=150 AND refund_honor=30 AND refund_arena=5')" = 1
+          echo 'PASS independent currency-refund-save postimage'
+          fresh_fixture
+          mysql_root cosmic_repair_native_proof <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (78,43,'PurchaseCash',1,1,0,60,1000,'',0,1),
+                 (79,44,'PurchaseNo',1,1,0,60,1000,'',0,1),
+                 (80,45,'PurchaseOld',1,1,0,60,1000,'',0,1),
+                 (81,46,'PurchaseGold',1,1,0,60,1000,'',0,1),
+                 (82,47,'PurchaseHon',1,1,0,60,1000,'',0,1);
+          SQL
+          timeout 180 "$BIN" "$CONN" --refundable-purchase-save
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE ok=1')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid=78 AND money=850 AND totalHonorPoints=70 AND arenaPoints=15')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid BETWEEN 79 AND 82 AND money=1000 AND totalHonorPoints=100 AND arenaPoints=20')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE guid=993078 AND owner_guid=78 AND flags=4096')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE guid BETWEEN 993079 AND 993082')" = 0
+          test "$(snapshot 'SELECT COUNT(*) FROM item_refund_instance WHERE (item_guid=993078 AND paidMoney=150 AND paidExtendedCost=8) OR (item_guid=993080 AND paidMoney=9 AND paidExtendedCost=7)')" = 2
+          echo 'PASS independent refundable-purchase-save postimage'
+          fresh_fixture
+          mysql_root cosmic_repair_native_proof <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (83,48,'TokenRefund',1,1,0,60,1000,'',0,1),
+                 (84,49,'TokenStale',1,1,0,60,1000,'',0,1),
+                 (85,50,'TokenMissing',1,1,0,60,1000,'',0,1),
+                 (86,51,'TokenWrong',1,1,0,60,1000,'',0,1),
+                 (87,52,'TokenTotal',1,1,0,60,1000,'',0,1);
+          SQL
+          timeout 180 "$BIN" "$CONN" --token-refund-save
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE ok=1')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid=995083 AND count=10) OR (guid=996083 AND count=2)')" = 2
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid=995084 AND count=4) OR (guid BETWEEN 995085 AND 995087 AND count=3)')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM item_refund_instance WHERE item_guid BETWEEN 994084 AND 994087')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE guid=994083 OR guid BETWEEN 996084 AND 996087')" = 0
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save_refund_token WHERE (entry=2345 AND amount=7) OR (entry=3456 AND amount=2)')" = 2
+          echo 'PASS independent token-refund-save postimage'
+          fresh_fixture
+          mysql_root cosmic_repair_native_proof <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (88,53,'TokenBuy',1,1,0,60,1000,'',0,1),
+                 (89,54,'BuyStale',1,1,0,60,1000,'',0,1),
+                 (90,55,'BuyNoDelete',1,1,0,60,1000,'',0,1),
+                 (91,56,'BuyWrong',1,1,0,60,1000,'',0,1),
+                 (92,57,'BuyDirection',1,1,0,60,1000,'',0,1);
+          SQL
+          timeout 180 "$BIN" "$CONN" --token-purchase-save
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE ok=1')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid=998088 AND count=3) OR (guid=997088 AND flags=4096)')" = 2
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid=998089 AND count=11) OR (guid BETWEEN 998090 AND 998092 AND count=10)')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE guid BETWEEN 999089 AND 999092 AND count=2')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE guid=999088 OR guid BETWEEN 997089 AND 997092')" = 0
+          test "$(snapshot 'SELECT COUNT(*) FROM item_refund_instance WHERE item_guid=997088 AND player_guid=88 AND paidMoney=0 AND paidExtendedCost=8')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save_item WHERE refund_output_debit=1 AND refund_output_for=997088')" = 2
+          echo 'PASS independent token-purchase-save postimage'
+          fresh_fixture
+          mysql_root cosmic_repair_native_proof <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (62,27,'MailGold',1,1,0,60,1000,'',0,1),
+                 (63,28,'MailBad',1,1,0,60,1000,'',0,1),
+                 (64,29,'MailNoWrite',1,1,0,60,1000,'',0,1);
+          SQL
+          timeout 180 "$BIN" "$CONN" --mail-money-save
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE ok=1')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE (guid=62 AND money=1200) OR (guid IN (63,64) AND money=1000)')" = 3
+          test "$(snapshot 'SELECT COUNT(*) FROM mail WHERE (id=970062 AND money=0) OR (id IN (970063,970064) AND money=200)')" = 3
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save_mail_money WHERE receiver=62 AND before_money=200')" = 1
+          echo 'PASS independent mail money postimage'
+          fresh_fixture
+          mysql_root cosmic_repair_native_proof <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (65,30,'MailItem',1,1,0,60,1000,'',0,1),
+                 (66,31,'MailLink',1,1,0,60,1000,'',0,1),
+                 (67,32,'MailDetach',1,1,0,60,1000,'',0,1),
+                 (68,33,'MailMeta',1,1,0,60,1000,'',0,1);
+          SQL
+          timeout 180 "$BIN" "$CONN" --mail-attachment-save
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE ok=1')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM character_inventory WHERE guid=65 AND item=990065 AND slot=38')" = 1
+          test "$(snapshot 'SELECT COUNT(*) FROM mail_items WHERE (mail_id=980066 AND item_guid=990066) OR (mail_id=980067 AND item_guid=990067) OR (mail_id=980068 AND item_guid=990068)')" = 3
+          test "$(snapshot 'SELECT COUNT(*) FROM mail WHERE money=200 AND ((id=980065 AND has_items=0) OR (id IN (980066,980067,980068) AND has_items=1))')" = 4
+          echo 'PASS independent mail attachment postimage'
+          fresh_fixture
+          mysql_root cosmic_repair_native_proof <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (69,34,'RefundTimer',1,1,0,60,1000,'',0,1),
+                 (70,35,'RefundExpire',1,1,0,60,1000,'',0,1),
+                 (71,36,'RefundCost',1,1,0,60,1000,'',0,1),
+                 (72,37,'RefundDelete',1,1,0,60,1000,'',0,1);
+          SQL
+          timeout 180 "$BIN" "$CONN" --refund-timer-save
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE ok=1')" = 2
+          test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE guid BETWEEN 69 AND 72 AND money=1000')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid=991069 AND flags=4096 AND playedTime=7200) OR (guid=991070 AND flags=0 AND playedTime=7100) OR (guid IN (991071,991072) AND flags=4096 AND playedTime=7100)')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM item_refund_instance WHERE item_guid IN (991069,991071,991072) AND paidMoney=0 AND paidExtendedCost=8')" = 3
+          test "$(snapshot 'SELECT COUNT(*) FROM item_refund_instance WHERE item_guid=991070')" = 0
+          echo 'PASS independent refund timer and expiry postimage'
+          fresh_fixture
+          test "$(mysql_root cosmic_repair_native_proof -N -B -e "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='characters' AND column_name='name'")" = 12
+          mysql_root cosmic_repair_native_proof <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (58,23,'VendorWhole',1,1,0,60,1000,'',0,1),
+                 (59,24,'VendorSplit',1,1,0,60,1000,'',0,1),
+                 (60,25,'VendorNoBind',1,1,0,60,1000,'',0,1),
+                 (61,26,'VendorBad',1,1,0,60,1000,'',0,1);
+          SQL
+          timeout 180 "$BIN" "$CONN" --vendor-recovery-save
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE ok=1')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE (guid IN (58,59) AND revision=3) OR (guid IN (60,61) AND revision=1)')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM characters WHERE (guid IN (58,60,61) AND money=1000) OR (guid=59 AND money=930)')" = 4
+          test "$(snapshot 'SELECT COUNT(*) FROM cosmic_character_full_save_item v JOIN cosmic_character_full_save_item o ON o.save_id=v.buyback_origin AND o.item=v.item WHERE v.kind=1 AND o.recovery_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM recovery_item r WHERE r.Id=o.recovery_id)')" = 2
+          test "$(snapshot 'SELECT COUNT(*) FROM recovery_item WHERE Guid IN (58,59,60)')" = 3
+          test "$(snapshot 'SELECT COUNT(*) FROM recovery_item WHERE Guid=61')" = 0
+          test "$(snapshot 'SELECT COUNT(*) FROM character_inventory WHERE (guid=58 AND item=950058 AND slot=39) OR (guid=59 AND item=960059 AND slot=39) OR (guid=59 AND item=950059 AND slot=38) OR (guid=60 AND item=950060 AND slot=38) OR (guid=61 AND item=950061 AND slot=38)')" = 5
+          test "$(snapshot 'SELECT COUNT(*) FROM item_instance WHERE (guid=950059 AND count=2) OR (guid IN (950058,960059,950060,950061) AND count=1)')" = 5
+          echo 'PASS independent vendor recovery and buyback postimage'
+      - name: Regression - existing native final-save recovery
+        id: final_recovery
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.harness_build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          # Ubuntu-hosted runner is disposable; never connect to an external DB.
+          # Use its packaged MySQL, avoiding Docker Hub authentication entirely.
+          sudo systemctl start mysql
+          ROOT=(sudo mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          if ! "${ROOT[@]}" -N -e 'SELECT 1' >/dev/null 2>&1; then
+            # Standard GitHub Ubuntu runner's synthetic local root password.
+            ROOT=(env MYSQL_PWD=root mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          fi
+          mysql_root() { "${ROOT[@]}" "$@"; }
+          mysql_root -e 'SELECT VERSION(), @@sql_mode, @@port, @@bind_address'
+          test "$(mysql_root -N -e 'SELECT VERSION()' | cut -d. -f1-2)" = 8.0
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          port="$(mysql_root -N -e 'SELECT @@port')"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='ip_paid_harness'")" = 0
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM mysql.user WHERE User='harness'")" = 0
+          mysql_root <<'SQL'
+          CREATE DATABASE ip_paid_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER 'harness'@'127.0.0.1' IDENTIFIED BY 'harness';
+          CREATE USER 'harness'@'localhost' IDENTIFIED BY 'harness';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'127.0.0.1';
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ip_paid_harness.* TO 'harness'@'localhost';
+          SQL
+          # The base schema may contain DROP TABLE; require empty new schema.
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ip_paid_harness'")" = 0
+          MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -e 'SELECT CURRENT_USER(), DATABASE(), VERSION()'
+          for f in "$GITHUB_WORKSPACE"/core/data/sql/base/db_characters/*.sql; do
+            mysql_root ip_paid_harness < "$f"
+          done
+          # Base updates.sql records 2026_06_01_00 as its final applied update.
+          # Apply the seven subsequent pinned Core character migrations in
+          # release order, BEFORE adding any synthetic characters/fixtures.
+          # This is a fresh runner-only schema, not the server updater.
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT MAX(name) FROM updates')" = 2026_06_01_00.sql
+          for migration in 2026_06_24_00.sql 2026_07_18_00.sql 2026_07_21_00.sql 2026_07_22_00.sql 2026_08_15_00.sql 2026_10_31_00.sql 2026_11_03_00.sql; do
+            f="$GITHUB_WORKSPACE/core/data/sql/updates/db_characters/$migration"
+            test -f "$f"
+            echo "APPLY pinned character migration $migration"
+            mysql_root ip_paid_harness < "$f"
+          done
+          test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='recovery_item' AND column_name IN ('ItemGuid','Source','Money','RandomPropertyId','Enchantments','CreatorGuid','Bound')")" = 7
+          test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='recovery_item_loot' AND engine='InnoDB'")" = 1
+          test "$(git -C ip hash-object tests/db_harness/alt_purchase_schema_candidate.sql)" = db378f0f2481ba34eb42f66343d191ae1229f9ba
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_purchase_schema_candidate.sql"
+          test "$(git -C ip hash-object tests/db_harness/alt_session_lease_schema.sql)" = eabab0d4c59e52878f65b6c6cbe3159113122a67
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_session_lease_schema.sql"
+          test "$(git -C core hash-object tests/character_services/managed_character_admission_candidate.sql)" = 6fae07a4356ed6e654816495bd8e3fc030931be5
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
+          test "$(git -C core hash-object tests/character_services/alt_allocation_intent_candidate.sql)" = 7d303ce6b1826dab2f7751ca6735321a88f81df6
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/alt_allocation_intent_candidate.sql"
+          test "$(git -C core hash-object tests/character_services/alt_settlement_intent_candidate.sql)" = 54f4c8d54ae3bd834c5f39733cc3c3c3dff8e2c0
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/core/tests/character_services/alt_settlement_intent_candidate.sql"
+          test "$(git -C challenge hash-object development/stage-02/character_schema.sql)" = 428295ee20b40fac6c8c443b9c99b079e8acee2a
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/challenge/development/stage-02/character_schema.sql"
+          test "$(git -C challenge hash-object development/stage-03/character_pricing_schema.sql)" = 7f1056d03460ed351da318e9a2030052b9ce6ae2
+          mysql_root ip_paid_harness < "$GITHUB_WORKSPACE/challenge/development/stage-03/character_pricing_schema.sql"
+          # Only the minimum baseline row required by the harness entry guard.
+          # Do not load older fixtures containing intentionally retained holds.
+          mysql_root ip_paid_harness <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
+          VALUES (1220,1,'FinBaseline',1,1,0,60,750000,'',0,0);
+          SQL
+          # The real pool prepares its entire pinned statement catalogue, not just
+          # the statements used by these tests. Diagnose preparation without
+          # executing any of those statements or weakening safety guards.
+          export ALT_TEST_PORT="$port"
+          python3 - <<'PY'
+          import ast, os, pathlib, re, subprocess, sys
+          source = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "core/src/server/database/Database/Implementation/CharacterDatabase.cpp"
+          text = source.read_text()
+          pattern = r'PrepareStatement\(\s*(\w+)\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),\s*(CONNECTION_\w+)\s*\);'
+          entries = re.findall(pattern, text)
+          assert len(entries) == text.count("PrepareStatement(") == 492, "unexpected statement catalogue"
+          command = ["mysql", "--no-defaults", "--protocol=tcp", "-h127.0.0.1", "-P"+os.environ["ALT_TEST_PORT"], "-uharness", "ip_paid_harness"]
+          env = dict(os.environ, MYSQL_PWD="harness")
+          permitted = {"CHAR_DEL_GUILD_MEMBER_WITHDRAW": "guild_member_withdraw", "CHAR_DEL_ALL_GM_TICKETS": "gm_ticket"}
+          missing = []
+          failures = []
+          for name, literal, flags in entries:
+              sql = "".join(ast.literal_eval(x) for x in re.findall(r'"(?:[^"\\]|\\.)*"', literal))
+              probe = "SET @probe=CONVERT(0x"+sql.encode().hex()+" USING utf8mb4); PREPARE probe FROM @probe; DEALLOCATE PREPARE probe;"
+              result = subprocess.run(command, input=probe, text=True, capture_output=True, env=env, timeout=10)
+              if result.returncode:
+                  print(f"PREPARE FAILED {name}: {result.stderr.strip()}", flush=True)
+                  if name in permitted and re.search(r"ERROR 1142 .*DROP command denied", result.stderr, re.I):
+                      missing.append(permitted[name])
+                  else:
+                      failures.append(name)
+          if failures:
+              print("Unresolved prepare failures:", failures, flush=True)
+              sys.exit(1)
+          pathlib.Path(os.environ["RUNNER_TEMP"], "alt_prepare_missing_drop").write_text("\n".join(missing)+"\n" if missing else "")
+          print(f"Prepared {len(entries)-len(missing)}/{len(entries)} statements; {len(missing)} expected table-specific permission omissions.", flush=True)
+          PY
+          # TRUNCATE requires DROP on its specific table. Only add the two
+          # known missing grants if the real PREPARE probe proves this error.
+          # Never grant schema-wide DROP, CREATE, ALTER or administrative rights.
+          while IFS= read -r table; do
+            case "$table" in guild_member_withdraw|gm_ticket) ;; *) exit 2;; esac
+            mysql_root -e "GRANT DROP ON ip_paid_harness.$table TO 'harness'@'127.0.0.1', 'harness'@'localhost'"
+            MYSQL_PWD=harness mysql --no-defaults --protocol=tcp -h127.0.0.1 -P"$port" -uharness ip_paid_harness -e "PREPARE probe FROM 'TRUNCATE TABLE $table'; DEALLOCATE PREPARE probe;"
+            echo "PASS prepare-only permission correction: $table"
+          done < "$RUNNER_TEMP/alt_prepare_missing_drop"
+          CONN="127.0.0.1;$port;harness;harness;ip_paid_harness"
+          BIN="$RUNNER_TEMP/csa-isolated-worldserver-link/alt-progression-tests/alt_bound_login_snapshot_harness"
+          timeout 180 "$BIN" "$CONN" --seed-native-final-fixtures
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 1390 AND 1398')" = 9
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_owner_release WHERE guid BETWEEN 1390 AND 1398')" = 0
+          echo 'PASS native final receipt seed process exited'
+          timeout 180 "$BIN" "$CONN" --reconcile-native-final-fixtures
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_owner_release WHERE guid=1390 AND account_id=94 AND final_revision=2')" = 1
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_owner_active WHERE guid BETWEEN 1391 AND 1398')" = 8
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM characters WHERE guid=1390 AND account=94 AND online=0 AND money=740000')" = 1
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM naxx_challenge_payment_attempt WHERE guid=1397 AND resolution=0')" = 1
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM ip_alt_active_operation WHERE buyer_guid=1394 AND operation_id=21394')" = 1
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_full_save WHERE save_id=11390 AND inventory_count=1 AND ok=1')" = 1
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM cosmic_character_full_save_item WHERE save_id=11390 AND item=901390 AND owner=1390 AND kind=1')" = 1
+          test "$(mysql_root ip_paid_harness -N -e "SELECT COUNT(*) FROM item_instance WHERE guid=901390 AND owner_guid=1390 AND BINARY text='fixture'")" = 1
+          test "$(mysql_root ip_paid_harness -N -e 'SELECT COUNT(*) FROM character_inventory WHERE item=901390 AND guid=1390 AND bag=0 AND slot=23')" = 1
+          echo 'PASS separate-process native final recovery and independent SQL postimage'
+          # No cleanup/reuse: this entire hosted runner is discarded.
+      - name: Require all validation outcomes and isolated scope
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ steps.verified.outcome }}" = success
+          test "${{ steps.regressions.outcome }}" = success
+          test "${{ steps.combined_configure.outcome }}" = success
+          test "${{ steps.syntax.outcome }}" = success
+          test "${{ steps.harness_build.outcome }}" = success
+          test "${{ steps.ordinary_recovery.outcome }}" = success
+          test "${{ steps.final_recovery.outcome }}" = success
+          test ! -e "$RUNNER_TEMP/csa-never-install"
+          test ! -e "$RUNNER_TEMP/csa-disposable-realm"
+          echo "PASS focused compile, map/player/pet dispatch guards, retained refund/mail/vendor and native final-save regression; no gameplay or commissioning"

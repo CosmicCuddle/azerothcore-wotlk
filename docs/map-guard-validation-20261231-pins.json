@@ -1,0 +1,183 @@
+{
+  "scope": "Single 60-minute hosted job: 18 exact configured syntax checks including PlayerUpdates.cpp and Pet.cpp, source contract for map/player/pet and fail-stop producer guard, plus nine isolated DB regressions from accepted receipt suite. No server build, worldserver link, installation or activation.",
+  "baseline": "c6ebf34470d7e7831270c42b6e40691878a18c7f",
+  "core": "b923d7596c722d6e0e69495a6adc623a1f5ab5a9",
+  "ip": "3e7888b019e36ed85da120333ec3d5d736865a25",
+  "cs": "48b956e44bb37d914e9b67b95f5684cd7c60c912",
+  "challenge": "1a617dc0debab7b9616da7f7637a9ea35a17591e",
+  "changed_core_files": {
+    "src/server/game/Entities/Pet/Pet.cpp": "0bfeab727c7784bce2e6ad6d5f731009db21473e",
+    "src/server/game/Entities/Player/Player.cpp": "72c8b01820cff8b816c9ef461889ddddbafbbda4",
+    "src/server/game/Entities/Player/PlayerStorage.cpp": "ad0b3b7f732e011b209509c8152aae68063f3838",
+    "src/server/game/Entities/Player/PlayerUpdates.cpp": "92db1841e190b026748e43b8b038f8ad9461520d",
+    "src/server/game/Handlers/ItemHandler.cpp": "e5947284779d25102740de8b7760630c08ba60d6",
+    "src/server/game/Handlers/MailHandler.cpp": "19189eb0d3fe6eb73da641d3ca12c6aac27de2fc",
+    "src/server/game/Server/WorldSession.cpp": "236aab00a7e605afa6352c7d7c72bd2bee6b2d8d",
+    "src/server/game/Server/WorldSession.h": "5136ae665362446d0e3d50c533c0d01cedcd8548",
+    "tests/character_services/check_retained_producer_entrypoints.py": "a5a2176b081fbe999116a523a8536f3f879925ba"
+  },
+  "fixture_files": [
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_06_24_00.sql",
+      "sha": "64cf2d7be959d722e5327e95d043e017a36a023e"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_07_18_00.sql",
+      "sha": "6b068cd33a8292e4dfe26903ab82a27d52db6c74"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_07_21_00.sql",
+      "sha": "dd88c9b68911d452fd8e6bdea38654cf3cb00e45"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_07_22_00.sql",
+      "sha": "627238f7594935a171508cab1863db7212e8ddc3"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_08_15_00.sql",
+      "sha": "0d05b0a795255ecafbaea8ef50bb294c235ad73c"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_10_31_00.sql",
+      "sha": "3176bd0b8a173e349688e18e4869a13be81c9d27"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_11_03_00.sql",
+      "sha": "554280f9e1c153c49cbc391d4b0c95935abe5634"
+    },
+    {
+      "repo": "core",
+      "path": "tests/character_services/managed_character_admission_candidate.sql",
+      "sha": "6fae07a4356ed6e654816495bd8e3fc030931be5"
+    },
+    {
+      "repo": "core",
+      "path": "tests/character_services/alt_allocation_intent_candidate.sql",
+      "sha": "7d303ce6b1826dab2f7751ca6735321a88f81df6"
+    },
+    {
+      "repo": "core",
+      "path": "tests/character_services/alt_settlement_intent_candidate.sql",
+      "sha": "54f4c8d54ae3bd834c5f39733cc3c3c3dff8e2c0"
+    },
+    {
+      "repo": "core",
+      "path": "tests/character_services/bound_login_snapshot_harness.cpp",
+      "sha": "4c4ef5c9413a24b8092337b575a52b39c8e99c72"
+    },
+    {
+      "repo": "ip",
+      "path": "tests/db_harness/alt_purchase_schema_candidate.sql",
+      "sha": "db378f0f2481ba34eb42f66343d191ae1229f9ba"
+    },
+    {
+      "repo": "ip",
+      "path": "tests/db_harness/alt_session_lease_schema.sql",
+      "sha": "eabab0d4c59e52878f65b6c6cbe3159113122a67"
+    },
+    {
+      "repo": "challenge",
+      "path": "development/stage-02/character_schema.sql",
+      "sha": "428295ee20b40fac6c8c443b9c99b079e8acee2a"
+    },
+    {
+      "repo": "challenge",
+      "path": "development/stage-03/character_pricing_schema.sql",
+      "sha": "7f1056d03460ed351da318e9a2030052b9ce6ae2"
+    }
+  ],
+  "translation_units": [
+    "DatabaseWorkerPool.cpp",
+    "MySQLConnection.cpp",
+    "Transaction.cpp",
+    "CharacterDatabase.cpp",
+    "Pet.cpp",
+    "Player.cpp",
+    "PlayerUpdates.cpp",
+    "PlayerStorage.cpp",
+    "ItemRecovery.cpp",
+    "ItemHandler.cpp",
+    "MailHandler.cpp",
+    "WorldSession.cpp",
+    "WorldSessionMgr.cpp",
+    "IndividualProgressionExpansion.cpp",
+    "CharacterServices.cpp",
+    "ChallengeModes.cpp",
+    "repair_native_mysql_harness.cpp",
+    "bound_login_snapshot_harness.cpp"
+  ],
+  "timeout_minutes": 60,
+  "previous_compile_run": 52985111626,
+  "previous_progression_mysql_run": 52988459215,
+  "previous_vendor_run": 53002908590,
+  "previous_final_save_run": 53001332183,
+  "suites": [
+    "--currency-refund-save",
+    "--refundable-purchase-save",
+    "--token-refund-save",
+    "--token-purchase-save",
+    "--mail-money-save",
+    "--mail-attachment-save",
+    "--refund-timer-save",
+    "--vendor-recovery-save",
+    "native-final-save seed/reconcile"
+  ],
+  "previous_combined_run": 53017562936,
+  "new_fixture_ranges": [
+    {
+      "mode": "currency-refund-save",
+      "start": 73,
+      "end": 77,
+      "names": [
+        "RefundCash",
+        "RefundNoDel",
+        "RefundGold",
+        "RefundHonor",
+        "RefundArena"
+      ]
+    },
+    {
+      "mode": "refundable-purchase-save",
+      "start": 78,
+      "end": 82,
+      "names": [
+        "PurchaseCash",
+        "PurchaseNo",
+        "PurchaseOld",
+        "PurchaseGold",
+        "PurchaseHon"
+      ]
+    },
+    {
+      "mode": "token-refund-save",
+      "start": 83,
+      "end": 87,
+      "names": [
+        "TokenRefund",
+        "TokenStale",
+        "TokenMissing",
+        "TokenWrong",
+        "TokenTotal"
+      ]
+    },
+    {
+      "mode": "token-purchase-save",
+      "start": 88,
+      "end": 92,
+      "names": [
+        "TokenBuy",
+        "BuyStale",
+        "BuyNoDelete",
+        "BuyWrong",
+        "BuyDirection"
+      ]
+    }
+  ]
+}
