@@ -1,0 +1,390 @@
+# CosmicCuddle - isolated native progression SQL regression only.
+name: Cosmic CSA - native progression MySQL regression
+on:
+  push:
+    branches:
+      - test/alt-progression-disposable-mysql-20261216
+    paths:
+      - .github/workflows/cosmic-csa-native-progression-mysql-20261231.yml
+permissions:
+  contents: read
+jobs:
+  disposable-trust-mysql:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Verify isolated hosted scope before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/alt-progression-disposable-mysql-20261216
+      - name: Checkout exact validation control
+        uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+      - name: Checkout exact core
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/azerothcore-wotlk
+          ref: b87b49946831978648d9425e8a7f261254f98cce
+          path: core
+          persist-credentials: false
+      - name: Checkout exact ip
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 3e7888b019e36ed85da120333ec3d5d736865a25
+          path: ip
+          persist-credentials: false
+      - name: Checkout exact cs
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: 48b956e44bb37d914e9b67b95f5684cd7c60c912
+          path: cs
+          persist-credentials: false
+      - name: Checkout exact earned
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: 4f08bb303c0bd9b091fb26c47be769f61e3e32cf
+          path: earned
+          persist-credentials: false
+      - name: Verify immutable fixture pins and install only missing dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          pins=json.loads(pathlib.Path("control/docs/native-progression-mysql-20261231-pins.json").read_text())
+          for repo in ("core","ip","cs","earned"):
+              assert subprocess.check_output(["git","-C",repo,"rev-parse","HEAD"],text=True).strip()==pins[repo]
+              assert not subprocess.check_output(["git","-C",repo,"status","--porcelain"],text=True).strip()
+          for row in pins["files"]:
+              actual=subprocess.check_output(["git","-C",row["repo"],"hash-object",row["path"]],text=True).strip()
+              assert actual==row["sha"],row
+              print("PASS exact fixture source",row["repo"],row["path"],flush=True)
+          PY
+          grep -Fq 'bool ForwardRuntimeActivationApproved() noexcept { return false; }' ip/src/IndividualProgressionExpansion.cpp
+          grep -Fq 'WholeItemTradeCommissioned=false' core/src/server/game/Server/WorldSessionMgr.h
+          # Retain installed SDK versions; never upgrade MySQL server.
+          packages=(cmake ninja-build make gcc g++ clang-18 lld-18 binutils file libboost-all-dev libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev)
+          missing=()
+          for package in "${packages[@]}"; do
+            if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo timeout 120 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update
+            sudo apt-get -s --no-install-recommends --no-upgrade install "${missing[@]}" | tee "$RUNNER_TEMP/native-dependency-plan.txt"
+            if grep -Eq '^Inst (mysql-server|mysql-client|libmysqlclient|libssl|openssl)([^ ]*) \[' "$RUNNER_TEMP/native-dependency-plan.txt"; then
+              echo 'Refusing unrelated installed database/TLS package upgrades in isolated build job' >&2
+              exit 1
+            fi
+            # Bounded download allowance for slow hosted Ubuntu mirrors.
+            # Preserve exact package selection, signed repositories and upgrade veto.
+            sudo timeout 900 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 install -y --no-install-recommends --no-upgrade "${missing[@]}"
+          fi
+          clang++-18 --version
+          free -h
+          df -h "$RUNNER_TEMP"
+      - name: Execute original disposable trusted occurrence and recovery suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C earned rev-parse HEAD)" = 4f08bb303c0bd9b091fb26c47be769f61e3e32cf
+          test "$(git -C earned hash-object src/IndividualProgressionForwardEvidence.h)" = cb850630a11606b6cf748b292e4633926684808d
+          test "$(git -C earned hash-object src/IndividualProgressionForwardReadSql.h)" = 57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9
+          test "$(git -C earned hash-object tests/alt_forward_read.cpp)" = 3ce744fa5bb57f717df97d7e933ed4f867f6344e
+          test "$(git -C earned hash-object src/IndividualProgressionForwardBaseline.h)" = 234b2575a0e289fd23bca186377da7d89fde35b3
+          test "$(git -C earned hash-object tests/alt_forward_baseline.cpp)" = b9c11e71ddbba7aeac8707fe545c000aaccc5320
+          # The matched IP module now packages its reviewed reader headers.
+          # Verify exact upstream contribution bytes; do not use an external
+          # earned include directory for native module compilation.
+          for header in IndividualProgressionEarnedAuthority.h IndividualProgressionForwardBaseline.h IndividualProgressionForwardEvidence.h IndividualProgressionForwardReadSql.h; do
+            cmp "$GITHUB_WORKSPACE/ip/src/$header" "$GITHUB_WORKSPACE/earned/src/$header"
+          done
+          echo "PASS exact packaged forward authority headers"
+          # Native Core must use the exact reviewed IP decoder and receipt policy, not a divergent interpretation.
+          codec="$GITHUB_WORKSPACE/core/src/server/game/Entities/Player/AltProgressionCodec"
+          cmp "$codec/IndividualProgressionForwardBaseline.h" "$GITHUB_WORKSPACE/earned/src/IndividualProgressionForwardBaseline.h"
+          cmp "$codec/IndividualProgressionReceiptPolicy.h" "$GITHUB_WORKSPACE/earned/src/IndividualProgressionReceiptPolicy.h"
+          cmp "$codec/IndividualProgressionReceiptPolicy.h" "$GITHUB_WORKSPACE/ip/src/IndividualProgressionReceiptPolicy.h"
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$RUNNER_TEMP/trust-writer-build" \
+            -DAPPS_BUILD=auth-only -DSCRIPTS=none -DMODULES=none -DTOOLS_BUILD=none \
+            -DBUILD_TESTING=OFF -DNOPCH=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCOSMIC_ALT_PROGRESSION_TESTS=ON \
+            -DALT_PROGRESSION_IP_SOURCE="$GITHUB_WORKSPACE/ip" \
+            -DALT_PROGRESSION_CS_SOURCE="$GITHUB_WORKSPACE/cs" \
+            -DALT_PROGRESSION_EARNED_SOURCE="$GITHUB_WORKSPACE/earned"
+          cmake --build "$RUNNER_TEMP/trust-writer-build" --target alt_trusted_occurrence_harness -j4
+          sudo systemctl start mysql
+          ROOT=(sudo mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          if ! "${ROOT[@]}" -N -e 'SELECT 1' >/dev/null 2>&1; then
+            ROOT=(env MYSQL_PWD=root mysql --no-defaults --protocol=socket --socket=/var/run/mysqld/mysqld.sock -uroot)
+          fi
+          mysql_root() { "${ROOT[@]}" "$@"; }
+          test "$(mysql_root -N -e 'SELECT VERSION()' | cut -d. -f1-2)" = 8.0
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          port="$(mysql_root -N -e 'SELECT @@port')"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='ip_trust_writer_harness'")" = 0
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM mysql.user WHERE User='trustwriter'")" = 0
+          mysql_root <<'SQL'
+          CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER 'trustwriter'@'127.0.0.1' IDENTIFIED BY 'trustwriter';
+          CREATE USER 'trustwriter'@'localhost' IDENTIFIED BY 'trustwriter';
+          GRANT SELECT,INSERT,UPDATE ON ip_trust_writer_harness.* TO 'trustwriter'@'127.0.0.1';
+          GRANT SELECT,INSERT,UPDATE ON ip_trust_writer_harness.* TO 'trustwriter'@'localhost';
+          SQL
+          seed_trust_writer() {
+          test "$(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ip_trust_writer_harness'")" = 0
+          test "$(git -C ip hash-object tests/db_harness/alt_forward_trust_schema_candidate.sql)" = 52bd3b7935282a10f88bd2a05ee7f88bc2f9ae4f
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_forward_trust_schema_candidate.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/characters.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_queststatus_rewarded.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_queststatus.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/data/sql/base/db_characters/character_settings.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_purchase_schema_candidate.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/tests/character_services/managed_character_admission_candidate.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/tests/character_services/alt_settlement_intent_candidate.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/core/tests/character_services/alt_allocation_intent_candidate.sql"
+          mysql_root ip_trust_writer_harness < "$GITHUB_WORKSPACE/ip/tests/db_harness/alt_managed_purchase_schema_candidate.sql"
+          mysql_root ip_trust_writer_harness <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
+            (72101,72101,'PayHold',1,1,0,60,40000000,'',0,0),
+            (72102,72102,'PayDebit',1,1,0,60,40000000,'',0,0),
+            (72103,72103,'PaySuccess',1,1,0,60,40000000,'',0,0);
+          INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72101,66007,1),(72102,66007,1),(72103,66007,1);
+          INSERT INTO character_settings(guid,source,data) VALUES
+            (72101,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),
+            (72102,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),
+            (72103,'ip_paid_expansion','0 0 0 1 0 0 0 0 ');
+          INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES
+            (72101,72101,7,1,'synthetic-pay-hold',1,90,0),(72102,72102,7,1,'synthetic-pay-debit',1,90,0),(72103,72103,7,1,'synthetic-pay-success',1,90,0);
+          INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES
+            (1,72101,72101,0,1,0,NULL,'synthetic-hold-account','synthetic',89),(2,72101,72101,0,1,0,NULL,'synthetic-hold-character','synthetic',89),
+            (1,72102,72102,0,1,0,NULL,'synthetic-debit-account','synthetic',89),(2,72102,72102,0,1,0,NULL,'synthetic-debit-character','synthetic',89),
+            (1,72103,72103,0,1,0,NULL,'synthetic-pay-account','synthetic',89),(2,72103,72103,0,1,0,NULL,'synthetic-pay-character','synthetic',89);
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
+            (72104,72104,'ForwardAlt',1,1,0,60,70000000,'',0,0),
+            (72105,72104,'ForwardWrath',1,1,0,70,100000000,'',0,0),
+            (72106,72104,'ForwardRef',1,1,0,70,100000000,'',0,0);
+          INSERT INTO character_settings(guid,source,data) VALUES
+            (72104,'ip_paid_expansion','0 0 0 1 0 0 0 0 '),
+            (72105,'ip_paid_expansion','1 0 0 1 25000000 1799999999 0 0 '),
+            (72106,'ip_paid_expansion','1 0 0 1 25000000 1799999999 0 0 ');
+          INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72105,66013,1),(72106,66013,1);
+          INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES
+            (72105,72104,13,2,'synthetic-forward-wrath',1,90,0),(72106,72104,13,2,'synthetic-forward-reference',1,90,0);
+          INSERT INTO ip_alt_reference(buyer_guid,mode,reference_guid,revision) VALUES (72104,1,72106,1);
+          INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES
+            (1,72104,72104,0,1,0,NULL,'synthetic-services-account','synthetic',89),
+            (2,72104,72104,0,1,0,NULL,'synthetic-alt','synthetic',89),
+            (2,72105,72104,0,1,0,NULL,'synthetic-wrath','synthetic',89),
+            (2,72106,72104,0,1,0,NULL,'synthetic-reference','synthetic',89);
+          GRANT DELETE ON ip_trust_writer_harness.ip_alt_active_operation TO 'trustwriter'@'127.0.0.1';
+          GRANT DELETE ON ip_trust_writer_harness.ip_alt_active_operation TO 'trustwriter'@'localhost';
+          SQL
+
+          mysql_root ip_trust_writer_harness <<'SQL'
+          INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online) VALUES
+            (72001,42,'TrustA',1,1,0,60,1000,'',0,0),(72002,42,'TrustB',1,1,0,60,1000,'',0,0),
+            (72003,43,'TrustC',1,1,0,60,2000,'',0,0);
+          INSERT INTO character_queststatus_rewarded(guid,quest,active) VALUES (72002,66007,1);
+          INSERT INTO character_settings(guid,source,data) VALUES (72001,'ip_paid_expansion','0 0 0 1 0 0 0 0 ');
+          GRANT DELETE ON ip_trust_writer_harness.character_queststatus TO 'trustwriter'@'127.0.0.1';
+          GRANT DELETE ON ip_trust_writer_harness.character_queststatus TO 'trustwriter'@'localhost';
+          GRANT DELETE ON ip_trust_writer_harness.character_queststatus_rewarded TO 'trustwriter'@'127.0.0.1';
+          GRANT DELETE ON ip_trust_writer_harness.character_queststatus_rewarded TO 'trustwriter'@'localhost';
+          INSERT INTO ip_alt_legacy_authorization(character_guid,account_id,ceiling,earned_final_mask,audit_reference,revision,approved_at,revoked) VALUES (72002,42,7,1,'fixture-independent-legacy',9,90,0);
+          INSERT INTO ip_alt_trust_scope(scope_kind,scope_id,account_id,state,revision,natural_revision,allocation_domain,audit_id,reason,changed_at) VALUES
+            (0,1,0,1,4,0,91,'fixture-domain','synthetic',89),
+            (1,42,42,1,5,0,NULL,'fixture-account','synthetic',89),
+            (2,72001,42,1,6,1,NULL,'fixture-a','synthetic',89),
+            (2,72002,42,1,7,1,NULL,'fixture-b','synthetic',89),
+            (1,43,43,1,5,0,NULL,'fixture-c-account','synthetic',89),
+            (2,72003,43,1,8,0,NULL,'fixture-c','synthetic',89);
+          INSERT INTO ip_alt_trust_generation(generation,character_guid,account_id,policy_version,baseline_version,baseline,commission_audit,commissioned_at,state,revision) VALUES
+            (101,72001,42,1,1,0x0062617365FF,'fixture-a',90,1,1),
+            (102,72002,42,1,1,0x0062617365FF,'fixture-b',90,1,1),
+            (103,72003,43,1,1,0x0062617365FF,'fixture-c',90,1,1);
+          DELIMITER //
+          CREATE TRIGGER fixture_reject_allocation BEFORE INSERT ON ip_alt_trusted_occurrence FOR EACH ROW
+          BEGIN
+            IF NEW.allocation_domain=91 AND BINARY NEW.request_key='fixture-injected-allocation-failure' AND BINARY NEW.canonical_start='fixture-injected-allocation-start' THEN
+              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture allocation submission rejected';
+            END IF;
+          END//
+          CREATE TRIGGER fixture_reject_registration BEFORE INSERT ON ip_alt_trusted_attempt FOR EACH ROW
+          BEGIN
+            IF NEW.allocation_domain=91 AND ((NEW.character_guid=72003 AND NEW.fresh_start=0x666978747572652d696e6a65637465642d726567697374726174696f6e2d6661696c757265) OR (NEW.character_guid=72002 AND NEW.event_kind=1 AND BINARY NEW.fresh_start='fixture-injected-quest-registration-failure')) THEN
+              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture registration submission rejected';
+            END IF;
+          END//
+          DELIMITER ;
+          SQL
+          }
+          seed_trust_writer
+          CONN="127.0.0.1;$port;trustwriter;trustwriter;ip_trust_writer_harness"
+          reservation="$(python3 core/tests/character_services/restore_domain_registry_fixture.py)"
+          IFS='|' read -r COSMIC_TEST_RESTORE_DOMAIN COSMIC_TEST_RESTORE_AUDIT <<< "$reservation"
+          export COSMIC_TEST_RESTORE_DOMAIN COSMIC_TEST_RESTORE_AUDIT
+          test "$COSMIC_TEST_RESTORE_DOMAIN" = 93
+          test "$COSMIC_TEST_RESTORE_AUDIT" = fixture-domain-93
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN"
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-suspended-drained
+          # Synthetic orphaned terminal settlement on a proposed next domain.
+          # Retain it until the entire disposable fixture is discarded.
+          mysql_root ip_trust_writer_harness -e "INSERT INTO ip_alt_settlement_intent (allocation_domain,attempt_id,occurrence_sequence,character_guid,account_id,preparation_epoch,request_key,canonical_start,intent_payload,state,recovery_at,recovery_audit) VALUES (94,987654,987654,72002,42,1,'fixture-domain-collision','fixture-orphan','synthetic',2,206,'fixture-terminal-domain-collision')"
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-rotation-collision
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE allocation_domain=94 AND state=2')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=1 AND character_guid=72002 AND allocation_domain=91')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0')" = 0
+          # Simulate retained pre-finalization intent after a committed terminal effect; disposable fixture only.
+          # This is not an actual lost commit acknowledgement or process crash injection.
+          mysql_root ip_trust_writer_harness -e 'UPDATE ip_alt_settlement_intent SET state=0 WHERE state=1 AND character_guid=72002 AND allocation_domain=91'
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-suspended-intent
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002 AND allocation_domain=91')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=1 AND revision=2')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_occurrence WHERE state=2 AND revision=2 AND completion_proof IS NULL AND invalidate_audit IS NOT NULL')" = 3
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state IN (0,1)')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=3 AND revision=2 AND invalidate_audit=0x666978747572652D6E61746976652D7265736574 AND character_guid IN (72002,72003)')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72003 AND account_id=43 AND state=1 AND revision=8 AND natural_revision=0')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72003')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE character_guid=72003 AND state=3 AND revision=2 AND credit_proof IS NULL AND credited_at IS NULL AND invalidate_audit=0x666978747572652d7465726d696e616c2d6e6f6e637265646974')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=0 AND scope_id=1 AND state=0 AND revision=6 AND allocation_domain=93')" = 1
+
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=1 AND revision=2')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=3 AND revision=3 AND credit_proof IS NOT NULL')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_generation WHERE generation=101 AND state=2 AND revision=2')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72001 AND natural_revision=3')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_generation WHERE character_guid=72001 AND state=1 AND baseline_version=1')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_settings WHERE guid=72001')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trusted_attempt WHERE state=2 AND revision=3')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72001')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_authority WHERE character_guid=72002 AND revision=4 AND revoked=1')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_legacy_authorization WHERE character_guid=72002 AND revision=9 AND revoked=0')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_scope WHERE scope_kind=2 AND scope_id=72001 AND state=0 AND revision=7')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid IN (72001,72002)')" = 3
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE money=1000')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE guid IN (72101,72102) AND money=40000000')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE guid=72103 AND money=15000000')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_active_operation')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM characters WHERE (guid=72104 AND money=8500000) OR (guid=72105 AND money=25000000) OR (guid=72106 AND money=100000000)')" = 3
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_resolution WHERE operation_id BETWEEN 173001 AND 173005 AND outcome=1')" = 5
+          # Reinitialize only the exact fresh disposable fixture after its
+          # normal assertions; never use a supplied or production database.
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
+          test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002 AND allocation_domain=91')" = 1
+          mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+          seed_trust_writer
+          mysql_root ip_trust_writer_harness <<'SQL'
+          DELIMITER //
+          CREATE TRIGGER fixture_reject_intent_finalization BEFORE UPDATE ON ip_alt_settlement_intent FOR EACH ROW
+          BEGIN
+            IF OLD.allocation_domain=91 AND OLD.character_guid=72002 AND OLD.state=0 AND NEW.state=1 THEN
+              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture settlement finalization rejected';
+            END IF;
+          END//
+          DELIMITER ;
+          SQL
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --fail-finalization
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-failed-finalization
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002')" = 2
+          # Second focused fault case; reinitialize only the exact hosted
+          # fixture created in this job, after the previous checks.
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
+          test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0 AND character_guid=72002')" = 1
+          # The same actual failed-finalization fixture, in a new process.
+          # Preserve the original trigger rejecting state1 acknowledgement.
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --recover-committed-settlement
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=2 AND recovery_at=203 AND character_guid=72002')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=0')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event WHERE character_guid=72002')" = 2
+          mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+          seed_trust_writer
+          mysql_root ip_trust_writer_harness <<'SQL'
+          DELIMITER //
+          CREATE TRIGGER fixture_reject_intent_prepare BEFORE INSERT ON ip_alt_settlement_intent FOR EACH ROW
+          BEGIN
+            IF NEW.allocation_domain=91 AND NEW.character_guid=72002 AND NEW.state=0 THEN
+              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture settlement intent preparation rejected';
+            END IF;
+          END//
+          DELIMITER ;
+          SQL
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --fail-prepare
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004)')" = 0
+          # Focused earlier-source scenario, same isolated fixture only.
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
+          test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent')" = 0
+          mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+          seed_trust_writer
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --earlier-source
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=1 AND character_guid=72002')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid=72002 AND quest IN (8743,66004) AND active=1')" = 2
+          # Focused pending allocation case on a fresh isolated fixture.
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
+          test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_settlement_intent WHERE state=1 AND character_guid=72002')" = 1
+          mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+          seed_trust_writer
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --allocation-pending
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-allocation-pending
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=0')" = 2
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 0
+          # Separate guarded effect with retained pre-finalization intent.
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
+          test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
+          test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+          mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+          seed_trust_writer
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --allocation-effect-pending
+          timeout 30 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --inspect-allocation-effect-pending
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=0 AND occurrence_sequence IS NULL AND attempt_id IS NULL')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 0
+          # Explicit isolated audited terminal disposition, after original
+          # effect and independent fresh-process inspection. No live caller.
+          timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" --dispose-allocation-effect-pending
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=2 AND recovery_at=203 AND occurrence_sequence IS NOT NULL AND attempt_id IS NOT NULL')" = 1
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_allocation_intent WHERE state=0')" = 0
+          test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_natural_event')" = 0
+          # Separate lifecycle refusal cases. Preserve all retained intent rows
+          # until the disposable hosted fixture is discarded by its owner.
+          for kind in allocation settlement; do
+            test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+            test "${GITHUB_REPOSITORY:-}" = CosmicCuddle/azerothcore-wotlk
+            test "${GITHUB_REF:-}" = refs/heads/test/alt-progression-disposable-mysql-20261216
+            test "$(mysql_root -N -e 'SELECT @@bind_address')" = 127.0.0.1
+            mysql_root -e 'DROP DATABASE ip_trust_writer_harness; CREATE DATABASE ip_trust_writer_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+            seed_trust_writer
+            timeout 90 "$RUNNER_TEMP/trust-writer-build/alt-progression-tests/alt_trusted_occurrence_harness" "$CONN" "--lifecycle-$kind"
+            test "$(mysql_root ip_trust_writer_harness -N -e "SELECT COUNT(*) FROM ip_alt_${kind}_intent WHERE state=0 AND character_guid=72002 AND account_id=43")" = 1
+            test "$(mysql_root ip_trust_writer_harness -N -e 'SELECT COUNT(*) FROM ip_alt_trust_generation WHERE generation=102 AND state=1 AND revision=1')" = 1
+          done
