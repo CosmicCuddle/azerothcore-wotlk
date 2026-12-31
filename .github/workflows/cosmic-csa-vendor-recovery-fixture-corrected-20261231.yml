@@ -341,7 +341,7 @@ jobs:
           test "$(git -C challenge hash-object development/stage-03/character_pricing_schema.sql)" = 7f1056d03460ed351da318e9a2030052b9ce6ae2
           mysql_root cosmic_repair_native_proof < "$GITHUB_WORKSPACE/challenge/development/stage-03/character_pricing_schema.sql"
           # Only four new disposable characters; no prior holds or realm data.
-          test "$(mysql_root cosmic_repair_native_proof -N -B -e \"SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='characters' AND column_name='name'\")" = 12
+          test "$(mysql_root cosmic_repair_native_proof -N -B -e "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='characters' AND column_name='name'")" = 12
           mysql_root cosmic_repair_native_proof <<'SQL'
           INSERT INTO characters(guid,account,name,race,class,gender,level,money,taximask,innTriggerId,online)
           VALUES (58,23,'VendorWhole',1,1,0,60,1000,'',0,1),
