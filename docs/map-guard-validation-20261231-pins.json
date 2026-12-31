@@ -1,7 +1,7 @@
 {
-  "scope": "Single 60-minute hosted job: 18 exact configured syntax checks including PlayerUpdates.cpp and Pet.cpp, source contract for map/player/pet and fail-stop producer guard, plus nine isolated DB regressions from accepted receipt suite. No server build, worldserver link, installation or activation.",
+  "scope": "One 60-minute hosted job: 18 exact configured syntax checks incl. PlayerUpdates/Pet, expanded retained source contract, nine isolated MySQL receipt regressions; no full server build, worldserver link, install or activation.",
   "baseline": "c6ebf34470d7e7831270c42b6e40691878a18c7f",
-  "core": "b923d7596c722d6e0e69495a6adc623a1f5ab5a9",
+  "core": "2a71e2fa00cb5a631c67018e94d554ec685d9e95",
   "ip": "3e7888b019e36ed85da120333ec3d5d736865a25",
   "cs": "48b956e44bb37d914e9b67b95f5684cd7c60c912",
   "challenge": "1a617dc0debab7b9616da7f7637a9ea35a17591e",
@@ -14,7 +14,7 @@
     "src/server/game/Handlers/MailHandler.cpp": "19189eb0d3fe6eb73da641d3ca12c6aac27de2fc",
     "src/server/game/Server/WorldSession.cpp": "236aab00a7e605afa6352c7d7c72bd2bee6b2d8d",
     "src/server/game/Server/WorldSession.h": "5136ae665362446d0e3d50c533c0d01cedcd8548",
-    "tests/character_services/check_retained_producer_entrypoints.py": "a5a2176b081fbe999116a523a8536f3f879925ba"
+    "tests/character_services/check_retained_producer_entrypoints.py": "bb1892198185b6df5aa1b0f62e8306db267a8853"
   },
   "fixture_files": [
     {

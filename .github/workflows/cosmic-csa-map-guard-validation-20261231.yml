@@ -1,4 +1,4 @@
-# CosmicCuddle - consolidated refund and token purchase receipt validation; separate hosted approval required.
+# CosmicCuddle - map/player/pet save barrier and retained producer validation; separate hosted approval required.
 name: Cosmic CSA and Challenge Modes - map guard and retained producer validation
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      PIN_CORE: c6ebf34470d7e7831270c42b6e40691878a18c7f
+      PIN_CORE: 2a71e2fa00cb5a631c67018e94d554ec685d9e95
       PIN_IP: 3e7888b019e36ed85da120333ec3d5d736865a25
       PIN_CS: 48b956e44bb37d914e9b67b95f5684cd7c60c912
       PIN_PB: e36a75f8540e44829db61771cc0b79eddfd7002b
@@ -39,7 +39,7 @@ jobs:
       - name: Checkout exact Core
         uses: actions/checkout@v4
         with:
-          ref: c6ebf34470d7e7831270c42b6e40691878a18c7f
+          ref: 2a71e2fa00cb5a631c67018e94d554ec685d9e95
           path: core
           persist-credentials: false
       - name: Checkout exact Individual Progression
