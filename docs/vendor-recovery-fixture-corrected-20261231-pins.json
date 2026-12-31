@@ -1,0 +1,109 @@
+{
+  "scope": "Corrected isolated vendor fixture only. Retain successful 15 syntax checks and native final-save regression from run 53001332183; build only vendor harness, no server build or activation.",
+  "baseline": "b87b49946831978648d9425e8a7f261254f98cce",
+  "core": "d3f4d1d004800e18cd4bf645a8bddd155a11f2cc",
+  "ip": "3e7888b019e36ed85da120333ec3d5d736865a25",
+  "cs": "48b956e44bb37d914e9b67b95f5684cd7c60c912",
+  "challenge": "1a617dc0debab7b9616da7f7637a9ea35a17591e",
+  "changed_core_files": {
+    "src/server/database/Database/Implementation/CharacterDatabase.cpp": "3577fc568abd00486d1722a20fd7d816f8905496",
+    "src/server/database/Database/ManagedCharacterAdmissionSql.h": "433f9450ac49bdbdab141d60cf735cce3c164155",
+    "src/server/database/Database/ManagedInventorySaveSql.h": "0bd5de300fdcfbc041964bb63aa19a827bb1cbb3",
+    "src/server/game/Entities/Item/ItemRecovery.cpp": "68ed19ccf39c70ca304a46506d3d49d4eaab9ade",
+    "src/server/game/Entities/Item/ItemRecovery.h": "fe809e19af55f239e86578b57ae20ea07600a765",
+    "src/server/game/Entities/Player/Player.h": "9901516f4c3ef3953b4841c55cc5910088c00215",
+    "src/server/game/Entities/Player/PlayerStorage.cpp": "397dab0f693fbb7b19dc9508cf16150d5421e4d9",
+    "src/server/game/Handlers/ItemHandler.cpp": "f019ba82eb2d92b398ce3333d05f069c3e6022ed",
+    "tests/character_services/check_retained_producer_entrypoints.py": "6c879e8456354a2b82ca415e748bd57ad0ce0f37",
+    "tests/character_services/managed_character_admission_candidate.sql": "ec509b1c5c0467da2f9112c262c8d693d2ec8440",
+    "tests/character_services/repair_native_mysql_harness.cpp": "71c18dac47da4d38107393704a91a9001a295f79"
+  },
+  "fixture_files": [
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_06_24_00.sql",
+      "sha": "64cf2d7be959d722e5327e95d043e017a36a023e"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_07_18_00.sql",
+      "sha": "6b068cd33a8292e4dfe26903ab82a27d52db6c74"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_07_21_00.sql",
+      "sha": "dd88c9b68911d452fd8e6bdea38654cf3cb00e45"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_07_22_00.sql",
+      "sha": "627238f7594935a171508cab1863db7212e8ddc3"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_08_15_00.sql",
+      "sha": "0d05b0a795255ecafbaea8ef50bb294c235ad73c"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_10_31_00.sql",
+      "sha": "3176bd0b8a173e349688e18e4869a13be81c9d27"
+    },
+    {
+      "repo": "core",
+      "path": "data/sql/updates/db_characters/2026_11_03_00.sql",
+      "sha": "554280f9e1c153c49cbc391d4b0c95935abe5634"
+    },
+    {
+      "repo": "core",
+      "path": "tests/character_services/managed_character_admission_candidate.sql",
+      "sha": "ec509b1c5c0467da2f9112c262c8d693d2ec8440"
+    },
+    {
+      "repo": "core",
+      "path": "tests/character_services/alt_allocation_intent_candidate.sql",
+      "sha": "7d303ce6b1826dab2f7751ca6735321a88f81df6"
+    },
+    {
+      "repo": "core",
+      "path": "tests/character_services/alt_settlement_intent_candidate.sql",
+      "sha": "54f4c8d54ae3bd834c5f39733cc3c3c3dff8e2c0"
+    },
+    {
+      "repo": "core",
+      "path": "tests/character_services/bound_login_snapshot_harness.cpp",
+      "sha": "4c4ef5c9413a24b8092337b575a52b39c8e99c72"
+    },
+    {
+      "repo": "ip",
+      "path": "tests/db_harness/alt_purchase_schema_candidate.sql",
+      "sha": "db378f0f2481ba34eb42f66343d191ae1229f9ba"
+    },
+    {
+      "repo": "ip",
+      "path": "tests/db_harness/alt_session_lease_schema.sql",
+      "sha": "eabab0d4c59e52878f65b6c6cbe3159113122a67"
+    },
+    {
+      "repo": "challenge",
+      "path": "development/stage-02/character_schema.sql",
+      "sha": "428295ee20b40fac6c8c443b9c99b079e8acee2a"
+    },
+    {
+      "repo": "challenge",
+      "path": "development/stage-03/character_pricing_schema.sql",
+      "sha": "7f1056d03460ed351da318e9a2030052b9ce6ae2"
+    }
+  ],
+  "translation_units": [],
+  "timeout_minutes": 45,
+  "previous_compile_run": 52985111626,
+  "previous_progression_mysql_run": 52988459215,
+  "previous_partial_success_run": 53001332183,
+  "fixture_character_names": [
+    "VendorWhole",
+    "VendorSplit",
+    "VendorNoBind",
+    "VendorBad"
+  ]
+}
