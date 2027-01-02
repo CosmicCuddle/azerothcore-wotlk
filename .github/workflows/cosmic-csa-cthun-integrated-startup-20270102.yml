@@ -1,0 +1,308 @@
+# CosmicCuddle - isolated integrated build and disabled startup; separate owner approval required.
+name: Cosmic CSA and Challenge Modes - CThun integrated link and disabled startup
+on:
+  push:
+    branches:
+      - test/alt-progression-disposable-mysql-20261216
+    paths:
+      - .github/workflows/cosmic-csa-cthun-integrated-startup-20270102.yml
+permissions:
+  contents: read
+jobs:
+  isolated-worldserver:
+    if: github.repository == 'CosmicCuddle/azerothcore-wotlk' && github.ref == 'refs/heads/test/alt-progression-disposable-mysql-20261216'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      PIN_CORE: 0069d7b7890acd7864e77c4f5131e3a0f604d2a2
+      PIN_IP: c671e46262032ae37ecd1239f2811404e6a84607
+      PIN_CS: 8b92a79f6085d25d7a8b09d8c5bdf9f0c2462cbb
+      PIN_PB: e36a75f8540e44829db61771cc0b79eddfd7002b
+      PIN_CHALLENGE: 050ca5b7779e6c3da55e41fdb95ec484776bd8d9
+      PIN_BRIDGE: 9f0e8ba767c65f7959a615f70e61ec0980266780
+      PIN_DXP: 06d5d370aa7d8d8644ed241f03a986e28195c2f4
+      PIN_IXP: 503471f766bc4f21dca0aa05e6a9d3d40718a780
+      PIN_AB: 73d4ad3c379fbfc35c63b5b9b44fba1f7d9e213d
+    steps:
+      - name: Verify hosted-only scope before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$GITHUB_REPOSITORY" = CosmicCuddle/azerothcore-wotlk
+          test "$GITHUB_REF" = refs/heads/test/alt-progression-disposable-mysql-20261216
+      - name: Checkout startup control files
+        uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+      - name: Checkout exact Naxx schema review (not a runtime module)
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/Mod-Naxxramas-Core
+          ref: 3ce4f4c8392c351fd796892527e28bd6f12187bd
+          path: naxx
+          persist-credentials: false
+      - name: Checkout exact Core
+        uses: actions/checkout@v4
+        with:
+          ref: 0069d7b7890acd7864e77c4f5131e3a0f604d2a2
+          path: core
+          persist-credentials: false
+      - name: Checkout exact Individual Progression
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-individual-progression
+          ref: c671e46262032ae37ecd1239f2811404e6a84607
+          path: ip
+          persist-credentials: false
+      - name: Checkout exact Character Services
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-character-services
+          ref: 8b92a79f6085d25d7a8b09d8c5bdf9f0c2462cbb
+          path: cs
+          persist-credentials: false
+      - name: Checkout exact Playerbots
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-playerbots
+          ref: e36a75f8540e44829db61771cc0b79eddfd7002b
+          path: pb
+          persist-credentials: false
+      - name: Checkout exact mod-challenge-modes
+        uses: actions/checkout@v4
+        with:
+          repository: CosmicCuddle/mod-challenge-modes
+          ref: 050ca5b7779e6c3da55e41fdb95ec484776bd8d9
+          path: challenge
+          persist-credentials: false
+      - name: Checkout exact mod-multibot-bridge
+        uses: actions/checkout@v4
+        with:
+          repository: Wishmaster117/mod-multibot-bridge
+          ref: 9f0e8ba767c65f7959a615f70e61ec0980266780
+          path: bridge
+          persist-credentials: false
+      - name: Checkout exact mod-dynamic-xp
+        uses: actions/checkout@v4
+        with:
+          repository: azerothcore/mod-dynamic-xp
+          ref: 06d5d370aa7d8d8644ed241f03a986e28195c2f4
+          path: dxp
+          persist-credentials: false
+      - name: Checkout exact mod-individual-xp
+        uses: actions/checkout@v4
+        with:
+          repository: azerothcore/mod-individual-xp
+          ref: 503471f766bc4f21dca0aa05e6a9d3d40718a780
+          path: ixp
+          persist-credentials: false
+      - name: Checkout exact mod-autobalance
+        uses: actions/checkout@v4
+        with:
+          repository: azerothcore/mod-autobalance
+          ref: 73d4ad3c379fbfc35c63b5b9b44fba1f7d9e213d
+          path: ab
+          persist-credentials: false
+      - name: Verify immutable source revisions and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; printf "FAILED line %s (exit %s): %s\\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2' ERR
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git -C core rev-parse HEAD)" = "$PIN_CORE"
+          test "$(git -C ip rev-parse HEAD)" = "$PIN_IP"
+          test "$(git -C cs rev-parse HEAD)" = "$PIN_CS"
+          test "$(git -C pb rev-parse HEAD)" = "$PIN_PB"
+          test "$(git -C naxx rev-parse HEAD)" = 3ce4f4c8392c351fd796892527e28bd6f12187bd
+          actual="$(git -C naxx hash-object docs/alt-progression-schema-review/character_schema_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'naxx/docs/alt-progression-schema-review/character_schema_candidate.sql' '68ed653a1989f321add0eb2ab577a2c232fde500' "$actual"
+          test "$actual" = '68ed653a1989f321add0eb2ab577a2c232fde500'
+          test "$(git -C challenge rev-parse HEAD)" = "$PIN_CHALLENGE"
+          test "$(git -C bridge rev-parse HEAD)" = "$PIN_BRIDGE"
+          test "$(git -C dxp rev-parse HEAD)" = "$PIN_DXP"
+          test "$(git -C ixp rev-parse HEAD)" = "$PIN_IXP"
+          test "$(git -C ab rev-parse HEAD)" = "$PIN_AB"
+          for repo in core ip cs pb challenge bridge dxp ixp ab; do
+            test -z "$(git -C "$repo" status --porcelain)"
+          done
+          actual="$(git -C ip hash-object src/IndividualProgressionEarnedAuthority.h)"
+          printf 'PIN %s expected=%s actual=%s\n' 'ip/src/IndividualProgressionEarnedAuthority.h' '7e3e1ccebd1560460b260cdecb33f980adfe2993' "$actual"
+          test "$actual" = '7e3e1ccebd1560460b260cdecb33f980adfe2993'
+          actual="$(git -C ip hash-object src/IndividualProgressionForwardBaseline.h)"
+          printf 'PIN %s expected=%s actual=%s\n' 'ip/src/IndividualProgressionForwardBaseline.h' '234b2575a0e289fd23bca186377da7d89fde35b3' "$actual"
+          test "$actual" = '234b2575a0e289fd23bca186377da7d89fde35b3'
+          actual="$(git -C ip hash-object src/IndividualProgressionForwardEvidence.h)"
+          printf 'PIN %s expected=%s actual=%s\n' 'ip/src/IndividualProgressionForwardEvidence.h' 'cb850630a11606b6cf748b292e4633926684808d' "$actual"
+          test "$actual" = 'cb850630a11606b6cf748b292e4633926684808d'
+          actual="$(git -C ip hash-object src/IndividualProgressionForwardReadSql.h)"
+          printf 'PIN %s expected=%s actual=%s\n' 'ip/src/IndividualProgressionForwardReadSql.h' '57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9' "$actual"
+          test "$actual" = '57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9'
+          codec=core/src/server/game/Entities/Player/AltProgressionCodec
+          cmp "$codec/IndividualProgressionForwardBaseline.h" ip/src/IndividualProgressionForwardBaseline.h
+          cmp "$codec/IndividualProgressionReceiptPolicy.h" ip/src/IndividualProgressionReceiptPolicy.h
+          actual="$(git -C core hash-object tests/character_services/alt_allocation_intent_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_allocation_intent_candidate.sql' '7d303ce6b1826dab2f7751ca6735321a88f81df6' "$actual"
+          test "$actual" = '7d303ce6b1826dab2f7751ca6735321a88f81df6'
+          actual="$(git -C core hash-object tests/character_services/alt_settlement_intent_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_settlement_intent_candidate.sql' '54f4c8d54ae3bd834c5f39733cc3c3c3dff8e2c0' "$actual"
+          test "$actual" = '54f4c8d54ae3bd834c5f39733cc3c3c3dff8e2c0'
+          actual="$(git -C core hash-object tests/character_services/alt_cthun_reward_save_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_cthun_reward_save_candidate.sql' '928b566c36d3082952aa052f0c083766127f1613' "$actual"
+          test "$actual" = '928b566c36d3082952aa052f0c083766127f1613'
+          actual="$(git -C core hash-object tests/character_services/alt_cthun_credit_recovery_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_cthun_credit_recovery_candidate.sql' 'c832b08e780e17d98f062aba1cc9a97a1a248a62' "$actual"
+          test "$actual" = 'c832b08e780e17d98f062aba1cc9a97a1a248a62'
+          actual="$(git -C core hash-object tests/character_services/alt_gong_receipt_model.py)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_gong_receipt_model.py' '922251febd53826d19a7a0a45e83c3c57e048406' "$actual"
+          test "$actual" = '922251febd53826d19a7a0a45e83c3c57e048406'
+          python3 -m py_compile control/tests/character_services/ci_cthun_integrated_startup_20270102.py
+          python3 - <<'PY'
+          import json,pathlib,subprocess
+          p=json.loads(pathlib.Path("control/docs/cthun-integrated-startup-20270102-pins.json").read_text())
+          expected=[("core","tests/character_services/managed_character_admission_candidate.sql",p["admission_blob"]),
+                    ("core","tests/character_services/managed_mixed_money_candidate.sql",p["mixed_money_schema"]),
+                    ("naxx","docs/alt-progression-schema-review/schema_preflight.sql",p["preflight_blob"])]
+          expected += [("challenge",name,sha) for name,sha in p["challenge_schema"].items()]
+          expected += [("core","tests/character_services/"+name,sha) for name,sha in p["recovery_schema"].items()]
+          for repo,name,sha in expected:
+              actual=subprocess.check_output(["git","-C",repo,"hash-object",name],text=True).strip()
+              assert actual==sha,(repo,name,sha,actual)
+              print("PASS exact fixture "+repo+"/"+name,flush=True)
+          PY
+          # Syntax-only: retain installed SDK versions; never upgrade MySQL server.
+          packages=(cmake ninja-build make gcc g++ clang-18 lld-18 binutils file libboost-all-dev libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev)
+          missing=()
+          for package in "${packages[@]}"; do
+            if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("$package")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            sudo timeout 120 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update
+            sudo apt-get -s --no-install-recommends --no-upgrade install "${missing[@]}" | tee "$RUNNER_TEMP/native-dependency-plan.txt"
+            if grep -Eq '^Inst (mysql-server|mysql-client|libmysqlclient|libssl|openssl)([^ ]*) \[' "$RUNNER_TEMP/native-dependency-plan.txt"; then
+              echo 'Refusing unrelated installed database/TLS package upgrades in syntax-only job' >&2
+              exit 1
+            fi
+            sudo timeout 900 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y --no-install-recommends --no-upgrade "${missing[@]}"
+          fi
+          clang++-18 --version
+          free -h
+          df -h "$RUNNER_TEMP"
+      - name: Configure exact combined modules and dbimport (isolated)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; printf "FAILED line %s (exit %s): %s\\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2' ERR
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          for pair in ip:mod-individual-progression cs:mod-character-services pb:mod-playerbots challenge:mod-challenge-modes bridge:mod-multibot-bridge dxp:mod-dynamic-xp ixp:mod-individual-xp ab:mod-autobalance; do
+            src="${pair%%:*}"
+            dst="$GITHUB_WORKSPACE/core/modules/${pair#*:}"
+            test ! -e "$dst"
+            cp -a "$GITHUB_WORKSPACE/$src" "$dst"
+            test "$(git -C "$dst" rev-parse HEAD)" = "$(git -C "$GITHUB_WORKSPACE/$src" rev-parse HEAD)"
+          done
+          # Reviewed compatibility patches only; no source branch writes.
+          # Prior core observer patches already integrated; never reapply.
+          patch="$GITHUB_WORKSPACE/challenge/development/stage-02/multibot-bridge-maintenance.patch"
+          test "$(git -C challenge hash-object "$patch")" = 78f4bcaf0ccf3cea1d21b2abb1586c694dfdf9fe
+          git -C "core/modules/mod-multibot-bridge" apply --check "$patch"
+          git -C "core/modules/mod-multibot-bridge" apply "$patch"
+          patch="$GITHUB_WORKSPACE/challenge/development/stage-03/playerbots-pricing-refusal-e36a75f.patch"
+          test "$(git -C challenge hash-object "$patch")" = 46f08ce108db97448c40b6f1bf2cde62a01e9f90
+          git -C "core/modules/mod-playerbots" apply --check "$patch"
+          git -C "core/modules/mod-playerbots" apply "$patch"
+          patch="$GITHUB_WORKSPACE/challenge/development/stage-03/multibot-bridge-pricing-refusal-9f0e8ba.patch"
+          test "$(git -C challenge hash-object "$patch")" = 0471f139329c669d94e4b0297a0acbc38a7277dd
+          git -C "core/modules/mod-multibot-bridge" apply --check "$patch"
+          git -C "core/modules/mod-multibot-bridge" apply "$patch"
+          patch="$GITHUB_WORKSPACE/challenge/development/stage-02/individual-xp-string-locale.patch"
+          test "$(git -C challenge hash-object "$patch")" = b2051797ea548f126aaf4d0102730340ea32f470
+          git -C "core/modules/mod-individual-xp" apply --check "$patch"
+          git -C "core/modules/mod-individual-xp" apply "$patch"
+          build="$RUNNER_TEMP/csa-isolated-worldserver-link"
+          test ! -e "$build"
+          test ! -e "$RUNNER_TEMP/csa-never-install"
+          # All experimental compile macros must be consistent in every C++ translation unit:
+          # Player layout is conditional. Runtime activation remains false.
+          # O1 and lld reduce hosted-runner resource pressure; not production tuning.
+          export CC=clang-18 CXX=clang++-18
+          cmake -S "$GITHUB_WORKSPACE/core" -B "$build" -G Ninja \
+            -DAPPS_BUILD=world-only -DSCRIPTS=static -DMODULES=static -DTOOLS_BUILD=db-only \
+            -DBUILD_TESTING=OFF -DCOSMIC_ALT_PROGRESSION_TESTS=OFF \
+            -DNOPCH=ON -DUSE_COREPCH=OFF -DUSE_SCRIPTPCH=OFF \
+            -DUSE_REAL_LIBSIDECAR=OFF -DCMAKE_BUILD_TYPE=Release \
+            '-DCMAKE_CXX_FLAGS=-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1 -DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1 -DNAXX_CHALLENGE_REQUIRE_PLAYERBOTS=1 -DNAXX_CHALLENGE_RECOVERY_PREVIEW=1 -DNAXX_CHALLENGE_LEVEL_OBSERVATION=1' \
+            '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' \
+            '-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=/usr/bin/ld.lld-18' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/csa-never-install" \
+            -DCONF_DIR="$RUNNER_TEMP/csa-disposable-realm/etc"
+          python3 - <<'PY'
+          import json, os, pathlib, shlex
+          root = pathlib.Path(os.environ["GITHUB_WORKSPACE"], "core").resolve()
+          build = pathlib.Path(os.environ["RUNNER_TEMP"], "csa-isolated-worldserver-link").resolve()
+          entries = json.loads((build/"compile_commands.json").read_text())
+          files = set()
+          for entry in entries:
+              f = pathlib.Path(entry["file"]).resolve()
+              if f.suffix not in (".cpp", ".cc", ".cxx", ".C", ".c++"):
+                  continue
+              args = entry.get("arguments") or shlex.split(entry["command"])
+              assert "-DCOSMIC_ALT_PROGRESSION_FORWARD_CONFIRMATION_TEST=1" in args, str(f)
+              assert "-DCOSMIC_ALT_PROGRESSION_NATIVE_REWARD_TEST=1" in args, str(f)
+              assert "-DNAXX_CHALLENGE_REQUIRE_PLAYERBOTS=1" in args, str(f)
+              assert "-DNAXX_CHALLENGE_RECOVERY_PREVIEW=1" in args, str(f)
+              assert "-DNAXX_CHALLENGE_LEVEL_OBSERVATION=1" in args, str(f)
+              assert pathlib.Path(entry["directory"]).resolve().is_relative_to(build)
+              files.add(f)
+          for rel in (
+              "src/server/game/Entities/Player/PlayerStorage.cpp",
+              "src/server/game/Handlers/QuestHandler.cpp",
+              "src/server/game/Entities/Player/KillRewarder.cpp",
+              "src/server/scripts/Kalimdor/TempleOfAhnQiraj/boss_cthun.cpp",
+              "modules/mod-individual-progression/src/IndividualProgressionExpansion.cpp",
+              "modules/mod-character-services/src/CharacterServices.cpp",
+              "modules/mod-playerbots/src/Bot/PlayerbotMgr.cpp",
+              "modules/mod-playerbots/src/Ai/Base/Actions/HireAction.cpp",
+              "modules/mod-challenge-modes/src/ChallengeModes.cpp",
+              "modules/mod-multibot-bridge/src/MultiBotBridge.cpp",
+              "modules/mod-dynamic-xp/src/dynamicxp.cpp",
+              "modules/mod-individual-xp/src/individual_xp.cpp",
+              "modules/mod-autobalance/src/ABAllMapScript.cpp",
+          ):
+              assert (root/rel).resolve() in files, rel
+          print(f"PASS consistent experimental compile definitions across {len(files)} C++ sources and exact matched module entrypoints")
+          PY
+      - name: Compile and link complete combined worldserver and dbimport -j4
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          build="$RUNNER_TEMP/csa-isolated-worldserver-link"
+          cmake --build "$build" --target worldserver dbimport -j4
+          mapfile -t binaries < <(find "$build" -type f -name worldserver -perm -u+x)
+          test "${#binaries[@]}" = 1
+          file "${binaries[0]}"
+          readelf -h "${binaries[0]}"
+          sha256sum "${binaries[0]}"
+          test ! -e "$RUNNER_TEMP/csa-never-install"
+          echo "PASS matched complete worldserver and dbimport link; no install"
+      - name: Fetch pinned public baseline client data
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test ! -e "$RUNNER_TEMP/csa-disposable-realm"
+          test ! -e "$RUNNER_TEMP/csa-baseline-data.zip"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/csa-baseline-data.zip" https://github.com/wowgaming/client-data/releases/download/v20.0/Data.zip
+          echo "a3d4df635ae6c2c8f08052c32a79e0f806955150ad36b014a823dd08a32a4610  $RUNNER_TEMP/csa-baseline-data.zip" | sha256sum --check
+      - name: Verify pending recovery veto then fresh disabled loopback startup and shutdown
+        env:
+          CSA_DISPOSABLE_STARTUP: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/control/tests/character_services/ci_cthun_integrated_startup_20270102.py"
