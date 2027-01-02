@@ -109,13 +109,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'rc=$?; printf "FAILED line %s (exit %s): %s\\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2' ERR
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(git -C core rev-parse HEAD)" = "$PIN_CORE"
           test "$(git -C ip rev-parse HEAD)" = "$PIN_IP"
           test "$(git -C cs rev-parse HEAD)" = "$PIN_CS"
           test "$(git -C pb rev-parse HEAD)" = "$PIN_PB"
           test "$(git -C naxx rev-parse HEAD)" = 3ce4f4c8392c351fd796892527e28bd6f12187bd
-          test "$(git -C naxx hash-object docs/alt-progression-schema-review/character_schema_candidate.sql)" = 68ed653a1989f321add0eb2ab577a2c232fde500
+          actual="$(git -C naxx hash-object docs/alt-progression-schema-review/character_schema_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'naxx/docs/alt-progression-schema-review/character_schema_candidate.sql' '68ed653a1989f321add0eb2ab577a2c232fde500' "$actual"
+          test "$actual" = '68ed653a1989f321add0eb2ab577a2c232fde500'
           test "$(git -C challenge rev-parse HEAD)" = "$PIN_CHALLENGE"
           test "$(git -C bridge rev-parse HEAD)" = "$PIN_BRIDGE"
           test "$(git -C dxp rev-parse HEAD)" = "$PIN_DXP"
@@ -124,18 +127,36 @@ jobs:
           for repo in core ip cs pb challenge bridge dxp ixp ab; do
             test -z "$(git -C "$repo" status --porcelain)"
           done
-          test "$(git -C ip hash-object src/IndividualProgressionEarnedAuthority.h)" = 7e3e1ccebd1560460b260cdecb33f980adfe2993
-          test "$(git -C ip hash-object src/IndividualProgressionForwardBaseline.h)" = 234b2575a0e289fd23bca186377da7d89fde35b3
-          test "$(git -C ip hash-object src/IndividualProgressionForwardEvidence.h)" = cb850630a11606b6cf748b292e4633926684808d
-          test "$(git -C ip hash-object src/IndividualProgressionForwardReadSql.h)" = 57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9
+          actual="$(git -C ip hash-object src/IndividualProgressionEarnedAuthority.h)"
+          printf 'PIN %s expected=%s actual=%s\n' 'ip/src/IndividualProgressionEarnedAuthority.h' '7e3e1ccebd1560460b260cdecb33f980adfe2993' "$actual"
+          test "$actual" = '7e3e1ccebd1560460b260cdecb33f980adfe2993'
+          actual="$(git -C ip hash-object src/IndividualProgressionForwardBaseline.h)"
+          printf 'PIN %s expected=%s actual=%s\n' 'ip/src/IndividualProgressionForwardBaseline.h' '234b2575a0e289fd23bca186377da7d89fde35b3' "$actual"
+          test "$actual" = '234b2575a0e289fd23bca186377da7d89fde35b3'
+          actual="$(git -C ip hash-object src/IndividualProgressionForwardEvidence.h)"
+          printf 'PIN %s expected=%s actual=%s\n' 'ip/src/IndividualProgressionForwardEvidence.h' 'cb850630a11606b6cf748b292e4633926684808d' "$actual"
+          test "$actual" = 'cb850630a11606b6cf748b292e4633926684808d'
+          actual="$(git -C ip hash-object src/IndividualProgressionForwardReadSql.h)"
+          printf 'PIN %s expected=%s actual=%s\n' 'ip/src/IndividualProgressionForwardReadSql.h' '57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9' "$actual"
+          test "$actual" = '57c4f30173f6e6d6fb0e7a874a7f0ccf6cc7dfa9'
           codec=core/src/server/game/Entities/Player/AltProgressionCodec
           cmp "$codec/IndividualProgressionForwardBaseline.h" ip/src/IndividualProgressionForwardBaseline.h
           cmp "$codec/IndividualProgressionReceiptPolicy.h" ip/src/IndividualProgressionReceiptPolicy.h
-          test "$(git -C core hash-object tests/character_services/alt_allocation_intent_candidate.sql)" = 7d303ce6b1826dab2f7751ca6735321a88f81df6
-          test "$(git -C core hash-object tests/character_services/alt_settlement_intent_candidate.sql)" = 54f4c8d54ae3bd834c5f39733cc3c3dff8e2c0
-          test "$(git -C core hash-object tests/character_services/alt_cthun_reward_save_candidate.sql)" = 928b566c36d3082952aa052f0c083766127f1613
-          test "$(git -C core hash-object tests/character_services/alt_cthun_credit_recovery_candidate.sql)" = c832b08e780e17d98f062aba1cc9a97a1a248a62
-          test "$(git -C core hash-object tests/character_services/alt_gong_receipt_model.py)" = 922251febd53826d19a7a0a45e83c3c57e048406
+          actual="$(git -C core hash-object tests/character_services/alt_allocation_intent_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_allocation_intent_candidate.sql' '7d303ce6b1826dab2f7751ca6735321a88f81df6' "$actual"
+          test "$actual" = '7d303ce6b1826dab2f7751ca6735321a88f81df6'
+          actual="$(git -C core hash-object tests/character_services/alt_settlement_intent_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_settlement_intent_candidate.sql' '54f4c8d54ae3bd834c5f39733cc3c3c3dff8e2c0' "$actual"
+          test "$actual" = '54f4c8d54ae3bd834c5f39733cc3c3c3dff8e2c0'
+          actual="$(git -C core hash-object tests/character_services/alt_cthun_reward_save_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_cthun_reward_save_candidate.sql' '928b566c36d3082952aa052f0c083766127f1613' "$actual"
+          test "$actual" = '928b566c36d3082952aa052f0c083766127f1613'
+          actual="$(git -C core hash-object tests/character_services/alt_cthun_credit_recovery_candidate.sql)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_cthun_credit_recovery_candidate.sql' 'c832b08e780e17d98f062aba1cc9a97a1a248a62' "$actual"
+          test "$actual" = 'c832b08e780e17d98f062aba1cc9a97a1a248a62'
+          actual="$(git -C core hash-object tests/character_services/alt_gong_receipt_model.py)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_gong_receipt_model.py' '922251febd53826d19a7a0a45e83c3c57e048406' "$actual"
+          test "$actual" = '922251febd53826d19a7a0a45e83c3c57e048406'
           python3 -m py_compile control/tests/character_services/ci_cthun_startup_mysql_20270102.py core/tests/character_services/alt_gong_receipt_model.py
           # Syntax-only: retain installed SDK versions; never upgrade MySQL server.
           packages=(cmake ninja-build make gcc g++ clang-18 lld-18 binutils file libboost-all-dev libmysqlclient-dev libssl-dev libbz2-dev libreadline-dev libncurses-dev libboost-filesystem-dev libboost-program-options-dev libboost-iostreams-dev libboost-regex-dev libboost-thread-dev libjemalloc-dev zlib1g-dev)
@@ -161,14 +182,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'rc=$?; printf "FAILED line %s (exit %s): %s\\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2' ERR
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(git -C core hash-object tests/character_services/alt_cthun_handoff.cpp)" = ccad8195f39157211b5ed8b10c75a33ac43ee3ad
-          test "$(git -C core hash-object tests/character_services/alt_cthun_publication_batch.cpp)" = bb842f76477a96503164930fd9b7e6696c6decce
-          test "$(git -C core hash-object tests/character_services/alt_cthun_publication_read.cpp)" = 15ba8883f1f39393ec4143dbf90a882f920f69d3
-          test "$(git -C core hash-object tests/character_services/alt_cthun_reward_save.cpp)" = a5efe3edf6c87374a4e8652aa90a9673cdfb6ab5
-          test "$(git -C core hash-object tests/character_services/alt_cthun_recovery_read.cpp)" = 76efc4ec43358f0ef3da313a41a5f829ea020585
-          test "$(git -C core hash-object tests/character_services/alt_startup_recovery.cpp)" = 076dd584e60dcc0afb61e3643c6439e2f7e87ef6
-          test "$(git -C core hash-object tests/character_services/alt_gong_receipt_model.cpp)" = 9bfe908cd1edda75c7e936da57603d2ddc7bc11c
+          actual="$(git -C core hash-object tests/character_services/alt_cthun_handoff.cpp)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_cthun_handoff.cpp' 'ccad8195f39157211b5ed8b10c75a33ac43ee3ad' "$actual"
+          test "$actual" = 'ccad8195f39157211b5ed8b10c75a33ac43ee3ad'
+          actual="$(git -C core hash-object tests/character_services/alt_cthun_publication_batch.cpp)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_cthun_publication_batch.cpp' 'bb842f76477a96503164930fd9b7e6696c6decce' "$actual"
+          test "$actual" = 'bb842f76477a96503164930fd9b7e6696c6decce'
+          actual="$(git -C core hash-object tests/character_services/alt_cthun_publication_read.cpp)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_cthun_publication_read.cpp' '15ba8883f1f39393ec4143dbf90a882f920f69d3' "$actual"
+          test "$actual" = '15ba8883f1f39393ec4143dbf90a882f920f69d3'
+          actual="$(git -C core hash-object tests/character_services/alt_cthun_reward_save.cpp)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_cthun_reward_save.cpp' 'a5efe3edf6c87374a4e8652aa90a9673cdfb6ab5' "$actual"
+          test "$actual" = 'a5efe3edf6c87374a4e8652aa90a9673cdfb6ab5'
+          actual="$(git -C core hash-object tests/character_services/alt_cthun_recovery_read.cpp)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_cthun_recovery_read.cpp' '76efc4ec43358f0ef3da313a41a5f829ea020585' "$actual"
+          test "$actual" = '76efc4ec43358f0ef3da313a41a5f829ea020585'
+          actual="$(git -C core hash-object tests/character_services/alt_startup_recovery.cpp)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_startup_recovery.cpp' '076dd584e60dcc0afb61e3643c6439e2f7e87ef6' "$actual"
+          test "$actual" = '076dd584e60dcc0afb61e3643c6439e2f7e87ef6'
+          actual="$(git -C core hash-object tests/character_services/alt_gong_receipt_model.cpp)"
+          printf 'PIN %s expected=%s actual=%s\n' 'core/tests/character_services/alt_gong_receipt_model.cpp' '9bfe908cd1edda75c7e936da57603d2ddc7bc11c' "$actual"
+          test "$actual" = '9bfe908cd1edda75c7e936da57603d2ddc7bc11c'
           for compiler in g++ clang++-18; do
             for name in alt_cthun_handoff alt_cthun_publication_batch alt_cthun_publication_read alt_cthun_reward_save alt_cthun_recovery_read alt_startup_recovery alt_gong_receipt_model; do
               "$compiler" -std=c++20 -Wall -Wextra -Werror -UNDEBUG -pthread -fsanitize=undefined -fno-sanitize-recover=all \
@@ -192,6 +228,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'rc=$?; printf "FAILED line %s (exit %s): %s\\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2' ERR
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           for pair in ip:mod-individual-progression cs:mod-character-services pb:mod-playerbots challenge:mod-challenge-modes bridge:mod-multibot-bridge dxp:mod-dynamic-xp ixp:mod-individual-xp ab:mod-autobalance; do
             src="${pair%%:*}"
